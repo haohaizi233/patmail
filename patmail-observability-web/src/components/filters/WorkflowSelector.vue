@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { WorkflowCatalogEntry } from '../../services/api'
+import { dedupeWorkflowCatalog, type WorkflowCatalogEntry } from '../../services/api'
 
 const props = withDefaults(
   defineProps<{
@@ -20,22 +20,7 @@ const props = withDefaults(
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 
 const sortedItems = computed(() => {
-  const byId = new Map<string, WorkflowCatalogEntry>()
-  for (const item of props.items) {
-    const id = item.workflow_id
-    if (!id) continue
-    const prev = byId.get(id)
-    if (!prev) {
-      byId.set(id, item)
-      continue
-    }
-    const prevVer = Number(prev.measurement_version ?? 0)
-    const nextVer = Number(item.measurement_version ?? 0)
-    if (nextVer > prevVer || (nextVer === prevVer && String(item.last_seen_at ?? '') > String(prev.last_seen_at ?? ''))) {
-      byId.set(id, item)
-    }
-  }
-  const unique = [...byId.values()].sort((a, b) =>
+  const unique = dedupeWorkflowCatalog(props.items).sort((a, b) =>
     (a.display_name || a.workflow_id).localeCompare(b.display_name || b.workflow_id, 'zh-CN'),
   )
   const nameCounts = new Map<string, number>()
@@ -56,6 +41,7 @@ const sortedItems = computed(() => {
 <template>
   <select
     class="field-select compact"
+    style="max-width: 220px"
     :value="modelValue"
     :aria-label="placeholder"
     @change="emit('update:modelValue', ($event.target as HTMLSelectElement).value)"

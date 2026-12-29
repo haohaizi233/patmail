@@ -17,6 +17,7 @@ const props = withDefaults(
 const emit = defineEmits<{ close: [] }>()
 
 let previousFocus: HTMLElement | null = null
+let previousOverflow = ''
 
 function onKeyDown(e: KeyboardEvent): void {
   if (e.key === 'Escape' && props.open) {
@@ -28,11 +29,15 @@ function onKeyDown(e: KeyboardEvent): void {
 watch(
   () => props.open,
   val => {
+    if (typeof document === 'undefined') return
     if (val) {
       previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      previousOverflow = document.body.style.overflow
+      document.body.style.overflow = 'hidden'
       window.addEventListener('keydown', onKeyDown)
     } else {
       window.removeEventListener('keydown', onKeyDown)
+      document.body.style.overflow = previousOverflow
       previousFocus?.focus()
       previousFocus = null
     }
@@ -41,7 +46,10 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeyDown)
+  if (typeof document !== 'undefined') {
+    window.removeEventListener('keydown', onKeyDown)
+    document.body.style.overflow = previousOverflow
+  }
 })
 </script>
 
@@ -59,7 +67,7 @@ onBeforeUnmount(() => {
           <header class="drawer-head">
             <div class="drawer-title-wrap">
               <h3>{{ title }}</h3>
-              <p v-if="subtitle">{{ subtitle }}</p>
+              <p v-if="subtitle" :title="subtitle">{{ subtitle }}</p>
             </div>
             <button type="button" class="btn ghost sm" aria-label="关闭详情抽屉" @click="emit('close')">
               关闭 ✕
@@ -90,6 +98,7 @@ onBeforeUnmount(() => {
 .drawer-panel {
   width: 100%;
   height: 100%;
+  max-width: min(var(--drawer-width), 100vw);
   background: var(--bg-card);
   box-shadow: var(--shadow-drawer);
   display: flex;
@@ -105,15 +114,26 @@ onBeforeUnmount(() => {
   gap: 12px;
 }
 
+.drawer-title-wrap {
+  min-width: 0;
+  flex: 1;
+}
+
 .drawer-title-wrap h3 {
   font-size: 16px;
   font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .drawer-title-wrap p {
   margin: 2px 0 0;
   font-size: 12px;
   color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .drawer-body {

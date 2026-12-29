@@ -152,21 +152,21 @@ defineProps<{
 }
 
 .recon-kpi-ok {
-  background: var(--ok-soft);
-  border-color: var(--ok-border);
+  background: var(--status-success-soft);
+  border-color: var(--status-success-border);
 }
 
 .recon-kpi-ok strong {
-  color: var(--ok);
+  color: var(--status-success-text);
 }
 
 .recon-kpi-err {
-  background: var(--err-soft);
-  border-color: var(--err-border);
+  background: var(--status-error-soft);
+  border-color: var(--status-error-border);
 }
 
 .recon-kpi-err strong {
-  color: var(--err);
+  color: var(--status-error-text);
 }
 
 .recon-diag-title {

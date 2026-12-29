@@ -46,6 +46,7 @@ const option = computed<ChartOption | null>(() => {
     ],
     tooltip: {
       trigger: 'axis',
+      confine: true,
       backgroundColor: '#172033',
       borderWidth: 0,
       textStyle: { color: '#F8FAFC', fontSize: 12 },
@@ -55,7 +56,9 @@ const option = computed<ChartOption | null>(() => {
       },
     },
     legend: {
+      type: 'scroll',
       top: 0,
+      left: 4,
       right: 4,
       icon: 'circle',
       itemWidth: 8,
@@ -63,10 +66,11 @@ const option = computed<ChartOption | null>(() => {
       textStyle: { color: CHART_COLORS.textSecondary, fontSize: 12 },
     },
     grid: {
-      left: 44,
-      right: 18,
-      top: 32,
-      bottom: props.showZoom ? 42 : 24,
+      left: 14,
+      right: 16,
+      top: 38,
+      bottom: props.showZoom ? 48 : 24,
+      containLabel: true,
     },
     dataZoom: props.showZoom
       ? [{ type: 'inside' }, { type: 'slider', height: 14, bottom: 4 }]
@@ -77,7 +81,13 @@ const option = computed<ChartOption | null>(() => {
       boundaryGap: props.series.some(s => s.type === 'bar'),
       axisLine: { lineStyle: { color: CHART_COLORS.border } },
       axisTick: { show: false },
-      axisLabel: { color: CHART_COLORS.textSecondary, fontSize: 11 },
+      axisLabel: {
+        color: CHART_COLORS.textSecondary,
+        fontSize: 11,
+        hideOverlap: true,
+        width: 88,
+        overflow: 'truncate',
+      },
     },
     yAxis: {
       type: 'value',

@@ -6,10 +6,15 @@ import { useSession } from './composables/useSession'
 const { isAuthenticated, loginError, loginLoading, login } = useSession()
 const loginUser = ref('')
 const loginPass = ref('')
+const showPass = ref(false)
 
 async function onSubmit(): Promise<void> {
   const ok = await login(loginUser.value, loginPass.value)
   if (ok) loginPass.value = ''
+}
+
+function clearErr(): void {
+  if (loginError.value) loginError.value = ''
 }
 </script>
 
@@ -35,18 +40,26 @@ async function onSubmit(): Promise<void> {
             placeholder="输入管理员用户名"
             autocomplete="username"
             required
+            @input="clearErr"
           />
         </label>
         <label class="field-label">
           <span>密码</span>
-          <input
-            v-model="loginPass"
-            class="field-input"
-            type="password"
-            placeholder="输入登录密码"
-            autocomplete="current-password"
-            required
-          />
+          <div style="display: flex; gap: 6px; align-items: center;">
+            <input
+              v-model="loginPass"
+              class="field-input"
+              style="flex: 1; min-width: 0;"
+              :type="showPass ? 'text' : 'password'"
+              placeholder="输入登录密码"
+              autocomplete="current-password"
+              required
+              @input="clearErr"
+            />
+            <button type="button" class="btn sm ghost" :aria-label="showPass ? '隐藏密码' : '显示密码'" @click="showPass = !showPass">
+              {{ showPass ? '隐藏' : '显示' }}
+            </button>
+          </div>
         </label>
         <div v-if="loginError" class="alert-banner err">{{ loginError }}</div>
         <button class="btn primary login-submit" type="submit" :disabled="loginLoading">

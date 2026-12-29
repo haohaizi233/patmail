@@ -8,6 +8,7 @@ import {
 
 const catalogItems = ref<WorkflowCatalogEntry[]>(getCachedWorkflowCatalog())
 const catalogStatus = ref<CatalogLoadStatus>('idle')
+const catalogUpdatedAt = ref<string | null>(null)
 
 export function useCatalog() {
   async function loadCatalog(token: string, force = false): Promise<WorkflowCatalogEntry[]> {
@@ -17,12 +18,16 @@ export function useCatalog() {
     const res = await fetchWorkflowCatalog(token, { force })
     catalogStatus.value = res.status
     catalogItems.value = res.items
+    if (res.status === 'loaded' || res.status === 'empty') {
+      catalogUpdatedAt.value = new Date().toISOString()
+    }
     return res.items
   }
 
   return {
     catalogItems,
     catalogStatus,
+    catalogUpdatedAt,
     loadCatalog,
   }
 }

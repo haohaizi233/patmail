@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useRuntimeConfig } from '../composables/useRuntimeConfig'
 import type { OverviewMetrics } from '../services/api'
+
+const { windowLabel } = useRuntimeConfig()
 
 const props = withDefaults(
   defineProps<{
@@ -43,7 +46,7 @@ const showQualityWarning = computed(
       <span>未报告终端 <strong>{{ overview?.unsyncedInstallations ?? 0 }}</strong></span>
       <span>·</span>
       <span>待确认业务项 <strong>{{ overview?.pendingItems ?? 0 }}</strong></span>
-      <span class="freshness-note">（午休窗口 12:00–14:00 分散上报，未报告或离线不代表无业务使用）</span>
+      <span class="freshness-note">（午休窗口 {{ windowLabel }} 分散上报，未报告或离线不代表无业务使用）</span>
     </div>
   </div>
   <div

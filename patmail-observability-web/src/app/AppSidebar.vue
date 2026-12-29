@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { usePermissions } from '../composables/usePermissions'
 import { useSession } from '../composables/useSession'
+import { INHERITABLE_FILTER_KEYS } from '../utils/drilldown-query'
 import { NAV_GROUPS } from './navigation'
 
 const props = defineProps<{
@@ -11,6 +12,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   toggleCollapse: []
+  navigated: []
 }>()
 
 const route = useRoute()
@@ -40,12 +42,13 @@ function isActive(path: string): boolean {
 
 function navigate(path: string): void {
   const q: Record<string, string> = {}
-  for (const k of ['from', 'to', 'preset', 'comparison', 'departmentId', 'extensionVersion']) {
+  for (const k of INHERITABLE_FILTER_KEYS) {
     if (typeof route.query[k] === 'string' && route.query[k]) {
       q[k] = route.query[k] as string
     }
   }
   void router.push({ path, query: q })
+  emit('navigated')
 }
 </script>
 
@@ -94,13 +97,16 @@ function navigate(path: string): void {
               <path v-if="item.icon === 'overview'" d="M3 10.5 10 4l7 6.5M5 9.5V16h10V9.5" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else-if="item.icon === 'workflows'" d="M3 5h5v4H3zM12 11h5v4h-5zM8 7h4v6h-1" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else-if="item.icon === 'departments'" d="M3 16h14M5 16V8l5-4 5 4v8M9 12h2" stroke-linecap="round" stroke-linejoin="round" />
+              <path v-else-if="item.icon === 'accounts'" d="M10 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM4 16.5c0-2.5 2.7-4.5 6-4.5s6 2 6 4.5" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else-if="item.icon === 'baselines'" d="M4 15l4-5 3 3 5-7M4 17h12" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else-if="item.icon === 'runs'" d="M4 6h12M4 10h12M4 14h8" stroke-linecap="round" />
               <path v-else-if="item.icon === 'trace'" d="M3 6h6M7 10h10M5 14h8" stroke-linecap="round" />
               <path v-else-if="item.icon === 'errors'" d="M10 3l8 14H2L10 3zM10 8.5v3.5M10 14.5h.01" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else-if="item.icon === 'releases'" d="M6 4v12M14 4v12M6 8h8M6 12h8" stroke-linecap="round" />
               <path v-else-if="item.icon === 'installations'" d="M3 5h14v9H3zM7 17h6M10 14v3" stroke-linecap="round" stroke-linejoin="round" />
+              <path v-else-if="item.icon === 'remote-sync'" d="M4 9a6 6 0 0 1 10.3-4.2L16 6.5M16 11a6 6 0 0 1-10.3 4.2L4 13.5M16 3v3.5h-3.5M4 17v-3.5h3.5" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else-if="item.icon === 'reconciliation'" d="M4 6h5v8H4zM11 6h5v8h-5zM9 10h2" stroke-linecap="round" stroke-linejoin="round" />
+              <path v-else-if="item.icon === 'identity'" d="M10 3l6 2.5V10c0 3.5-2.5 6-6 7-3.5-1-6-3.5-6-7V5.5L10 3zM7.5 10l1.8 1.8L13 8" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else d="M10 3l6 2.5V10c0 3.5-2.5 6-6 7-3.5-1-6-3.5-6-7V5.5L10 3z" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
             <span v-if="!props.collapsed" class="sb-item-label">{{ item.label }}</span>

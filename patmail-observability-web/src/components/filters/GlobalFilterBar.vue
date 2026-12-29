@@ -12,12 +12,14 @@ withDefaults(
     catalog: readonly WorkflowCatalogEntry[]
     showComparison?: boolean
     showWorkflow?: boolean
+    showRefresh?: boolean
     loading?: boolean
     reportTimezone?: string
   }>(),
   {
     showComparison: true,
     showWorkflow: false,
+    showRefresh: true,
     loading: false,
     reportTimezone: 'Asia/Shanghai',
   },
@@ -67,7 +69,7 @@ const emit = defineEmits<{
       {{ reportTimezone }}
     </span>
 
-    <button type="button" class="btn primary sm" :disabled="loading" @click="emit('refresh')">
+    <button v-if="showRefresh" type="button" class="btn primary sm" :disabled="loading" @click="emit('refresh')">
       {{ loading ? '刷新中…' : '刷新' }}
     </button>
   </div>

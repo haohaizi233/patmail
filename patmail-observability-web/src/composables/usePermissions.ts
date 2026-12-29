@@ -89,6 +89,10 @@ export function usePermissions() {
 
   function hasPermission(permission: string): boolean {
     if (!session.value) return false
+    const serverPerms = session.value.permissions
+    if (Array.isArray(serverPerms) && serverPerms.length > 0) {
+      return serverPerms.includes(permission)
+    }
     return roles.value.some(role => ROLE_PERMISSIONS[role]?.has(permission) ?? false)
   }
 

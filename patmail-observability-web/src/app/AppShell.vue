@@ -1,16 +1,28 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useCatalog } from '../composables/useCatalog'
+import { useRefreshBus } from '../composables/useRefreshBus'
+import { useRuntimeConfig } from '../composables/useRuntimeConfig'
 import { useSession } from '../composables/useSession'
+import { useToast } from '../composables/useToast'
+import ConfirmDialog from '../components/common/ConfirmDialog.vue'
+import ErrorBoundary from '../components/common/ErrorBoundary.vue'
+import ToastHost from '../components/common/ToastHost.vue'
 import AppHeader from './AppHeader.vue'
 import AppSidebar from './AppSidebar.vue'
 
 const SIDEBAR_KEY = 'patmail_obs_sidebar_collapsed_v1'
 const collapsed = ref(false)
-const refreshKey = ref(0)
+const mobileNavOpen = ref(false)
 
+const route = useRoute()
+const router = useRouter()
 const { token } = useSession()
 const { loadCatalog } = useCatalog()
+const { loadRuntimeConfig } = useRuntimeConfig()
+const { emitRefresh } = useRefreshBus()
+const toast = useToast()
 
 function toggleCollapse(): void {
   collapsed.value = !collapsed.value
@@ -22,9 +34,41 @@ function toggleCollapse(): void {
 }
 
 function triggerRefresh(): void {
-  refreshKey.value += 1
-  if (token.value) void loadCatalog(token.value, true)
+  if (token.value) {
+    void loadRuntimeConfig(token.value, { force: true })
+    void loadCatalog(token.value, true)
+  }
+  emitRefresh('all')
 }
+
+function onGlobalKeyDown(e: KeyboardEvent): void {
+  if (e.key !== 'r' && e.key !== 'R') return
+  if (e.ctrlKey || e.metaKey || e.altKey) return
+  const target = e.target as HTMLElement | null
+  const tag = target?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return
+  triggerRefresh()
+}
+
+watch(
+  () => route.path,
+  () => {
+    mobileNavOpen.value = false
+  },
+)
+
+watch(
+  () => route.query.denied,
+  val => {
+    if (val === '1') {
+      toast.warning('当前账号无权访问该模块，已返回总览页', '权限提示')
+      const nextQuery = { ...route.query }
+      delete nextQuery.denied
+      void router.replace({ path: route.path, query: nextQuery })
+    }
+  },
+  { immediate: true },
+)
 
 onMounted(() => {
   try {
@@ -32,22 +76,42 @@ onMounted(() => {
   } catch {
     collapsed.value = false
   }
-  if (token.value) void loadCatalog(token.value)
+  if (token.value) {
+    void loadRuntimeConfig(token.value, { silent: true })
+    void loadCatalog(token.value)
+  }
+  window.addEventListener('keydown', onGlobalKeyDown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeyDown)
 })
 </script>
 
 <template>
-  <div class="app-shell" :class="{ 'sidebar-collapsed': collapsed }">
-    <AppSidebar :collapsed="collapsed" @toggle-collapse="toggleCollapse" />
+  <div
+    class="app-shell"
+    :class="{ 'sidebar-collapsed': collapsed, 'mobile-nav-open': mobileNavOpen }"
+  >
+    <div class="sidebar-backdrop" @click="mobileNavOpen = false" />
+    <AppSidebar
+      :collapsed="collapsed"
+      @toggle-collapse="toggleCollapse"
+      @navigated="mobileNavOpen = false"
+    />
     <div class="app-main">
-      <AppHeader @refresh="triggerRefresh" />
+      <AppHeader @refresh="triggerRefresh" @toggle-mobile-nav="mobileNavOpen = !mobileNavOpen" />
       <main class="app-content">
-        <RouterView v-slot="{ Component, route }">
-          <Transition name="page-fade" mode="out-in">
-            <component :is="Component" :key="`${route.path}:${refreshKey}`" />
-          </Transition>
-        </RouterView>
+        <ErrorBoundary>
+          <RouterView v-slot="{ Component, route: currentRoute }">
+            <Transition name="page-fade" mode="out-in">
+              <component :is="Component" :key="currentRoute.path" />
+            </Transition>
+          </RouterView>
+        </ErrorBoundary>
       </main>
     </div>
+    <ToastHost />
+    <ConfirmDialog />
   </div>
 </template>

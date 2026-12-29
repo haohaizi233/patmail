@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { useRuntimeConfig } from '../../composables/useRuntimeConfig'
 import type { DataQualityMeta } from '../../models/metrics'
 import { formatDateTimeInTz } from '../../utils/duration-format'
 
@@ -9,6 +10,8 @@ const props = defineProps<{
   timezone?: string
   effectiveRangeText?: string
 }>()
+
+const { windowLabel } = useRuntimeConfig()
 
 const emit = defineEmits<{
   openInstallations: []
@@ -65,7 +68,7 @@ const hasWarning = computed(() => {
           <span class="text-error">同步异常 <strong>{{ quality?.syncFailedInstallations }}</strong> 台</span>
         </template>
         <span class="dq-sep">·</span>
-        <span class="muted">离线增量同步（默认午间 12:00–14:00 窗口上报，离线不代表未使用）</span>
+        <span class="muted">离线增量同步（默认午间 {{ windowLabel }} 窗口上报，离线不代表未使用）</span>
       </div>
       <div class="dq-actions">
         <button v-if="hasWarning" type="button" class="btn ghost sm" @click="expanded = !expanded">

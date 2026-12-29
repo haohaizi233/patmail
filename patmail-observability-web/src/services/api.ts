@@ -51,6 +51,15 @@ export interface ReconciliationReport {
   consistent: boolean
   status?: string
   diagnostics?: Array<{ code: string; severity: string; message: string; context?: Record<string, unknown> }>
+  windowSyncEvidence?: {
+    scheduledBusinessUploadVerified?: boolean
+    scheduledEmptyVerified?: boolean
+    receiptVerificationLabelZh?: string | null
+    receiptVerificationReason?: string | null
+    closureKind?: string | null
+    matchedSessionId?: string | null
+    provableBatchEventBound?: number | null
+  }
 }
 
 export interface OverviewMetrics {
@@ -257,6 +266,7 @@ export interface SessionAuth {
   organizationId: string
   roles: string[]
   departmentIds: string[]
+  permissions?: string[]
 }
 
 export function buildHeaders(token: string): Record<string, string> {
@@ -291,7 +301,12 @@ export async function apiLogout(token: string): Promise<void> {
 
 export async function apiGet<T>(path: string, token: string, signal?: AbortSignal): Promise<T> {
   const resp = await fetch(path, { headers: buildHeaders(token), signal })
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+  if (!resp.ok) {
+    if (resp.status === 401 && token && typeof globalThis.window !== 'undefined') {
+      globalThis.window.dispatchEvent(new CustomEvent('patmail:unauthorized'))
+    }
+    throw new Error(`HTTP ${resp.status}`)
+  }
   return (await resp.json()) as T
 }
 
@@ -301,7 +316,12 @@ export async function apiPost<T>(path: string, body: unknown, token: string): Pr
     headers: buildHeaders(token),
     body: JSON.stringify(body),
   })
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+  if (!resp.ok) {
+    if (resp.status === 401 && token && typeof globalThis.window !== 'undefined') {
+      globalThis.window.dispatchEvent(new CustomEvent('patmail:unauthorized'))
+    }
+    throw new Error(`HTTP ${resp.status}`)
+  }
   return (await resp.json()) as T
 }
 
@@ -311,7 +331,12 @@ export async function apiPatch<T>(path: string, body: unknown, token: string): P
     headers: buildHeaders(token),
     body: JSON.stringify(body),
   })
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+  if (!resp.ok) {
+    if (resp.status === 401 && token && typeof globalThis.window !== 'undefined') {
+      globalThis.window.dispatchEvent(new CustomEvent('patmail:unauthorized'))
+    }
+    throw new Error(`HTTP ${resp.status}`)
+  }
   return (await resp.json()) as T
 }
 

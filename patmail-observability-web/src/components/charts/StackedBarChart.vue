@@ -28,7 +28,16 @@ const option = computed<ChartOption | null>(() => {
     data: [...props.labels],
     axisLine: { lineStyle: { color: CHART_COLORS.border } },
     axisTick: { show: false },
-    axisLabel: { color: CHART_COLORS.textSecondary, fontSize: 11 },
+    axisLabel: props.horizontal
+      ? { color: CHART_COLORS.textSecondary, fontSize: 11, width: 128, overflow: 'truncate' as const, ellipsis: '…' }
+      : {
+          color: CHART_COLORS.textSecondary,
+          fontSize: 11,
+          hideOverlap: true,
+          rotate: props.labels.length > 8 ? 25 : 0,
+          width: 92,
+          overflow: 'truncate' as const,
+        },
   }
   const valAxis = {
     type: 'value' as const,
@@ -39,6 +48,7 @@ const option = computed<ChartOption | null>(() => {
   return {
     tooltip: {
       trigger: 'axis',
+      confine: true,
       axisPointer: { type: 'shadow' },
       backgroundColor: '#172033',
       borderWidth: 0,
@@ -46,13 +56,14 @@ const option = computed<ChartOption | null>(() => {
     },
     legend:
       props.series.length > 1
-        ? { top: 0, right: 4, textStyle: { color: CHART_COLORS.textSecondary, fontSize: 12 } }
+        ? { type: 'scroll', top: 0, left: 4, right: 4, textStyle: { color: CHART_COLORS.textSecondary, fontSize: 12 } }
         : undefined,
     grid: {
-      left: props.horizontal ? 110 : 44,
+      left: 12,
       right: 18,
-      top: props.series.length > 1 ? 32 : 14,
-      bottom: 28,
+      top: props.series.length > 1 ? 36 : 14,
+      bottom: 20,
+      containLabel: true,
     },
     xAxis: props.horizontal ? valAxis : catAxis,
     yAxis: props.horizontal ? catAxis : valAxis,

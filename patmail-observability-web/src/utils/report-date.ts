@@ -59,6 +59,19 @@ export function daysBetweenInclusive(from: string, to: string): number {
   return Math.floor((dt - df) / 86_400_000) + 1
 }
 
+/**
+ * Compute a YYYY-MM-DD date offset from "today" in the given IANA timezone.
+ * Strictly avoids fixed +8h millisecond arithmetic.
+ */
+export function offsetDateInTimeZone(
+  daysOffset = 0,
+  timeZone: string = DEFAULT_REPORT_TIMEZONE,
+  now: Date = new Date(),
+): string {
+  const today = formatDateInTimeZone(now, timeZone)
+  return daysOffset === 0 ? today : addCalendarDays(today, daysOffset)
+}
+
 export function computeQuickDateRange(
   preset: QuickDatePreset,
   now: Date = new Date(),

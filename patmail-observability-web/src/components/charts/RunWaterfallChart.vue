@@ -143,7 +143,7 @@ function barColorClass(node: WaterfallNode): string {
           :data-testid="`waterfall-row-${node.eventId}`"
           @click="selectedNode = node"
         >
-          <div class="wf-col-label" :style="{ paddingLeft: `${10 + node.depth * 18}px` }">
+          <div class="wf-col-label" :style="{ paddingLeft: `${10 + Math.min(node.depth, 6) * 14}px` }">
             <button
               v-if="node.hasChildren"
               type="button"
@@ -154,6 +154,7 @@ function barColorClass(node: WaterfallNode): string {
               {{ collapsedKeys.has(node.key) ? '▸' : '▾' }}
             </button>
             <span v-else class="wf-toggle-spacer" />
+            <span v-if="node.depth > 6" class="badge neutral mini">L{{ node.depth }}</span>
             <span class="wf-step-name" :title="node.label">{{ node.label }}</span>
             <span v-if="node.isMissingParent" class="badge warn mini">孤立</span>
             <span v-if="node.isRetry" class="badge warn mini">重试</span>
@@ -181,8 +182,8 @@ function barColorClass(node: WaterfallNode): string {
               class="wf-bar"
               :class="barColorClass(node)"
               :style="{
-                left: `${node.startPct}%`,
-                width: `${Math.max(node.widthPct, 0.8)}%`,
+                left: `${Math.min(99, Math.max(0, node.startPct))}%`,
+                width: `${Math.min(100 - Math.min(99, Math.max(0, node.startPct)), Math.max(node.widthPct, 0.8))}%`,
               }"
               :title="`${node.label}: ${node.durationMs !== null ? formatDuration(node.durationMs) : '未结束'} (+${formatDuration(node.startMs)})`"
             />
@@ -304,6 +305,24 @@ function barColorClass(node: WaterfallNode): string {
   gap: 5px;
   padding: 4px 10px;
   min-width: 0;
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--bg-card);
+  box-shadow: 1px 0 0 var(--border-subtle);
+}
+
+.wf-header .wf-col-label {
+  background: var(--bg-subtle);
+  z-index: 3;
+}
+
+.wf-row:hover .wf-col-label {
+  background: var(--bg-hover);
+}
+
+.wf-row.selected .wf-col-label {
+  background: var(--brand-soft);
 }
 
 .wf-step-name {
@@ -346,6 +365,7 @@ function barColorClass(node: WaterfallNode): string {
   position: relative;
   height: 22px;
   margin: 0 12px;
+  overflow: hidden;
   background: linear-gradient(90deg, var(--border-subtle) 1px, transparent 1px);
   background-size: 25% 100%;
 }

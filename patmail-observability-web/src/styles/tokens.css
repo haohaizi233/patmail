@@ -87,7 +87,11 @@
   /* Layout dimensions */
   --sidebar-width: 228px;
   --sidebar-collapsed-width: 68px;
-  --header-height: 64px;
+  --header-height: 60px;
+  --drawer-width: 680px;
+
+  /* Focus ring */
+  --focus-ring: 0 0 0 3px var(--brand-soft);
 
   /* Motion */
   --motion-fast: 150ms;
@@ -105,7 +109,9 @@
   --z-sidebar: 30;
   --z-popover: 40;
   --z-drawer: 60;
-  --z-toast: 80;
+  --z-modal: 70;
+  --z-tooltip: 90;
+  --z-toast: 100;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -8,13 +8,16 @@ export interface NavItem {
     | 'overview'
     | 'workflows'
     | 'departments'
+    | 'accounts'
     | 'baselines'
     | 'runs'
     | 'trace'
     | 'errors'
     | 'releases'
     | 'installations'
+    | 'remote-sync'
     | 'reconciliation'
+    | 'identity'
     | 'policies'
   requiredPermission?: string
 }
@@ -59,7 +62,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         path: '/accounts',
         label: '账号分析',
         subtitle: '知易通账号跨设备去重、业务部门历史与成果统计',
-        icon: 'departments',
+        icon: 'accounts',
         requiredPermission: 'accounts:read',
       },
       {
@@ -127,7 +130,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         path: '/remote-sync',
         label: '远程同步任务',
         subtitle: '空闲触发的待传清空、保留期对账与执行状态跟踪',
-        icon: 'reconciliation',
+        icon: 'remote-sync',
         requiredPermission: 'remote_sync:summary:read',
       },
       {
@@ -143,7 +146,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         path: '/identity-governance',
         label: '身份归属质量',
         subtitle: '待核验身份、同时间部门冲突与修订审计',
-        icon: 'reconciliation',
+        icon: 'identity',
         requiredPermission: 'identity:issues:read',
       },
       {

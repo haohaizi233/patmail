@@ -30,11 +30,11 @@ function passRateText(verified: number, failed: number): string {
         class="kpi bv-card"
       >
         <div class="bv-head">
-          <span>{{ unitLabel(u.businessUnit) }}</span>
+          <span class="truncate" :title="unitLabel(u.businessUnit)">{{ unitLabel(u.businessUnit) }}</span>
           <span class="badge neutral">v{{ u.measurementVersion }}</span>
         </div>
-        <strong>{{ u.verified }}</strong>
-        <small class="bv-wf">{{ workflowLabel(u.workflowId) }}</small>
+        <strong class="tabular">{{ u.verified }}</strong>
+        <small class="bv-wf truncate" :title="workflowLabel(u.workflowId)">{{ workflowLabel(u.workflowId) }}</small>
         <div class="bv-chips">
           <span class="badge" :class="u.failed > 0 ? 'warn' : 'ok'">
             核验率 {{ passRateText(u.verified, u.failed) }}
@@ -60,6 +60,15 @@ function passRateText(verified: number, failed: number): string {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+
+.bv-head span:first-child {
+  min-width: 0;
+}
+
+.bv-card > strong {
+  font-size: clamp(18px, 1.8vw, 24px);
 }
 
 .bv-wf {

@@ -84,7 +84,7 @@ function displayVal(item: WorkflowRankingItem): string {
         <div class="rank-meta">
           <span class="rank-idx tabular">{{ idx + 1 }}</span>
           <div class="rank-names">
-            <strong>{{ item.displayName }}</strong>
+            <strong class="truncate" :title="item.displayName" style="max-width: 240px;">{{ item.displayName }}</strong>
             <span class="badge neutral">{{ item.categoryId }}</span>
             <span v-if="item.failedCount > 0" class="badge err">失败 {{ item.failedCount }}</span>
             <span v-if="!item.sufficientSample" class="badge warn">样本较少</span>

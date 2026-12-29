@@ -77,11 +77,18 @@ function onToInput(e: Event, currentFrom: string): void {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.date-picker .segmented {
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .custom-dates {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
 }
 </style>

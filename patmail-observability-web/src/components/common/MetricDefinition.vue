@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { nextTick, onBeforeUnmount, ref } from 'vue'
 
 defineProps<{
   title: string
@@ -9,29 +9,85 @@ defineProps<{
 }>()
 
 const open = ref(false)
+const btnRef = ref<HTMLButtonElement | null>(null)
+const popRef = ref<HTMLDivElement | null>(null)
+const popStyle = ref<Record<string, string>>({})
+
+function updatePosition(): void {
+  const btn = btnRef.value
+  if (!btn || typeof window === 'undefined') return
+  const rect = btn.getBoundingClientRect()
+  const width = 264
+  const pad = 12
+  let left = rect.left + rect.width / 2 - width / 2
+  left = Math.max(pad, Math.min(window.innerWidth - width - pad, left))
+  const estimatedHeight = popRef.value?.offsetHeight || 110
+  const showAbove = rect.bottom + estimatedHeight + 12 > window.innerHeight && rect.top > estimatedHeight + 12
+  const top = showAbove ? rect.top - estimatedHeight - 8 : rect.bottom + 8
+  popStyle.value = {
+    position: 'fixed',
+    top: `${Math.max(pad, top)}px`,
+    left: `${left}px`,
+    width: `${width}px`,
+  }
+}
+
+async function show(): Promise<void> {
+  open.value = true
+  await nextTick()
+  updatePosition()
+  window.addEventListener('scroll', hide, true)
+  window.addEventListener('resize', hide)
+}
+
+function hide(): void {
+  if (!open.value) return
+  open.value = false
+  window.removeEventListener('scroll', hide, true)
+  window.removeEventListener('resize', hide)
+}
+
+function toggle(): void {
+  if (open.value) hide()
+  else void show()
+}
+
+onBeforeUnmount(() => {
+  window.removeEventListener('scroll', hide, true)
+  window.removeEventListener('resize', hide)
+})
 </script>
 
 <template>
   <span
     class="metric-def"
-    @mouseenter="open = true"
-    @mouseleave="open = false"
+    @mouseenter="show"
+    @mouseleave="hide"
   >
     <button
+      ref="btnRef"
       type="button"
       class="metric-def-btn"
       :aria-label="`${title} 指标口径说明`"
-      @click.stop="open = !open"
-      @blur="open = false"
+      @click.stop="toggle"
+      @blur="hide"
     >
       ?
     </button>
-    <div v-if="open" class="metric-def-pop" role="tooltip">
-      <strong>{{ title }}</strong>
-      <p>{{ definition }}</p>
-      <p v-if="denominator" class="def-meta"><span>分母：</span>{{ denominator }}</p>
-      <p v-if="note" class="def-meta"><span>说明：</span>{{ note }}</p>
-    </div>
+    <Teleport to="body">
+      <div
+        v-if="open"
+        ref="popRef"
+        class="metric-def-pop"
+        :style="popStyle"
+        role="tooltip"
+      >
+        <strong>{{ title }}</strong>
+        <p>{{ definition }}</p>
+        <p v-if="denominator" class="def-meta"><span>分母：</span>{{ denominator }}</p>
+        <p v-if="note" class="def-meta"><span>说明：</span>{{ note }}</p>
+      </div>
+    </Teleport>
   </span>
 </template>
 
@@ -40,6 +96,7 @@ const open = ref(false)
   position: relative;
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
 }
 
 .metric-def-btn {
@@ -66,11 +123,6 @@ const open = ref(false)
 }
 
 .metric-def-pop {
-  position: absolute;
-  top: 22px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 260px;
   padding: 10px 12px;
   background: var(--text-primary);
   color: #f8fafc;
@@ -78,9 +130,10 @@ const open = ref(false)
   box-shadow: var(--shadow-md);
   font-size: 12px;
   line-height: 1.45;
-  z-index: var(--z-popover);
+  z-index: var(--z-tooltip);
   text-align: left;
   font-weight: 400;
+  pointer-events: none;
 }
 
 .metric-def-pop strong {

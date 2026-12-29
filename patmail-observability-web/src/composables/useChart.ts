@@ -57,7 +57,9 @@ export function useChart(
     ready.value = true
 
     if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => {
+      resizeObserver = new ResizeObserver(entries => {
+        const entry = entries[0]
+        if (entry && (entry.contentRect.width === 0 || entry.contentRect.height === 0)) return
         if (resizeRaf !== null) cancelAnimationFrame(resizeRaf)
         resizeRaf = requestAnimationFrame(() => {
           instance?.resize()

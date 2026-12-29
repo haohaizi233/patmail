@@ -3,7 +3,7 @@ export type QueryOverrideValue = string | null | undefined
 /** Sentinel indicating an explicit filter removal during drilldown navigation. */
 export const CLEAR_FILTER = null
 
-const INHERITABLE_FILTER_KEYS = [
+export const INHERITABLE_FILTER_KEYS = [
   'from',
   'to',
   'preset',

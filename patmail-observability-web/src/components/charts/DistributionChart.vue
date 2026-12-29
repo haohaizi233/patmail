@@ -37,6 +37,7 @@ const option = computed<ChartOption | null>(() => {
   return {
     tooltip: {
       trigger: 'item',
+      confine: true,
       backgroundColor: '#172033',
       borderWidth: 0,
       textStyle: { color: '#F8FAFC', fontSize: 12 },
@@ -120,13 +121,19 @@ function onClick(params: unknown): void {
   align-items: center;
   justify-content: center;
   pointer-events: none;
+  padding: 0 22%;
+  text-align: center;
 }
 
 .dist-center strong {
-  font-size: 24px;
+  font-size: clamp(16px, 1.5vw, 22px);
   font-weight: 700;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .dist-center span {
@@ -165,6 +172,15 @@ function onClick(params: unknown): void {
 .dist-left {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.dist-left span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .dist-right {

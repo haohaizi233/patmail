@@ -51,9 +51,9 @@ const emit = defineEmits<{ click: [] }>()
     @keydown.enter="clickable && emit('click')"
   >
     <div class="mc-head">
-      <span class="mc-title">
+      <span class="mc-title" :title="title">
         <span v-if="accentColor" class="mc-dot" :style="{ background: accentColor }" />
-        {{ title }}
+        <span class="mc-title-text truncate">{{ title }}</span>
       </span>
       <MetricDefinition
         v-if="definition"
@@ -70,10 +70,10 @@ const emit = defineEmits<{ click: [] }>()
     </div>
     <template v-else>
       <div class="mc-value-row">
-        <strong class="mc-value tabular">{{ value }}</strong>
+        <strong class="mc-value tabular" :title="String(value)">{{ value }}</strong>
         <MetricTrend v-if="delta" :delta="delta" :invert-color="invertDelta" />
       </div>
-      <div v-if="subtext" class="mc-sub">{{ subtext }}</div>
+      <div v-if="subtext" class="mc-sub line-clamp-2" :title="subtext">{{ subtext }}</div>
       <slot name="extra" />
       <div v-if="sparkline.length > 1" class="mc-spark">
         <SparklineChart :values="sparkline" :color="sparklineColor" height="32px" />
@@ -87,7 +87,7 @@ const emit = defineEmits<{ click: [] }>()
   background: var(--bg-card);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-xl);
-  padding: 16px 18px;
+  padding: 15px 16px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -111,21 +111,29 @@ const emit = defineEmits<{ click: [] }>()
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
 }
 
 .mc-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex: 1;
   font-size: 12px;
   font-weight: 550;
   color: var(--text-secondary);
+}
+
+.mc-title-text {
+  min-width: 0;
 }
 
 .mc-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
+  flex-shrink: 0;
 }
 
 .mc-value-row {
@@ -134,26 +142,29 @@ const emit = defineEmits<{ click: [] }>()
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .mc-value {
-  font-size: 24px;
+  font-size: clamp(18px, 1.45vw, 24px);
   line-height: 1.25;
   font-weight: 700;
   color: var(--text-primary);
   letter-spacing: -0.02em;
-  text-wrap: balance;
-  word-break: keep-all;
+  overflow-wrap: anywhere;
+  max-width: 100%;
 }
 
 .mc-sub {
   font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.45;
+  min-width: 0;
 }
 
 .mc-spark {
-  margin-top: 2px;
+  margin-top: auto;
+  padding-top: 2px;
 }
 
 .mc-skel {

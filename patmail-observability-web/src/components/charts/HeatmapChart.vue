@@ -29,6 +29,7 @@ const option = computed<ChartOption | null>(() => {
   return {
     tooltip: {
       position: 'top',
+      confine: true,
       backgroundColor: '#172033',
       borderWidth: 0,
       textStyle: { color: '#F8FAFC', fontSize: 12 },
@@ -41,10 +42,11 @@ const option = computed<ChartOption | null>(() => {
       },
     },
     grid: {
-      left: 44,
+      left: 12,
       right: 16,
       top: 12,
-      bottom: 42,
+      bottom: 48,
+      containLabel: true,
     },
     xAxis: {
       type: 'category',
@@ -55,7 +57,8 @@ const option = computed<ChartOption | null>(() => {
       axisLabel: {
         color: CHART_COLORS.textSecondary,
         fontSize: 10,
-        interval: 2,
+        hideOverlap: true,
+        interval: 'auto',
       },
     },
     yAxis: {
