@@ -509,15 +509,8 @@ export class TelemetrySyncScheduler {
             targetEventIds: Array.isArray(captured.targetEventIds) ? [...captured.targetEventIds] : [],
           }
         } catch {
+          // Do not block manual/recovery uploads or permission checks; fail closed on empty-check receipts below.
           captureCohortOk = false
-          return {
-            status: 'failed',
-            uploadedBatches: 0,
-            acceptedCount: 0,
-            duplicateCount: 0,
-            rejectedCount: 0,
-            error: 'storage_read_failed',
-          }
         }
       }
       const startedAtIso = new Date(nowMs).toISOString()
@@ -1049,6 +1042,16 @@ export class TelemetrySyncScheduler {
           rejectedCount,
           error: lastDeferredError,
           retryAfterMs: lastDeferredRetryMs,
+        }
+      }
+      if (uploadedBatches === 0 && !captureCohortOk && trigger === 'scheduled' && win.inWindow) {
+        return {
+          status: 'failed',
+          uploadedBatches: 0,
+          acceptedCount: 0,
+          duplicateCount: 0,
+          rejectedCount: 0,
+          error: 'storage_read_failed',
         }
       }
       // Compute fixed-cohort summary BEFORE pruneAcknowledged() so ackRetentionMs=0 cannot drop freshly ACKed cohort rows.

@@ -67,7 +67,8 @@ async function load(): Promise<void> {
       fetchWindowCoverage(token.value).catch(() => null),
     ])
     items.value = res.items
-    windowCoverage.value = cov
+    windowCoverage.value =
+      cov && typeof cov.rosterCount === 'number' && Array.isArray(cov.devices) ? cov : null
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载终端列表失败'
   } finally {

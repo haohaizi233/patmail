@@ -299,7 +299,11 @@ async function loadWindowCoverage(): Promise<void> {
       req.signal,
     )
     if (!req.isCurrent()) return
-    windowCoverage.value = res
+    if (res && typeof res.rosterCount === 'number' && typeof res.windowDate === 'string') {
+      windowCoverage.value = res
+    } else {
+      windowCoverage.value = null
+    }
   } catch (err) {
     if (!req.isCurrent()) return
     windowCoverage.value = null
@@ -549,7 +553,7 @@ function onInsightNavigate(item: AttentionItem): void {
           <strong class="tabular">{{ windowCoverage.unverifiedCount }} 台</strong>
         </div>
       </div>
-      <div v-if="Object.keys(windowCoverage.unverifiedByReason).length" class="wc-reasons">
+      <div v-if="windowCoverage.unverifiedByReason && Object.keys(windowCoverage.unverifiedByReason).length" class="wc-reasons">
         <button
           v-for="(cnt, code) in windowCoverage.unverifiedByReason"
           :key="code"
