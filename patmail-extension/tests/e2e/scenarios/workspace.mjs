@@ -117,17 +117,17 @@ export async function runWorkspaceFlow(ctx) {
     await app.getByRole('button', { name: '查询文件' }).click()
     await app.getByText('通知书-1.pdf').waitFor()
     await app.getByRole('button', { name: '系统设置' }).click()
-    const writeSwitch = app.getByRole('checkbox', { name: '写开关' })
-    // 设置页 mount 后才异步读取写开关：hydrate 完成前 checkbox 是 disabled 且呈现关闭态。
+    const writeSwitch = app.getByRole('switch', { name: '全局写开关' })
+    const writeSwitchToggle = app.locator('label.write-switch-toggle')
+    // 设置页 mount 后才异步读取写开关：hydrate 完成前 switch 是 disabled 且呈现关闭态。
     // 前端打包时序变化（例如 mermaid 12 让首屏更慢）会让断言读到这个中间态，先等就绪。
     await waitForPageCondition(app, () => {
-      const label = [...document.querySelectorAll('label')].find(item => item.textContent?.includes('写开关'))
-      const box = label?.querySelector('input[type="checkbox"]')
+      const box = document.querySelector('input[role="switch"][aria-label="全局写开关"]')
       return Boolean(box && !box.disabled)
     })
     assert.equal(await writeSwitch.isChecked(), true)
-    await writeSwitch.uncheck()
-    await app.getByText('已关闭。不会写回查询模板，也不会创建邮件、保存草稿或提交流程。', { exact: true }).waitFor()
+    await writeSwitchToggle.click()
+    await app.getByText('已关闭全局写入权限。所有工作流仅允许只读查询与预览，写入操作将被后台安全拦截。', { exact: true }).waitFor()
     assert.equal(await writeSwitch.isChecked(), false)
     await easyPage.close()
     workspace = app
