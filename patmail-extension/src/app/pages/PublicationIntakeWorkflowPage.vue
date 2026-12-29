@@ -842,16 +842,32 @@ async function runBatchScan(): Promise<void> {
         }
         await runBatchScanInner()
         const newRows = rows.value.filter(r => !preExistingIds.has(r.id))
-        const newConfirmedCount = rows.value.filter(
+        const newConfirmedRows = rows.value.filter(
           r => r.reviewStatus === 'confirmed' && !preExistingConfirmedIds.has(r.id)
-        ).length
+        )
+        const newConfirmedCount = newConfirmedRows.length
         const newReviewCount = newRows.filter(
           r => r.reviewStatus === 'needs-review' || r.reviewStatus === 'conflict'
         ).length
         const newNonPubCount = newRows.filter(r => r.reviewStatus === 'not-publication').length
         const skippedCount = skippedByPreFilter.value + newNonPubCount
         if (progressCurrent.value > 0) exec.recordResult({ outcome: 'detected', count: progressCurrent.value })
-        if (newConfirmedCount > 0) exec.recordResult({ resultStatus: 'confirmed', count: newConfirmedCount })
+        // CR-07: Emit per-item verified facts with stable business identifier when available
+        // so cross-device / cross-month deduplication works on individual publications.
+        for (const row of newConfirmedRows) {
+          const primaryNo = (row.publicationNo || row.applicationNo || row.docketNo || '').trim().toUpperCase()
+          const stableId = primaryNo ? [row.country.trim().toUpperCase() || 'XX', primaryNo].join('|') : undefined
+          const rawDate = (row.publicationDate || '').trim()
+          const businessPeriod = /^\d{4}-(?:0[1-9]|1[0-2])/.test(rawDate) ? rawDate.slice(0, 7) : 'all'
+          exec.recordResult(
+            {
+              resultStatus: 'confirmed',
+              count: 1,
+              ...(stableId ? { businessItemId: stableId } : {}),
+            },
+            { businessPeriod, operationSemantic: 'verified_publication' }
+          )
+        }
         if (newReviewCount > 0) exec.recordResult({ resultStatus: 'needs-review', count: newReviewCount })
         if (skippedCount > 0) exec.recordResult({ resultStatus: 'not-publication', count: skippedCount })
         if (scanPhase.value === 'stopped') {

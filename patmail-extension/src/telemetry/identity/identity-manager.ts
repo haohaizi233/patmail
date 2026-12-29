@@ -24,7 +24,11 @@ import {
 export interface IdentityStorageAdapter {
   getBinding(key: string): Promise<LocalIdentityBindingRecord | null>
   saveBinding(record: LocalIdentityBindingRecord): Promise<void>
-  enqueueObservation(payload: IdentityObservationPayload): Promise<void>
+  enqueueObservation(
+    payload: IdentityObservationPayload & {
+      enrollmentScope?: { organizationId?: string; enrollmentGeneration?: number; switching?: boolean }
+    },
+  ): Promise<void>
 }
 
 export interface TelemetryIdentityManagerOptions {
@@ -268,7 +272,10 @@ export class TelemetryIdentityManager {
             observedAt: nowIso,
           },
         }
-        await this.storage?.enqueueObservation(obs)
+        await this.storage?.enqueueObservation({
+          ...obs,
+          enrollmentScope: { organizationId: orgId },
+        })
       }
     }
 

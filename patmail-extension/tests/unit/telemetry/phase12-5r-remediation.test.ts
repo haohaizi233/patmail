@@ -623,4 +623,185 @@ describe('Phase 12.5-R Remediation (R1, R4, R6, R7, R8)', () => {
       await store.close()
     }
   })
+
+  it('CR-01: freezes enrollmentScope on queued events & identity observations across org switch', async () => {
+    let currentOrg = 'O1'
+    const store = new TelemetryOutboxStore({ indexedDB: new IDBFactory(), getOrganizationId: () => currentOrg })
+    try {
+      await store.getOrCreateInstallation()
+      // Queue 115 events tagged with O1 scope snapshot
+      const oldScope = { organizationId: 'O1', enrollmentGeneration: 1 }
+      for (let i = 0; i < 115; i += 1) {
+        await store.appendEvent({
+          eventId: `cr01-ev-${i}`,
+          eventType: 'workflow.started',
+          severity: 'info',
+          source: 'extension',
+          enrollmentScope: oldScope,
+          workflow: { workflowId: 'publicationIntake', runId: 'run-cr01' },
+          trace: { traceId: 'trc-cr01' },
+          outcome: { status: 'started', certainty: 'not_applicable' },
+        })
+      }
+
+      // Begin org switch -> subsequent writes with old scope MUST be quarantined, not stamped O2
+      store.beginOrgSwitch()
+      await store.appendEvent({
+        eventId: 'cr01-late-during-switch',
+        eventType: 'workflow.completed',
+        severity: 'info',
+        source: 'extension',
+        enrollmentScope: oldScope,
+        workflow: { workflowId: 'publicationIntake', runId: 'run-cr01' },
+        trace: { traceId: 'trc-cr01' },
+        outcome: { status: 'success', certainty: 'confirmed' },
+      })
+
+      await store.quarantineForOrgChange('O2')
+      currentOrg = 'O2'
+
+      // Late batch with old O1 scope after switch MUST be quarantined, not stamped O2
+      await store.appendEventsBatch([
+        {
+          eventId: 'cr01-late-batch',
+          eventType: 'workflow.completed',
+          severity: 'info',
+          source: 'extension',
+          enrollmentScope: oldScope,
+          workflow: { workflowId: 'publicationIntake', runId: 'run-cr01' },
+          trace: { traceId: 'trc-cr01' },
+          outcome: { status: 'success', certainty: 'confirmed' },
+        },
+      ])
+
+      // Late identity observation with old O1 scope MUST be dropped/quarantined
+      await store.enqueueIdentityObservation({
+        observationId: 'cr01-obs-old',
+        sourceSystemId: 'large',
+        subjectRef: 'sref-old',
+        enrollmentScope: oldScope,
+      })
+
+      const counts = await store.getCounts()
+      expect(counts.pendingCount).toBe(0)
+      expect(counts.quarantinedCount).toBe(117)
+      expect(await store.claimPendingIdentityObservations()).toHaveLength(0)
+
+      // Fresh O2 event is accepted into pending under O2 gen 2
+      const fresh = await store.appendEvent({
+        eventId: 'cr01-fresh-o2',
+        eventType: 'workflow.started',
+        severity: 'info',
+        source: 'extension',
+        enrollmentScope: { organizationId: 'O2', enrollmentGeneration: 2 },
+        workflow: { workflowId: 'publicationIntake', runId: 'run-o2' },
+        trace: { traceId: 'trc-o2' },
+        outcome: { status: 'started', certainty: 'not_applicable' },
+      })
+      expect(fresh?.organizationId).toBe('O2')
+      expect(fresh?.enrollmentGeneration).toBe(2)
+      expect((await store.getCounts()).pendingCount).toBe(1)
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('CR-07: observer defaults missing businessPeriod to all and omits outcomeKey when count > 1', async () => {
+    const store = new TelemetryOutboxStore({ indexedDB: new IDBFactory(), getOrganizationId: () => 'O1' })
+    try {
+      const pendingWrites: Promise<unknown>[] = []
+      const snapshotStore = new MeasurementSnapshotStore()
+      const wfId = 'cr07_test_wf'
+      snapshotStore.bind('run-cr07', {
+        workflowId: wfId,
+        measurementVersion: 1,
+        profileId: 'document-recognition',
+        profileVersion: 1,
+        plan: {
+          workflowId: wfId,
+          categoryId: 'test',
+          runtimeType: 'standalone',
+          operationType: 'write',
+          profileId: 'document-recognition',
+          profileVersion: 1,
+          measurementVersion: 1,
+          lifecycleEnabled: true,
+          stepObservationEnabled: false,
+          apiObservationEnabled: false,
+          businessMeasurementEnabled: true,
+          businessUnit: 'publication_notice',
+          businessUnitLabel: '件',
+          primaryMetric: 'intake_count',
+          metrics: [
+            {
+              metricId: 'intake_count',
+              unit: 'publication_notice',
+              unitLabel: '件',
+              aggregation: 'sum',
+              confirmation: 'receipt_required',
+              measurementVersion: 1,
+            },
+          ],
+          legacyWorkflowIds: [],
+          supportedEvents: ['business.item.result'],
+          resolutionSource: 'workflow',
+          warnings: [],
+        },
+      })
+      const obs = createTelemetryWorkflowObserver({
+        snapshotStore,
+        emit: ev => {
+          pendingWrites.push(store.appendEvent(ev))
+        },
+      })
+      const makeCtx = (startedAt: string) => ({
+        workflowId: wfId,
+        runId: 'run-cr07',
+        rootRunId: 'run-cr07',
+        traceId: 'trc-cr07',
+        attemptId: 'att-1',
+        startedAt,
+        startedAtMs: Date.parse(startedAt),
+        trigger: 'manual' as const,
+        source: 'page' as const,
+        identitySnapshot: {
+          version: 1 as const,
+          sourceSystemId: 'large',
+          subjectRef: 'sref_cr07',
+          bindingVersion: 1,
+          state: 'resolved' as const,
+          capturedAt: startedAt,
+          evidenceSource: 'easy_session' as const,
+        },
+      })
+      // Single item without explicit businessPeriod in Dec -> defaults to 'all' and derives ok_v1_...
+      void obs.onWorkflowEvent({
+        type: 'business.item.result',
+        context: makeCtx('2026-12-29T04:00:00Z'),
+        result: { resultStatus: 'confirmed', outcome: 'verified', count: 1, businessItemId: 'item-1', operationId: 'op-dec' },
+      })
+      // Same single item in Jan without explicit businessPeriod -> MUST produce identical outcomeKey
+      void obs.onWorkflowEvent({
+        type: 'business.item.result',
+        context: makeCtx('2027-01-05T04:00:00Z'),
+        result: { resultStatus: 'confirmed', outcome: 'verified', count: 1, businessItemId: 'item-1', operationId: 'op-jan' },
+      })
+      // Aggregate count > 1 with businessItemId -> MUST omit outcomeKey
+      void obs.onWorkflowEvent({
+        type: 'business.item.result',
+        context: makeCtx('2026-12-29T04:00:00Z'),
+        result: { resultStatus: 'confirmed', outcome: 'verified', count: 25, businessItemId: 'item-agg', operationId: 'op-agg' },
+      })
+      await Promise.all(pendingWrites)
+      const claimed = await store.claimPendingBatch({ maxEvents: 10, maxBytes: 128 * 1024 })
+      const dec = claimed!.events.find(e => e.attributes?.operationId === 'op-dec')
+      const jan = claimed!.events.find(e => e.attributes?.operationId === 'op-jan')
+      const agg = claimed!.events.find(e => e.attributes?.operationId === 'op-agg')
+      expect(OUTCOME_KEY_RE.test(String(dec?.attributes?.outcomeKey))).toBe(true)
+      expect(jan?.attributes?.outcomeKey).toBe(dec?.attributes?.outcomeKey)
+      expect(agg?.attributes?.outcomeKey).toBeUndefined()
+    } finally {
+      await store.close()
+    }
+  })
 })

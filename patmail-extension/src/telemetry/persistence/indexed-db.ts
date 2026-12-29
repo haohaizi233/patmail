@@ -6,6 +6,7 @@ import {
   isValidEventCatalogRef,
   resolveEventCatalogBinding,
   type DeadLetterEventRecord,
+  type EnrollmentScopeSnapshot,
   type EventCatalogBinding,
   type EventCatalogRef,
   type InstallationRecord,
@@ -274,6 +275,8 @@ export class TelemetryOutboxStore {
   private readonly getOrganizationId?: () => string | null
   private dbPromise: Promise<IDBDatabase> | null = null
   private lastExcludedScanSeq = 0
+  private cachedEnrollmentScope: { organizationId?: string; enrollmentGeneration?: number } | null = null
+  private orgSwitchInProgress = false
 
   constructor(options: OutboxStoreOptions = {}) {
     this.factory = options.indexedDB ?? (typeof globalThis.indexedDB !== 'undefined' ? globalThis.indexedDB : undefined)
@@ -373,12 +376,100 @@ export class TelemetryOutboxStore {
     }
   }
 
+  beginOrgSwitch(): void {
+    this.orgSwitchInProgress = true
+  }
+
+  getActiveEnrollmentScope(): EnrollmentScopeSnapshot | null {
+    const liveOrg = this.getOrganizationId?.() ?? null
+    if (this.orgSwitchInProgress) {
+      return {
+        switching: true,
+        ...(this.cachedEnrollmentScope?.organizationId ? { organizationId: this.cachedEnrollmentScope.organizationId } : {}),
+        ...(this.cachedEnrollmentScope?.enrollmentGeneration !== undefined
+          ? { enrollmentGeneration: this.cachedEnrollmentScope.enrollmentGeneration }
+          : {}),
+      }
+    }
+    if (this.getOrganizationId && liveOrg === null && this.cachedEnrollmentScope?.organizationId) {
+      return {
+        switching: true,
+        organizationId: this.cachedEnrollmentScope.organizationId,
+        ...(this.cachedEnrollmentScope.enrollmentGeneration !== undefined
+          ? { enrollmentGeneration: this.cachedEnrollmentScope.enrollmentGeneration }
+          : {}),
+      }
+    }
+    if (this.cachedEnrollmentScope) {
+      if (liveOrg && this.cachedEnrollmentScope.organizationId && liveOrg !== this.cachedEnrollmentScope.organizationId) {
+        return { organizationId: liveOrg }
+      }
+      return {
+        ...(this.cachedEnrollmentScope.organizationId
+          ? { organizationId: this.cachedEnrollmentScope.organizationId }
+          : liveOrg
+            ? { organizationId: liveOrg }
+            : {}),
+        ...(this.cachedEnrollmentScope.enrollmentGeneration !== undefined
+          ? { enrollmentGeneration: this.cachedEnrollmentScope.enrollmentGeneration }
+          : {}),
+      }
+    }
+    if (liveOrg) {
+      return { organizationId: liveOrg }
+    }
+    return null
+  }
+
+  private rememberInstallationScope(inst: InstallationRecord): void {
+    this.cachedEnrollmentScope = {
+      ...(inst.organizationId ? { organizationId: inst.organizationId } : {}),
+      enrollmentGeneration: inst.enrollmentGeneration ?? 1,
+    }
+  }
+
+  private checkEnrollmentScopeMismatch(
+    inst: InstallationRecord,
+    incomingScope: EnrollmentScopeSnapshot | undefined,
+    existingRun: WorkflowRunStateRecord | undefined,
+  ): { mismatch: boolean; frozenOrg?: string; frozenGen?: number; reason?: string } {
+    const activeOrg = inst.organizationId
+    const activeGen = inst.enrollmentGeneration ?? 1
+    const frozenOrg = incomingScope?.organizationId ?? existingRun?.organizationId
+    const frozenGen = incomingScope?.enrollmentGeneration ?? existingRun?.enrollmentGeneration
+    const reason = activeOrg ? `org_changed:${activeOrg}` : 'enrollment_generation_superseded'
+
+    if (this.orgSwitchInProgress || incomingScope?.switching === true) {
+      return { mismatch: true, frozenOrg, frozenGen, reason }
+    }
+    if (
+      existingRun &&
+      ((activeOrg && existingRun.organizationId && existingRun.organizationId !== activeOrg) ||
+        (existingRun.enrollmentGeneration !== undefined && existingRun.enrollmentGeneration !== activeGen))
+    ) {
+      return {
+        mismatch: true,
+        frozenOrg: frozenOrg ?? existingRun.organizationId,
+        frozenGen: frozenGen ?? existingRun.enrollmentGeneration,
+        reason,
+      }
+    }
+    if (incomingScope?.organizationId && activeOrg && incomingScope.organizationId !== activeOrg) {
+      return { mismatch: true, frozenOrg, frozenGen, reason }
+    }
+    if (incomingScope?.enrollmentGeneration !== undefined && incomingScope.enrollmentGeneration !== activeGen) {
+      return { mismatch: true, frozenOrg, frozenGen, reason }
+    }
+    return { mismatch: false }
+  }
+
   async getOrCreateInstallation(): Promise<InstallationRecord> {
     const db = await this.open()
     const tx = db.transaction([STORE_INSTALLATIONS], 'readwrite')
     const store = tx.objectStore(STORE_INSTALLATIONS)
     const existing = await reqPromise(store.get('singleton') as IDBRequest<InstallationRecord | undefined>)
     if (existing) {
+      this.rememberInstallationScope(existing)
       await txDone(tx)
       return existing
     }
@@ -392,6 +483,7 @@ export class TelemetryOutboxStore {
       enrolled: false,
     }
     store.put(created)
+    this.rememberInstallationScope(created)
     await txDone(tx)
     return created
   }
@@ -405,10 +497,12 @@ export class TelemetryOutboxStore {
     const db = await this.open()
     const nowMs = this.now()
     const explicitBinding = input.catalogBinding
-    let wireInput: Omit<TelemetryEventInput, 'catalogBinding'> = input
-    if (explicitBinding !== undefined) {
-      const { catalogBinding: _stripped, ...rest } = input
-      void _stripped
+    const incomingScope = input.enrollmentScope
+    let wireInput: Omit<TelemetryEventInput, 'catalogBinding' | 'enrollmentScope'> = input
+    if (explicitBinding !== undefined || incomingScope !== undefined) {
+      const { catalogBinding: _strippedBinding, enrollmentScope: _strippedScope, ...rest } = input
+      void _strippedBinding
+      void _strippedScope
       wireInput = rest
     }
     const stableEventId = wireInput.eventId || randomUuid()
@@ -550,14 +644,27 @@ export class TelemetryOutboxStore {
         : captureFallbackBinding(this.getCatalogRef, this.release.extensionVersion, nowMs)
     const catalogRef: EventCatalogRef | undefined =
       catalogBinding.state === 'known' && catalogBinding.ref ? catalogBinding.ref : undefined
-    const orgIdForRecord = this.getOrganizationId?.() ?? inst.organizationId
+    const activeGen = inst.enrollmentGeneration ?? 1
+    this.rememberInstallationScope(inst)
+    const existingRunForScope =
+      runStore && sanitized.workflow?.runId
+        ? await reqPromise(runStore.get(sanitized.workflow.runId) as IDBRequest<WorkflowRunStateRecord | undefined>)
+        : undefined
+    const scopeCheck = this.checkEnrollmentScopeMismatch(inst, incomingScope, existingRunForScope)
+    const orgIdForRecord = scopeCheck.mismatch
+      ? scopeCheck.frozenOrg
+      : (this.getOrganizationId?.() ?? inst.organizationId)
+    const genForRecord = scopeCheck.mismatch
+      ? (scopeCheck.frozenGen ?? Math.max(1, activeGen - 1))
+      : activeGen
     const record: OutboxRecord = {
       eventId: sanitized.eventId,
       sequence,
       installationId: inst.installationId,
       ...(orgIdForRecord ? { organizationId: orgIdForRecord } : {}),
-      enrollmentGeneration: inst.enrollmentGeneration ?? 1,
-      status: 'pending',
+      enrollmentGeneration: genForRecord,
+      status: scopeCheck.mismatch ? 'quarantined' : 'pending',
+      ...(scopeCheck.mismatch && scopeCheck.reason ? { lastErrorCode: scopeCheck.reason } : {}),
       event: sanitized,
       byteSize: sizeCheck.byteSize,
       createdAtMs: nowMs,
@@ -568,13 +675,15 @@ export class TelemetryOutboxStore {
     }
     eventStore.put(record)
 
-    if (runStore && sanitized.workflow?.runId) {
-      const existingRun = await reqPromise(runStore.get(sanitized.workflow.runId) as IDBRequest<WorkflowRunStateRecord | undefined>)
+    if (!scopeCheck.mismatch && runStore && sanitized.workflow?.runId) {
+      const existingRun = existingRunForScope
       const nextRun: WorkflowRunStateRecord = existingRun ?? {
         runId: sanitized.workflow.runId,
         workflowId: sanitized.workflow.workflowId,
         attemptId: sanitized.workflow.attemptId ?? 'attempt-1',
         traceId: sanitized.trace?.traceId ?? sanitized.workflow.runId,
+        ...(orgIdForRecord ? { organizationId: orgIdForRecord } : {}),
+        enrollmentGeneration: activeGen,
         status: 'started',
         startedAtMs: nowMs,
         updatedAtMs: nowMs,
@@ -585,6 +694,8 @@ export class TelemetryOutboxStore {
         itemSkipped: 0,
         itemUnknown: 0,
       }
+      if (!nextRun.organizationId && orgIdForRecord) nextRun.organizationId = orgIdForRecord
+      if (nextRun.enrollmentGeneration === undefined) nextRun.enrollmentGeneration = activeGen
       nextRun.updatedAtMs = nowMs
       if (sanitized.workflow.attemptId) nextRun.attemptId = sanitized.workflow.attemptId
       if (
@@ -622,10 +733,12 @@ export class TelemetryOutboxStore {
     const nowMs = this.now()
     const prepared = inputs.map(input => {
       const explicitBinding = input.catalogBinding
-      let wireInput: Omit<TelemetryEventInput, 'catalogBinding'> = input
-      if (explicitBinding !== undefined) {
-        const { catalogBinding: _stripped, ...rest } = input
-        void _stripped
+      const incomingScope = input.enrollmentScope
+      let wireInput: Omit<TelemetryEventInput, 'catalogBinding' | 'enrollmentScope'> = input
+      if (explicitBinding !== undefined || incomingScope !== undefined) {
+        const { catalogBinding: _strippedBinding, enrollmentScope: _strippedScope, ...rest } = input
+        void _strippedBinding
+        void _strippedScope
         wireInput = rest
       }
       const eventId = wireInput.eventId || randomUuid()
@@ -640,7 +753,7 @@ export class TelemetryOutboxStore {
         release: { ...this.release, ...(wireInput.release ?? {}) },
       })
       const sizeCheck = validateEventSize(probe)
-      return { wireInput, explicitBinding, eventId, occurredAt, probe, isOversized: !sizeCheck.ok }
+      return { wireInput, explicitBinding, incomingScope, eventId, occurredAt, probe, isOversized: !sizeCheck.ok }
     })
 
     const hasRunId = prepared.some(p => Boolean(p.wireInput.workflow?.runId) && !p.isOversized)
@@ -670,12 +783,24 @@ export class TelemetryOutboxStore {
     }
 
     const fallbackBinding = captureFallbackBinding(this.getCatalogRef, this.release.extensionVersion, nowMs)
+    const activeGen = inst.enrollmentGeneration ?? 1
+    this.rememberInstallationScope(inst)
     const written: OutboxRecord[] = []
     const oversized: Array<{ event: TelemetryEventV1; reason: string }> = []
     const runUpdates = new Map<string, TelemetryEventV1[]>()
+    const prefetchedRuns = new Map<string, WorkflowRunStateRecord | undefined>()
+    if (runStore) {
+      const uniqueRunIds = Array.from(
+        new Set(prepared.map(p => p.wireInput.workflow?.runId).filter((rid): rid is string => Boolean(rid))),
+      )
+      for (const rid of uniqueRunIds) {
+        const existingRun = await reqPromise(runStore.get(rid) as IDBRequest<WorkflowRunStateRecord | undefined>)
+        prefetchedRuns.set(rid, existingRun)
+      }
+    }
 
     for (const item of prepared) {
-      const { wireInput, explicitBinding, eventId, occurredAt, probe } = item
+      const { wireInput, explicitBinding, incomingScope, eventId, occurredAt, probe } = item
       const resolvedIncomingBinding: EventCatalogBinding =
         explicitBinding !== undefined ? resolveEventCatalogBinding(explicitBinding) : fallbackBinding
       const existingRecord = await reqPromise(eventStore.get(eventId) as IDBRequest<OutboxRecord | undefined>)
@@ -712,14 +837,23 @@ export class TelemetryOutboxStore {
         explicitBinding !== undefined ? resolveEventCatalogBinding(explicitBinding) : fallbackBinding
       const catalogRef: EventCatalogRef | undefined =
         catalogBinding.state === 'known' && catalogBinding.ref ? catalogBinding.ref : undefined
-      const orgIdForRecord = this.getOrganizationId?.() ?? inst.organizationId
+      const runId = sanitized.workflow?.runId
+      const existingRunForScope = runId ? prefetchedRuns.get(runId) : undefined
+      const scopeCheck = this.checkEnrollmentScopeMismatch(inst, incomingScope, existingRunForScope)
+      const orgIdForRecord = scopeCheck.mismatch
+        ? scopeCheck.frozenOrg
+        : (this.getOrganizationId?.() ?? inst.organizationId)
+      const genForRecord = scopeCheck.mismatch
+        ? (scopeCheck.frozenGen ?? Math.max(1, activeGen - 1))
+        : activeGen
       const record: OutboxRecord = {
         eventId: sanitized.eventId,
         sequence,
         installationId: inst.installationId,
         ...(orgIdForRecord ? { organizationId: orgIdForRecord } : {}),
-        enrollmentGeneration: inst.enrollmentGeneration ?? 1,
-        status: 'pending',
+        enrollmentGeneration: genForRecord,
+        status: scopeCheck.mismatch ? 'quarantined' : 'pending',
+        ...(scopeCheck.mismatch && scopeCheck.reason ? { lastErrorCode: scopeCheck.reason } : {}),
         event: sanitized,
         byteSize: sizeCheck.byteSize,
         createdAtMs: nowMs,
@@ -731,8 +865,7 @@ export class TelemetryOutboxStore {
       eventStore.put(record)
       written.push(record)
 
-      const runId = sanitized.workflow?.runId
-      if (runStore && runId) {
+      if (!scopeCheck.mismatch && runStore && runId) {
         let list = runUpdates.get(runId)
         if (!list) {
           list = []
@@ -748,13 +881,16 @@ export class TelemetryOutboxStore {
 
     if (runStore) {
       for (const [runId, events] of runUpdates) {
-        const existingRun = await reqPromise(runStore.get(runId) as IDBRequest<WorkflowRunStateRecord | undefined>)
+        const existingRun = prefetchedRuns.get(runId)
         const first = events[0]
+        const activeOrgForRun = this.getOrganizationId?.() ?? inst.organizationId
         const nextRun: WorkflowRunStateRecord = existingRun ?? {
           runId,
           workflowId: first.workflow!.workflowId,
           attemptId: first.workflow?.attemptId ?? 'attempt-1',
           traceId: first.trace?.traceId ?? runId,
+          ...(activeOrgForRun ? { organizationId: activeOrgForRun } : {}),
+          enrollmentGeneration: activeGen,
           status: 'started',
           startedAtMs: nowMs,
           updatedAtMs: nowMs,
@@ -765,6 +901,8 @@ export class TelemetryOutboxStore {
           itemSkipped: 0,
           itemUnknown: 0,
         }
+        if (!nextRun.organizationId && activeOrgForRun) nextRun.organizationId = activeOrgForRun
+        if (nextRun.enrollmentGeneration === undefined) nextRun.enrollmentGeneration = activeGen
         nextRun.updatedAtMs = nowMs
         for (const sanitized of events) {
           if (sanitized.workflow?.attemptId) nextRun.attemptId = sanitized.workflow.attemptId
@@ -860,6 +998,8 @@ export class TelemetryOutboxStore {
           enrollmentGeneration: 1,
         }
     instStore.put(next)
+    this.rememberInstallationScope(next)
+    this.orgSwitchInProgress = false
     await txDone(tx)
   }
 
@@ -2090,13 +2230,23 @@ export class TelemetryOutboxStore {
     await txDone(tx)
   }
 
-  async enqueueIdentityObservation<T extends { observationId: string }>(payload: T): Promise<void> {
+  async enqueueIdentityObservation<T extends { observationId: string }>(
+    payload: T & { enrollmentScope?: EnrollmentScopeSnapshot },
+  ): Promise<void> {
     const db = await this.open()
     const tx = db.transaction([STORE_IDENTITY_OUTBOX, STORE_INSTALLATIONS], 'readwrite')
     const inst = await reqPromise(tx.objectStore(STORE_INSTALLATIONS).get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    const { enrollmentScope, ...cleanPayload } = payload
+    if (inst) {
+      const check = this.checkEnrollmentScopeMismatch(inst, enrollmentScope, undefined)
+      if (check.mismatch) {
+        await txDone(tx)
+        return
+      }
+    }
     const orgId = this.getOrganizationId?.() ?? inst?.organizationId
     tx.objectStore(STORE_IDENTITY_OUTBOX).put({
-      ...payload,
+      ...cleanPayload,
       ...(orgId ? { organizationId: orgId } : {}),
       enrollmentGeneration: inst?.enrollmentGeneration ?? 1,
     })
@@ -2147,6 +2297,7 @@ export class TelemetryOutboxStore {
   }
 
   async quarantineForOrgChange(newOrganizationId: string): Promise<{ quarantinedEvents: number; clearedBindings: number }> {
+    this.orgSwitchInProgress = true
     const db = await this.open()
     const tx = db.transaction(
       [
@@ -2230,27 +2381,28 @@ export class TelemetryOutboxStore {
     }
 
     const inst = await reqPromise(instStore.get('singleton') as IDBRequest<InstallationRecord | undefined>)
-    if (inst) {
-      instStore.put({
-        ...inst,
-        organizationId: newOrganizationId,
-        enrollmentGeneration: (inst.enrollmentGeneration ?? 1) + 1,
-      })
-    } else {
-      instStore.put({
-        id: 'singleton',
-        installationId: randomUuid(),
-        createdAtMs: nowMs,
-        nextSequence: 1,
-        extensionVersion: this.release.extensionVersion ?? 'unknown',
-        compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
-        enrolled: true,
-        organizationId: newOrganizationId,
-        enrollmentGeneration: 2,
-      })
-    }
+    const nextInst: InstallationRecord = inst
+      ? {
+          ...inst,
+          organizationId: newOrganizationId,
+          enrollmentGeneration: (inst.enrollmentGeneration ?? 1) + 1,
+        }
+      : {
+          id: 'singleton',
+          installationId: randomUuid(),
+          createdAtMs: nowMs,
+          nextSequence: 1,
+          extensionVersion: this.release.extensionVersion ?? 'unknown',
+          compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
+          enrolled: true,
+          organizationId: newOrganizationId,
+          enrollmentGeneration: 2,
+        }
+    instStore.put(nextInst)
 
     await txDone(tx)
+    this.rememberInstallationScope(nextInst)
+    this.orgSwitchInProgress = false
     this.lastExcludedScanSeq = 0
     return { quarantinedEvents, clearedBindings: bindings.length }
   }

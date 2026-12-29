@@ -204,6 +204,12 @@ export interface TelemetryEventV1 {
   attributes?: Record<string, string | number | boolean>
 }
 
+export interface EnrollmentScopeSnapshot {
+  organizationId?: string
+  enrollmentGeneration?: number
+  switching?: boolean
+}
+
 export type TelemetryEventInput = Omit<
   TelemetryEventV1,
   'schemaVersion' | 'eventId' | 'installationId' | 'sequence' | 'occurredAt' | 'release'
@@ -213,6 +219,8 @@ export type TelemetryEventInput = Omit<
   release?: Partial<TelemetryReleaseInfo>
   /** Internal immutable catalog binding captured at event creation (stripped before wire serialization). */
   catalogBinding?: EventCatalogBinding
+  /** Internal immutable enrollment scope captured at run/event creation (stripped before wire serialization). */
+  enrollmentScope?: EnrollmentScopeSnapshot
 }
 
 export type CatalogIdentityState =
@@ -367,6 +375,8 @@ export interface WorkflowRunStateRecord {
   workflowId: string
   attemptId: string
   traceId: string
+  organizationId?: string
+  enrollmentGeneration?: number
   status: TelemetryOutcome
   startedAtMs: number
   updatedAtMs: number

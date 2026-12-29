@@ -4,7 +4,7 @@
  */
 
 export const OUTCOME_KEY_RE = /^ok_v[1-9]\d*_[0-9a-f]{16,64}$/
-export const BUSINESS_PERIOD_RE = /^\d{4}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?$/
+export const BUSINESS_PERIOD_RE = /^(?:all|\d{4}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)$/
 export const OPERATION_SEMANTIC_RE = /^[a-z][a-z0-9_]{1,63}$/
 export const SOURCE_SYSTEM_ID_RE = /^[a-z][a-z0-9_-]{1,31}$/
 

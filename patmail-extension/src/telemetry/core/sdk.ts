@@ -2,6 +2,7 @@ import {
   DEFAULT_TELEMETRY_SYNC_POLICY,
   TELEMETRY_DB_VERSION,
   TELEMETRY_SCHEMA_VERSION,
+  type EnrollmentScopeSnapshot,
   type EventCatalogBinding,
   type TelemetryDiagnosticBundle,
   type TelemetryErrorCategory,
@@ -118,6 +119,7 @@ export interface ActiveWorkflowRun {
   startedAtMs: number
   businessUnit?: string
   catalogBinding?: EventCatalogBinding
+  enrollmentScope?: EnrollmentScopeSnapshot
 }
 
 export interface ActiveSpan {
@@ -161,6 +163,7 @@ export class TelemetryClient {
   private readonly desktopMirrorStatus?: () => boolean
 
   private readonly runs = new Map<string, ActiveWorkflowRun>()
+  private readonly runScopes = new Map<string, { organizationId?: string; enrollmentGeneration?: number; switching?: boolean }>()
   private readonly spans = new Map<string, ActiveSpan>()
   private pendingQueue: TelemetryEventInput[] = []
   private flushPromise: Promise<void> | null = null
@@ -226,9 +229,27 @@ export class TelemetryClient {
       eventId: input.eventId || genId('ev'),
       occurredAt: input.occurredAt || new Date(this.now()).toISOString(),
     }
+    const runId = eventToQueue.workflow?.runId
+    const activeRun = runId ? this.runs.get(runId) : undefined
+    const frozenScope =
+      eventToQueue.enrollmentScope ??
+      (runId ? this.runScopes.get(runId) : undefined) ??
+      activeRun?.enrollmentScope ??
+      (typeof (this.store as { getActiveEnrollmentScope?: () => { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } | null }).getActiveEnrollmentScope === 'function'
+        ? (this.store as { getActiveEnrollmentScope: () => { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } | null }).getActiveEnrollmentScope() ?? undefined
+        : undefined)
+    if (frozenScope) {
+      eventToQueue = { ...eventToQueue, enrollmentScope: { ...frozenScope } }
+      if (runId && !this.runScopes.has(runId)) {
+        if (this.runScopes.size >= 2000) {
+          const oldestKey = this.runScopes.keys().next().value
+          if (oldestKey !== undefined) this.runScopes.delete(oldestKey)
+        }
+        this.runScopes.set(runId, { ...frozenScope })
+      }
+    }
     // R901.3: Freeze catalog binding at event creation time (unless explicitly inherited).
     if (eventToQueue.catalogBinding === undefined) {
-      const activeRun = eventToQueue.workflow?.runId ? this.runs.get(eventToQueue.workflow.runId) : undefined
       if (activeRun?.catalogBinding) {
         eventToQueue = { ...eventToQueue, catalogBinding: activeRun.catalogBinding }
       } else if (this.getCatalogBinding) {
@@ -255,9 +276,9 @@ export class TelemetryClient {
       }
       if (decision.diagnosticSessionId) {
         eventToQueue = {
-          ...input,
+          ...eventToQueue,
           attributes: {
-            ...(input.attributes ?? {}),
+            ...(eventToQueue.attributes ?? {}),
             diagnosticSessionId: decision.diagnosticSessionId,
           },
         }
@@ -394,7 +415,11 @@ export class TelemetryClient {
         capturedBinding = { state: 'capture_unavailable', reason: 'run_start_binding_error', capturedAtMs: this.now() }
       }
     }
-    const run: ActiveWorkflowRun = {
+    const capturedScope =
+      typeof (this.store as { getActiveEnrollmentScope?: () => { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } | null }).getActiveEnrollmentScope === 'function'
+        ? (this.store as { getActiveEnrollmentScope: () => { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } | null }).getActiveEnrollmentScope() ?? undefined
+        : undefined
+    const run: ActiveWorkflowRun & { enrollmentScope?: { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } } = {
       workflowId: context.workflowId,
       categoryId: context.categoryId,
       workflowVersion: context.workflowVersion,
@@ -404,13 +429,22 @@ export class TelemetryClient {
       startedAtMs: this.now(),
       businessUnit: context.businessUnit,
       ...(capturedBinding ? { catalogBinding: capturedBinding } : {}),
+      ...(capturedScope ? { enrollmentScope: { ...capturedScope } } : {}),
     }
     this.runs.set(runId, run)
+    if (capturedScope) {
+      if (this.runScopes.size >= 2000) {
+        const oldestKey = this.runScopes.keys().next().value
+        if (oldestKey !== undefined) this.runScopes.delete(oldestKey)
+      }
+      this.runScopes.set(runId, { ...capturedScope })
+    }
     this.emit({
       eventType: 'workflow.started',
       eventClass: 'audit',
       severity: 'info',
       source: this.source,
+      ...(capturedScope ? { enrollmentScope: { ...capturedScope } } : {}),
       workflow: {
         workflowId: run.workflowId,
         categoryId: run.categoryId,
@@ -441,9 +475,13 @@ export class TelemetryClient {
     } = {}
   ): void {
     const run = this.runs.get(runId)
+    const frozenScope = run?.enrollmentScope ?? this.runScopes.get(runId)
     const nowMs = this.now()
     const durationMs = run ? Math.max(0, nowMs - run.startedAtMs) : undefined
     this.runs.delete(runId)
+    if (frozenScope) {
+      this.runScopes.set(runId, frozenScope)
+    }
 
     let status: TelemetryOutcome = summary.status ?? 'success'
     let severity: TelemetrySeverity = status === 'failed' ? 'error' : status === 'partial_success' || status === 'blocked' ? 'warning' : 'info'
@@ -484,6 +522,7 @@ export class TelemetryClient {
       eventClass: 'audit',
       severity,
       source: this.source,
+      ...(frozenScope ? { enrollmentScope: { ...frozenScope } } : {}),
       workflow: run
         ? {
             workflowId: run.workflowId,

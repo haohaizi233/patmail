@@ -343,22 +343,26 @@ export function createTelemetryWorkflowObserver(options: {
               ? fallbackSemantic
               : 'verified'
           const rawPeriod = typeof safeExtraAttrs?.businessPeriod === 'string' ? safeExtraAttrs.businessPeriod.trim() : ''
-          const businessPeriod = BUSINESS_PERIOD_RE.test(rawPeriod) ? rawPeriod : new Date().toISOString().slice(0, 7)
+          // CR-07: Default to period-invariant 'all' when no explicit business period is provided
+          // so cross-month repeat verification of the same business item stays deduplicated.
+          const businessPeriod = BUSINESS_PERIOD_RE.test(rawPeriod) ? rawPeriod : 'all'
           const rawOutcomeKey = typeof safeExtraAttrs?.outcomeKey === 'string' ? safeExtraAttrs.outcomeKey.trim() : ''
-          const outcomeKey = OUTCOME_KEY_RE.test(rawOutcomeKey)
-            ? rawOutcomeKey
-            : fact.businessItemId && !isPending && fact.outcome === 'verified'
-              ? deriveStableOutcomeKey({
-                  sourceSystemId: actor?.sourceSystemId,
-                  workflowId: ctx.workflowId,
-                  metricId: def.metricId,
-                  businessUnit: def.unit,
-                  measurementVersion: def.measurementVersion,
-                  operationSemantic,
-                  businessPeriod,
-                  stableBusinessId: fact.businessItemId,
-                })
-              : null
+          // CR-07: Never attach a single outcomeKey to an aggregate summary record (count > 1).
+          const outcomeKey =
+            fact.count === 1 && OUTCOME_KEY_RE.test(rawOutcomeKey)
+              ? rawOutcomeKey
+              : fact.count === 1 && fact.businessItemId && !isPending && fact.outcome === 'verified'
+                ? deriveStableOutcomeKey({
+                    sourceSystemId: actor?.sourceSystemId,
+                    workflowId: ctx.workflowId,
+                    metricId: def.metricId,
+                    businessUnit: def.unit,
+                    measurementVersion: def.measurementVersion,
+                    operationSemantic,
+                    businessPeriod,
+                    stableBusinessId: fact.businessItemId,
+                  })
+                : null
           emitTelemetryEvent({
             eventType: isPending ? 'business.item.pending' : `business.item.${fact.outcome}`,
             eventClass: 'audit',

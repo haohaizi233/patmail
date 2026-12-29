@@ -90,6 +90,7 @@ export async function enrollInstallation(options: EnrollClientOptions): Promise<
     const prevOrgId = prevCfg?.organizationId ?? instBefore?.organizationId
     if (prevOrgId && prevOrgId !== body.organizationId) {
       try {
+        store.beginOrgSwitch()
         await options.onBeforeOrgSwitch?.()
         await store.quarantineForOrgChange(body.organizationId)
       } catch (qErr) {
@@ -156,6 +157,7 @@ export async function autoEnrollInstallation(
     const prevOrgId = prevCfg?.organizationId ?? instBefore?.organizationId
     if (prevOrgId && prevOrgId !== body.organizationId) {
       try {
+        store.beginOrgSwitch()
         await options.onBeforeOrgSwitch?.()
         await store.quarantineForOrgChange(body.organizationId)
       } catch (qErr) {

@@ -428,6 +428,11 @@ export async function syncTelemetryIdentityFromConnection(ctx: EasyConnectionCon
 
 export function stopTelemetryForOrgSwitch(): void {
   try {
+    sharedStore?.beginOrgSwitch()
+  } catch {
+    // ignore
+  }
+  try {
     sharedScheduler?.abortActiveSync('org_changed')
   } catch {
     // ignore
