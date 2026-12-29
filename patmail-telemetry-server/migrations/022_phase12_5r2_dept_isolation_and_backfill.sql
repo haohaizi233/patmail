@@ -5,6 +5,7 @@
 -- Avoid semicolons inside SQL comments for compatibility with naive SQL splitters.
 
 ALTER TABLE business_outcome_facts ADD COLUMN IF NOT EXISTS item_count_source TEXT;
+ALTER TABLE departments ADD COLUMN IF NOT EXISTS parent_department_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_departments_org_parent
     ON departments (organization_id, parent_department_id);
