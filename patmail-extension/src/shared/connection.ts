@@ -14,6 +14,7 @@ export interface EasyConnectionContext {
   displayName: string
   /** 最近一次确认过的姓名。掉线后顶栏会变成未登录，询问切换时还要用这个名字。 */
   lastDisplayName: string
+  deptId?: string
   deptName?: string
   deptFullName?: string
   roleNames?: string[]
@@ -144,6 +145,7 @@ export function isEasyConnection(value: unknown): value is EasyConnectionContext
     (status === 'disconnected' || status === 'pending' || status === 'authenticated' || status === 'unauthenticated' || status === 'expired' || status === 'error') &&
     typeof value.lastCheckedAt === 'string' && typeof value.displayName === 'string' && typeof value.message === 'string' &&
     (value.lastDisplayName === undefined || typeof value.lastDisplayName === 'string') &&
+    (value.deptId === undefined || typeof value.deptId === 'string') &&
     (value.deptName === undefined || typeof value.deptName === 'string') &&
     (value.deptFullName === undefined || typeof value.deptFullName === 'string') &&
     (value.roleNames === undefined || (Array.isArray(value.roleNames) && value.roleNames.every(item => typeof item === 'string'))) &&
@@ -189,6 +191,7 @@ export interface SessionObservation {
   userId?: string
   loginName?: string
   displayName?: string
+  deptId?: string
   deptName?: string
   deptFullName?: string
   roleNames?: string[]
@@ -311,6 +314,7 @@ export class EasyConnectionController {
         ...this.context,
         operatorId: '',
         displayName: '',
+        deptId: undefined,
         deptName: undefined,
         deptFullName: undefined,
         roleNames: undefined,
@@ -320,6 +324,7 @@ export class EasyConnectionController {
       }
       return
     }
+    const deptId = typeof observation.deptId === 'string' ? observation.deptId.trim().slice(0, 64) : ''
     const deptName = typeof observation.deptName === 'string' ? observation.deptName.trim().slice(0, 120) : ''
     const deptFullName = typeof observation.deptFullName === 'string' ? observation.deptFullName.trim().slice(0, 240) : ''
     const roleNames = Array.isArray(observation.roleNames)
@@ -336,6 +341,7 @@ export class EasyConnectionController {
       lastOperatorId: observation.userId,
       displayName: (observation.displayName ?? '').slice(0, 80),
       lastDisplayName,
+      ...(deptId ? { deptId } : { deptId: undefined }),
       ...(deptName ? { deptName } : { deptName: undefined }),
       ...(deptFullName ? { deptFullName } : { deptFullName: undefined }),
       ...(roleNames.length ? { roleNames } : { roleNames: undefined }),
@@ -372,6 +378,7 @@ export class EasyConnectionController {
         displayName: '',
         lastOperatorId: remembered.operatorId,
         lastDisplayName: remembered.displayName,
+        deptId: undefined,
         deptName: undefined,
         deptFullName: undefined,
         roleNames: undefined,
@@ -386,6 +393,7 @@ export class EasyConnectionController {
         ...this.context,
         operatorId: '',
         displayName: '',
+        deptId: undefined,
         deptName: undefined,
         deptFullName: undefined,
         roleNames: undefined,

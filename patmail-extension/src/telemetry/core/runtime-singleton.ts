@@ -14,6 +14,10 @@ import { getRuntimeWorkflowRegistry } from '../../workflow/registry/runtime-regi
 import { TelemetrySyncScheduler } from '../sync/scheduler'
 import { getBundledMeasurementCatalogIdentity } from '../measurement/bundled-catalog-identity'
 import { workflowLifecycleBus } from '../../workflow/runtime/lifecycle-bus'
+import { registerIdentitySnapshotProvider } from '../../workflow/runtime/execution-runtime'
+import type { EasyConnectionContext } from '../../shared/connection'
+import { TelemetryIdentityManager } from '../identity/identity-manager'
+import type { IdentityObservationPayload, LocalIdentityBindingRecord } from '../identity/contracts'
 import { createTelemetryWorkflowObserver } from '../lifecycle/observer'
 import { DefaultCollectionGate, type CollectionGateStats } from './collection-gate'
 import {
@@ -35,6 +39,8 @@ let sharedScheduler: TelemetrySyncScheduler | null = null
 let sharedMirror: TelemetryNativeMirror | null = null
 let sharedPolicyManager: TelemetryPolicyManager | null = null
 let sharedCollectionGate: DefaultCollectionGate | null = null
+let sharedIdentityManager: TelemetryIdentityManager | null = null
+let cachedOrganizationId: string | null = null
 let lifecycleObserverUnsub: (() => void) | null = null
 let localPermissions: LocalTelemetryPermissions = {
   enabled: true,
@@ -378,6 +384,32 @@ function resolveRelease() {
     extensionVersion,
     browserMajorVersion,
     compatibilityTarget: browserMajorVersion && browserMajorVersion <= 110 ? 'chrome108' : 'chrome114+',
+  }
+}
+
+export function getTelemetryIdentityManager(): TelemetryIdentityManager {
+  if (!sharedIdentityManager) {
+    const store = getTelemetryStore()
+    sharedIdentityManager = new TelemetryIdentityManager({
+      getOrganizationId: () => cachedOrganizationId,
+      storage: {
+        getBinding: key => store.getIdentityBinding<LocalIdentityBindingRecord>(key),
+        saveBinding: record => store.saveIdentityBinding(record),
+        enqueueObservation: (obs: IdentityObservationPayload) => store.enqueueIdentityObservation(obs),
+      },
+    })
+    registerIdentitySnapshotProvider(() => sharedIdentityManager?.captureRunIdentitySnapshot())
+  }
+  return sharedIdentityManager
+}
+
+export async function syncTelemetryIdentityFromConnection(ctx: EasyConnectionContext): Promise<void> {
+  try {
+    const cfg = await loadTelemetryConfig()
+    if (cfg.organizationId) cachedOrganizationId = cfg.organizationId
+    await getTelemetryIdentityManager().onConnectionUpdated(ctx, { directDeptId: ctx.deptId })
+  } catch {
+    // Offline-first invariant: identity resolution failure must never break business execution.
   }
 }
 

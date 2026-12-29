@@ -185,6 +185,35 @@ onMounted(() => void load())
       </p>
     </section>
 
+    <section v-if="command && command.accountStatuses && command.accountStatuses.length" class="card" data-testid="account-status-section">
+      <div class="card-head">
+        <h3 class="card-title">按账号聚合状态 <span class="badge neutral">{{ command.accountStatuses.length }}</span></h3>
+        <span class="muted" style="font-size: 12px">仅当该账号全部目标终端完成时才记为已完成</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>账号 ID</th>
+              <th>聚合状态</th>
+              <th>目标终端数</th>
+              <th>已完成终端</th>
+              <th>失败 / 不支持终端</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="as in command.accountStatuses" :key="as.accountId">
+              <td class="mono">{{ as.accountId }}</td>
+              <td><StatusBadge :status="as.status" :label="as.status === 'succeeded' ? '全部完成' : as.status === 'partial' ? '部分完成' : as.status === 'failed' ? '失败' : as.status === 'running' ? '执行中' : '等待中'" /></td>
+              <td class="tabular">{{ as.targetDeviceCount }}</td>
+              <td class="tabular">{{ as.completedDeviceCount }}</td>
+              <td class="tabular">{{ as.failedDeviceCount }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <section v-if="command && canReadRemoteSyncDevices" class="card">
       <div class="card-head">
         <h3 class="card-title">终端执行明细 <span class="badge neutral">{{ targets.length }}</span></h3>

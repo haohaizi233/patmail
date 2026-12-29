@@ -106,6 +106,15 @@ export function isWithinSyncWindow(nowMs: number, policy: TelemetrySyncPolicy): 
   }
 }
 
+function deriveIdentityObservationsEndpointUrl(batchEndpointUrl: string): string {
+  const trimmed = batchEndpointUrl.trim()
+  if (!trimmed) return ''
+  if (trimmed.includes('/api/v1/telemetry/events/batch')) {
+    return trimmed.replace('/api/v1/telemetry/events/batch', '/api/v1/telemetry/identity/observations')
+  }
+  return ''
+}
+
 function deriveSyncSessionEndpointUrl(batchEndpointUrl: string, explicit?: string): string {
   if (explicit && explicit.trim()) return explicit.trim()
   const trimmed = batchEndpointUrl.trim()
@@ -850,6 +859,50 @@ export class TelemetrySyncScheduler {
     }
   }
 
+  /**
+   * Flush pending identity observations over the dedicated identity channel before uploading event batches.
+   * Gracefully skips on 404/405 (old server without Phase 12.5 endpoint — T50).
+   */
+  async flushIdentityOutbox(limit = 50): Promise<{ sent: number; unsupported: boolean }> {
+    const url = deriveIdentityObservationsEndpointUrl(this.policy.endpointUrl)
+    if (!url) return { sent: 0, unsupported: false }
+    let pending: Array<{ observationId: string; subjectRef?: string }>
+    try {
+      pending = await this.store.claimPendingIdentityObservations(limit)
+    } catch {
+      return { sent: 0, unsupported: false }
+    }
+    if (!pending.length) return { sent: 0, unsupported: false }
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    const token = await this.getAuthToken?.().catch(() => null)
+    if (token) headers.Authorization = `Bearer ${token}`
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 5000)
+    try {
+      const resp = await this.fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ observations: pending }),
+        signal: controller.signal,
+      })
+      if (resp && (resp.status === 404 || resp.status === 405)) {
+        return { sent: 0, unsupported: true }
+      }
+      if (!resp || !resp.ok) {
+        return { sent: 0, unsupported: false }
+      }
+      const ids = pending.map(p => p.observationId).filter(Boolean)
+      const refs = [...new Set(pending.map(p => p.subjectRef).filter((x): x is string => Boolean(x)))]
+      await this.store.ackIdentityObservations(ids)
+      await this.store.markIdentityBindingsSynced(refs)
+      return { sent: ids.length, unsupported: false }
+    } catch {
+      return { sent: 0, unsupported: false }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   async runSync(trigger: 'scheduled' | 'retry' | 'manual' | 'catchup' = 'scheduled'): Promise<SyncRunResult> {
     if (this.inProgress) {
       return { status: 'skipped_busy', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0 }
@@ -875,6 +928,9 @@ export class TelemetrySyncScheduler {
       if (!this.policy.endpointUrl) {
         return { status: 'offline', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0, error: 'telemetry_endpoint_unconfigured' }
       }
+
+      // Phase 12.5: flush identity observations before batch upload (never blocks on 404/405 or offline).
+      await this.flushIdentityOutbox().catch(() => undefined)
 
       const nowMs = this.now()
       const syncState = await this.store.getSyncState()

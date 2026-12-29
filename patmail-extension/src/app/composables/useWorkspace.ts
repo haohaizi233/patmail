@@ -3,6 +3,7 @@ import { emptyConnection, sameConnectionSnapshot, type ConnectionSnapshot, type 
 import { customerMode, modeOrigin,originsForMode } from '../../settings/customer-mode'
 import { MessageType, type WorkspaceAction, type WorkspaceResultPayload } from '../../shared/message'
 import { sendToBackground } from '../../utils/runtime'
+import { syncTelemetryIdentityFromConnection } from '../../telemetry/core/runtime-singleton'
 
 const connection = ref<EasyConnectionContext>(emptyConnection())
 const tabs = ref<EasyTabCandidate[]>([])
@@ -104,6 +105,7 @@ export function useWorkspace() {
     connection.value = next
     notice.value = payload.message
     noteAccount(next)
+    void syncTelemetryIdentityFromConnection(next)
     if (payload.contextError === 'STALE_CONTEXT') {
       clearAccount()
       if (next.sessionStatus === 'authenticated') void call({ action: 'load' })

@@ -353,3 +353,94 @@ def test_t39_old_client_without_identity_scope_v1_marked_unsupported(managed_db_
         row = cur.fetchone()
         assert str(row[0]) == "unsupported"
         assert str(row[1]) == "client_missing_identity_scope_v1"
+
+
+@pytest.mark.dual_backend
+def test_t43_account_dual_view_partial_when_one_device_offline_and_t40_reconcile_scope_block(managed_db_url: str) -> None:
+    _, client, hdrs = _make_app(managed_db_url)
+    _enable_policy(client, hdrs)
+    auth1 = _enroll_and_bind(client, hdrs, "DEV-DV1", [("A", "ref-dv1-A", "P")])
+    auth2 = _enroll_and_bind(client, hdrs, "DEV-DV2", [("A", "ref-dv2-A", "P"), ("B", "ref-dv2-B", "Q")])
+
+    cat = json.loads(DEFAULT_CATALOG_PATH.read_text(encoding="utf-8"))
+    r_seed = client.post(
+        "/api/v1/telemetry/events/batch",
+        json={
+            "protocolVersion": 1,
+            "batchId": "seed-dv1",
+            "installationId": "DEV-DV1",
+            "firstSequence": 1,
+            "lastSequence": 1,
+            "catalogIdentityState": "known",
+            "catalogSchemaVersion": cat["schemaVersion"],
+            "catalogVersion": cat["catalogVersion"],
+            "catalogDigest": cat["contentDigest"],
+            "events": [_make_ev("DEV-DV1", "ev-dv1-A", 1, "ref-dv1-A", "dobs-DEV-DV1-ref-dv1-A")],
+        },
+        headers=auth1,
+    )
+    assert r_seed.status_code == 200
+    acct_a = client.get("/api/v1/analytics/accounts", headers=hdrs).json()["items"][0]["accountId"]
+
+    # Create RECONCILE_RETAINED command for A across DEV-DV1 and DEV-DV2
+    cmd = _create_scoped_cmd(client, hdrs, {"kind": "account", "accountIds": [acct_a]}, "k-dv-rec", cmd_type="RECONCILE_RETAINED")
+    assert cmd["frozenTargetCount"] == 2
+
+    # Only DEV-DV1 finishes empty; DEV-DV2 stays queued (offline)
+    c1 = client.post(
+        "/api/v1/telemetry/sync-commands/claim",
+        json={
+            "claimRequestId": "cr-dv1",
+            "protocolVersion": 1,
+            "supportedCommandTypes": ["RECONCILE_RETAINED"],
+            "supportedCapabilities": ["identity_scope_v1"],
+        },
+        headers=auth1,
+    )
+    assert c1.status_code == 200
+    f1 = client.post(
+        f"/api/v1/telemetry/sync-commands/{cmd['commandId']}/finish",
+        json={"leaseGeneration": c1.json()["leaseGeneration"], "attempt": 1, "resultStatus": "empty", "targetCount": 0},
+        headers=auth1,
+    )
+    assert f1.status_code == 200
+
+    # T43: Account A has 1 completed + 1 queued device -> MUST be "partial", NOT "succeeded"!
+    detail = client.get(f"/api/v1/admin/sync-commands/{cmd['commandId']}", headers=hdrs).json()
+    assert len(detail["accountStatuses"]) == 1
+    assert detail["accountStatuses"][0]["accountId"] == acct_a
+    assert detail["accountStatuses"][0]["status"] == "partial"
+    assert detail["accountStatuses"][0]["targetDeviceCount"] == 2
+    assert detail["accountStatuses"][0]["completedDeviceCount"] == 1
+
+    # T40: DEV-DV2 claims and tries to reconcile B's eventRef on A-only command -> 400 COMMAND_IDENTITY_SCOPE_VIOLATION!
+    c2 = client.post(
+        "/api/v1/telemetry/sync-commands/claim",
+        json={
+            "claimRequestId": "cr-dv2",
+            "protocolVersion": 1,
+            "supportedCommandTypes": ["RECONCILE_RETAINED"],
+            "supportedCapabilities": ["identity_scope_v1"],
+        },
+        headers=auth2,
+    )
+    assert c2.status_code == 200
+    r_bad_rec = client.post(
+        f"/api/v1/telemetry/sync-commands/{cmd['commandId']}/reconcile",
+        json={
+            "leaseGeneration": c2.json()["leaseGeneration"],
+            "pageIndex": 0,
+            "eventRefs": [
+                {
+                    "eventId": "ev-secret-B",
+                    "occurredAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    "workflowId": "publicationIntake",
+                    "subjectRef": "ref-dv2-B",
+                    "bindingVersion": 1,
+                    "departmentObservationRef": "dobs-DEV-DV2-ref-dv2-B",
+                }
+            ],
+        },
+        headers=auth2,
+    )
+    assert r_bad_rec.status_code == 400 and r_bad_rec.json()["detail"]["errorCode"] == "COMMAND_IDENTITY_SCOPE_VIOLATION"

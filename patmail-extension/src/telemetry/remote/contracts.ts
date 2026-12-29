@@ -115,6 +115,9 @@ export interface RetainedEventRef {
   workflowId?: string
   sequence: number
   payloadDigest?: string
+  subjectRef?: string
+  bindingVersion?: number
+  departmentObservationRef?: string
 }
 
 export interface RemoteFlushExecutionContext {

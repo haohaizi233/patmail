@@ -35,6 +35,7 @@ export interface TrackDownloadReceiptRequest {
   readonly measurementVersion: number
   readonly downloadId: number
   readonly state: 'generated' | 'download_started'
+  readonly actor?: TelemetryActorInfo
 }
 
 export function createTelemetryWorkflowObserver(options: {
@@ -201,11 +202,13 @@ export function createTelemetryWorkflowObserver(options: {
       }
 
       if (event.type === 'step.started') {
+        const actor = actorFromContext(ctx)
         emitTelemetryEvent({
           eventType: 'step.started',
           eventClass: 'performance',
           severity: 'info',
           source: 'extension',
+          ...(actor ? { actor } : {}),
           workflow: {
             workflowId: ctx.workflowId,
             categoryId: ctx.categoryId ?? plan?.categoryId,
@@ -225,11 +228,13 @@ export function createTelemetryWorkflowObserver(options: {
       }
 
       if (event.type === 'step.completed') {
+        const actor = actorFromContext(ctx)
         emitTelemetryEvent({
           eventType: 'step.completed',
           eventClass: 'performance',
           severity: 'info',
           source: 'extension',
+          ...(actor ? { actor } : {}),
           workflow: {
             workflowId: ctx.workflowId,
             categoryId: ctx.categoryId ?? plan?.categoryId,
@@ -262,11 +267,13 @@ export function createTelemetryWorkflowObserver(options: {
           componentId: event.stepId,
           stackSignature: classified.stackSignature,
         })
+        const actor = actorFromContext(ctx)
         emitTelemetryEvent({
           eventType: 'step.failed',
           eventClass: 'diagnostic',
           severity: classified.errorCategory === 'USER_CANCELLED' ? 'info' : 'error',
           source: 'extension',
+          ...(actor ? { actor } : {}),
           workflow: {
             workflowId: ctx.workflowId,
             categoryId: ctx.categoryId ?? plan?.categoryId,
@@ -374,6 +381,7 @@ export function createTelemetryWorkflowObserver(options: {
           (!options.isWorkflowEnabled || options.isWorkflowEnabled(ctx.workflowId))
         ) {
           try {
+            const actor = actorFromContext(ctx)
             options.onTrackDownloadReceipt({
               operationId: String(event.result.operationId ?? ctx.operationId),
               runId: ctx.runId,
@@ -384,6 +392,7 @@ export function createTelemetryWorkflowObserver(options: {
               measurementVersion: def.measurementVersion,
               downloadId: extReceipt.downloadId,
               state: extReceipt.state,
+              ...(actor ? { actor } : {}),
             })
           } catch {
             // Observer isolation: receipt tracking errors never affect business execution.

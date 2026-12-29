@@ -2,6 +2,7 @@ import {
   resolveEventCatalogBinding,
   type EventCatalogBinding,
   type EventCatalogRef,
+  type TelemetryActorInfo,
   type TelemetryEventInput,
 } from '../contracts/events'
 
@@ -25,6 +26,7 @@ export interface PendingDownloadReceipt {
   readonly measurementVersion: number
   readonly catalogRef?: EventCatalogRef
   readonly catalogBinding?: EventCatalogBinding
+  readonly actor?: TelemetryActorInfo
   readonly downloadId: number
   readonly state: DownloadReceiptState
   readonly createdAtMs: number
@@ -233,6 +235,7 @@ export class DownloadReceiptCoordinator {
         severity: 'info',
         source: 'background',
         catalogBinding: inheritedBinding,
+        ...(existing.actor ? { actor: { ...existing.actor } } : {}),
         workflow: {
           workflowId: existing.workflowId,
           runId: existing.runId,
@@ -258,6 +261,7 @@ export class DownloadReceiptCoordinator {
         severity: 'warning',
         source: 'background',
         catalogBinding: inheritedBinding,
+        ...(existing.actor ? { actor: { ...existing.actor } } : {}),
         workflow: {
           workflowId: existing.workflowId,
           runId: existing.runId,
@@ -287,6 +291,7 @@ export class DownloadReceiptCoordinator {
         severity: 'warning',
         source: 'background',
         catalogBinding: inheritedBinding,
+        ...(existing.actor ? { actor: { ...existing.actor } } : {}),
         workflow: {
           workflowId: existing.workflowId,
           runId: existing.runId,

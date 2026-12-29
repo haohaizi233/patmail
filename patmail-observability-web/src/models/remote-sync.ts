@@ -1,11 +1,30 @@
 export type RemoteSyncCommandType = 'FLUSH_PENDING' | 'RECONCILE_RETAINED'
-export type RemoteSyncTargetKind = 'single' | 'selected' | 'department' | 'extension_version' | 'all_authorized'
+export type RemoteSyncTargetKind =
+  | 'single'
+  | 'selected'
+  | 'department'
+  | 'extension_version'
+  | 'all_authorized'
+  | 'account'
+  | 'accounts'
+  | 'business_department'
 
 export interface RemoteSyncTargetSelector {
   kind: RemoteSyncTargetKind
   installationIds?: string[]
   departmentId?: string
   extensionVersion?: string
+  accountIds?: string[]
+  businessDepartmentId?: string
+  includeDescendants?: boolean
+}
+
+export interface RemoteSyncAccountStatusItem {
+  accountId: string
+  status: string
+  targetDeviceCount: number
+  completedDeviceCount: number
+  failedDeviceCount: number
 }
 
 export interface RemoteSyncEventFilter {
@@ -54,6 +73,7 @@ export interface RemoteSyncCommandSummary {
   completedCount: number
   unverifiedCount: number
   cumulativeClaimedCount: number
+  accountStatuses?: RemoteSyncAccountStatusItem[]
   statusCounts: Record<string, number>
   eventCounts: {
     accepted: number

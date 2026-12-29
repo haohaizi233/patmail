@@ -178,6 +178,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.ops_metrics = ops_metrics
     app.state.alert_engine = alert_engine
 
+    def _bump_identity_rev(org_id: str) -> None:
+        analytics_cache.bump_org(org_id)
+
     def _cached_analytics_with_etag(
         endpoint: str,
         scope: TenantScope,
@@ -2849,7 +2852,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         inst: dict[str, Any] = Depends(resolve_installation),
     ) -> dict[str, Any]:
         try:
-            return identity_repo.record_identity_observations(inst, [item.model_dump() for item in payload.observations])
+            res = identity_repo.record_identity_observations(inst, [item.model_dump() for item in payload.observations])
+            _bump_identity_rev(str(inst["organization_id"]))
+            return res
         except IdentityError as exc:
             raise _handle_identity_error(exc) from exc
 
@@ -2979,7 +2984,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not principal.has_permission("identity:resolutions:write"):
             raise HTTPException(status_code=403, detail="forbidden")
         try:
-            return identity_repo.apply_resolution(principal.organization_id, principal.actor_id, payload.model_dump())
+            res = identity_repo.apply_resolution(principal.organization_id, principal.actor_id, payload.model_dump())
+            if not payload.previewOnly:
+                _bump_identity_rev(principal.organization_id)
+            return res
         except IdentityError as exc:
             raise _handle_identity_error(exc) from exc
 

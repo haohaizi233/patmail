@@ -1123,6 +1123,21 @@ class RemoteSyncRepository:
                 return True
             return False
 
+        # Guard: when clause specifies departmentObservationRefs, verify ownership against department_observations (10.4)
+        def _verify_dept_obs_owner(sref: str, dref: str) -> bool:
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT subject_ref FROM department_observations "
+                    "WHERE organization_id = ? AND installation_id = ? AND observation_ref = ?"
+                ),
+                (org_id, inst_id, dref),
+            )
+            row = cur.fetchone()
+            if not row:
+                return True
+            owner = _row_dict(row).get("subject_ref")
+            return not owner or str(owner) == sref
+
         if operation == "ingest_batch" and events:
             f_from_us = parse_rfc3339_utc(str(flt["occurredFrom"]))[2] if flt.get("occurredFrom") else None
             f_to_us = parse_rfc3339_utc(str(flt["occurredTo"]))[2] if flt.get("occurredTo") else None
@@ -1143,13 +1158,15 @@ class RemoteSyncRepository:
                     )
                 if id_scope is not None:
                     act = ev_obj.actor
+                    sref_v = act.subjectRef if act else None
+                    dref_v = act.departmentObservationRef if act else None
                     if not _matches_identity_clauses(
-                        act.subjectRef if act else None,
+                        sref_v,
                         act.bindingVersion if act else None,
-                        act.departmentObservationRef if act else None,
+                        dref_v,
                         act.attributionState if act else None,
                         ev_us,
-                    ):
+                    ) or (sref_v and dref_v and not _verify_dept_obs_owner(sref_v, dref_v)):
                         raise RemoteSyncError(
                             400,
                             "COMMAND_IDENTITY_SCOPE_VIOLATION",
@@ -2029,6 +2046,69 @@ class RemoteSyncRepository:
         completed_count = status_counts.get("succeeded", 0) + status_counts.get("empty", 0)
         unverified_count = max(0, frozen_total - completed_count)
 
+        # Phase 12.5: Compute per-account aggregated statuses (T43: 2/3 devices succeeded != account succeeded).
+        account_statuses: list[dict[str, Any]] = []
+        cur.execute(
+            self.db.adapt_sql(
+                "SELECT installation_id, status, identity_scope_json FROM sync_command_targets "
+                "WHERE organization_id = ? AND command_id = ? AND identity_scope_json IS NOT NULL"
+            ),
+            (org_id, command_id),
+        )
+        scoped_targets = [_row_dict(r) for r in cur.fetchall()]
+        if scoped_targets:
+            # Map (installation_id, subject_ref, binding_version) -> account_id
+            inst_ids = sorted({str(t["installation_id"]) for t in scoped_targets})
+            ph_si = ", ".join(["?"] * len(inst_ids))
+            cur.execute(
+                self.db.adapt_sql(
+                    f"SELECT installation_id, subject_ref, binding_version, account_id FROM account_subject_bindings "
+                    f"WHERE organization_id = ? AND installation_id IN ({ph_si})"
+                ),
+                tuple([org_id, *inst_ids]),
+            )
+            bind_map: dict[tuple[str, str, int], str] = {}
+            for br in cur.fetchall():
+                bd = _row_dict(br)
+                bind_map[(str(bd["installation_id"]), str(bd["subject_ref"]), int(bd["binding_version"]))] = str(bd["account_id"])
+            acct_target_statuses: dict[str, list[str]] = {}
+            for t in scoped_targets:
+                iid = str(t["installation_id"])
+                tst = str(t["status"])
+                try:
+                    sc = json.loads(str(t["identity_scope_json"]))
+                except Exception:
+                    continue
+                seen_for_target: set[str] = set()
+                for cl in sc.get("clauses") or []:
+                    aid = bind_map.get((iid, str(cl.get("subjectRef") or ""), int(cl.get("bindingVersion") or 1)))
+                    if aid and aid not in seen_for_target:
+                        seen_for_target.add(aid)
+                        acct_target_statuses.setdefault(aid, []).append(tst)
+            for aid, sts in sorted(acct_target_statuses.items()):
+                total_d = len(sts)
+                done_d = sum(1 for s in sts if s in ("succeeded", "empty"))
+                failed_d = sum(1 for s in sts if s in ("failed", "unsupported", "revoked", "expired"))
+                if total_d > 0 and done_d == total_d:
+                    agg_st = "succeeded"
+                elif done_d == 0 and failed_d == total_d:
+                    agg_st = "failed"
+                elif done_d > 0 and done_d < total_d:
+                    agg_st = "partial"
+                elif any(s in ("leased", "running", "paused_busy") for s in sts):
+                    agg_st = "running"
+                else:
+                    agg_st = "queued"
+                account_statuses.append(
+                    {
+                        "accountId": aid,
+                        "status": agg_st,
+                        "targetDeviceCount": total_d,
+                        "completedDeviceCount": done_d,
+                        "failedDeviceCount": failed_d,
+                    }
+                )
+
         # Mutually exclusive 5-group summary matching W7 spec + full raw breakdown
         return {
             "commandId": str(cmd["command_id"]),
@@ -2038,6 +2118,7 @@ class RemoteSyncRepository:
             "status": aggregate_command_status(status_counts, frozen_total, bool(cmd.get("cancelled_at"))),
             "target": json.loads(str(cmd.get("target_snapshot_json") or "{}")),
             "filter": json.loads(str(cmd.get("filter_snapshot_json") or "{}")),
+            **({"accountStatuses": account_statuses} if account_statuses else {}),
             "createdBy": str(cmd["created_by"]),
             "createdByRole": str(cmd["created_by_role"]),
             "reason": str(cmd["reason"]),

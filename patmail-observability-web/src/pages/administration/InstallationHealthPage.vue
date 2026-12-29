@@ -262,7 +262,7 @@ const stats = computed(() => {
             <tr>
               <th v-if="canCreateBatchRemoteSync" style="width: 34px">选</th>
               <th>设备别名 / ID</th>
-              <th>部门</th>
+              <th>设备登记部门（非业务部门）</th>
               <th class="col-hide-sm">扩展版本</th>
               <th class="col-hide-sm">上次报告业务状态</th>
               <th>待传量</th>

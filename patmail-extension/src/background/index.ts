@@ -38,6 +38,7 @@ import { createEasyFileStatusHandler } from './easy-file-status-page-world'
 import { createMideaAutomationHandler } from './midea-oa-page-world'
 import { createQihu360AutomationHandler } from './qihu360-automation'
 import { createQihu360ProposalAutomationHandler } from './qihu360-proposal-page-world'
+import { syncTelemetryIdentityFromConnection } from '../telemetry/core/runtime-singleton'
 import { createYunnanGridProposalAutomationHandler } from './yunnan-grid-proposal-page-world'
 import { createPublicationIntakeHandler } from './publication-intake-page-world'
 import { createPublicationEasyHandler, isPublicationEasyAction } from './publication-easy-page-world'
@@ -306,6 +307,7 @@ let connectionRestored = false
 
 function persistConnection(): void {
   if (!connectionRestored) return
+  void syncTelemetryIdentityFromConnection(connection.context)
   const next = connection.snapshot()
   if (sameConnectionSnapshot(persistedSnapshot, next)) return
   persistedSnapshot = next

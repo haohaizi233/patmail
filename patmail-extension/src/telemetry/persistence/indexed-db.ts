@@ -1916,11 +1916,15 @@ export class TelemetryOutboxStore {
           oldestRetainedAtMs = occMs
         }
         if ((rec.status === 'pending' || rec.status === 'acknowledged') && matchesRemoteEventFilter(rec, options.filter)) {
+          const actor = rec.event.actor
           refs.push({
             eventId: rec.eventId,
             occurredAt: rec.event.occurredAt,
             ...(rec.event.workflow?.workflowId ? { workflowId: rec.event.workflow.workflowId } : {}),
             sequence: rec.sequence,
+            ...(actor?.subjectRef ? { subjectRef: actor.subjectRef } : {}),
+            ...(actor?.bindingVersion !== undefined ? { bindingVersion: actor.bindingVersion } : {}),
+            ...(actor?.departmentObservationRef ? { departmentObservationRef: actor.departmentObservationRef } : {}),
           })
           if (refs.length >= pageSize) {
             done = false
@@ -2029,6 +2033,21 @@ export class TelemetryOutboxStore {
     const store = tx.objectStore(STORE_IDENTITY_OUTBOX)
     for (const id of observationIds) {
       store.delete(id)
+    }
+    await txDone(tx)
+  }
+
+  async markIdentityBindingsSynced(subjectRefs: string[]): Promise<void> {
+    if (!subjectRefs.length) return
+    const targetSet = new Set(subjectRefs)
+    const db = await this.open()
+    const tx = db.transaction([STORE_IDENTITY_BINDINGS], 'readwrite')
+    const store = tx.objectStore(STORE_IDENTITY_BINDINGS)
+    const all = await reqPromise(store.getAll() as IDBRequest<Array<{ key: string; subjectRef?: string; synced?: boolean }>>)
+    for (const rec of all ?? []) {
+      if (rec?.subjectRef && targetSet.has(rec.subjectRef) && !rec.synced) {
+        store.put({ ...rec, synced: true })
+      }
     }
     await txDone(tx)
   }

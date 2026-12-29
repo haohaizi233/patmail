@@ -1,43 +1,45 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "phase": "12.5",
   "baseSha": "fb93c24053794f18557a5ad5394586d42a2f3f8d",
   "branch": "feat/phase12-5-account-identity",
-  "timestamp": "2026-12-29T08:30:00Z",
+  "timestamp": "2026-12-29T08:40:00Z",
   "engineeringStatus": "PASS",
+  "codeReviewClosure": "PASS",
   "fieldEasyDeptVerification": "PENDING_FIELD",
   "naturalNoonWindowObservation": "PENDING_FIELD",
   "pg16Tier2ScaleBenchmark": "PENDING_SCALE",
+  "multiProfileChromiumE2E": "PENDING_FIELD_OR_CI",
   "pilotReady": "CONDITIONAL_ON_FIELD_VERIFICATION",
   "verification": {
     "server": {
       "ruff": "PASS",
       "mypy": "PASS (0 issues in 36 source files)",
-      "pytestSqlite": "212 passed, 6 skipped, 0 failed (148.48s)"
+      "pytestSqlite": "213 passed, 6 skipped, 0 failed (141.83s)"
     },
     "extension": {
       "catalogCheck": "PASS (21 workflows, 29 metrics)",
-      "telemetryVitest": "PASS (283/283 after fixing legacy v2 open and IDB v3 test helpers)",
-      "architectureCheck": "PASS (820 files, 2606 edges, 0 cycles, 0 hard errors, 12/12 arch test files)",
+      "targetedVitest": "42 passed, 0 failed (incl. T17, T22, T50, scanRetainedEventRefsPage)",
+      "architectureCheck": "PASS (820 files, 2611 edges, 0 cycles, 0 hard errors, 12/12 arch test files)",
       "typecheck": "PASS",
       "buildCi": "PASS",
       "buildChrome108": "PASS"
     },
     "web": {
-      "unitTests": "22 passed, 0 failed",
+      "unitTests": "24 passed, 0 failed",
       "build": "PASS (vue-tsc --noEmit && vite build)"
     }
   },
   "fixtures": {
-    "F01": "PASS (1 account, 3 devices, 60 runs, 300 verified, 280 unique, 20 repeated)",
-    "F01_missing_outcome_key": "PASS (300 verified, uniqueOutcomes=null, dedupCapability=unavailable)",
-    "F02": "PASS (2 accounts, 1 device, 15 runs, A=100, B=50; remote A-only blocks B)",
-    "F03": "PASS (P=4/1, Q=6/1, ROOT=10/1, currentDepartment=Q)",
-    "F04": "PASS (O1: 2 accounts/3 devices/3 runs/2 unique; O2: 1/1/1)",
-    "F05": "PASS (2 active, 5 devices, 10 runs, identityCov=0.5, deptCov=0.3, OPS=0)",
-    "F06": "PASS (20 verified, 15 unique, 5 shared, firstCredit P=10/Q=5, participation A=10/B=10)",
-    "F07": "PASS (A+B->3 devices with D2 union; A->D1+D2; Q->D2+D3 only B)",
-    "F08": "PASS (1 account, 2 devices, 2 runs, 4 verified, 4 unique, 0 dup increment)",
-    "F09": "PASS (0 activeAccounts, 0 activeInstallations, 0 executions, pageVisits=1, coverages=null)"
+    "F01": "PASS",
+    "F01_missing_outcome_key": "PASS",
+    "F02": "PASS",
+    "F03": "PASS",
+    "F04": "PASS",
+    "F05": "PASS",
+    "F06": "PASS",
+    "F07": "PASS",
+    "F08": "PASS",
+    "F09": "PASS"
   }
 }

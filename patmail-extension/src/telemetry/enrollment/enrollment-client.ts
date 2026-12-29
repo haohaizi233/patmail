@@ -1,9 +1,11 @@
 import {
+  loadTelemetryConfig,
   normalizeServerBaseUrl,
   saveTelemetryConfig,
   saveTelemetryCredential,
   type TelemetryInstallationConfig,
 } from '../configuration/config-store'
+import { TelemetryOutboxStore } from '../persistence/indexed-db'
 
 export interface EnrollClientOptions {
   serverBaseUrl: string
@@ -80,6 +82,10 @@ export async function enrollInstallation(options: EnrollClientOptions): Promise<
       return { ok: false, error: '服务器返回的注册响应格式无效' }
     }
 
+    const prevCfg = await loadTelemetryConfig().catch(() => null)
+    if (prevCfg?.organizationId && prevCfg.organizationId !== body.organizationId) {
+      await new TelemetryOutboxStore().quarantineForOrgChange(body.organizationId).catch(() => undefined)
+    }
     await saveTelemetryCredential(body.token)
     const config = await saveTelemetryConfig({
       serverBaseUrl: baseUrl,
@@ -127,6 +133,10 @@ export async function autoEnrollInstallation(
     }
     if (!body.token || !body.organizationId) {
       return { ok: false, error: '服务器返回的注册响应格式无效' }
+    }
+    const prevCfg = await loadTelemetryConfig().catch(() => null)
+    if (prevCfg?.organizationId && prevCfg.organizationId !== body.organizationId) {
+      await new TelemetryOutboxStore().quarantineForOrgChange(body.organizationId).catch(() => undefined)
     }
     await saveTelemetryCredential(body.token)
     const config = await saveTelemetryConfig({
