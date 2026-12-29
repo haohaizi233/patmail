@@ -131,6 +131,7 @@ def rebuild_org_attributions_in_tx(
     event_drift = 0
     updated_events = 0
     effective_ev_attr: dict[str, tuple[str | None, str, str | None, str]] = {}
+    effective_ev_attr_full: dict[str, dict[str, Any]] = {}
 
     for ea in ev_attr_rows:
         ev_id = str(ea["event_id"])
@@ -181,6 +182,15 @@ def rebuild_org_attributions_in_tx(
             exp_dstate = cur_dstate
 
         effective_ev_attr[ev_id] = (exp_acct, exp_astate, exp_bdept, exp_dstate)
+        effective_ev_attr_full[ev_id] = {
+            "event_id": ev_id,
+            "account_id": exp_acct,
+            "account_state": exp_astate,
+            "business_department_id": exp_bdept,
+            "department_state": exp_dstate,
+            "source_system_id": src,
+            "subject_ref": sref,
+        }
         if (cur_acct != exp_acct) or (cur_astate != exp_astate) or (cur_bdept != exp_bdept) or (cur_dstate != exp_dstate):
             event_drift += 1
             if mutate:
@@ -244,7 +254,12 @@ def rebuild_org_attributions_in_tx(
         cur_dept = str(r["business_department_id"]) if r.get("business_department_id") else None
         cur_dstate = str(r.get("department_state") or "unassigned")
         exp_acct, exp_dept, exp_state, exp_dstate, exp_src, exp_sref = recompute_run_attribution_in_tx(
-            cur, db, org_id, inst_id, run_id
+            cur,
+            db,
+            org_id,
+            inst_id,
+            run_id,
+            override_ev_attr=effective_ev_attr_full,
         )
         if (cur_acct != exp_acct) or (cur_state != exp_state) or (cur_dept != exp_dept) or (cur_dstate != exp_dstate):
             run_drift += 1
@@ -490,12 +505,12 @@ class IdentityRepository:
         now_us: int,
         source: str,
         confidence: str,
-    ) -> None:
+    ) -> dict[str, Any] | None:
         if not department_id:
-            return
+            return None
         cur.execute(
             self.db.adapt_sql(
-                "SELECT history_id, department_id, valid_from_us, valid_to_us, observed_at_us, status "
+                "SELECT history_id, department_id, valid_from_us, valid_to, valid_to_us, observed_at_us, status "
                 "FROM account_department_history "
                 "WHERE organization_id = ? AND account_id = ? AND status IN ('active', 'conflict') "
                 "ORDER BY valid_from_us ASC"
@@ -508,7 +523,7 @@ class IdentityRepository:
         for r in rows:
             if int(r["valid_from_us"]) == observed_us:
                 if str(r.get("department_id") or "") == department_id:
-                    return  # idempotent heartbeat (T14)
+                    return None  # idempotent heartbeat (T14)
                 cur.execute(
                     self.db.adapt_sql(
                         "UPDATE account_department_history SET status = 'conflict', reason_code = 'SAME_TIME_CONFLICT' "
@@ -516,6 +531,7 @@ class IdentityRepository:
                     ),
                     (str(r["history_id"]),),
                 )
+                new_hid = f"adh_{uuid.uuid4().hex[:16]}"
                 cur.execute(
                     self.db.adapt_sql(
                         "INSERT INTO account_department_history "
@@ -525,7 +541,7 @@ class IdentityRepository:
                         "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 1, 1, 'SAME_TIME_CONFLICT', 'conflict', ?)"
                     ),
                     (
-                        f"adh_{uuid.uuid4().hex[:16]}",
+                        new_hid,
                         org_id,
                         account_id,
                         department_id,
@@ -540,7 +556,13 @@ class IdentityRepository:
                         now_iso,
                     ),
                 )
-                return
+                return {
+                    "createdHistoryId": new_hid,
+                    "closedHistoryId": None,
+                    "closedPrevValidTo": None,
+                    "closedPrevValidToUs": None,
+                    "previousDepartmentId": r.get("department_id"),
+                }
 
         active_rows = [r for r in rows if r["status"] == "active"]
         if active_rows:
@@ -548,11 +570,15 @@ class IdentityRepository:
             latest_from = int(latest["valid_from_us"])
             if observed_us > latest_from:
                 if str(latest.get("department_id") or "") == department_id:
-                    return  # repeated heartbeat for same current dept -> no duplicate row (T14)
+                    return None  # repeated heartbeat for same current dept -> no duplicate row (T14)
+                closed_hid = str(latest["history_id"])
+                closed_prev_to = latest.get("valid_to")
+                closed_prev_to_us = latest.get("valid_to_us")
                 cur.execute(
                     self.db.adapt_sql("UPDATE account_department_history SET valid_to = ?, valid_to_us = ? WHERE history_id = ?"),
-                    (observed_iso, observed_us, str(latest["history_id"])),
+                    (observed_iso, observed_us, closed_hid),
                 )
+                new_hid = f"adh_{uuid.uuid4().hex[:16]}"
                 cur.execute(
                     self.db.adapt_sql(
                         "INSERT INTO account_department_history "
@@ -562,7 +588,7 @@ class IdentityRepository:
                         "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 1, 1, 'OBSERVED_CHANGE', 'active', ?)"
                     ),
                     (
-                        f"adh_{uuid.uuid4().hex[:16]}",
+                        new_hid,
                         org_id,
                         account_id,
                         department_id,
@@ -583,7 +609,13 @@ class IdentityRepository:
                     ),
                     (department_id, now_iso, account_id),
                 )
-                return
+                return {
+                    "createdHistoryId": new_hid,
+                    "closedHistoryId": closed_hid,
+                    "closedPrevValidTo": closed_prev_to,
+                    "closedPrevValidToUs": closed_prev_to_us,
+                    "previousDepartmentId": latest.get("department_id"),
+                }
 
             # Late older observation: insert bounded segment, NEVER regress current_business_department_id (T13)
             next_row = next((r for r in active_rows if int(r["valid_from_us"]) > observed_us), None)
@@ -592,17 +624,26 @@ class IdentityRepository:
                 if int(r["valid_from_us"]) < observed_us:
                     prev_row = r
             if prev_row and str(prev_row.get("department_id") or "") == department_id:
-                return
-            valid_to_iso = None
-            valid_to_us = None
+                return None
+            late_valid_to_iso: str | None = None
+            late_valid_to_us: int | None = None
             if next_row is not None:
-                valid_to_us = int(next_row["valid_from_us"])
-                valid_to_iso = datetime.fromtimestamp(valid_to_us / 1_000_000, tz=UTC).isoformat().replace("+00:00", "Z")
+                late_valid_to_us = int(next_row["valid_from_us"])
+                late_valid_to_iso = (
+                    datetime.fromtimestamp(late_valid_to_us / 1_000_000, tz=UTC).isoformat().replace("+00:00", "Z")
+                )
+            late_closed_hid: str | None = None
+            late_closed_prev_to = None
+            late_closed_prev_to_us = None
             if prev_row is not None and (prev_row.get("valid_to_us") is None or int(prev_row["valid_to_us"]) > observed_us):
+                late_closed_hid = str(prev_row["history_id"])
+                late_closed_prev_to = prev_row.get("valid_to")
+                late_closed_prev_to_us = prev_row.get("valid_to_us")
                 cur.execute(
                     self.db.adapt_sql("UPDATE account_department_history SET valid_to = ?, valid_to_us = ? WHERE history_id = ?"),
-                    (observed_iso, observed_us, str(prev_row["history_id"])),
+                    (observed_iso, observed_us, late_closed_hid),
                 )
+            new_hid = f"adh_{uuid.uuid4().hex[:16]}"
             cur.execute(
                 self.db.adapt_sql(
                     "INSERT INTO account_department_history "
@@ -612,14 +653,14 @@ class IdentityRepository:
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 'LATE_OBSERVATION', 'active', ?)"
                 ),
                 (
-                    f"adh_{uuid.uuid4().hex[:16]}",
+                    new_hid,
                     org_id,
                     account_id,
                     department_id,
                     observed_iso,
                     observed_us,
-                    valid_to_iso,
-                    valid_to_us,
+                    late_valid_to_iso,
+                    late_valid_to_us,
                     observed_iso,
                     observed_us,
                     now_iso,
@@ -629,9 +670,16 @@ class IdentityRepository:
                     now_iso,
                 ),
             )
-            return
+            return {
+                "createdHistoryId": new_hid,
+                "closedHistoryId": late_closed_hid,
+                "closedPrevValidTo": late_closed_prev_to,
+                "closedPrevValidToUs": late_closed_prev_to_us,
+                "previousDepartmentId": prev_row.get("department_id") if prev_row else None,
+            }
 
         # First ever history segment
+        new_hid = f"adh_{uuid.uuid4().hex[:16]}"
         cur.execute(
             self.db.adapt_sql(
                 "INSERT INTO account_department_history "
@@ -641,7 +689,7 @@ class IdentityRepository:
                 "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 1, 1, 'INITIAL_OBSERVATION', 'active', ?)"
             ),
             (
-                f"adh_{uuid.uuid4().hex[:16]}",
+                new_hid,
                 org_id,
                 account_id,
                 department_id,
@@ -662,6 +710,13 @@ class IdentityRepository:
             ),
             (department_id, now_iso, account_id),
         )
+        return {
+            "createdHistoryId": new_hid,
+            "closedHistoryId": None,
+            "closedPrevValidTo": None,
+            "closedPrevValidToUs": None,
+            "previousDepartmentId": None,
+        }
 
     def _resolve_pending_events_in_tx(
         self,
@@ -1143,8 +1198,10 @@ class IdentityRepository:
                         "INSERT INTO departments "
                         "(department_id, organization_id, name, created_at, parent_department_id, source_system_id, external_dept_key, status, updated_at) "
                         "VALUES (%s, %s, %s, %s, %s, %s, %s, 'active', %s) "
-                        "ON CONFLICT (department_id) DO UPDATE SET "
-                        "name = EXCLUDED.name, parent_department_id = EXCLUDED.parent_department_id, updated_at = EXCLUDED.updated_at",
+                        "ON CONFLICT (organization_id, department_id) DO UPDATE SET "
+                        "name = EXCLUDED.name, parent_department_id = EXCLUDED.parent_department_id, "
+                        "source_system_id = EXCLUDED.source_system_id, external_dept_key = EXCLUDED.external_dept_key, "
+                        "status = 'active', updated_at = EXCLUDED.updated_at",
                         (dept_id, org_id, dept_name, now_iso, parent_id, src_id, ext_key, now_iso),
                     )
                     cur.execute(
@@ -1161,8 +1218,10 @@ class IdentityRepository:
                         "INSERT INTO departments "
                         "(department_id, organization_id, name, created_at, parent_department_id, source_system_id, external_dept_key, status, updated_at) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?) "
-                        "ON CONFLICT(department_id) DO UPDATE SET "
-                        "name = excluded.name, parent_department_id = excluded.parent_department_id, updated_at = excluded.updated_at",
+                        "ON CONFLICT(organization_id, department_id) DO UPDATE SET "
+                        "name = excluded.name, parent_department_id = excluded.parent_department_id, "
+                        "source_system_id = excluded.source_system_id, external_dept_key = excluded.external_dept_key, "
+                        "status = 'active', updated_at = excluded.updated_at",
                         (dept_id, org_id, dept_name, now_iso, parent_id, src_id, ext_key, now_iso),
                     )
                     cur.execute(
@@ -1207,7 +1266,7 @@ class IdentityRepository:
                         "affectedRows": 1,
                     }
                 eff_iso, eff_us = _parse_ts(payload.get("effectiveFrom"), now_iso, now_us)
-                self._record_department_history_in_tx(
+                hist_meta = self._record_department_history_in_tx(
                     cur,
                     org_id=org_id,
                     account_id=acct_id,
@@ -1219,8 +1278,132 @@ class IdentityRepository:
                     source="manual_resolution",
                     confidence="verified",
                 )
+                if hist_meta:
+                    before_doc.update(
+                        {
+                            "closedHistoryId": hist_meta.get("closedHistoryId"),
+                            "closedPrevValidTo": hist_meta.get("closedPrevValidTo"),
+                            "closedPrevValidToUs": hist_meta.get("closedPrevValidToUs"),
+                            "previousDepartmentId": hist_meta.get("previousDepartmentId"),
+                        }
+                    )
                 affected = 1
-                after_doc = {"departmentId": dept_id, "effectiveFrom": eff_iso}
+                after_doc = {
+                    "departmentId": dept_id,
+                    "effectiveFrom": eff_iso,
+                    "createdHistoryId": hist_meta.get("createdHistoryId") if hist_meta else None,
+                }
+
+            elif action == "review_department_observation":
+                obs_ref = str(payload["targetId"]).strip()
+                inst_filter = str(payload.get("installationId") or "").strip() or None
+                decision = str(payload.get("decision") or "approve").strip().lower()
+                if decision not in ("approve", "reject"):
+                    raise IdentityError(400, "INVALID_DECISION", "decision 必须是 approve 或 reject")
+                dept_id_opt = str(payload.get("departmentId") or "").strip() or None
+                if decision == "approve":
+                    if not dept_id_opt:
+                        raise IdentityError(400, "MISSING_DEPARTMENT_ID", "批准候选观测时必须提供 departmentId")
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT department_id FROM departments WHERE organization_id = ? AND department_id = ?"
+                        ),
+                        (org_id, dept_id_opt),
+                    )
+                    if not cur.fetchone():
+                        raise IdentityError(404, "DEPARTMENT_NOT_FOUND", f"组织 {org_id} 中不存在部门 {dept_id_opt}")
+
+                if inst_filter:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT * FROM department_observations "
+                            "WHERE organization_id = ? AND installation_id = ? AND observation_ref = ?"
+                        ),
+                        (org_id, inst_filter, obs_ref),
+                    )
+                else:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT * FROM department_observations WHERE organization_id = ? AND observation_ref = ?"
+                        ),
+                        (org_id, obs_ref),
+                    )
+                matches = [_row_dict(r) for r in cur.fetchall()]
+                if not matches:
+                    raise IdentityError(404, "OBSERVATION_NOT_FOUND", "未找到指定部门观测记录")
+                if len(matches) > 1:
+                    raise IdentityError(
+                        409, "AMBIGUOUS_OBSERVATION_REF", "存在多台设备上报相同 observationRef，请提供 installationId"
+                    )
+                dobs = matches[0]
+                obs_inst_id = str(dobs["installation_id"])
+                obs_src = str(dobs.get("source_system_id") or "").strip().lower()
+                obs_sref = str(dobs.get("subject_ref") or "").strip()
+                obs_bver = dobs.get("binding_version")
+
+                # Compute exact affected events & time range for THIS single observation only.
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT ea.event_id, te.run_id, te.occurred_at, ea.occurred_at_us "
+                        "FROM event_attributions ea "
+                        "LEFT JOIN telemetry_events te ON te.organization_id = ea.organization_id AND te.event_id = ea.event_id "
+                        "WHERE ea.organization_id = ? AND ea.installation_id = ? AND ea.department_observation_ref = ? "
+                        "AND ea.source_system_id = ? AND ea.subject_ref = ? "
+                        "ORDER BY ea.occurred_at_us ASC"
+                    ),
+                    (org_id, obs_inst_id, obs_ref, obs_src, obs_sref),
+                )
+                aff_rows = [_row_dict(r) for r in cur.fetchall()]
+                aff_ev_ids = [str(r["event_id"]) for r in aff_rows]
+                aff_run_ids = sorted({str(r["run_id"]) for r in aff_rows if r.get("run_id")})
+                time_range = (
+                    {
+                        "earliestOccurredAt": aff_rows[0].get("occurred_at"),
+                        "latestOccurredAt": aff_rows[-1].get("occurred_at"),
+                    }
+                    if aff_rows
+                    else None
+                )
+                before_doc = {
+                    "installationId": obs_inst_id,
+                    "observationRef": obs_ref,
+                    "resolutionState": dobs.get("resolution_state"),
+                    "resolvedDepartmentId": dobs.get("resolved_department_id"),
+                }
+                new_state = "resolved" if decision == "approve" else "unassigned"
+                new_dept = dept_id_opt if decision == "approve" else None
+                if preview_only:
+                    return {
+                        "preview": True,
+                        "action": action,
+                        "targetId": obs_ref,
+                        "installationId": obs_inst_id,
+                        "before": before_doc,
+                        "after": {"resolutionState": new_state, "resolvedDepartmentId": new_dept},
+                        "affectedEvents": len(aff_ev_ids),
+                        "affectedRuns": len(aff_run_ids),
+                        "affectedRows": len(aff_ev_ids) + 1,
+                        "affectedTimeRange": time_range,
+                    }
+
+                cur.execute(
+                    self.db.adapt_sql(
+                        "UPDATE department_observations SET resolution_state = ?, resolved_department_id = ? "
+                        "WHERE organization_id = ? AND installation_id = ? AND observation_ref = ?"
+                    ),
+                    (new_state, new_dept, org_id, obs_inst_id, obs_ref),
+                )
+                rebuild_res = rebuild_org_attributions_in_tx(cur, self.db, org_id, dry_run=False, verify_only=False)
+                affected = max(1, int(rebuild_res.get("updatedEvents") or 0) + 1)
+                after_doc = {
+                    "installationId": obs_inst_id,
+                    "observationRef": obs_ref,
+                    "resolutionState": new_state,
+                    "resolvedDepartmentId": new_dept,
+                    "bindingVersion": obs_bver,
+                    "affectedEvents": len(aff_ev_ids),
+                    "affectedRuns": len(aff_run_ids),
+                }
 
             elif action == "revert_revision":
                 rev_id = str(payload["targetId"])
@@ -1231,22 +1414,104 @@ class IdentityRepository:
                 orig = _row_dict(cur.fetchone())
                 if not orig:
                     raise IdentityError(404, "REVISION_NOT_FOUND", "未找到修订记录")
+                if orig.get("reverted_by_revision_id"):
+                    raise IdentityError(409, "REVISION_ALREADY_REVERTED", "该修订已被撤回，禁止重复撤回")
+                orig_action = str(orig.get("action") or "")
+                if orig_action not in ("bind_department", "review_department_observation"):
+                    raise IdentityError(400, "UNSUPPORTED_REVERT_ACTION", f"操作 {orig_action} 不支持自动撤回")
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT revision_id FROM identity_revisions "
+                        "WHERE organization_id = ? AND target_id = ? AND action = ? "
+                        "AND revision_id != ? AND reverted_by_revision_id IS NULL AND created_at > ? "
+                        "LIMIT 1"
+                    ),
+                    (org_id, str(orig["target_id"]), orig_action, rev_id, str(orig["created_at"])),
+                )
+                if cur.fetchone() is not None:
+                    raise IdentityError(409, "REVISION_SUPERSEDED", "该目标存在更新的有效修订，请先撤回最新修订")
                 if preview_only:
-                    return {"preview": True, "action": action, "targetId": rev_id, "affectedRows": 1}
+                    return {
+                        "preview": True,
+                        "action": action,
+                        "targetId": rev_id,
+                        "revertedAction": orig_action,
+                        "affectedRows": 1,
+                    }
                 new_rev_id = f"rev_{uuid.uuid4().hex[:16]}"
                 cur.execute(
                     self.db.adapt_sql("UPDATE identity_revisions SET reverted_by_revision_id = ? WHERE revision_id = ?"),
                     (new_rev_id, rev_id),
                 )
-                if orig["action"] == "bind_department" and orig.get("before_json"):
-                    bdoc = json.loads(str(orig["before_json"]))
+                if orig_action == "bind_department":
+                    bdoc = json.loads(str(orig["before_json"])) if orig.get("before_json") else {}
+                    adoc = json.loads(str(orig["after_json"])) if orig.get("after_json") else {}
+                    acct_id = str(orig["target_id"])
+                    created_hid = adoc.get("createdHistoryId")
+                    if created_hid:
+                        cur.execute(
+                            self.db.adapt_sql(
+                                "UPDATE account_department_history "
+                                "SET status = 'reverted', valid_to = valid_from, valid_to_us = valid_from_us, "
+                                "reason_code = ?, revision = revision + 1 "
+                                "WHERE organization_id = ? AND history_id = ?"
+                            ),
+                            (f"REVERTED_BY:{new_rev_id}", org_id, str(created_hid)),
+                        )
+                    elif adoc.get("departmentId"):
+                        cur.execute(
+                            self.db.adapt_sql(
+                                "UPDATE account_department_history "
+                                "SET status = 'reverted', valid_to = valid_from, valid_to_us = valid_from_us, "
+                                "reason_code = ?, revision = revision + 1 "
+                                "WHERE organization_id = ? AND account_id = ? AND department_id = ? "
+                                "AND source = 'manual_resolution' AND status = 'active'"
+                            ),
+                            (f"REVERTED_BY:{new_rev_id}", org_id, acct_id, str(adoc["departmentId"])),
+                        )
+                    closed_hid = bdoc.get("closedHistoryId")
+                    if closed_hid:
+                        cur.execute(
+                            self.db.adapt_sql(
+                                "UPDATE account_department_history "
+                                "SET valid_to = ?, valid_to_us = ?, revision = revision + 1 "
+                                "WHERE organization_id = ? AND history_id = ? AND status = 'active'"
+                            ),
+                            (bdoc.get("closedPrevValidTo"), bdoc.get("closedPrevValidToUs"), org_id, str(closed_hid)),
+                        )
+                    elif adoc.get("effectiveFrom"):
+                        cur.execute(
+                            self.db.adapt_sql(
+                                "UPDATE account_department_history "
+                                "SET valid_to = NULL, valid_to_us = NULL, revision = revision + 1 "
+                                "WHERE organization_id = ? AND account_id = ? AND valid_to = ? AND status = 'active'"
+                            ),
+                            (org_id, acct_id, str(adoc["effectiveFrom"])),
+                        )
                     cur.execute(
                         self.db.adapt_sql(
                             "UPDATE telemetry_accounts SET current_business_department_id = ?, updated_at = ? "
                             "WHERE organization_id = ? AND account_id = ?"
                         ),
-                        (bdoc.get("currentBusinessDepartmentId"), now_iso, org_id, str(orig["target_id"])),
+                        (bdoc.get("currentBusinessDepartmentId"), now_iso, org_id, acct_id),
                     )
+                elif orig_action == "review_department_observation":
+                    bdoc = json.loads(str(orig["before_json"])) if orig.get("before_json") else {}
+                    if bdoc.get("installationId") and bdoc.get("observationRef"):
+                        cur.execute(
+                            self.db.adapt_sql(
+                                "UPDATE department_observations SET resolution_state = ?, resolved_department_id = ? "
+                                "WHERE organization_id = ? AND installation_id = ? AND observation_ref = ?"
+                            ),
+                            (
+                                bdoc.get("resolutionState") or "pending_review",
+                                bdoc.get("resolvedDepartmentId"),
+                                org_id,
+                                str(bdoc["installationId"]),
+                                str(bdoc["observationRef"]),
+                            ),
+                        )
+                        rebuild_org_attributions_in_tx(cur, self.db, org_id, dry_run=False, verify_only=False)
                 cur.execute(
                     self.db.adapt_sql(
                         "INSERT INTO identity_revisions "

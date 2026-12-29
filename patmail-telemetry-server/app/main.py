@@ -2905,6 +2905,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         business_department_id: str | None = Query(default=None, alias="businessDepartmentId"),
         include_descendants: bool = Query(default=True, alias="includeDescendants"),
         workflow_id: str | None = Query(default=None, alias="workflowId"),
+        search: str | None = Query(default=None, alias="q"),
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=20, ge=1, le=200, alias="pageSize"),
         principal: AuthPrincipal = Depends(resolve_principal),
@@ -2923,6 +2924,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 include_descendants=include_descendants,
                 workflow_id=workflow_id,
                 include_aliases=principal.has_permission("accounts:alias:read"),
+                search=search,
                 page=page,
                 page_size=page_size,
             )

@@ -1697,6 +1697,7 @@ class Database:
                 ],
                 "business_outcome_facts": [
                     ("item_count", "INTEGER NOT NULL DEFAULT 1"),
+                    ("item_count_source", "TEXT"),
                 ],
             }
             for tbl, cols in _add_cols.items():
@@ -1711,6 +1712,62 @@ class Database:
                     for col_name, col_type in cols:
                         if col_name not in existing:
                             cur.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_type}")
+            # CR-02: Upgrade departments primary key to composite (organization_id, department_id) idempotently.
+            if self.is_postgres:
+                cur.execute(
+                    "SELECT kcu.column_name, tc.constraint_name "
+                    "FROM information_schema.table_constraints tc "
+                    "JOIN information_schema.key_column_usage kcu "
+                    "ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema "
+                    "WHERE tc.table_schema = current_schema() "
+                    "AND tc.table_name = 'departments' "
+                    "AND tc.constraint_type = 'PRIMARY KEY' "
+                    "ORDER BY kcu.ordinal_position"
+                )
+                dept_pk_rows = cur.fetchall()
+                dept_pk_cols = [str(r["column_name"] if hasattr(r, "keys") else r[0]) for r in dept_pk_rows]
+                if "organization_id" not in dept_pk_cols and dept_pk_rows:
+                    pk_name = str(dept_pk_rows[0]["constraint_name"] if hasattr(dept_pk_rows[0], "keys") else dept_pk_rows[0][1])
+                    cur.execute(f'ALTER TABLE departments DROP CONSTRAINT "{pk_name}"')
+                    cur.execute("ALTER TABLE departments ADD PRIMARY KEY (organization_id, department_id)")
+            else:
+                cur.execute("PRAGMA table_info(departments)")
+                dept_info = cur.fetchall()
+                if dept_info:
+                    dept_pk_cols = [
+                        str(r["name"] if hasattr(r, "keys") else r[1])
+                        for r in sorted((row for row in dept_info if int(row[5]) > 0), key=lambda row: int(row[5]))
+                    ]
+                    if "organization_id" not in dept_pk_cols:
+                        cur.execute("DROP TABLE IF EXISTS departments_v2")
+                        cur.execute(
+                            "CREATE TABLE departments_v2 ("
+                            "department_id TEXT NOT NULL, "
+                            "organization_id TEXT NOT NULL, "
+                            "name TEXT NOT NULL, "
+                            "created_at TEXT NOT NULL, "
+                            "parent_department_id TEXT, "
+                            "source_system_id TEXT, "
+                            "external_dept_key TEXT, "
+                            "status TEXT DEFAULT 'active', "
+                            "updated_at TEXT, "
+                            "PRIMARY KEY (organization_id, department_id)"
+                            ")"
+                        )
+                        cur.execute(
+                            "INSERT INTO departments_v2 ("
+                            "department_id, organization_id, name, created_at, "
+                            "parent_department_id, source_system_id, external_dept_key, status, updated_at"
+                            ") SELECT "
+                            "department_id, organization_id, name, created_at, "
+                            "parent_department_id, source_system_id, external_dept_key, status, updated_at "
+                            "FROM departments"
+                        )
+                        cur.execute("DROP TABLE departments")
+                        cur.execute("ALTER TABLE departments_v2 RENAME TO departments")
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_departments_org_parent ON departments (organization_id, parent_department_id)"
+            )
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_runs_v2_org_acct_started "
                 "ON workflow_runs_v2 (organization_id, account_id, started_at_us)"
@@ -1723,6 +1780,8 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_event_attr_dept_obs "
                 "ON event_attributions (organization_id, installation_id, department_observation_ref)"
             )
+            # CR-05: Idempotently backfill business_outcome_facts.item_count from raw telemetry_events.metrics_json.
+            backfill_outcome_item_counts_in_tx(cur, self)
 
     def health_check(self) -> bool:
         try:
@@ -1733,3 +1792,109 @@ class Database:
             return True
         except Exception:
             return False
+
+
+def backfill_outcome_item_counts_in_tx(
+    cur: Any,
+    db: Database,
+    org_id: str | None = None,
+    *,
+    batch_size: int = 500,
+    verify_only: bool = False,
+) -> dict[str, Any]:
+    """CR-05: Idempotently backfill business_outcome_facts.item_count from raw telemetry_events.metrics_json.
+
+    Processes rows where item_count_source IS NULL in bounded batches ordered by (organization_id, event_id).
+    Never mutates raw telemetry_events or outcome_key / has_stable_key.
+    """
+    safe_batch = max(1, min(int(batch_size), 5000))
+    where_sql = "bof.item_count_source IS NULL"
+    params: list[Any] = []
+    if org_id:
+        where_sql += " AND bof.organization_id = ?"
+        params.append(org_id)
+
+    cur.execute(
+        db.adapt_sql(
+            "SELECT bof.outcome_fact_id, bof.organization_id, bof.event_id, "
+            "COALESCE(bof.item_count, 1) AS current_item_count, "
+            "te.metrics_json "
+            "FROM business_outcome_facts bof "
+            "LEFT JOIN telemetry_events te "
+            "ON te.organization_id = bof.organization_id AND te.event_id = bof.event_id "
+            f"WHERE {where_sql} "
+            "ORDER BY bof.organization_id ASC, bof.event_id ASC"
+        ),
+        tuple(params),
+    )
+    rows = cur.fetchall()
+    checked = 0
+    updated = 0
+    unchanged = 0
+    missing_evidence = 0
+    unresolved_sample: list[str] = []
+
+    def _get(r: Any, key: str, idx: int) -> Any:
+        if isinstance(r, dict):
+            return r.get(key)
+        if hasattr(r, "keys"):
+            return r[key]
+        return r[idx]
+
+    for start in range(0, len(rows), safe_batch):
+        chunk = rows[start : start + safe_batch]
+        for r in chunk:
+            checked += 1
+            bof_org = str(_get(r, "organization_id", 1))
+            ev_id = str(_get(r, "event_id", 2))
+            cur_cnt = max(1, int(_get(r, "current_item_count", 3) or 1))
+            raw_metrics = _get(r, "metrics_json", 4)
+
+            parsed_cnt: int | None = None
+            source_tag: str = "missing_evidence"
+            if raw_metrics:
+                try:
+                    metrics_obj = json.loads(str(raw_metrics)) if isinstance(raw_metrics, str) else raw_metrics
+                    if isinstance(metrics_obj, dict) and metrics_obj.get("itemCount") is not None:
+                        val = int(metrics_obj["itemCount"])
+                        if val >= 1:
+                            parsed_cnt = val
+                            source_tag = "backfill_event_metrics"
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    parsed_cnt = None
+
+            if parsed_cnt is not None:
+                if parsed_cnt != cur_cnt:
+                    updated += 1
+                else:
+                    unchanged += 1
+                if not verify_only:
+                    cur.execute(
+                        db.adapt_sql(
+                            "UPDATE business_outcome_facts SET item_count = ?, item_count_source = ? "
+                            "WHERE organization_id = ? AND event_id = ? AND item_count_source IS NULL"
+                        ),
+                        (parsed_cnt, source_tag, bof_org, ev_id),
+                    )
+            else:
+                missing_evidence += 1
+                if len(unresolved_sample) < 20:
+                    unresolved_sample.append(f"{bof_org}:{ev_id}")
+                if not verify_only:
+                    cur.execute(
+                        db.adapt_sql(
+                            "UPDATE business_outcome_facts SET item_count_source = 'missing_evidence' "
+                            "WHERE organization_id = ? AND event_id = ? AND item_count_source IS NULL"
+                        ),
+                        (bof_org, ev_id),
+                    )
+
+    return {
+        "organizationId": org_id,
+        "checkedRows": checked,
+        "updatedRows": updated,
+        "unchangedRows": unchanged,
+        "missingEvidenceCount": missing_evidence,
+        "unresolvedRowIdsSample": unresolved_sample,
+        "verifyOnly": verify_only,
+    }

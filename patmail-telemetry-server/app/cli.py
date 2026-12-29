@@ -279,7 +279,9 @@ def cmd_identity_audit(args: argparse.Namespace) -> int:
         by_state = {str(r["account_state"]): int(r["cnt"]) for r in cur.fetchall()}
         cur.execute(
             repo.db.adapt_sql(
-                "SELECT COUNT(*) AS total_cnt, SUM(CASE WHEN has_stable_key = 1 THEN 1 ELSE 0 END) AS keyed_cnt "
+                "SELECT COUNT(*) AS total_cnt, "
+                "SUM(CASE WHEN has_stable_key = 1 THEN 1 ELSE 0 END) AS keyed_cnt, "
+                "SUM(CASE WHEN item_count_source = 'missing_evidence' THEN 1 ELSE 0 END) AS missing_cnt "
                 "FROM business_outcome_facts WHERE organization_id = ?"
             ),
             (org_id,),
@@ -292,6 +294,15 @@ def cmd_identity_audit(args: argparse.Namespace) -> int:
             (org_id,),
         )
         dept_conflicts = int(cur.fetchone()["cnt"])
+        cur.execute(
+            repo.db.adapt_sql(
+                "SELECT COUNT(*) AS cnt FROM external_department_mappings edm "
+                "LEFT JOIN departments d ON d.organization_id = edm.organization_id AND d.department_id = edm.department_id "
+                "WHERE edm.organization_id = ? AND d.department_id IS NULL"
+            ),
+            (org_id,),
+        )
+        orphan_dept_mappings = int(cur.fetchone()["cnt"])
     print(
         json.dumps(
             {
@@ -301,12 +312,29 @@ def cmd_identity_audit(args: argparse.Namespace) -> int:
                 "eventAttributionsByState": by_state,
                 "businessOutcomeFacts": int(bof_row["total_cnt"] or 0),
                 "keyedOutcomeFacts": int(bof_row["keyed_cnt"] or 0),
+                "missingEvidenceOutcomes": int(bof_row["missing_cnt"] or 0),
+                "orphanDepartmentMappings": orphan_dept_mappings,
                 "departmentConflicts": dept_conflicts,
             },
             indent=2,
             ensure_ascii=False,
         )
     )
+    return 0
+
+
+def cmd_backfill_outcome_item_counts(args: argparse.Namespace) -> int:
+    import json
+
+    from app.core.database import backfill_outcome_item_counts_in_tx
+
+    repo = _init_repo()
+    org_id = str(args.org_id) if args.org_id else None
+    verify_only = bool(args.verify_only)
+    with repo.db.transaction(immediate=not verify_only) as conn:
+        cur = conn.cursor()
+        out = backfill_outcome_item_counts_in_tx(cur, repo.db, org_id, batch_size=args.batch_size, verify_only=verify_only)
+    print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -435,6 +463,15 @@ def main(argv: list[str] | None = None) -> int:
     p_ra.add_argument("--dry-run", action="store_true")
     p_ra.add_argument("--verify-only", action="store_true")
     p_ra.set_defaults(func=cmd_rebuild_attributions)
+
+    p_bf = sub.add_parser(
+        "backfill-outcome-item-counts",
+        help="Idempotently backfill business_outcome_facts.item_count from raw telemetry_events.metrics_json",
+    )
+    p_bf.add_argument("--org-id", default=None)
+    p_bf.add_argument("--batch-size", type=int, default=500)
+    p_bf.add_argument("--verify-only", action="store_true")
+    p_bf.set_defaults(func=cmd_backfill_outcome_item_counts)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

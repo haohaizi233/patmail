@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -117,12 +118,121 @@ def _baseline_applies(bl: dict[str, Any], op_time: str, timezone: str = DEFAULT_
     return not (eff_until and day >= str(eff_until)[:10])
 
 
+_OUTCOME_KEY_V1_RE = re.compile(r"^ok_v[1-9]\d*_[0-9a-f]{16,64}$")
+_OUTCOME_KEY_LEGACY_CANON_RE = re.compile(r"^[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+){4,12}$")
+
+
+def is_valid_outcome_key(raw: Any) -> bool:
+    """CR-07: Validate outcomeKey against versioned opaque (ok_v1_...) or legacy structured canonical contract."""
+    if not isinstance(raw, str):
+        return False
+    val = raw.strip()
+    if not val or len(val) > 200:
+        return False
+    return bool(_OUTCOME_KEY_V1_RE.match(val) or _OUTCOME_KEY_LEGACY_CANON_RE.match(val))
+
+
+def org_has_identity_data_in_tx(cur: Any, db: Database, org_id: str) -> bool:
+    """CR-03: Return True if this org uses Phase 12.5 identity/business-department attribution."""
+    for table in ("telemetry_accounts", "account_subject_bindings", "department_observations", "account_department_history"):
+        cur.execute(db.adapt_sql(f"SELECT 1 FROM {table} WHERE organization_id = ? LIMIT 1"), (org_id,))
+        if cur.fetchone() is not None:
+            return True
+    cur.execute(
+        db.adapt_sql(
+            "SELECT 1 FROM event_attributions WHERE organization_id = ? "
+            "AND (account_id IS NOT NULL OR business_department_id IS NOT NULL OR subject_ref IS NOT NULL "
+            "OR department_observation_ref IS NOT NULL OR account_state NOT IN ('legacy', 'unknown')) LIMIT 1"
+        ),
+        (org_id,),
+    )
+    if cur.fetchone() is not None:
+        return True
+    cur.execute(
+        db.adapt_sql(
+            "SELECT 1 FROM workflow_runs_v2 WHERE organization_id = ? "
+            "AND (account_id IS NOT NULL OR business_department_id IS NOT NULL OR subject_ref IS NOT NULL) LIMIT 1"
+        ),
+        (org_id,),
+    )
+    return cur.fetchone() is not None
+
+
+def _strict_run_bdept_expr(alias: str = "") -> str:
+    pfx = f"{alias}." if alias else ""
+    return (
+        f"CASE WHEN {pfx}department_state = 'resolved' "
+        f"AND {pfx}business_department_id IS NOT NULL "
+        f"AND TRIM({pfx}business_department_id) != '' "
+        f"THEN {pfx}business_department_id ELSE NULL END"
+    )
+
+
+def _strict_event_bdept_expr(ea_alias: str = "ea") -> str:
+    return (
+        f"CASE WHEN {ea_alias}.department_state = 'resolved' "
+        f"AND {ea_alias}.business_department_id IS NOT NULL "
+        f"AND TRIM({ea_alias}.business_department_id) != '' "
+        f"THEN {ea_alias}.business_department_id ELSE NULL END"
+    )
+
+
+def _dept_expr_clause_sql(dept_ids: set[str] | None, expr: str) -> tuple[str, list[Any]]:
+    if dept_ids is None:
+        return "", []
+    if not dept_ids:
+        return " AND 1 = 0", []
+    has_unassigned = "unassigned" in dept_ids
+    named = sorted(d for d in dept_ids if d != "unassigned")
+    parts: list[str] = []
+    params: list[Any] = []
+    if has_unassigned:
+        parts.append(f"({expr} IS NULL OR TRIM({expr}) = '' OR {expr} = ?)")
+        params.append("unassigned")
+    if named:
+        ph = ", ".join(["?"] * len(named))
+        parts.append(f"{expr} IN ({ph})")
+        params.extend(named)
+    return f" AND ({' OR '.join(parts)})", params
+
+
+def _expand_scope_depts_in_tx(cur: Any, db: Database, scope: TenantScope) -> set[str] | None:
+    if not scope.restrict_departments:
+        return None
+    if not scope.department_ids:
+        return set()
+    cur.execute(
+        db.adapt_sql("SELECT department_id, parent_department_id FROM departments WHERE organization_id = ?"),
+        (scope.organization_id,),
+    )
+    children: dict[str, list[str]] = defaultdict(list)
+    for row in cur.fetchall():
+        d = _row_to_dict(row)
+        pid = d.get("parent_department_id")
+        if pid:
+            children[str(pid)].append(str(d["department_id"]))
+    out: set[str] = set()
+    stack = list(scope.department_ids)
+    while stack:
+        cur_id = stack.pop()
+        if cur_id in out:
+            continue
+        out.add(cur_id)
+        if cur_id != "unassigned":
+            for ch in children.get(cur_id, []):
+                if ch not in out:
+                    stack.append(ch)
+    return out
+
+
 def recompute_run_attribution_in_tx(
     cur: Any,
     db: Database,
     organization_id: str,
     installation_id: str,
     run_id: str,
+    *,
+    override_ev_attr: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str | None, str | None, str, str, str | None, str | None]:
     """Deterministically compute run attribution from event_attributions.
 
@@ -152,6 +262,10 @@ def recompute_run_attribution_in_tx(
         tuple([organization_id, *ev_ids]),
     )
     attr_by_ev = {str(_row_to_dict(ar)["event_id"]): _row_to_dict(ar) for ar in cur.fetchall()}
+    if override_ev_attr:
+        for ev_id in ev_ids:
+            if ev_id in override_ev_attr:
+                attr_by_ev[ev_id] = override_ev_attr[ev_id]
     if not attr_by_ev:
         return None, None, "unknown", "unassigned", None, None
 
@@ -921,21 +1035,22 @@ class TelemetryRepository:
                     )
                 if ev.eventType == "business.item.verified" and meas_elig == 1:
                     raw_okey = ev_attrs.get("outcomeKey")
-                    has_stable_key = 1 if (isinstance(raw_okey, str) and raw_okey.strip()) else 0
-                    okey_val = str(raw_okey).strip()[:200] if has_stable_key else None
                     raw_item_count = (ev.metrics or {}).get("itemCount", 1)
                     try:
                         item_count_val = max(1, int(raw_item_count))
                     except (TypeError, ValueError):
                         item_count_val = 1
+                    # CR-07: Only accept a format-valid outcomeKey for single-item facts (item_count == 1).
+                    has_stable_key = 1 if (item_count_val == 1 and is_valid_outcome_key(raw_okey)) else 0
+                    okey_val = str(raw_okey).strip()[:200] if has_stable_key else None
                     cur.execute(
                         self.db.adapt_sql(
                             "INSERT INTO business_outcome_facts ("
                             "outcome_fact_id, organization_id, source_system_id, outcome_key, workflow_id, "
                             "metric_id, business_unit, measurement_version, operation_semantic, business_period, "
                             "account_id, business_department_id, installation_id, run_id, event_id, "
-                            "occurred_at, occurred_at_us, has_stable_key, item_count, created_at"
-                            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                            "occurred_at, occurred_at_us, has_stable_key, item_count, item_count_source, created_at"
+                            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ingest', ?) "
                             "ON CONFLICT (organization_id, event_id) DO NOTHING"
                         ),
                         (
@@ -1656,32 +1771,76 @@ class TelemetryRepository:
         visit_time_sql, visit_time_params = tr.sql_clause("occurred_at_us")
         with self.db.transaction() as conn:
             cur = conn.cursor()
-            cur.execute(
-                self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{time_sql}"),
-                tuple([scope.organization_id, *dept_params, *time_params]),
-            )
-            all_runs = [_row_to_dict(r) for r in cur.fetchall()]
-            cur.execute(
-                self.db.adapt_sql(f"SELECT * FROM business_operation_states WHERE organization_id = ?{dept_sql}{op_time_sql}"),
-                tuple([scope.organization_id, *dept_params, *op_time_params]),
-            )
-            op_rows = [_row_to_dict(r) for r in cur.fetchall()]
-            cur.execute(
-                self.db.adapt_sql(
-                    "SELECT COUNT(*) AS cnt FROM telemetry_events "
-                    f"WHERE organization_id = ? AND event_type = 'workflow.opened'{dept_sql}{visit_time_sql}"
-                ),
-                tuple([scope.organization_id, *dept_params, *visit_time_params]),
-            )
-            page_visit_count = int(_row_to_dict(cur.fetchone()).get("cnt", 0))
-            cur.execute(
-                self.db.adapt_sql(
-                    "SELECT measurement_classification, COUNT(*) AS cnt FROM telemetry_events "
-                    f"WHERE organization_id = ? AND event_type LIKE ? AND COALESCE(measurement_eligible, 0) = 0{dept_sql}{visit_time_sql} "
-                    "GROUP BY measurement_classification"
-                ),
-                tuple([scope.organization_id, "business.item.%", *dept_params, *visit_time_params]),
-            )
+            strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
+            if strict_biz and scope.restrict_departments:
+                exp_depts = _expand_scope_depts_in_tx(cur, self.db, scope)
+                r_dept_sql, r_dept_params = _dept_expr_clause_sql(exp_depts, _strict_run_bdept_expr())
+                op_dept_sql, op_dept_params = _dept_expr_clause_sql(exp_depts, _strict_run_bdept_expr("wr"))
+                ev_dept_sql, ev_dept_params = _dept_expr_clause_sql(exp_depts, _strict_event_bdept_expr("ea"))
+                cur.execute(
+                    self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{r_dept_sql}{time_sql}"),
+                    tuple([scope.organization_id, *r_dept_params, *time_params]),
+                )
+                all_runs = [_row_to_dict(r) for r in cur.fetchall()]
+                bos_time_sql, bos_time_params = tr.sql_clause("last_occurred_at_us", table_alias="bos")
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT bos.* FROM business_operation_states bos "
+                        "LEFT JOIN workflow_runs_v2 wr ON wr.organization_id = bos.organization_id "
+                        "AND wr.installation_id = bos.installation_id AND wr.run_id = bos.run_id "
+                        f"WHERE bos.organization_id = ?{op_dept_sql}{bos_time_sql}"
+                    ),
+                    tuple([scope.organization_id, *op_dept_params, *bos_time_params]),
+                )
+                op_rows = [_row_to_dict(r) for r in cur.fetchall()]
+                te_time_sql, te_time_params = tr.sql_clause("occurred_at_us", table_alias="te")
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT COUNT(*) AS cnt FROM telemetry_events te "
+                        "LEFT JOIN event_attributions ea ON ea.organization_id = te.organization_id AND ea.event_id = te.event_id "
+                        f"WHERE te.organization_id = ? AND te.event_type = 'workflow.opened'{ev_dept_sql}{te_time_sql}"
+                    ),
+                    tuple([scope.organization_id, *ev_dept_params, *te_time_params]),
+                )
+                page_visit_count = int(_row_to_dict(cur.fetchone()).get("cnt", 0))
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT te.measurement_classification, COUNT(*) AS cnt FROM telemetry_events te "
+                        "LEFT JOIN event_attributions ea ON ea.organization_id = te.organization_id AND ea.event_id = te.event_id "
+                        f"WHERE te.organization_id = ? AND te.event_type LIKE ? AND COALESCE(te.measurement_eligible, 0) = 0{ev_dept_sql}{te_time_sql} "
+                        "GROUP BY te.measurement_classification"
+                    ),
+                    tuple([scope.organization_id, "business.item.%", *ev_dept_params, *te_time_params]),
+                )
+            else:
+                cur.execute(
+                    self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{time_sql}"),
+                    tuple([scope.organization_id, *dept_params, *time_params]),
+                )
+                all_runs = [_row_to_dict(r) for r in cur.fetchall()]
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT * FROM business_operation_states WHERE organization_id = ?{dept_sql}{op_time_sql}"
+                    ),
+                    tuple([scope.organization_id, *dept_params, *op_time_params]),
+                )
+                op_rows = [_row_to_dict(r) for r in cur.fetchall()]
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT COUNT(*) AS cnt FROM telemetry_events "
+                        f"WHERE organization_id = ? AND event_type = 'workflow.opened'{dept_sql}{visit_time_sql}"
+                    ),
+                    tuple([scope.organization_id, *dept_params, *visit_time_params]),
+                )
+                page_visit_count = int(_row_to_dict(cur.fetchone()).get("cnt", 0))
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT measurement_classification, COUNT(*) AS cnt FROM telemetry_events "
+                        f"WHERE organization_id = ? AND event_type LIKE ? AND COALESCE(measurement_eligible, 0) = 0{dept_sql}{visit_time_sql} "
+                        "GROUP BY measurement_classification"
+                    ),
+                    tuple([scope.organization_id, "business.item.%", *dept_params, *visit_time_params]),
+                )
             inelig_counts: dict[str, int] = {}
             for ir in cur.fetchall():
                 d_ir = _row_to_dict(ir)
@@ -1842,16 +2001,40 @@ class TelemetryRepository:
         op_time_sql, op_time_params = tr.sql_clause("last_occurred_at_us")
         with self.db.transaction() as conn:
             cur = conn.cursor()
-            cur.execute(
-                self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{time_sql}"),
-                tuple([scope.organization_id, *dept_params, *time_params]),
-            )
-            all_runs = [_row_to_dict(r) for r in cur.fetchall()]
-            cur.execute(
-                self.db.adapt_sql(f"SELECT * FROM business_operation_states WHERE organization_id = ?{dept_sql}{op_time_sql}"),
-                tuple([scope.organization_id, *dept_params, *op_time_params]),
-            )
-            all_ops = [_row_to_dict(r) for r in cur.fetchall()]
+            strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
+            if strict_biz and scope.restrict_departments:
+                exp_depts = _expand_scope_depts_in_tx(cur, self.db, scope)
+                r_dept_sql, r_dept_params = _dept_expr_clause_sql(exp_depts, _strict_run_bdept_expr())
+                op_dept_sql, op_dept_params = _dept_expr_clause_sql(exp_depts, _strict_run_bdept_expr("wr"))
+                cur.execute(
+                    self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{r_dept_sql}{time_sql}"),
+                    tuple([scope.organization_id, *r_dept_params, *time_params]),
+                )
+                all_runs = [_row_to_dict(r) for r in cur.fetchall()]
+                bos_time_sql, bos_time_params = tr.sql_clause("last_occurred_at_us", table_alias="bos")
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT bos.* FROM business_operation_states bos "
+                        "LEFT JOIN workflow_runs_v2 wr ON wr.organization_id = bos.organization_id "
+                        "AND wr.installation_id = bos.installation_id AND wr.run_id = bos.run_id "
+                        f"WHERE bos.organization_id = ?{op_dept_sql}{bos_time_sql}"
+                    ),
+                    tuple([scope.organization_id, *op_dept_params, *bos_time_params]),
+                )
+                all_ops = [_row_to_dict(r) for r in cur.fetchall()]
+            else:
+                cur.execute(
+                    self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{time_sql}"),
+                    tuple([scope.organization_id, *dept_params, *time_params]),
+                )
+                all_runs = [_row_to_dict(r) for r in cur.fetchall()]
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT * FROM business_operation_states WHERE organization_id = ?{dept_sql}{op_time_sql}"
+                    ),
+                    tuple([scope.organization_id, *dept_params, *op_time_params]),
+                )
+                all_ops = [_row_to_dict(r) for r in cur.fetchall()]
         runs = [r for r in all_runs if RunEligibilityPolicy.is_counted_run(r)]
         lmap = legacy_map or {}
 
@@ -1915,23 +2098,57 @@ class TelemetryRepository:
         op_time_sql, op_time_params = tr.sql_clause("last_occurred_at_us")
         with self.db.transaction() as conn:
             cur = conn.cursor()
-            cur.execute(
-                self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{time_sql}"),
-                tuple([scope.organization_id, *dept_params, *time_params]),
-            )
-            all_runs = [_row_to_dict(r) for r in cur.fetchall()]
-            cur.execute(
-                self.db.adapt_sql(f"SELECT * FROM business_operation_states WHERE organization_id = ?{dept_sql}{op_time_sql}"),
-                tuple([scope.organization_id, *dept_params, *op_time_params]),
-            )
-            all_ops = [_row_to_dict(r) for r in cur.fetchall()]
+            strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
+            if strict_biz:
+                exp_depts = _expand_scope_depts_in_tx(cur, self.db, scope)
+                r_dept_sql, r_dept_params = _dept_expr_clause_sql(exp_depts, _strict_run_bdept_expr())
+                op_dept_sql, op_dept_params = _dept_expr_clause_sql(exp_depts, _strict_run_bdept_expr("wr"))
+                cur.execute(
+                    self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{r_dept_sql}{time_sql}"),
+                    tuple([scope.organization_id, *r_dept_params, *time_params]),
+                )
+                all_runs = [_row_to_dict(r) for r in cur.fetchall()]
+                bos_time_sql, bos_time_params = tr.sql_clause("last_occurred_at_us", table_alias="bos")
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT bos.*, {_strict_run_bdept_expr('wr')} AS _eff_bdept "
+                        "FROM business_operation_states bos "
+                        "LEFT JOIN workflow_runs_v2 wr ON wr.organization_id = bos.organization_id "
+                        "AND wr.installation_id = bos.installation_id AND wr.run_id = bos.run_id "
+                        f"WHERE bos.organization_id = ?{op_dept_sql}{bos_time_sql}"
+                    ),
+                    tuple([scope.organization_id, *op_dept_params, *bos_time_params]),
+                )
+                all_ops = [_row_to_dict(r) for r in cur.fetchall()]
+            else:
+                cur.execute(
+                    self.db.adapt_sql(f"SELECT * FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{time_sql}"),
+                    tuple([scope.organization_id, *dept_params, *time_params]),
+                )
+                all_runs = [_row_to_dict(r) for r in cur.fetchall()]
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT * FROM business_operation_states WHERE organization_id = ?{dept_sql}{op_time_sql}"
+                    ),
+                    tuple([scope.organization_id, *dept_params, *op_time_params]),
+                )
+                all_ops = [_row_to_dict(r) for r in cur.fetchall()]
         runs = [r for r in all_runs if RunEligibilityPolicy.is_counted_run(r)]
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in runs:
-            grouped[str(r.get("department_id") or "unassigned")].append(r)
+            if strict_biz:
+                dept_key = (
+                    str(r["business_department_id"])
+                    if str(r.get("department_state")) == "resolved" and r.get("business_department_id")
+                    else "unassigned"
+                )
+            else:
+                dept_key = str(r.get("department_id") or "unassigned")
+            grouped[dept_key].append(r)
         ops_by_dept: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for op in all_ops:
-            ops_by_dept[str(op.get("department_id") or "unassigned")].append(op)
+            dept_key = str(op.get("_eff_bdept") or "unassigned") if strict_biz else str(op.get("department_id") or "unassigned")
+            ops_by_dept[dept_key].append(op)
 
         results: list[dict[str, Any]] = []
         for dept_id, rows in sorted(grouped.items()):

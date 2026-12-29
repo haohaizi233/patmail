@@ -2,10 +2,14 @@
 
 ## 推荐上线顺序
 
-1. 应用兼容性增量迁移 `020_phase12_5_account_identity.sql` 与 `021_phase12_5r_hardening.sql`（不删除旧列、不改写旧事件）。
+1. **备份并隔离预演**：先对数据库做快照/备份，应用兼容性增量迁移 `020_phase12_5_account_identity.sql`、`021_phase12_5r_hardening.sql` 与 `022_phase12_5r2_dept_isolation_and_backfill.sql`（升级 `departments` 主键为 `(organization_id, department_id)`，新增 `item_count_source` 列，不删除旧列、不改写旧事件）。
 2. 部署服务端，确认 `/healthz`、`/readyz`、`/api/v1/telemetry/config` 返回 `supportsIdentityProtocol: true` 与 `protocolCapabilities: ["identity_scope_v1"]`。
-3. 小范围灰度部署支持 `identity_scope_v1`、能力协商与 DB v3 的扩展包。
-4. 并行执行 `python -m app.cli identity-audit --org-id <ORG_ID>` 核对账号口径与业务部门归属。
+3. **已有历史数据组织的强制归属修复与数量回填门禁（开放部门报表前必做）**：
+   - 预检：`python -m app.cli rebuild-attributions --org-id <ORG_ID> --verify-only` 与 `python -m app.cli backfill-outcome-item-counts --org-id <ORG_ID> --verify-only`（只读模式下即可完整输出事件、成果、运行三类漂移数及未恢复证据行）。
+   - 核准影响范围后，按组织执行修复：`python -m app.cli rebuild-attributions --org-id <ORG_ID>` 与 `python -m app.cli backfill-outcome-item-counts --org-id <ORG_ID>`。
+   - 二次复核：`python -m app.cli rebuild-attributions --org-id <ORG_ID> --verify-only` 必须返回 `driftCount: 0` / `consistent: true`，再执行 `python -m app.cli identity-audit --org-id <ORG_ID>` 确认 `orphanDepartmentMappings: 0` 与 `missingEvidenceOutcomes`。
+   - **审核期间不得向受影响的部门经理开放业务部门报表**。
+4. 小范围灰度部署支持 `identity_scope_v1`、能力协商与 DB v3 的扩展包。
 5. 上线管理后台 `/accounts`、`/accounts/:accountId`、`/identity-governance` 页面及按账号/业务部门远程同步入口。
 6. 最后开启按账号/业务部门的远程同步任务。
 

@@ -65,13 +65,22 @@ class IdentityObservationBatchRequest(BaseModel):
 
 class IdentityResolutionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["bind_department", "resolve_issue", "register_department", "register_source", "revert_revision"]
+    action: Literal[
+        "bind_department",
+        "resolve_issue",
+        "register_department",
+        "register_source",
+        "revert_revision",
+        "review_department_observation",
+    ]
     targetId: str = Field(min_length=1, max_length=128)
     departmentId: str | None = Field(default=None, max_length=64)
     parentDepartmentId: str | None = Field(default=None, max_length=64)
     deptName: str | None = Field(default=None, max_length=120)
     sourceSystemId: str | None = Field(default=None, max_length=64)
     externalDeptKey: str | None = Field(default=None, max_length=128)
+    installationId: str | None = Field(default=None, max_length=96)
+    decision: Literal["approve", "reject"] | None = None
     effectiveFrom: str | None = Field(default=None, max_length=64)
     effectiveTo: str | None = Field(default=None, max_length=64)
     allowedAliases: list[str] | None = Field(default=None, max_length=20)

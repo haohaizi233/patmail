@@ -8,6 +8,7 @@ from typing import Any
 
 from app.core.database import Database
 from app.domain.timestamps import DEFAULT_REPORT_TIMEZONE, parse_report_time_range
+from app.repositories.telemetry_repo import is_valid_outcome_key
 from app.security.auth import TenantScope
 
 COUNTED_STATUSES = frozenset(
@@ -184,9 +185,16 @@ class AccountAnalyticsRepository:
     def _compute_outcome_stats(outcomes: list[dict[str, Any]]) -> dict[str, Any]:
         verified_records = len(outcomes)
         verified_item_count = sum(max(1, int(o.get("item_count") or 1)) for o in outcomes)
-        keyed = [o for o in outcomes if int(o.get("has_stable_key") or 0) == 1 and o.get("outcome_key")]
-        keyed_count = len(keyed)
-        outcome_key_coverage: float | None = round(keyed_count / verified_records, 4) if verified_records > 0 else None
+        # CR-07: Only single-item facts with format-valid outcomeKey participate in deduplication.
+        keyed = [
+            o
+            for o in outcomes
+            if int(o.get("has_stable_key") or 0) == 1
+            and is_valid_outcome_key(o.get("outcome_key"))
+            and max(1, int(o.get("item_count") or 1)) == 1
+        ]
+        keyed_item_count = len(keyed)
+        outcome_key_coverage: float | None = round(keyed_item_count / verified_item_count, 4) if verified_item_count > 0 else None
 
         if verified_records == 0:
             return {
@@ -201,7 +209,7 @@ class AccountAnalyticsRepository:
                 "departmentFirstCredit": {},
             }
 
-        if keyed_count == 0:
+        if keyed_item_count == 0:
             return {
                 "verifiedRecords": verified_records,
                 "verifiedItemCount": verified_item_count,
@@ -214,7 +222,7 @@ class AccountAnalyticsRepository:
                 "departmentFirstCredit": {},
             }
 
-        dedup_cap = "full" if keyed_count == verified_records else "partial"
+        dedup_cap = "full" if keyed_item_count == verified_item_count else "partial"
         # Composite logical outcome key: (source_system_id, business_unit, measurement_version, operation_semantic, business_period, outcome_key)
         seen_first: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
         acct_sets: dict[str, set[tuple[str, str, str, str, str, str]]] = defaultdict(set)
@@ -236,7 +244,7 @@ class AccountAnalyticsRepository:
                 key_accts[ckey].add(str(aid))
 
         unique_outcomes = len(seen_first)
-        repeated = keyed_count - unique_outcomes
+        repeated = keyed_item_count - unique_outcomes
         shared_outcomes = sum(1 for s in key_accts.values() if len(s) > 1)
         dept_first_credit: dict[str, int] = defaultdict(int)
         for first_o in seen_first.values():
@@ -374,6 +382,7 @@ class AccountAnalyticsRepository:
         include_descendants: bool = True,
         workflow_id: str | None = None,
         include_aliases: bool = False,
+        search: str | None = None,
         page: int = 1,
         page_size: int = 20,
     ) -> dict[str, Any]:
@@ -480,6 +489,17 @@ class AccountAnalyticsRepository:
                         "lastBusinessAt": rec["lastBusinessAt"],
                     }
                 )
+            q_norm = (search or "").strip().lower()
+            if q_norm:
+                items = [
+                    it
+                    for it in items
+                    if q_norm in str(it.get("accountId") or "").lower()
+                    or q_norm in str(it.get("displayAlias") or "").lower()
+                    or q_norm in str(it.get("sourceSystemId") or "").lower()
+                    or q_norm in str(it.get("currentDepartmentId") or "").lower()
+                    or any(q_norm in str(d).lower() for d in (it.get("departmentsInRange") or []))
+                ]
             items.sort(key=lambda x: (-int(x["executions"]), str(x["accountId"])))
             total = len(items)
             safe_page = max(1, page)
@@ -563,9 +583,11 @@ class AccountAnalyticsRepository:
                 ),
                 (scope.organization_id, account_id),
             )
-            hist_rows = [_row_dict(hr) for hr in cur.fetchall()]
+            all_hist_rows = [_row_dict(hr) for hr in cur.fetchall()]
             if allowed_depts is not None:
-                hist_rows = [h for h in hist_rows if h.get("department_id") and str(h["department_id"]) in allowed_depts]
+                all_hist_rows = [h for h in all_hist_rows if h.get("department_id") and str(h["department_id"]) in allowed_depts]
+            hist_rows = [h for h in all_hist_rows if str(h.get("status") or "active") != "reverted"]
+            reverted_hist_rows = [h for h in all_hist_rows if str(h.get("status") or "") == "reverted"]
 
             cur_dept = meta.get("current_business_department_id")
             if allowed_depts is not None and cur_dept and str(cur_dept) not in allowed_depts:
@@ -586,6 +608,7 @@ class AccountAnalyticsRepository:
                 "dedupCapability": ost["dedupCapability"],
                 "workflowBreakdown": sorted(by_wf.values(), key=lambda x: -int(x["executions"])),
                 "departmentHistory": hist_rows,
+                "revertedDepartmentHistory": reverted_hist_rows,
                 "installations": (sorted(by_inst.values(), key=lambda x: -int(x["executions"])) if include_devices else []),
                 "timezone": tz,
             }

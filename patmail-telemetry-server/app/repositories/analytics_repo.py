@@ -31,7 +31,7 @@ from app.domain.timestamps import (
     validate_iana_timezone,
 )
 from app.repositories.phase10_repo import Phase10Repository
-from app.repositories.telemetry_repo import _baseline_applies, _dept_clause, _row_to_dict
+from app.repositories.telemetry_repo import _baseline_applies, _dept_clause, _row_to_dict, org_has_identity_data_in_tx
 from app.security.auth import TenantScope
 
 METRIC_DEFINITIONS_VERSION = "2026.12.phase12-1"
@@ -42,43 +42,48 @@ VALID_COMPARISONS = frozenset({"none", "previous_period", "previous_month", "sam
 VALID_GRANULARITIES = frozenset({"auto", "hour", "day", "week", "month"})
 
 
-def _effective_run_dept_expr(alias: str = "") -> str:
+def _effective_run_dept_expr(alias: str = "", *, strict_business_only: bool = False) -> str:
     """Resolve a run's effective department SQL expression.
 
-    Phase 12.5 identity-attributed runs strictly use resolved business_department_id
-    (never falling back to terminal registration department_id such as OPS).
-    Legacy non-identity runs keep department_id for backward compatibility.
+    CR-03: When strict_business_only=True (any org with Phase 12.5 identity/business-dept data),
+    NEVER fall back to terminal registration department_id (e.g. OPS). Only resolved
+    business_department_id counts toward a named business department; unknown/legacy/conflict
+    runs map to NULL (unassigned).
     """
     pfx = f"{alias}." if alias else ""
-    is_identity_run = (
-        f"({pfx}source_system_id IS NOT NULL "
-        f"OR {pfx}subject_ref IS NOT NULL "
-        f"OR {pfx}account_id IS NOT NULL "
-        f"OR LOWER(COALESCE({pfx}account_state, 'unknown')) IN ('resolved', 'pending_mapping', 'conflict', 'confirmed_local'))"
-    )
     resolved_bdept = (
         f"CASE WHEN {pfx}department_state = 'resolved' "
         f"AND {pfx}business_department_id IS NOT NULL "
         f"AND TRIM({pfx}business_department_id) != '' "
         f"THEN {pfx}business_department_id ELSE NULL END"
     )
+    if strict_business_only:
+        return resolved_bdept
+    is_identity_run = (
+        f"({pfx}source_system_id IS NOT NULL "
+        f"OR {pfx}subject_ref IS NOT NULL "
+        f"OR {pfx}account_id IS NOT NULL "
+        f"OR LOWER(COALESCE({pfx}account_state, 'unknown')) IN ('resolved', 'pending_mapping', 'conflict', 'confirmed_local'))"
+    )
     legacy_dept = f"NULLIF(TRIM(COALESCE({pfx}department_id, '')), '')"
     return f"CASE WHEN {is_identity_run} THEN {resolved_bdept} ELSE {legacy_dept} END"
 
 
-def _effective_event_dept_expr(te_alias: str = "te", ea_alias: str = "ea") -> str:
+def _effective_event_dept_expr(te_alias: str = "te", ea_alias: str = "ea", *, strict_business_only: bool = False) -> str:
     """Same rule as _effective_run_dept_expr for telemetry_events LEFT JOIN event_attributions."""
-    is_identity_ev = (
-        f"({ea_alias}.source_system_id IS NOT NULL "
-        f"OR {ea_alias}.subject_ref IS NOT NULL "
-        f"OR {ea_alias}.account_id IS NOT NULL "
-        f"OR LOWER(COALESCE({ea_alias}.account_state, 'unknown')) IN ('resolved', 'pending_mapping', 'conflict', 'confirmed_local'))"
-    )
     resolved_bdept = (
         f"CASE WHEN {ea_alias}.department_state = 'resolved' "
         f"AND {ea_alias}.business_department_id IS NOT NULL "
         f"AND TRIM({ea_alias}.business_department_id) != '' "
         f"THEN {ea_alias}.business_department_id ELSE NULL END"
+    )
+    if strict_business_only:
+        return resolved_bdept
+    is_identity_ev = (
+        f"({ea_alias}.source_system_id IS NOT NULL "
+        f"OR {ea_alias}.subject_ref IS NOT NULL "
+        f"OR {ea_alias}.account_id IS NOT NULL "
+        f"OR LOWER(COALESCE({ea_alias}.account_state, 'unknown')) IN ('resolved', 'pending_mapping', 'conflict', 'confirmed_local'))"
     )
     legacy_dept = f"NULLIF(TRIM(COALESCE({te_alias}.department_id, '')), '')"
     return f"CASE WHEN {is_identity_ev} THEN {resolved_bdept} ELSE {legacy_dept} END"
@@ -656,10 +661,13 @@ class AnalyticsRepository:
         with self.db.transaction() as conn:
             cur = conn.cursor()
             if scope.restrict_departments:
+                strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
                 _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
-                dept_sql, dept_params = _dept_expr_clause(exp_depts, _effective_run_dept_expr())
+                dept_sql, dept_params = _dept_expr_clause(exp_depts, _effective_run_dept_expr(strict_business_only=strict_biz))
                 op_dept_expr = (
-                    f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} "
+                    _effective_run_dept_expr("r", strict_business_only=True)
+                    if strict_biz
+                    else f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} "
                     "ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
                 )
                 op_dept_sql, op_dept_params = _dept_expr_clause(exp_depts, op_dept_expr)
@@ -715,11 +723,14 @@ class AnalyticsRepository:
     ) -> tuple[str, list[Any]]:
         pfx = f"{alias}." if alias else ""
         if scope.restrict_departments:
-            if expanded_depts is None:
-                with self.db.transaction() as conn:
-                    cur = conn.cursor()
+            with self.db.transaction() as conn:
+                cur = conn.cursor()
+                strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
+                if expanded_depts is None:
                     _, expanded_depts = _expand_scope_dept_ids(cur, self.db, scope)
-            dept_sql, dept_params = _dept_expr_clause(expanded_depts, _effective_run_dept_expr(alias))
+            dept_sql, dept_params = _dept_expr_clause(
+                expanded_depts, _effective_run_dept_expr(alias, strict_business_only=strict_biz)
+            )
         else:
             dept_sql, dept_params = "", []
         time_sql, time_params = _aliased_time_sql(tr, "started_at_us", alias)
@@ -842,11 +853,16 @@ class AnalyticsRepository:
             "LEFT JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
             "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
         )
-        op_dept_expr = f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
         if scope.restrict_departments:
             with self.db.transaction() as conn:
                 cur = conn.cursor()
+                strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
                 _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
+            op_dept_expr = (
+                _effective_run_dept_expr("r", strict_business_only=True)
+                if strict_biz
+                else f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
+            )
             op_dept_sql, op_dept_params = _dept_expr_clause(exp_depts, op_dept_expr)
         else:
             op_dept_sql, op_dept_params = "", []
@@ -1701,8 +1717,9 @@ class AnalyticsRepository:
 
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
             _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
-            ev_dept_expr = _effective_event_dept_expr("te", "ea")
+            ev_dept_expr = _effective_event_dept_expr("te", "ea", strict_business_only=strict_biz)
             ev_dept_sql, ev_dept_params = _dept_expr_clause(exp_depts, ev_dept_expr)
             cur.execute(
                 self.db.adapt_sql(
@@ -2155,11 +2172,16 @@ class AnalyticsRepository:
             "LEFT JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
             "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
         )
-        op_dept_expr = f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
         if scope.restrict_departments:
             with self.db.transaction() as conn:
                 cur = conn.cursor()
+                strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
                 _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
+            op_dept_expr = (
+                _effective_run_dept_expr("r", strict_business_only=True)
+                if strict_biz
+                else f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
+            )
             op_dept_sql, op_dept_params = _dept_expr_clause(exp_depts, op_dept_expr)
         else:
             op_dept_sql, op_dept_params = "", []
@@ -2450,8 +2472,11 @@ class AnalyticsRepository:
         with self.db.transaction() as conn:
             cur = conn.cursor()
             if scope.restrict_departments:
+                strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
                 _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
-                ev_dept_sql, ev_dept_params = _dept_expr_clause(exp_depts, _effective_event_dept_expr("te", "ea"))
+                ev_dept_sql, ev_dept_params = _dept_expr_clause(
+                    exp_depts, _effective_event_dept_expr("te", "ea", strict_business_only=strict_biz)
+                )
             else:
                 ev_dept_sql, ev_dept_params = "", []
             cur.execute(
@@ -2674,7 +2699,6 @@ class AnalyticsRepository:
     ) -> dict[str, Any]:
         tr = self._resolve_range(date_from, date_to, timezone)
         dept_sql, dept_params = _dept_clause(scope)
-        eff_run_dept = _effective_run_dept_expr()
         run_where, run_params = self._build_run_filter_sql(
             scope,
             tr,
@@ -2689,9 +2713,15 @@ class AnalyticsRepository:
             "LEFT JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
             "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
         )
-        op_dept_expr = f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
+            eff_run_dept = _effective_run_dept_expr(strict_business_only=strict_biz)
+            op_dept_expr = (
+                _effective_run_dept_expr("r", strict_business_only=True)
+                if strict_biz
+                else f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
+            )
             dept_map, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
             op_dept_sql, op_dept_params = _dept_expr_clause(exp_depts, op_dept_expr)
             if extension_version:
@@ -2951,12 +2981,16 @@ class AnalyticsRepository:
             "LEFT JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
             "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
         )
-        op_dept_expr = f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
-
         with self.db.transaction() as conn:
             cur = conn.cursor()
             if scope.restrict_departments:
+                strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
                 _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
+                op_dept_expr = (
+                    _effective_run_dept_expr("r", strict_business_only=True)
+                    if strict_biz
+                    else f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
+                )
                 op_dept_sql, op_dept_params = _dept_expr_clause(exp_depts, op_dept_expr)
             else:
                 op_dept_sql, op_dept_params = "", []
@@ -3124,8 +3158,11 @@ class AnalyticsRepository:
         with self.db.transaction() as conn:
             cur = conn.cursor()
             if scope.restrict_departments:
+                strict_biz = org_has_identity_data_in_tx(cur, self.db, scope.organization_id)
                 _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
-                ev_dept_sql, ev_dept_params = _dept_expr_clause(exp_depts, _effective_event_dept_expr("te", "ea"))
+                ev_dept_sql, ev_dept_params = _dept_expr_clause(
+                    exp_depts, _effective_event_dept_expr("te", "ea", strict_business_only=strict_biz)
+                )
             else:
                 ev_dept_sql, ev_dept_params = "", []
             cur.execute(
