@@ -2576,7 +2576,8 @@ class TelemetryRepository:
                 win_params = list(bt_params)
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT batch_id, sync_session_id, sync_trigger, root_trigger, queue_remaining, "
+                    "SELECT organization_id, installation_id, batch_id, sync_session_id, sync_trigger, root_trigger, "
+                    "first_sequence, last_sequence, queue_remaining, "
                     "policy_revision, cohort_high_water_seq, effective_window_start, effective_window_end, "
                     "received_at_us, accepted_count, duplicate_count, rejected_count "
                     "FROM telemetry_batches WHERE " + " AND ".join(batch_clauses) + win_sql + " "
@@ -2599,7 +2600,7 @@ class TelemetryRepository:
                 sess_win_params = []
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT sync_session_id, policy_revision, trigger, root_trigger, "
+                    "SELECT organization_id, installation_id, sync_session_id, policy_revision, trigger, root_trigger, "
                     "parent_sync_session_id, retry_of_session_id, queue_state, "
                     "window_date, window_start, window_end, window_timezone, "
                     "pending_count, in_flight_count, cohort_high_water_seq, cohort_target_count, "

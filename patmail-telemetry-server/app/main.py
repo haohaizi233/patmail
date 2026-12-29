@@ -530,8 +530,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             cur.execute(
                 db.adapt_sql(
-                    "SELECT installation_id, batch_id, sync_session_id, sync_trigger, root_trigger, "
-                    "queue_remaining, policy_revision, cohort_high_water_seq, "
+                    "SELECT organization_id, installation_id, batch_id, sync_session_id, sync_trigger, root_trigger, "
+                    "first_sequence, last_sequence, queue_remaining, policy_revision, cohort_high_water_seq, "
                     "effective_window_start, effective_window_end, received_at, received_at_us, "
                     "accepted_count, duplicate_count, rejected_count "
                     "FROM telemetry_batches WHERE organization_id = ? "
@@ -552,7 +552,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             cur.execute(
                 db.adapt_sql(
-                    "SELECT installation_id, sync_session_id, policy_revision, trigger, root_trigger, "
+                    "SELECT organization_id, installation_id, sync_session_id, policy_revision, trigger, root_trigger, "
                     "parent_sync_session_id, retry_of_session_id, queue_state, "
                     "window_date, window_start, window_end, window_timezone, "
                     "pending_count, in_flight_count, cohort_high_water_seq, cohort_target_count, "

@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 _SCHEDULED_TRIGGERS = frozenset({"scheduled", "alarm", "auto"})
-_VALID_ROOT_TRIGGERS = frozenset({"scheduled", "manual", "catchup", "alarm", "auto"})
+_VALID_ROOT_TRIGGERS = frozenset({"scheduled", "manual", "catchup", "remote_command", "alarm", "auto"})
 
 REASON_LABELS_ZH: dict[str, str] = {
     "verified": "计划业务上传已验证",
@@ -23,6 +23,7 @@ REASON_LABELS_ZH: dict[str, str] = {
     "legacy_batch_missing_session_id": "旧版批次缺会话号（证据不足）",
     "receipt_without_matching_batch": "仅收到回执，无对应业务批次",
     "manual_empty_check": "手动空检查不计计划覆盖",
+    "remote_command_only": "仅存在远程同步批次，未完成自然计划窗口检查",
     "receipt_not_post_ack": "回执快照阶段非 after_ack_commit",
     "receipt_result_failed": "回执声明同步失败",
     "receipt_result_invalid": "回执结果字段非法",
@@ -40,6 +41,9 @@ REASON_LABELS_ZH: dict[str, str] = {
     "cohort_accounting_incomplete": "回执已确认数小于目标数",
     "cohort_accounting_inconsistent": "回执已确认数大于目标数",
     "cohort_target_exceeds_server_batches": "回执目标数超过服务端可证批次上界",
+    "server_batch_zero_accepted": "服务端批次接收与去重均为 0（全部拒收），无法确认业务上传",
+    "server_batch_evidence_missing": "服务端批次缺少可证接收计数（证据缺失）",
+    "retry_chain_invalid": "重试会话引用的父会话不合法或归属不一致",
     "receipt_precedes_latest_batch": "回执接收时间早于目标会话最新批次",
     "receipt_trigger_root_contradiction": "回执 trigger 与 rootTrigger 来源矛盾",
     "receipt_content_conflict": "同会话回执发生内容冲突",
@@ -82,7 +86,34 @@ def _is_trigger_root_consistent(trigger: str | None, root_trigger: str | None) -
         return r == "manual"
     if t == "catchup":
         return r == "catchup"
+    if t == "remote_command":
+        return r == "remote_command"
     return t == "unknown"
+
+
+def _compute_sequence_span_bound(batches: list[dict[str, Any]]) -> int | None:
+    """Merge overlapping [first_sequence, last_sequence] intervals to bound distinct events."""
+    intervals: list[tuple[int, int]] = []
+    for b in batches:
+        fs = _opt_int(b.get("first_sequence"))
+        ls = _opt_int(b.get("last_sequence"))
+        if fs is None or ls is None or ls < fs:
+            return None
+        intervals.append((fs, ls))
+    if not intervals:
+        return None
+    intervals.sort()
+    merged_total = 0
+    cur_start, cur_end = intervals[0]
+    for start, end in intervals[1:]:
+        if start <= cur_end + 1:
+            if end > cur_end:
+                cur_end = end
+        else:
+            merged_total += cur_end - cur_start + 1
+            cur_start, cur_end = start, end
+    merged_total += cur_end - cur_start + 1
+    return merged_total
 
 
 def _evaluate_empty_check_receipt(
@@ -173,17 +204,29 @@ def verify_window_sync_closure(
     """
     b_total = len(batches)
     sched_batches = [b for b in batches if effective_batch_trigger(b) in _SCHEDULED_TRIGGERS]
+    remote_batches = [b for b in batches if effective_batch_trigger(b) == "remote_command"]
     b_sched = len(sched_batches)
+    b_remote = len(remote_batches)
     b_retry_unknown = sum(1 for b in batches if effective_batch_trigger(b) == "retry")
     b_catchup = sum(1 for b in batches if effective_batch_trigger(b) == "catchup")
     b_manual = sum(1 for b in batches if effective_batch_trigger(b) == "manual")
-    b_unknown = max(0, b_total - b_sched - b_retry_unknown - b_catchup - b_manual)
+    b_unknown = max(0, b_total - b_sched - b_remote - b_retry_unknown - b_catchup - b_manual)
 
     # Strictly inspect ONLY the latest batch in window; never reuse stale prior readings.
     raw_latest_q = batches[0].get("queue_remaining") if batches else None
     latest_q: int | None = _opt_int(raw_latest_q)
 
-    focus_batches = sched_batches if sched_batches else batches
+    # Partition sessions by source so remote_command / manual receipts never overwrite or mask scheduled checks.
+    scheduled_sessions = [
+        s
+        for s in sessions
+        if (str(s.get("root_trigger") or "").strip().lower() in _SCHEDULED_TRIGGERS)
+        or (not s.get("root_trigger") and str(s.get("trigger") or "").strip().lower() in _SCHEDULED_TRIGGERS)
+    ]
+
+    focus_batches = sched_batches
+    if not sched_batches and not scheduled_sessions:
+        focus_batches = [b for b in batches if effective_batch_trigger(b) != "remote_command"]
     target_session_ids: list[str] = []
     for fb in focus_batches:
         sid = str(fb.get("sync_session_id") or "").strip()
@@ -194,6 +237,8 @@ def verify_window_sync_closure(
         trig_status = "no_batches"
     elif b_sched > 0:
         trig_status = "scheduled_verified"
+    elif b_remote > 0 and b_manual == 0 and b_catchup == 0 and b_retry_unknown == 0:
+        trig_status = "remote_command_only"
     elif b_manual > 0:
         trig_status = "manual_only"
     elif b_catchup > 0:
@@ -236,10 +281,11 @@ def verify_window_sync_closure(
         else:
             legacy_batch_without_session = True
             reason = "legacy_batch_missing_session_id"
-    elif sessions:
+    elif scheduled_sessions or (sessions and b_remote == 0):
+        cand_sessions = scheduled_sessions if scheduled_sessions else sessions
         matched_empty: dict[str, Any] | None = None
         first_fail_reason = "receipt_without_matching_batch"
-        for idx, s in enumerate(sessions):
+        for idx, s in enumerate(cand_sessions):
             ok, empty_reason = _evaluate_empty_check_receipt(
                 s,
                 expected_window_date=expected_window_date,
@@ -264,6 +310,9 @@ def verify_window_sync_closure(
             reason = "scheduled_empty_check"
         else:
             reason = first_fail_reason
+    elif b_remote > 0:
+        reason = "remote_command_only"
+        closure_kind = "remote_command_only"
     else:
         reason = "no_batches"
 
@@ -300,10 +349,45 @@ def verify_window_sync_closure(
             latest_focus = focus_batches[0]
             latest_sid = str(latest_focus.get("sync_session_id") or "").strip()
             linked_sids = {latest_sid}
-            for ref_key in ("parent_sync_session_id", "retry_of_session_id"):
-                ref_sid = str(latest_sess.get(ref_key) or "").strip()
-                if ref_sid:
-                    linked_sids.add(ref_sid)
+            parent_refs = [
+                str(latest_sess.get(ref_key) or "").strip()
+                for ref_key in ("parent_sync_session_id", "retry_of_session_id")
+                if str(latest_sess.get(ref_key) or "").strip()
+            ]
+            retry_chain_invalid = False
+            if parent_refs:
+                if raw_trig != "retry":
+                    retry_chain_invalid = True
+                else:
+                    sess_org = str(latest_sess.get("organization_id") or "")
+                    sess_inst = str(latest_sess.get("installation_id") or "")
+                    sess_root = str(latest_sess.get("root_trigger") or "").strip().lower()
+                    latest_focus_us = _opt_int(latest_focus.get("received_at_us"))
+                    for ref_sid in parent_refs:
+                        if ref_sid == latest_sid:
+                            retry_chain_invalid = True
+                            break
+                        ref_batches = [b for b in batches if str(b.get("sync_session_id") or "").strip() == ref_sid]
+                        for rb in ref_batches:
+                            rb_org = str(rb.get("organization_id") or "")
+                            rb_inst = str(rb.get("installation_id") or "")
+                            rb_root = effective_batch_trigger(rb)
+                            rb_us = _opt_int(rb.get("received_at_us"))
+                            if sess_org and rb_org and rb_org != sess_org:
+                                retry_chain_invalid = True
+                                break
+                            if sess_inst and rb_inst and rb_inst != sess_inst:
+                                retry_chain_invalid = True
+                                break
+                            if sess_root and rb_root and rb_root != sess_root:
+                                retry_chain_invalid = True
+                                break
+                            if latest_focus_us is not None and rb_us is not None and rb_us > latest_focus_us:
+                                retry_chain_invalid = True
+                                break
+                        if retry_chain_invalid:
+                            break
+                        linked_sids.add(ref_sid)
 
             # Deduplicate session/retry-chain batches by batch_id
             seen_batch_ids: set[str] = set()
@@ -320,11 +404,16 @@ def verify_window_sync_closure(
                 acc_dup_vals = [
                     (_opt_int(b.get("accepted_count")) or 0) + (_opt_int(b.get("duplicate_count")) or 0) for b in session_batches
                 ]
-                has_count_cols = any(
+                has_all_count_cols = all(
                     b.get("accepted_count") is not None or b.get("duplicate_count") is not None for b in session_batches
                 )
-                if has_count_cols:
-                    provable_bound = sum(acc_dup_vals)
+                if has_all_count_cols:
+                    raw_sum = sum(acc_dup_vals)
+                    if raw_sum == 0:
+                        provable_bound = 0
+                    else:
+                        seq_bound = _compute_sequence_span_bound(session_batches)
+                        provable_bound = min(raw_sum, seq_bound) if seq_bound is not None else raw_sum
                 ts_vals = [_opt_int(b.get("received_at_us")) or 0 for b in session_batches]
                 max_b_us = max(ts_vals, default=0)
                 if max_b_us > 0:
@@ -341,6 +430,8 @@ def verify_window_sync_closure(
 
             if has_conflict:
                 reason = "receipt_content_conflict"
+            elif retry_chain_invalid:
+                reason = "retry_chain_invalid"
             elif stage != "after_ack_commit":
                 reason = "receipt_not_post_ack"
             elif not _is_trigger_root_consistent(raw_trig, raw_root):
@@ -392,7 +483,11 @@ def verify_window_sync_closure(
                 reason = "cohort_accounting_incomplete"
             elif post_ack_cohort_acked > post_ack_cohort_target:
                 reason = "cohort_accounting_inconsistent"
-            elif provable_bound is not None and provable_bound > 0 and post_ack_cohort_target > provable_bound:
+            elif provable_bound is None:
+                reason = "server_batch_evidence_missing"
+            elif provable_bound == 0:
+                reason = "server_batch_zero_accepted"
+            elif post_ack_cohort_target > provable_bound:
                 reason = "cohort_target_exceeds_server_batches"
             else:
                 post_ack_verified = True
@@ -423,6 +518,7 @@ def verify_window_sync_closure(
     return {
         "batchCount": b_total,
         "scheduledBatchCount": b_sched,
+        "remoteCommandBatchCount": b_remote,
         "catchupBatchCount": b_catchup,
         "manualBatchCount": b_manual,
         "unknownTriggerBatchCount": b_unknown + b_retry_unknown,
