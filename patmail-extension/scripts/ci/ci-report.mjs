@@ -37,6 +37,7 @@ const args = process.argv.slice(2)
 const gate = args.includes('--gate')
 const coverageGate = args.includes('--coverage-gate')
 const requireComplete = args.includes('--require-complete')
+const allowPriorAttempts = args.includes('--allow-prior-attempts')
 const profileArg = args.find(a => a.startsWith('--profile='))
 const profile = profileArg ? profileArg.slice('--profile='.length).toUpperCase() : null
 
@@ -95,10 +96,20 @@ const ciRead = relativePath => {
 // ---- 证据选择与校验（P0-01）----
 // 门禁进程自身的身份即「期望身份」：本地执行 → local 身份；GitHub Actions → Run/Attempt/Commit。
 const evidenceContext = buildEvidenceContext()
+const allowedAttempts =
+  allowPriorAttempts && evidenceContext.executionEnvironment === 'github-actions' && evidenceContext.runAttempt >= 1
+    ? new Set(Array.from({ length: evidenceContext.runAttempt }, (_, i) => i + 1))
+    : new Set([evidenceContext.runAttempt])
+const observedAttemptsSet = new Set()
+const recordObservedAttempt = attempt => {
+  const numeric = Number(attempt)
+  if (Number.isInteger(numeric) && numeric >= 0) observedAttemptsSet.add(numeric)
+}
 // 命名空间布局的判定标准是「reports/ 下存在 report-* 命名空间」，不是目录本身存在——
 // 其他步骤会往 test-results/reports/ 写无关产物（如 E2E 面板截图），若按目录存在判定，
 // 会在空命名空间模式下收集不到任何证据，导致全部检查 NOT RUN。
 const collection = collectEvidence(namespaceDirs.length ? namespacedRoot : resultsDir)
+for (const entry of collection.entries) recordObservedAttempt(entry.record.identity?.runAttempt)
 
 // checkId → 允许产生证据的 job 实例（当前 profile 的 authority）。本地执行没有 GitHub Job
 // 概念，authority 放宽为任意实例（身份校验仍强制 local 身份，不得冒充 CI 报告）。
@@ -158,6 +169,7 @@ const selectEvidence = (checkId, fileSlugs, { pinJobInstance = null } = {}) => {
       commitSha: evidenceContext.commitSha,
       runId: evidenceContext.runId,
       runAttempt: evidenceContext.runAttempt,
+      allowedAttempts,
       checkId,
       jobInstanceIds: allowed ?? undefined,
     })
@@ -275,7 +287,7 @@ const e2eReport = () => {
     })
     .filter(Boolean)
   if (groups.length === 0) return { status: 'NOT RUN', detail: '本次运行没有执行' }
-  // e2e 组报告必须携带证据身份：commit/run/attempt 与当前门禁一致（P0-01）。
+  // e2e 组报告必须携带证据身份：env/repo/commit/run/attempt 与当前门禁一致（P0-01）。
   const identityProblems = []
   for (const { group, record } of groups) {
     const identity = record.identity
@@ -283,9 +295,21 @@ const e2eReport = () => {
       identityProblems.push(`${group} 缺少证据身份（旧格式报告）`)
       continue
     }
+    recordObservedAttempt(identity.runAttempt)
+    if (identity.executionEnvironment && identity.executionEnvironment !== evidenceContext.executionEnvironment) {
+      identityProblems.push(`${group} executionEnvironment 不一致`)
+    }
+    if (identity.repository && identity.repository !== evidenceContext.repository) {
+      identityProblems.push(`${group} repository 不一致`)
+    }
     if (identity.commitSha !== evidenceContext.commitSha) identityProblems.push(`${group} commitSha 不一致`)
     if (identity.runId !== evidenceContext.runId) identityProblems.push(`${group} runId 不一致`)
-    if (Number(identity.runAttempt) !== evidenceContext.runAttempt) identityProblems.push(`${group} runAttempt 不一致`)
+    const attemptNum = Number(identity.runAttempt)
+    if (!Number.isInteger(attemptNum) || !allowedAttempts.has(attemptNum)) {
+      identityProblems.push(
+        `${group} runAttempt=${identity.runAttempt} 不在允许集合 ${[...allowedAttempts].sort((a, b) => a - b).join(',')}`,
+      )
+    }
   }
   const suites = groups.flatMap(({ record }) => record.suites ?? [])
   const blocked = groups.filter(({ record }) => record.status === 'blocked')
@@ -556,6 +580,9 @@ const summary = {
     layout: namespaceDirs.length > 0 ? 'namespaced' : 'flat',
     collected: collection.entries.length,
     corrupted: collection.corrupted.length,
+    attemptPolicy: allowPriorAttempts ? 'same-run-prior-attempts' : 'exact-attempt',
+    allowedAttempts: [...allowedAttempts].sort((a, b) => a - b),
+    observedAttempts: [...observedAttemptsSet].sort((a, b) => a - b),
   },
 }
 // 兼容旧字段：overall 语义 = 当前 Profile（或无 Profile 时全部证据）的通过状态。
@@ -571,7 +598,7 @@ const markdown = [
   `| --- | --- |`,
   `| Commit | \`${summary.environment.commit.slice(0, 12)}\` |`,
   `| Branch | \`${summary.environment.branch}\` |`,
-  `| Run | \`${summary.environment.runId}\`（attempt ${summary.environment.runAttempt}） |`,
+  `| Run | \`${summary.environment.runId}\`（attempt ${summary.environment.runAttempt}${allowPriorAttempts && evidenceContext.executionEnvironment === 'github-actions' ? `; 允许同 Run 历史 attempt 1..${summary.environment.runAttempt}` : ''}） |`,
   `| Node | ${summary.environment.node} |`,
   `| pnpm | ${summary.environment.pnpm} |`,
   `| Chromium | ${summary.environment.chromium} |`,
@@ -587,7 +614,7 @@ const markdown = [
   ),
   '',
   '> 状态口径：PASS=已执行且通过（含身份校验）；FAIL=已执行但失败或证据身份矛盾；NOT RUN=缺少本次执行报告；BLOCKED=工具被信号终止或前置条件缺失。',
-  '> 证据身份：Commit / Run ID / Run Attempt / Job 实例与当前门禁运行不一致的证据一律 FAIL，不得作为通过依据。',
+  '> 证据身份：Commit / Run ID / Job 实例与当前门禁运行不一致的证据一律 FAIL；默认仅接受当前 attempt，启用 `--allow-prior-attempts` 时仅允许同一 Run ID 且同一 Commit 的历史 attempt（1..N）。',
   '',
 ].join('\n')
 writeFileSync(join(reportDir, 'summary.md'), markdown)

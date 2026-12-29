@@ -109,13 +109,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
-      - name: 缓存 Playwright 浏览器
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
-      - name: 安装 Chromium
-        run: npx playwright install --with-deps chromium
+      - uses: ./.github/actions/setup-playwright-chromium
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         id: dist-artifact
         continue-on-error: true
@@ -130,7 +124,6 @@ jobs:
       - name: 上传报告与失败证据
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-e2e-${{ matrix.group }}
@@ -154,13 +147,7 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: 缓存 Playwright 浏览器
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
-      - name: 安装 Chromium
-        run: npx playwright install --with-deps chromium
+      - uses: ./.github/actions/setup-playwright-chromium
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         id: dist-artifact
         continue-on-error: true
@@ -175,7 +162,6 @@ jobs:
       - name: 上传报告与失败证据
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-e2e-legacy
@@ -225,7 +211,6 @@ jobs:
       - name: 上传 Python 报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-python-full
@@ -300,14 +285,13 @@ jobs:
           pnpm test:coverage --merge-reports=test-results/vitest --reporter=json --reporter=junit --outputFile.json=test-results/ci/vitest-full.json --outputFile.junit=test-results/junit/full.xml
       # 分片完整性门禁：身份一致 + 索引唯一 + 总数一致 + 无相互覆盖；通过后写 vitest:full 合并证据。
       - name: Vitest 分片完整性校验与合并证据
-        run: node scripts/ci/vitest-evidence.mjs --merged
+        run: node scripts/ci/vitest-evidence.mjs --merged --allow-prior-attempts
       # 覆盖率防退化门禁（包装为 vitest:coverage-gate 证据记录，防旧覆盖率数据混入）。
       - name: 覆盖率防退化门禁
         run: node scripts/ci/vitest-evidence.mjs --coverage-gate
       - name: 上传覆盖率
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-coverage
@@ -329,7 +313,6 @@ jobs:
       - name: 上传可复现性报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-repro
@@ -377,7 +360,7 @@ jobs:
           console.log('全部 Job 通过：'+Object.keys(n).join(', '))"
       - name: CI 报告与汇总门禁（FULL Profile，fail-closed）
         if: always()
-        run: node scripts/ci/ci-report.mjs --gate --require-complete --profile=FULL
+        run: node scripts/ci/ci-report.mjs --gate --require-complete --profile=FULL --allow-prior-attempts
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         if: always()

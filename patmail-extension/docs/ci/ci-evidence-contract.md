@@ -68,7 +68,9 @@ authority 实例真实存在、matrix 显式 `EVIDENCE_JOB_INSTANCE`、下载侧
   同名覆盖物理不可能。
 - collector 同时兼容旧平铺布局；命名空间布局下根层混入 steps/ 或检查 JSON 判为 corrupted（fail-closed）。
 - Release 等单 Job 的本地报告保留原目录布局。只有 `reports/` 下实际存在 `report-*` 目录时才选择命名空间布局。
-- GitHub Actions 的证据门禁要求同一轮次的报告。需要重跑时使用 **Re-run all jobs**，让所有生产报告的 Job 重建证据。各 Job 重传时覆盖同名 Artifact。
+- GitHub Actions 证据门禁默认要求同一轮次（`exact-attempt`）。在 `ci.yml` / `e2e.yml` / `security.yml` 门禁中显式传入 `--allow-prior-attempts` 后，支持 GitHub 的 **Re-run failed jobs**（`same-run-prior-attempts`）：仅允许同一 `repository`、同一 `commitSha`、同一 `runId` 下 `1..currentAttempt` 范围内的历史 attempt 证据，仍拒绝其他 Run、其他 Commit 或未来 attempt。`summary.json.evidence` 记录 `attemptPolicy`、`allowedAttempts` 与 `observedAttempts` 供审计。
+- `vitest-evidence.mjs --merged --allow-prior-attempts` 使用相同的同 Run 历史 attempt 策略，并在 `vitest:full` 的 `scope.shardAttempts` 中记录每个分片的实际 attempt。
+- 必需证据报告 `report-*` 的 `upload-artifact` 禁止静默 `continue-on-error: true`，确保上传服务故障会显式失败并可单独局部重跑。
 - Vitest 分别记录发现数与执行数。合并检查比对各分片与最终报告的文件、用例名称、状态和重复次数。
 - Python 证据落在独立目录 `test-results/python/`，与 `test-results/ci/`、`test-results/coverage/`（Vitest）物理隔离，禁止混算。
 - Python 棘轮/覆盖率/Bandit 基线（`ci/python/*.json`）受版本控制，门禁只读，不能由 CI 自动改写。

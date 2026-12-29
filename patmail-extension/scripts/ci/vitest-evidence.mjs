@@ -21,6 +21,7 @@ import { writeEvidenceRecord } from './evidence/writer.mjs'
 import { validateEvidence } from './evidence/validator.mjs'
 
 const args = process.argv.slice(2)
+const allowPriorAttempts = args.includes('--allow-prior-attempts')
 // blob 目录必须纯净（merge-reports 要求目录内全部是 blob reporter 产物，混入其他文件
 // 直接 TypeError）；json 报告与身份证据放在独立的 vitest-evidence/ 目录。
 const vitestDir = join(TEST_RESULTS_ROOT, 'vitest')
@@ -116,6 +117,11 @@ if (args.includes('--merged')) {
   const total = 3
   const problems = []
   const shards = []
+  const shardAttempts = {}
+  const allowedAttempts =
+    allowPriorAttempts && context.executionEnvironment === 'github-actions' && context.runAttempt >= 1
+      ? new Set(Array.from({ length: context.runAttempt }, (_, i) => i + 1))
+      : new Set([context.runAttempt])
   for (let index = 1; index <= total; index += 1) {
     const identityPath = join(evidenceDir, `shard-${index}.identity.json`)
     const blobPath = join(vitestDir, `shard-${index}.json`)
@@ -135,6 +141,7 @@ if (args.includes('--merged')) {
       commitSha: context.commitSha,
       runId: context.runId,
       runAttempt: context.runAttempt,
+      allowedAttempts,
       checkId: 'vitest:shard',
       requireTests: true,
       ...(context.executionEnvironment === 'github-actions'
@@ -143,6 +150,7 @@ if (args.includes('--merged')) {
     }
     const result = validateEvidence(record, expected)
     for (const violation of result.violations) problems.push(`分片 ${index}：${violation}`)
+    shardAttempts[index] = record.identity?.runAttempt ?? null
     const scope = record.scope ?? {}
     if (scope.shardIndex !== index)
       problems.push(`分片 ${index} 证据的 shardIndex=${scope.shardIndex}（身份冒充：重复分片冒充其他分片）`)
@@ -194,6 +202,7 @@ if (args.includes('--merged')) {
     scope: {
       shardIndexes: shards.map(s => s.index).sort(),
       shardTotal: total,
+      shardAttempts,
       ...counts,
     },
   })

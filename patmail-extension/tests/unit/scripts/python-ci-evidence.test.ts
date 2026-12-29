@@ -238,4 +238,23 @@ describe('CI Evidence Profile 门禁（真实 ci-report + 隔离证据）', () =
     expect(result.status).toBe(1)
     expect(result.stderr).toMatch(/typecheck|损坏/)
   })
+
+  it('不同 Run ID 的历史证据即使启用 --allow-prior-attempts 也必须阻断', () => {
+    const path = join(root, 'test-results/reports/report-static/steps/typecheck.json')
+    const record = JSON.parse(readFileSync(path, 'utf8')) as { identity: { runId: string; runAttempt: number } }
+    record.identity.runId = '9999999999'
+    record.identity.runAttempt = 1
+    writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`)
+    const result = spawnSync(
+      process.execPath,
+      [join(root, 'scripts/ci/ci-report.mjs'), '--gate', '--profile=FAST', '--allow-prior-attempts'],
+      {
+        encoding: 'utf8',
+        cwd: root,
+        env: { ...process.env, ...GH_ENV, GITHUB_RUN_ATTEMPT: '2', GITHUB_STEP_SUMMARY: '' },
+      },
+    )
+    expect(result.status).toBe(1)
+    expect(result.stderr).toMatch(/runId/)
+  })
 })

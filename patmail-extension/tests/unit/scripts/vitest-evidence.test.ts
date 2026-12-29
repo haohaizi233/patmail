@@ -55,4 +55,40 @@ describe('Vitest shard evidence', () => {
     writeReport('ci/vitest-full.json', [...files].reverse())
     expect(run('--merged').status).toBe(0)
   })
+
+  it('supports --allow-prior-attempts for mixed same-run shard attempts in GitHub Actions', () => {
+    const files = [fileResult(1), fileResult(2), fileResult(3)]
+    const runGh = (args: string[], envOverrides: Record<string, string>) =>
+      spawnSync(process.execPath, [join(root, 'scripts/ci/vitest-evidence.mjs'), ...args], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GITHUB_ACTIONS: 'true',
+          GITHUB_REPOSITORY: 'haohaizi233/patmail',
+          GITHUB_REF: 'refs/heads/main',
+          GITHUB_WORKFLOW: 'E2E Full',
+          GITHUB_RUN_ID: '123456',
+          ...envOverrides,
+        },
+      })
+
+    for (const [idx, file] of files.entries()) {
+      const shardIndex = idx + 1
+      writeReport(`vitest-evidence/shard-${shardIndex}.evidence.json`, [file])
+      const attempt = shardIndex === 2 ? '2' : '1'
+      const res = runGh(['--shard', `--index=${shardIndex}`, '--total=3'], {
+        GITHUB_RUN_ATTEMPT: attempt,
+        EVIDENCE_JOB_INSTANCE: `vitest-shard-${shardIndex}-of-3`,
+      })
+      expect(res.status, res.stderr).toBe(0)
+    }
+    writeReport('ci/vitest-full.json', files)
+    expect(runGh(['--merged'], { GITHUB_RUN_ATTEMPT: '2' }).status).toBe(1)
+    const ok = runGh(['--merged', '--allow-prior-attempts'], { GITHUB_RUN_ATTEMPT: '2' })
+    expect(ok.status, ok.stderr).toBe(0)
+    const merged = JSON.parse(readFileSync(join(root, 'test-results/ci/steps/vitest-full.json'), 'utf8')) as {
+      scope: { shardAttempts: Record<string, number> }
+    }
+    expect(merged.scope.shardAttempts).toEqual({ '1': 1, '2': 2, '3': 1 })
+  })
 })

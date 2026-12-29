@@ -211,3 +211,75 @@ it('FULL Profile：vitest 分层报告 + 完整多语言命名空间证据 + 身
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+it('支持 rerun-failed-jobs（--allow-prior-attempts）：仅接受同 Run 同 Commit 的 1..N attempt', () => {
+  Object.assign(process.env, GH_ENV)
+  const root = mkdtempSync(join(tmpdir(), 'patmail-rerun-attempts-'))
+  const ns = (name: string) => `test-results/reports/report-${name}`
+  try {
+    copyCiReportRuntime(projectRoot, root)
+    const staticCtx = contextFor(root, { jobInstanceId: 'static' })
+    for (const name of ['typecheck', 'lint', 'format']) {
+      writePassEvidence({ root, relPath: `${ns('static')}/steps/${name}.json`, checkId: name, context: staticCtx })
+    }
+    const unitCtx = contextFor(root, { jobInstanceId: 'unit-integration' })
+    unitCtx.runAttempt = 2
+    mkdirSync(join(root, ns('unit'), 'junit'), { recursive: true })
+    for (const name of ['unit', 'integration']) {
+      writePassEvidence({ root, relPath: `${ns('unit')}/steps/${name}.json`, checkId: name, context: unitCtx })
+      writeFileSync(join(root, `${ns('unit')}/junit/${name}.xml`), '<?xml version="1.0"?><testsuite name="s" tests="1" failures="0" errors="0" skipped="0"></testsuite>')
+    }
+    const regCtx = contextFor(root, { jobInstanceId: 'regression' })
+    mkdirSync(join(root, ns('regression'), 'junit'), { recursive: true })
+    writePassEvidence({ root, relPath: `${ns('regression')}/steps/regression.json`, checkId: 'regression', context: regCtx })
+    writeFileSync(join(root, `${ns('regression')}/junit/regression.xml`), '<?xml version="1.0"?><testsuite name="s" tests="1" failures="0" errors="0" skipped="0"></testsuite>')
+    const secCtx = contextFor(root, { jobInstanceId: 'security' })
+    writePassEvidence({ root, relPath: `${ns('security')}/steps/secrets.json`, checkId: 'secrets', context: secCtx })
+    writePassEvidence({ root, relPath: `${ns('security')}/steps/licenses.json`, checkId: 'licenses', context: secCtx })
+    const buildCtx = contextFor(root, { jobInstanceId: 'build' })
+    writePassEvidence({ root, relPath: `${ns('build')}/steps/dist.json`, checkId: 'dist', context: buildCtx })
+    writeFileSync(join(root, `${ns('build')}/dist-report.json`), JSON.stringify({ fileCount: 1, problems: [] }))
+    writeE2EReport({ root, relPath: `${ns('e2e-smoke')}/e2e-smoke.json`, group: 'smoke', context: contextFor(root, { jobInstanceId: 'e2e-smoke' }) })
+    const pyCtx = contextFor(root, { jobInstanceId: 'python-quality' })
+    for (const name of ['lint', 'format:check', 'typecheck', 'test']) {
+      const scope = name === 'test' ? { discoveredTests: 1, executedTests: 1 } : {}
+      writePassEvidence({ root, relPath: `${ns('python')}/steps/python-${name.replaceAll(':', '-')}.json`, checkId: `python:${name}`, context: pyCtx, scope })
+    }
+
+    const envAttempt2 = { ...process.env, ...GH_ENV, GITHUB_RUN_ATTEMPT: '2', GITHUB_STEP_SUMMARY: '' }
+    // 默认严格模式：attempt 1 的旧证据被拒绝
+    const strict = spawnSync(process.execPath, ['scripts/ci/ci-report.mjs', '--gate', '--profile=FAST'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: envAttempt2,
+    })
+    expect(strict.status).toBe(1)
+
+    // 显式 --allow-prior-attempts：同 Run 同 Commit 的 attempt 1 + 2 放行
+    const rerun = spawnSync(
+      process.execPath,
+      ['scripts/ci/ci-report.mjs', '--gate', '--profile=FAST', '--allow-prior-attempts'],
+      { cwd: root, encoding: 'utf8', env: envAttempt2 },
+    )
+    expect(rerun.status, rerun.stderr).toBe(0)
+    const summary = JSON.parse(readFileSync(join(root, 'test-results/ci/summary.json'), 'utf8')) as {
+      evidence: { attemptPolicy: string; allowedAttempts: number[]; observedAttempts: number[] }
+    }
+    expect(summary.evidence.attemptPolicy).toBe('same-run-prior-attempts')
+    expect(summary.evidence.allowedAttempts).toEqual([1, 2])
+    expect(summary.evidence.observedAttempts).toEqual([1, 2])
+
+    // 未来 attempt=3 即使开启 --allow-prior-attempts 也必须拒绝
+    const futureCtx = contextFor(root, { jobInstanceId: 'static' })
+    futureCtx.runAttempt = 3
+    writePassEvidence({ root, relPath: `${ns('static')}/steps/typecheck.json`, checkId: 'typecheck', context: futureCtx })
+    const future = spawnSync(
+      process.execPath,
+      ['scripts/ci/ci-report.mjs', '--gate', '--profile=FAST', '--allow-prior-attempts'],
+      { cwd: root, encoding: 'utf8', env: envAttempt2 },
+    )
+    expect(future.status).toBe(1)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

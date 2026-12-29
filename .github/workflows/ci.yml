@@ -1,5 +1,5 @@
 # PR 质量门禁主流水线（Fast Gate）。
-# 结构见 docs/ci/architecture.md：
+# 结构见 patmail-extension/docs/ci/architecture.md：
 #   Static Checks ───────┐
 #   Unit/Integration ────┤
 #   Regression ──────────┼─→ CI Gate
@@ -44,7 +44,6 @@ jobs:
       - name: 上传静态检查报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-static
@@ -64,7 +63,6 @@ jobs:
       - name: 上传测试报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-unit
@@ -85,7 +83,6 @@ jobs:
       - name: 上传测试报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-regression
@@ -106,7 +103,6 @@ jobs:
       - name: 上传扫描报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-security
@@ -126,7 +122,6 @@ jobs:
       - name: 上传 Python 质量报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-python
@@ -179,7 +174,6 @@ jobs:
       - name: 上传校验报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-build
@@ -195,13 +189,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-patmail
-      - name: 缓存 Playwright 浏览器
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
-      - name: 安装 Chromium（锁定 playwright 版本对应浏览器）
-        run: npx playwright install --with-deps chromium
+      - uses: ./.github/actions/setup-playwright-chromium
       - name: 下载构建产物
         id: dist-artifact
         continue-on-error: true
@@ -217,7 +205,6 @@ jobs:
       - name: 上传 E2E 报告与失败证据
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-e2e-smoke
@@ -267,7 +254,7 @@ jobs:
           if(bad.length){console.error('未通过的 Job：'+bad.map(([k,v])=>k+'='+v.result).join(', '));process.exit(1)}
           console.log('全部 Job 通过：'+Object.keys(n).join(', '))"
       - name: CI 报告与汇总门禁（FAST Profile，fail-closed）
-        run: node scripts/ci/ci-report.mjs --gate --profile=FAST
+        run: node scripts/ci/ci-report.mjs --gate --profile=FAST --allow-prior-attempts
       - name: 上传最终 CI 报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

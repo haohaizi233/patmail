@@ -1,14 +1,23 @@
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 const repoRoot = join(__dirname, '../../../..')
 const extensionRoot = join(__dirname, '../../..')
 const workflowsDir = join(repoRoot, '.github', 'workflows')
+const actionsDir = join(repoRoot, '.github', 'actions')
 
 const workflowFiles = readdirSync(workflowsDir)
   .filter(name => /\.ya?ml$/i.test(name))
   .sort()
+
+const actionFiles = existsSync(actionsDir)
+  ? readdirSync(actionsDir, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => join(entry.name, 'action.yml'))
+      .filter(rel => existsSync(join(actionsDir, rel)))
+      .sort()
+  : []
 
 function parseJobBlocks(text: string): Array<{ name: string; body: string }> {
   const lines = text.split(/\r?\n/)
@@ -60,15 +69,29 @@ describe('GitHub Actions Workflow 静态护栏', () => {
     }
   })
 
-  it('所有第三方 Action 引用均锁定完整 40 位 Commit SHA', () => {
-    for (const file of workflowFiles) {
-      const text = readFileSync(join(workflowsDir, file), 'utf8')
+  it('所有第三方 Action 引用均锁定完整 40 位 Commit SHA（含 composite actions）', () => {
+    const targets = [
+      ...workflowFiles.map(file => ({ label: file, path: join(workflowsDir, file) })),
+      ...actionFiles.map(file => ({ label: `.github/actions/${file}`, path: join(actionsDir, file) })),
+    ]
+    for (const target of targets) {
+      const text = readFileSync(target.path, 'utf8')
       for (const line of text.split(/\r?\n/)) {
         const match = /^\s*(?:-\s*)?uses:\s*(\S+)/.exec(line)
         if (!match) continue
         const ref = match[1].replace(/^['"]|['"]$/g, '')
         if (ref.startsWith('./')) continue
-        expect(ref, `${file} 存在未锁定 40 位 SHA 的 Action 引用：${ref}`).toMatch(/@[0-9a-f]{40}$/)
+        expect(ref, `${target.label} 存在未锁定 40 位 SHA 的 Action 引用：${ref}`).toMatch(/@[0-9a-f]{40}$/)
+      }
+    }
+  })
+
+  it('工作流引用的 docs/**/*.md 文档指针必须真实存在', () => {
+    for (const file of workflowFiles) {
+      const text = readFileSync(join(workflowsDir, file), 'utf8')
+      for (const match of text.matchAll(/(?:patmail-extension\/)?docs\/[A-Za-z0-9._/-]+\.md/g)) {
+        const docPath = match[0]
+        expect(existsSync(join(repoRoot, docPath)), `${file} 引用了不存在的文档路径：${docPath}`).toBe(true)
       }
     }
   })

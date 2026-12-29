@@ -40,7 +40,6 @@ jobs:
       - name: 上传扫描报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-secret-scan
@@ -64,7 +63,6 @@ jobs:
       - name: 上传审计报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-dependency-audit
@@ -83,7 +81,6 @@ jobs:
       - name: 上传 Python 安全报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
         with:
           overwrite: true
           name: report-python-security
@@ -118,7 +115,7 @@ jobs:
           console.log('全部安全 Job 通过：'+Object.keys(n).join(', '))"
       - name: Security Gate（安全扫描报告完整 + 证据身份校验）
         if: always()
-        run: node scripts/ci/ci-report.mjs --gate --profile=SECURITY
+        run: node scripts/ci/ci-report.mjs --gate --profile=SECURITY --allow-prior-attempts
       - name: 上传 Security Gate 报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
