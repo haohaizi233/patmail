@@ -521,6 +521,8 @@ const rows = {
   integration: testRow('integration'),
   regression: testRow('regression'),
   e2e: e2eReport(),
+  'e2e:windows-smoke': selectEvidence('e2e:windows-smoke', ['e2e-windows-smoke']),
+  'e2e:chrome108': selectEvidence('e2e:chrome108', ['e2e-chrome108']),
   // Vitest 三分片合并证据独立成行（FULL 必需）：unit/integration/regression 行在 FULL
   // 下会兜底消费同一证据，但契约要求它本身可被单独裁决（防分片覆盖/旧数据混入）。
   'vitest:full': selectEvidence('vitest:full', ['vitest-full']),

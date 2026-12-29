@@ -1,16 +1,14 @@
 import assert from 'node:assert/strict'
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
-import { chromium } from 'playwright'
-import { extensionWorker, gotoWithRetry } from './support/browser.mjs'
+import { extensionWorker, gotoWithRetry, launchExtensionContext } from './support/browser.mjs'
 import { distDir, reportsDir } from './support/paths.mjs'
 
 const output = path.join(reportsDir, 'workflow-center-v3')
 await mkdir(output, { recursive: true })
-const context = await chromium.launchPersistentContext('', {
-  channel: 'chromium', headless: true, ignoreDefaultArgs: ['--hide-scrollbars'],
+const context = await launchExtensionContext(distDir, {
+  ignoreDefaultArgs: ['--hide-scrollbars'],
   viewport: { width: 1440, height: 900 },
-  args: [`--disable-extensions-except=${distDir}`, `--load-extension=${distDir}`]
 })
 const catalogKey = 'patmail.workflowCatalog.v1'
 const snapshotKey = 'patmail.connection.snapshot.v1'

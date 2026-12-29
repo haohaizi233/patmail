@@ -17,8 +17,9 @@ import { EXTENSION_ROOT, SCRIPTS_ROOT } from '../shared/paths.mjs'
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { buildEvidenceContext } from './evidence/context.mjs'
+import { writeEvidenceRecord } from './evidence/writer.mjs'
 
 const root = EXTENSION_ROOT
 const reportDir = join(root, 'test-results', 'ci')
@@ -83,6 +84,7 @@ const SUITES = {
 }
 const GROUPS = {
   smoke: ['extension', 'limits', 'workflow-center-v3', 'workflow-drag-realtime'],
+  chrome108: ['extension', 'limits', 'workflow-center-v3', 'qihu360-pdf-compat'],
   full: [
     'extension',
     'limits',
@@ -127,6 +129,8 @@ for (let i = 0; i < FUNCTIONAL_SHARD_COUNT; i += 1) {
 
 const args = process.argv.slice(2)
 const bail = args.includes('--bail')
+const reportNameArg = args.find(item => item.startsWith('--report-name='))
+const checkIdArg = args.find(item => item.startsWith('--check-id='))
 const requested = args.filter(item => !item.startsWith('--'))[0] ?? 'smoke'
 
 let selection
@@ -147,9 +151,47 @@ if (GROUPS[requested]) {
   process.exit(2)
 }
 
+const reportName = reportNameArg ? reportNameArg.slice('--report-name='.length).trim() : group
+const checkId = checkIdArg ? checkIdArg.slice('--check-id='.length).trim() : ''
+const effectiveBuildTarget = process.env.PATMAIL_BUILD_TARGET || (group === 'chrome108' ? 'chrome108' : '')
+const effectiveDistDir = process.env.PATMAIL_TEST_DIST
+  ? resolve(process.env.PATMAIL_TEST_DIST)
+  : resolve(
+      root,
+      process.env.PATMAIL_TEST_DIST_SOURCE || (effectiveBuildTarget === 'chrome108' ? 'dist-chrome108' : 'dist'),
+    )
+const effectiveDistLabel =
+  effectiveBuildTarget === 'chrome108' ? 'dist-chrome108（pnpm build:chrome108）' : 'dist（pnpm build）'
+
+const writeStepEvidence = ({ exitCode, durationMs, startedAt, finishedAt, status }) => {
+  if (!checkId) return
+  const slug = checkId.replaceAll(':', '-')
+  writeEvidenceRecord(join(reportDir, 'steps', `${slug}.json`), {
+    checkId,
+    context: evidenceContext,
+    exitCode,
+    durationMs,
+    startedAt,
+    finishedAt,
+    tool: 'run-e2e',
+    command: `node scripts/ci/run-e2e.mjs ${args.join(' ')}`,
+    scope: {
+      group,
+      reportName,
+      buildTarget: effectiveBuildTarget || 'default',
+      status,
+      scenarios: selection.length,
+    },
+  })
+}
+
 // ---- 前置条件 ----
+const runStartedAt = new Date().toISOString()
+const runStartedMs = Date.now()
 const problems = []
-if (!existsSync(join(root, 'dist', 'manifest.json'))) problems.push('dist/ 不存在，先执行 pnpm build。')
+if (!existsSync(join(effectiveDistDir, 'manifest.json'))) {
+  problems.push(`${effectiveDistDir}/manifest.json 不存在，先构建 ${effectiveDistLabel}。`)
+}
 const needsPython = selection.some(name => SUITES[name].needs.includes('python'))
 if (needsPython) {
   const probe = spawnSync('python', ['--version'], { encoding: 'utf8' })
@@ -170,22 +212,38 @@ if (problems.length > 0) {
   for (const message of problems) console.error(`✗ ${message}`)
   mkdirSync(reportDir, { recursive: true })
   writeFileSync(
-    join(reportDir, `e2e-${group}.json`),
-    `${JSON.stringify({ generatedAt: new Date().toISOString(), group, status: 'blocked', problems, suites: [], ...identityBlock }, null, 2)}\n`,
+    join(reportDir, `e2e-${reportName}.json`),
+    `${JSON.stringify({ generatedAt: new Date().toISOString(), group, reportName, status: 'blocked', problems, suites: [], ...identityBlock }, null, 2)}\n`,
   )
+  writeStepEvidence({
+    exitCode: 1,
+    durationMs: Date.now() - runStartedMs,
+    startedAt: runStartedAt,
+    finishedAt: new Date().toISOString(),
+    status: 'blocked',
+  })
   console.error('E2E 前置条件不满足，记为 BLOCKED，不能当作通过。')
   process.exit(1)
 }
 
 // ---- 串行执行 ----
+const childEnv = {
+  ...process.env,
+  ...(group === 'chrome108'
+    ? {
+        PATMAIL_BUILD_TARGET: process.env.PATMAIL_BUILD_TARGET || 'chrome108',
+        PATMAIL_CHROME108_COMPAT_SHIM: process.env.PATMAIL_CHROME108_COMPAT_SHIM || '1',
+      }
+    : {}),
+}
 const results = []
 for (const name of selection) {
   const suite = SUITES[name]
   const command = suite.command ?? `node ${suite.file}`
-  console.log(`\n=== [E2E:${group}] ${name} ===`)
+  console.log(`\n=== [E2E:${reportName}] ${name} ===`)
   const startedAt = new Date().toISOString()
   const started = Date.now()
-  const run = spawnSync(command, { cwd: root, shell: true, stdio: 'inherit' })
+  const run = spawnSync(command, { cwd: root, shell: true, env: childEnv, stdio: 'inherit' })
   const durationMs = Date.now() - started
   const status = run.status === 0 ? 'pass' : 'fail'
   results.push({
@@ -197,7 +255,7 @@ for (const name of selection) {
     startedAt,
     finishedAt: new Date().toISOString(),
   })
-  console.log(`=== [E2E:${group}] ${name} ${status.toUpperCase()}（${(durationMs / 1000).toFixed(1)}s）===`)
+  console.log(`=== [E2E:${reportName}] ${name} ${status.toUpperCase()}（${(durationMs / 1000).toFixed(1)}s）===`)
   if (status === 'fail' && bail) break
 }
 
@@ -205,6 +263,7 @@ const failed = results.filter(item => item.status === 'fail')
 const report = {
   generatedAt: new Date().toISOString(),
   group,
+  reportName,
   status: failed.length === 0 ? 'pass' : 'fail',
   scenarios: results.length,
   passed: results.length - failed.length,
@@ -213,9 +272,16 @@ const report = {
   ...identityBlock,
 }
 mkdirSync(reportDir, { recursive: true })
-writeFileSync(join(reportDir, `e2e-${group}.json`), `${JSON.stringify(report, null, 2)}\n`)
+writeFileSync(join(reportDir, `e2e-${reportName}.json`), `${JSON.stringify(report, null, 2)}\n`)
+writeStepEvidence({
+  exitCode: failed.length === 0 ? 0 : 1,
+  durationMs: Date.now() - runStartedMs,
+  startedAt: runStartedAt,
+  finishedAt: new Date().toISOString(),
+  status: report.status,
+})
 
-console.log(`\nE2E 分组 ${group}：${report.passed}/${report.scenarios} 通过。`)
+console.log(`\nE2E 分组 ${reportName}：${report.passed}/${report.scenarios} 通过。`)
 if (failed.length > 0) {
   console.error(`失败场景：${failed.map(item => item.name).join(', ')}`)
   process.exit(1)

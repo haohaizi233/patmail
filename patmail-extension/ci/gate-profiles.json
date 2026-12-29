@@ -9,6 +9,14 @@
     "integration": { "label": "Integration", "description": "集成测试" },
     "regression": { "label": "Regression", "description": "历史业务契约回归" },
     "e2e": { "label": "E2E", "description": "E2E 场景组报告（含证据身份校验；Profile 决定 smoke 或 full 组完整性）" },
+    "e2e:windows-smoke": {
+      "label": "E2E Windows Smoke",
+      "description": "Windows 原生 Chromium 冒烟 E2E（e2e-windows-smoke Job）"
+    },
+    "e2e:chrome108": {
+      "label": "E2E Chrome 108 Compat",
+      "description": "dist-chrome108 静态兼容审计 + Chrome 108 运行时 API 裁剪 E2E（e2e-chrome108 Job）"
+    },
     "vitest:full": {
       "label": "Vitest Full（合并）",
       "description": "Vitest 三分片合并证据（分片完整性校验通过后由 coverage Job 写入）"
@@ -80,6 +88,8 @@
         "integration",
         "regression",
         "e2e",
+        "e2e:windows-smoke",
+        "e2e:chrome108",
         "vitest:full",
         "vitest:coverage-gate",
         "build",
@@ -109,6 +119,8 @@
         "secrets": ["checks-security"],
         "licenses": ["checks-security"],
         "e2e": ["e2e-full-functional-1", "e2e-full-functional-2", "e2e-full-functional-3", "e2e-full-lifetime"],
+        "e2e:windows-smoke": ["e2e-windows-smoke"],
+        "e2e:chrome108": ["e2e-chrome108"],
         "python:lint": ["python-full", "python-windows"],
         "python:format:check": ["python-full", "python-windows"],
         "python:typecheck": ["python-full", "python-windows"],

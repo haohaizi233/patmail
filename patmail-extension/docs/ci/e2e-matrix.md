@@ -20,11 +20,19 @@ CI 的 `e2e-full` 使用四片 matrix，在独立 runner 上并行，片内仍�
 
 | 组 | 入口 | 场景 | 用途 |
 |---|---|---|---|
-| **smoke** | `pnpm test:e2e:smoke` | extension、limits | PR 快速门禁（ci.yml `e2e-smoke`） |
+| **smoke** | `pnpm test:e2e:smoke` | extension、limits、workflow-center-v3、workflow-drag-realtime | PR 快速门禁（ci.yml `e2e-smoke`）与 Windows 原生 Smoke（e2e.yml `e2e-windows-smoke`） |
+| **chrome108** | `pnpm test:e2e:chrome108` | extension、limits、workflow-center-v3、qihu360-pdf-compat | Chrome 108 兼容构建 `dist-chrome108` + API 裁剪运行时 E2E（e2e.yml `e2e-chrome108`） |
 | **full** | `pnpm test:e2e:full` | smoke + workspace + download、browser-download、file-pages、download-editor、prewarm-pagination、jihua-upload、billing、browser-download-store、native-stream-lifetime、resume-protocol、docs、workflow-*、law-remarks、qihu360-pdf-compat、workspace-template-v21、dedupe-selection、diy-dedupe、document-export、hague-draft-ui、hague-diagnostics-ui、limit-mail-fallback | main / 手动完整回归（e2e.yml `e2e-full`） |
 | **legacy** | `pnpm test:e2e:legacy` | stream-download、durable-download、stream-bridge-unittest | 旧 Python 桥接下载协议兼容（e2e.yml `e2e-legacy`，需 python） |
 
-单跑：`node scripts/ci/run-e2e.mjs <suite>`；`--bail` 首败即停。产出 `test-results/ci/e2e-<group>.json`。
+单跑：`node scripts/ci/run-e2e.mjs <suite>`；`--bail` 首败即停。产出 `test-results/ci/e2e-<group>.json`。可通过 `--report-name=<name>` 自定义报告名，通过 `--check-id=<id>` 写入版本化步骤证据。
+
+### 跨平台与 Chrome 108 / 360 验证边界
+
+- **Windows 原生运行**：`e2e-windows-smoke` 在 `windows-latest` 上使用 Playwright Chromium 运行 `smoke` 组，覆盖 Windows 文件路径、扩展加载与基础交互。
+- **Chrome 108 静态审计**：`pnpm verify:chrome108`（`scripts/build/verify-chrome108.mjs`）检查 `dist-chrome108/manifest.json`、资源完整性、Chrome 109+ 语法（RegExp `/v`、`using`）、未经特性检测的新 API 调用以及 `Promise.withResolvers` polyfill 守卫。
+- **Chrome 108 运行时 API 裁剪 E2E**：`pnpm test:e2e:chrome108` 设置 `PATMAIL_BUILD_TARGET=chrome108` 与 `PATMAIL_CHROME108_COMPAT_SHIM=1`，在页面/扩展脚本启动前删除 `Promise.withResolvers`、`Object/Map.groupBy`、`Array.prototype.toSorted/toReversed/toSpliced/with`、`URL.canParse`、`AbortSignal.any` 与 ES2025 Set 方法。
+- **诚实边界声明**：CI 中的 Chrome 108 运行时 E2E 是基于 Chromium 的 API 裁剪模拟，不等同于真实 360 浏览器二进制或壳层行为验证。本机或自托管 runner 可设置 `PATMAIL_TEST_BROWSER_EXECUTABLE`（兼容 `PATMAIL_TEST_360_EXECUTABLE`）指向真实 360 浏览器可执行文件复用同一套 E2E 脚本。
 
 ## 2. 场景覆盖矩阵
 

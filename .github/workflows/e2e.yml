@@ -35,13 +35,20 @@ jobs:
       - name: Chrome 108 / 360 兼容构建校验
         run: |
           pnpm build:chrome108
-          node -e "const fs=require('node:fs'); const m=JSON.parse(fs.readFileSync('dist-chrome108/manifest.json','utf8')); if(m.minimum_chrome_version!=='108') throw new Error('minimum_chrome_version='+m.minimum_chrome_version); for(const f of ['background.js','content.js','app.html','popup.js']) if(!fs.existsSync('dist-chrome108/'+f)) throw new Error('missing '+f); console.log('dist-chrome108 ok, min_chrome='+m.minimum_chrome_version)"
+          pnpm verify:chrome108
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           overwrite: true
           name: extension-dist
           path: patmail-extension/dist
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          overwrite: true
+          name: extension-dist-chrome108
+          path: patmail-extension/dist-chrome108
           retention-days: 1
       - name: 上传构建校验报告
         if: always()
@@ -168,6 +175,76 @@ jobs:
           path: |
             patmail-extension/test-results/ci
             patmail-extension/test-results/junit
+            patmail-extension/test-results/*.png
+            patmail-extension/test-results/*.txt
+            patmail-extension/test-results/*.json
+          retention-days: 3
+
+  e2e-windows-smoke:
+    name: E2E Windows Smoke
+    needs: [build]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      RAYON_NUM_THREADS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-patmail
+      - uses: ./.github/actions/setup-playwright-chromium
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: dist-artifact
+        continue-on-error: true
+        with:
+          name: extension-dist
+          path: patmail-extension/dist
+      - name: 构建产物缺失时本地构建兜底（artifact 上传失败不再连坐）
+        if: steps.dist-artifact.outcome != 'success'
+        run: node scripts/ci/ci-check.mjs --steps build
+      - name: 执行 Windows Chromium E2E Smoke
+        run: node scripts/ci/run-e2e.mjs smoke --report-name=windows-smoke --check-id=e2e:windows-smoke
+      - name: 上传 Windows E2E 证据
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          overwrite: true
+          name: report-e2e-windows-smoke
+          path: |
+            patmail-extension/test-results/ci
+            patmail-extension/test-results/*.png
+            patmail-extension/test-results/*.txt
+            patmail-extension/test-results/*.json
+          retention-days: 3
+
+  e2e-chrome108:
+    name: E2E Chrome 108 Compat
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-patmail
+      - uses: ./.github/actions/setup-playwright-chromium
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: dist-chrome108-artifact
+        continue-on-error: true
+        with:
+          name: extension-dist-chrome108
+          path: patmail-extension/dist-chrome108
+      - name: 构建产物缺失时本地构建兜底
+        if: steps.dist-chrome108-artifact.outcome != 'success'
+        run: pnpm build:chrome108
+      - name: Chrome 108 静态兼容审计
+        run: pnpm verify:chrome108
+      - name: 执行 Chrome 108 运行时 API 裁剪 E2E
+        run: node scripts/ci/run-e2e.mjs chrome108 --check-id=e2e:chrome108
+      - name: 上传 Chrome 108 兼容证据
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          overwrite: true
+          name: report-e2e-chrome108
+          path: |
+            patmail-extension/test-results/ci
             patmail-extension/test-results/*.png
             patmail-extension/test-results/*.txt
             patmail-extension/test-results/*.json
@@ -328,6 +405,8 @@ jobs:
         checks,
         e2e-full,
         e2e-legacy,
+        e2e-windows-smoke,
+        e2e-chrome108,
         python-full,
         python-windows,
         coverage-shard,

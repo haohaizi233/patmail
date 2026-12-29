@@ -1,15 +1,63 @@
 import { chromium } from 'playwright'
 
+/**
+ * 模拟 Chrome 108 运行时 API 边界：在页面/扩展脚本执行前移除 Chrome 109+ 新增的 JS/Web API。
+ * 注意：这用于提前拦截未 polyfill 的新 API 调用，不等同于真实 360 浏览器二进制或壳层兼容验证。
+ */
+export async function installChrome108CompatShim(context) {
+  await context.addInitScript(() => {
+    const drop = (target, prop) => {
+      if (!target) return
+      try {
+        delete target[prop]
+      } catch {
+        // 忽略不可配置属性，避免 shim 本身破坏页面启动。
+      }
+    }
+    drop(Promise, 'withResolvers')
+    drop(Object, 'groupBy')
+    drop(Map, 'groupBy')
+    drop(Array.prototype, 'toSorted')
+    drop(Array.prototype, 'toReversed')
+    drop(Array.prototype, 'toSpliced')
+    drop(Array.prototype, 'with')
+    drop(URL, 'canParse')
+    drop(typeof AbortSignal === 'undefined' ? undefined : AbortSignal, 'any')
+    if (typeof Set !== 'undefined') {
+      for (const method of [
+        'union',
+        'intersection',
+        'difference',
+        'symmetricDifference',
+        'isSubsetOf',
+        'isSupersetOf',
+        'isDisjointFrom',
+      ]) {
+        drop(Set.prototype, method)
+      }
+    }
+  })
+}
+
 /** 带扩展的持久化上下文；viewport 不传时保持 Playwright 默认（1280×720）。 */
-export async function launchExtensionContext(dist, { viewport, acceptDownloads, userDataDir = '', extraArgs = [] } = {}) {
-  // eslint-disable-next-line no-return-await -- 存量豁免：保留 await 以维持 try/finally 语义
-  return await chromium.launchPersistentContext(userDataDir, {
-    channel: 'chromium',
+export async function launchExtensionContext(
+  dist,
+  { viewport, acceptDownloads, userDataDir = '', extraArgs = [], ignoreDefaultArgs, recordVideo } = {},
+) {
+  const executablePath = process.env.PATMAIL_TEST_BROWSER_EXECUTABLE || process.env.PATMAIL_TEST_360_EXECUTABLE
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    ...(executablePath ? { executablePath } : { channel: 'chromium' }),
     headless: true,
     ...(viewport ? { viewport } : {}),
     ...(acceptDownloads === undefined ? {} : { acceptDownloads }),
-    args: [`--disable-extensions-except=${dist}`, `--load-extension=${dist}`, ...extraArgs]
+    ...(ignoreDefaultArgs ? { ignoreDefaultArgs } : {}),
+    ...(recordVideo ? { recordVideo } : {}),
+    args: [`--disable-extensions-except=${dist}`, `--load-extension=${dist}`, ...extraArgs],
   })
+  if (process.env.PATMAIL_CHROME108_COMPAT_SHIM === '1') {
+    await installChrome108CompatShim(context)
+  }
+  return context
 }
 
 /** 扩展后台 Service Worker（必要时等它启动），扩展 ID 从 worker URL 取。

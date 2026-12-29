@@ -49,7 +49,7 @@ authority 实例真实存在、matrix 显式 `EVIDENCE_JOB_INSTANCE`、下载侧
 | Profile | workflow / gate job | 必需检查（checkId） |
 | --- | --- | --- |
 | FAST | ci.yml / ci-gate | typecheck, lint, format, unit, integration, regression, secrets, licenses, dist, e2e, python:lint/format/typecheck/test |
-| FULL | e2e.yml / e2e-gate | FAST 主体 + vitest:full, vitest:coverage-gate, build, python:coverage, python:coverage:gate, python:security, windows:tests |
+| FULL | e2e.yml / e2e-gate | FAST 主体 + e2e:windows-smoke, e2e:chrome108, vitest:full, vitest:coverage-gate, build, python:coverage, python:coverage:gate, python:security, windows:tests |
 | SECURITY | security.yml / security-gate | secrets, licenses, python:security |
 | RELEASE | release-check.yml / release-check | FAST 主体 + build, repro, python:coverage, python:coverage:gate, python:security |
 

@@ -4,8 +4,9 @@
 
 | 层 | Workflow | 触发 | 内容 |
 | --- | --- | --- | --- |
-| **Fast Gate** | `.github/workflows/ci.yml` | PR、push main、手动 | 静态检查、单测/集成、回归、密钥+许可扫描、**Python Quality（Ruff/Format/mypy/桥接单测）**、构建与产物校验、E2E Smoke、CI Gate |
-| **Full Gate** | `.github/workflows/e2e.yml` | push main、手动 | 静态检查、密钥与许可检查、三片 Vitest 与合并覆盖率、构建与产物校验、Full E2E、Legacy 桥接兼容、**Python Full Quality（含覆盖率与防退化）+ Python Windows 兼容**、构建可复现性 |
+| **Fast Gate** | `.github/workflows/ci.yml` | PR、push main、手动 | 静态检查、单测/集成、回归、密钥+许可扫描、**Python Quality（Ruff/Format/mypy/桥接单测）**、**Desktop Python Quality（Windows）**、构建与产物校验、E2E Smoke、CI Gate |
+| **Full Gate** | `.github/workflows/e2e.yml` | push main、手动 | 静态检查、密钥与许可检查、三片 Vitest 与合并覆盖率、构建与 Chrome 108 兼容校验、Full E2E、Legacy 桥接兼容、**Windows Chromium Smoke E2E**、**Chrome 108 API 裁剪运行时 E2E**、**Python Full Quality（含覆盖率与防退化）+ Python Windows 兼容**、构建可复现性 |
+| **Observability CI** | `.github/workflows/observability-ci.yml` | push/PR（可观测性路径）、手动 | Telemetry Server（SQLite/PG16）、Docker Smoke、Observability Web（构建并共享产物）、**共享扩展构建（build-extension）**、5 个 Chromium Observability/R5.2F Job、声明式 **Observability Gate** |
 | **Scheduled Security** | `.github/workflows/security.yml` | 每周一 03:23 UTC、手动、push main | 工作树+Git 历史密钥扫描、pnpm audit、许可策略、**Python Security（pip-audit / Bandit）** |
 | **Release Check** | `.github/workflows/release-check.yml` | 手动、tag `v*` | 版本一致性、可复现构建、产物安全、**Python 质量与安全门禁**、E2E Smoke、打包归档、SHA-256 清单 |
 
@@ -22,6 +23,7 @@ flowchart TD
     TRIG --> R[Regression]
     TRIG --> SEC[Security Secrets/Licenses]
     TRIG --> PY[Python Quality Fast]
+    TRIG --> DPY[Desktop Python Quality Win]
     TRIG --> B[Build & Artifact]
     B --> E2E[E2E Smoke]
     S --> G[CI Gate FAST]
@@ -29,17 +31,18 @@ flowchart TD
     R --> G
     SEC --> G
     PY --> G
+    DPY --> G
     B --> G
     E2E --> G
 ```
 
-`CI Gate` 的 `needs` 包含全部 Job（含 `python-quality`），`if: always()`；任一 Job 非 success、报告 FAIL/BLOCKED，或 FAST Profile 必需检查缺失即失败。`python-quality` 被跳过/取消时其结果非 success，Gate 拒绝放行。
+`CI Gate` 的 `needs` 包含全部 Job（含 `python-quality`、`desktop-python-quality`），`if: always()`；任一 Job 非 success、报告 FAIL/BLOCKED，或 FAST Profile 必需检查缺失即失败。`python-quality` 被跳过/取消时其结果非 success，Gate 拒绝放行。
 
 ### Full Gate（e2e.yml）
 
 ```mermaid
 flowchart TD
-    T[push main / dispatch] --> B[Build]
+    T[push main / dispatch] --> B[Build + Chrome 108 Verify]
     T --> C[Checks matrix static/security]
     T --> CS[Coverage Shard 1/2/3]
     T --> PY[Python Full Quality]
@@ -47,24 +50,35 @@ flowchart TD
     T --> REP[Reproducible Build]
     B --> EF[E2E Full functional-1..3/lifetime]
     B --> EL[E2E Legacy]
+    B --> EW[E2E Windows Smoke]
+    B --> EC[E2E Chrome 108 Compat]
     CS --> COV[Coverage Merge & Gate]
     B --> FG[Full Gate FULL]
     C --> FG
     EF --> FG
     EL --> FG
+    EW --> FG
+    EC --> FG
     PY --> FG
     PW --> FG
     COV --> FG
     REP --> FG
 ```
 
-构建、可复现性、静态/安全检查、三个 Vitest 分片、Python Full 与 Python Windows 全部并行启动；浏览器回归依赖构建，覆盖率合并依赖三个分片。Full Gate 的 `needs` 包含 `python-full`、`python-windows`，任一非 success 或 FULL Profile 必需检查缺失即失败。
+构建、可复现性、静态/安全检查、三个 Vitest 分片、Python Full 与 Python Windows 全部并行启动；浏览器回归（含 Windows 原生 Smoke 与 Chrome 108 API 裁剪兼容测试）依赖构建，覆盖率合并依赖三个分片。Full Gate 的 `needs` 包含 `e2e-windows-smoke`、`e2e-chrome108`、`python-full`、`python-windows`，任一非 success 或 FULL Profile 必需检查缺失即失败。
+
+### Observability CI（共享构建与声明式门禁）
+
+- `build-extension` 构建一次 `patmail-extension/dist` 并上传 `observability-extension-dist`；`observability-web` 上传 `observability-web-dist`。
+- 5 个 Chromium E2E/R5.2F Job 优先下载共享构建产物（仅下载失败时本地构建兜底），复用 `.github/actions/setup-playwright-chromium`。
+- `observability-gate` 读取 `ci/observability-gate-manifest.json`（SSOT）与 `scripts/ci/observability-scenario-contracts.json`，通过 `scripts/ci/verify-observability-gate.mjs` 与 `scripts/ci/merge-observability-evidence.mjs` 动态校验产物与必需场景。
 
 ## 3. 复用的本地能力（不重复造轮子）
 
 | 能力 | 实现 | Workflow 消费方式 |
 | --- | --- | --- |
 | 工具链安装 | `.github/actions/setup-patmail`（pnpm 锁 packageManager，Node 22，`pnpm install --frozen-lockfile`） | 所有 Node Job 首步 |
+| Playwright 浏览器安装 | `.github/actions/setup-playwright-chromium`（Linux/Windows 缓存 + Linux deps 超时重试） | 所有 Chromium E2E Job |
 | Python 工具链安装 | `.github/actions/setup-python-quality`（Python 3.12 + `requirements-dev-lock.txt` 传递锁定安装 + pip 缓存） | 所有 Python Job 首步 |
 | Python 统一入口 | `scripts/quality/python-quality-check.mjs assets\|lint\|format:check\|typecheck\|test\|coverage\|coverage:gate\|security\|windows\|check` | 本地 `pnpm python:*` 与 CI 共用同一实现 |
 | 统一门禁 | `scripts/ci/ci-check.mjs --steps a,b,c` | 每个 Job 只跑自己的步骤，结果写 `test-results/ci/steps/<name>.json` |

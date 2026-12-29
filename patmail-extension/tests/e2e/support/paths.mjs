@@ -59,8 +59,14 @@ export function tmpPath(name) {
 }
 // 路径决定解压扩展的 Origin。每次隔离，避免夹具账号撤销真实用户的下载授权。
 function isolatedDist() {
-  const source = path.join(projectRoot, 'dist')
-  if (!existsSync(source)) throw new Error('请先构建扩展 dist，再运行浏览器测试。')
+  const sourceName =
+    process.env.PATMAIL_TEST_DIST_SOURCE ||
+    (process.env.PATMAIL_BUILD_TARGET === 'chrome108' ? 'dist-chrome108' : 'dist')
+  const source = path.resolve(projectRoot, sourceName)
+  if (!existsSync(source)) {
+    const buildHint = sourceName === 'dist-chrome108' ? 'pnpm build:chrome108' : 'pnpm build'
+    throw new Error(`请先构建扩展 ${sourceName}（${buildHint}），再运行浏览器测试。`)
+  }
   const target = mkdtempSync(tmpPath('extension-'))
   cpSync(source, target, { recursive: true })
   pruneStaleTmpEntries()

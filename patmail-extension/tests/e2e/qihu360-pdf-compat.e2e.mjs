@@ -69,14 +69,24 @@ server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 
 try {
-  const executablePath = process.env.PATMAIL_TEST_360_EXECUTABLE
+  const executablePath = process.env.PATMAIL_TEST_BROWSER_EXECUTABLE || process.env.PATMAIL_TEST_360_EXECUTABLE
   const browser = await chromium.launch(executablePath ? { executablePath } : {})
   try {
     for (const useWorker of [true, false]) {
       const page = await browser.newPage()
       try {
         await page.addInitScript(useWorker => {
-          delete Promise.withResolvers
+          const drop = (target, prop) => {
+            if (!target) return
+            try {
+              delete target[prop]
+            } catch {
+              // ignore non-configurable
+            }
+          }
+          drop(Promise, 'withResolvers')
+          drop(Array.prototype, 'toSpliced')
+          drop(typeof AbortSignal === 'undefined' ? undefined : AbortSignal, 'any')
           const NativeWorker = window.Worker
           window.pdfWorkerMessages = 0
           window.Worker = class extends NativeWorker {
@@ -92,9 +102,15 @@ try {
         const result = await page.evaluate(async () => ({
           text: await window.parseTestPdf(),
           workerMessages: window.pdfWorkerMessages,
+          hasWithResolvers: typeof Promise.withResolvers === 'function',
+          hasToSpliced: typeof Array.prototype.toSpliced === 'function',
+          hasAbortSignalAny: typeof AbortSignal.any === 'function',
         }))
         assert.equal(result.text, expectedText)
         assert.equal(result.workerMessages > 0, useWorker)
+        assert.equal(result.hasWithResolvers, true, 'Promise.withResolvers polyfill did not activate')
+        assert.equal(result.hasToSpliced, true, 'Array.prototype.toSpliced polyfill did not activate')
+        assert.equal(result.hasAbortSignalAny, true, 'AbortSignal.any polyfill did not activate')
       } finally {
         await page.close()
       }

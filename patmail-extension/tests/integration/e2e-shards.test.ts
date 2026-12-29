@@ -23,9 +23,8 @@ it('partitions full into disjoint runner groups and preserves failures in shard 
     mkdirSync(join(root, 'scripts/ci'), { recursive: true })
     mkdirSync(join(root, 'scripts/shared'))
     cpSync(join(projectRoot, 'scripts/shared/paths.mjs'), join(root, 'scripts/shared/paths.mjs'))
-    // run-e2e 现在携带证据身份（P0-01），需要复制 context 模块。
-    mkdirSync(join(root, 'scripts/ci/evidence'), { recursive: true })
-    cpSync(join(projectRoot, 'scripts/ci/evidence/context.mjs'), join(root, 'scripts/ci/evidence/context.mjs'))
+    // run-e2e 现在携带证据身份与步骤写入（P0-01），需要复制完整 scripts/ci/evidence 模块。
+    cpSync(join(projectRoot, 'scripts/ci/evidence'), join(root, 'scripts/ci/evidence'), { recursive: true })
     mkdirSync(join(root, 'dist'))
     mkdirSync(join(root, 'tests/e2e'), { recursive: true })
     cpSync(join(projectRoot, 'scripts/ci/run-e2e.mjs'), join(root, 'scripts/ci/run-e2e.mjs'))
@@ -168,6 +167,19 @@ it('FULL Profile：vitest 分层报告 + 完整多语言命名空间证据 + 身
     }
     writeE2EReport({ root, relPath: `${ns('e2e-full-lifetime')}/e2e-full-lifetime.json`, group: 'full-lifetime', context: contextFor(root, { jobInstanceId: 'e2e-full-lifetime' }) })
     writeE2EReport({ root, relPath: `${ns('e2e-legacy')}/e2e-legacy.json`, group: 'legacy', context: contextFor(root, { jobInstanceId: 'e2e-legacy' }) })
+    // ---- Windows Smoke 与 Chrome 108 兼容证据（FULL 必需）----
+    writePassEvidence({
+      root,
+      relPath: `${ns('e2e-windows-smoke')}/steps/e2e-windows-smoke.json`,
+      checkId: 'e2e:windows-smoke',
+      context: contextFor(root, { jobInstanceId: 'e2e-windows-smoke' }),
+    })
+    writePassEvidence({
+      root,
+      relPath: `${ns('e2e-chrome108')}/steps/e2e-chrome108.json`,
+      checkId: 'e2e:chrome108',
+      context: contextFor(root, { jobInstanceId: 'e2e-chrome108' }),
+    })
     // ---- python-full：Python 全质量 ----
     const pyCtx = contextFor(root, { jobInstanceId: 'python-full' })
     for (const name of ['lint', 'format:check', 'typecheck', 'test', 'coverage', 'coverage:gate', 'security']) {
@@ -197,6 +209,8 @@ it('FULL Profile：vitest 分层报告 + 完整多语言命名空间证据 + 身
     expect(summary.rows.integration).toMatchObject({ status: 'PASS', tests: 1 })
     expect(summary.rows.regression).toMatchObject({ status: 'PASS', tests: 1 })
     expect(summary.rows['vitest:full'].status).toBe('PASS')
+    expect(summary.rows['e2e:windows-smoke'].status).toBe('PASS')
+    expect(summary.rows['e2e:chrome108'].status).toBe('PASS')
     expect(summary.rows['windows:tests'].status).toBe('PASS')
 
     // ---- 身份/授权故障注入：vitest:full 记录来自未授权实例 → FULL 门禁阻断 ----
