@@ -1077,7 +1077,11 @@ def test_p12_0_real_api_sync_trigger_and_queue_evidence_to_observer(tmp_path: Pa
         [{"batchId": "b-qu", "syncTrigger": "scheduled", "events": _run_events("r-qu", 1, "scheduled")}],
     )
     assert rc_qu == 1 and st_qu["status"] != "FIELD_OBSERVED_OK"
-    assert st_qu["deviceCoverage"]["byDevice"]["inst-1"] in ("queue_state_unknown", "server_received_only", "receipt_evidence_invalid")
+    assert st_qu["deviceCoverage"]["byDevice"]["inst-1"] in (
+        "queue_state_unknown",
+        "server_received_only",
+        "receipt_evidence_invalid",
+    )
     assert st_qu["deviceTimeline"]["inst-1"]["postLatest"]["serverReceived"] is True
 
     # 10. R2 counterexample: stale queue 0 at 12:05 followed by NULL at 12:15 -> MUST NOT reuse stale 0
@@ -1100,7 +1104,11 @@ def test_p12_0_real_api_sync_trigger_and_queue_evidence_to_observer(tmp_path: Pa
         ],
     )
     assert rc_stale_q == 1 and st_stale_q["status"] != "FIELD_OBSERVED_OK"
-    assert st_stale_q["deviceCoverage"]["byDevice"]["inst-1"] in ("queue_state_unknown", "server_received_only", "receipt_evidence_invalid")
+    assert st_stale_q["deviceCoverage"]["byDevice"]["inst-1"] in (
+        "queue_state_unknown",
+        "server_received_only",
+        "receipt_evidence_invalid",
+    )
 
     # 11. Exact half-open window boundaries [12:00:00, 14:00:00): 11:59:59 excluded, 12:00:00 & 13:59:59 included
     rc_bnd, st_bnd = _run_api_case(
