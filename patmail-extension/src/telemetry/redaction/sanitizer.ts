@@ -86,7 +86,7 @@ const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /[A-Za-z]:\\(?:[^\s\\/:*?"<>|\r\n]+\\)*[^\s\\/:*?"<>|\r\n]*/g,
   /(?:\/(?:Users|home|var|etc|tmp|opt|srv|root)\/[^\s"'<>]+)/g,
   /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
-  /(?<!\d)1[3-9]\d{9}(?!\d)/g,
+  /(?<![0-9A-Za-z])1[3-9]\d{9}(?![0-9A-Za-z])/g,
   /\b(?:CN|PCT\/CN|US|EP)\d{6,14}(?:\.\d|[A-Z]\d?)?\b/gi,
 ]
 

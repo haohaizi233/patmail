@@ -65,6 +65,16 @@ describe('Telemetry sanitization & redaction', () => {
     expect(event.attributes).toEqual({ module: 'easy-bridge', httpStatus: 500 })
   })
 
+  it('does not flag UUID runtime IDs as Chinese mobile numbers while still redacting real phones', () => {
+    expect(detectContainsSensitiveContent('run_00000000-0000-4000-8000-a13812345678')).toBe(false)
+    expect(detectContainsSensitiveContent('run_00000000-0000-4000-8000-13812345678f')).toBe(false)
+    expect(detectContainsSensitiveContent('run_00000000-0000-4000-8000-138123456789')).toBe(false)
+
+    expect(detectContainsSensitiveContent('联系人张三13800138000')).toBe(true)
+    expect(detectContainsSensitiveContent('phone=13912345678')).toBe(true)
+    expect(sanitizeTelemetryString('手机：18371011021')).toBe('手机:[REDACTED]')
+  })
+
   it('produces deterministic PII-free error fingerprints', () => {
     const a = buildErrorFingerprint({
       workflowId: 'feeReduce',
