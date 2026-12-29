@@ -274,26 +274,65 @@ def test_r03_flush_pending_finish_matrix_and_duplicate_anti_inflation(tmp_path: 
                 headers=auth,
             )
             assert rb.status_code == 200 and len(rb.json()["duplicateEventIds"]) == 2
-            payload = {"leaseGeneration": 1, "attempt": 1, "resultStatus": "succeeded", "targetCount": 2, "acceptedCount": 0, "duplicateCount": 2}
+            payload = {
+                "leaseGeneration": 1,
+                "attempt": 1,
+                "resultStatus": "succeeded",
+                "targetCount": 2,
+                "acceptedCount": 0,
+                "duplicateCount": 2,
+            }
         elif case == "dup_inflate":
             evs = _make_events("dev-m", "inflate", 2, stamp)
-            assert client.post("/api/v1/telemetry/events/batch", json=_batch_payload("dev-m", "b-inf-0", cmd_id, 1, evs), headers=auth).status_code == 200
+            assert (
+                client.post(
+                    "/api/v1/telemetry/events/batch", json=_batch_payload("dev-m", "b-inf-0", cmd_id, 1, evs), headers=auth
+                ).status_code
+                == 200
+            )
             for j in range(1, 5):
-                assert client.post("/api/v1/telemetry/events/batch", json=_batch_payload("dev-m", f"b-inf-{j}", cmd_id, 1, evs), headers=auth).status_code == 200
+                assert (
+                    client.post(
+                        "/api/v1/telemetry/events/batch", json=_batch_payload("dev-m", f"b-inf-{j}", cmd_id, 1, evs), headers=auth
+                    ).status_code
+                    == 200
+                )
             # Try to claim 10/10 using 4 duplicate replays of the same 2 unique events
-            payload = {"leaseGeneration": 1, "attempt": 1, "resultStatus": "succeeded", "targetCount": 10, "acceptedCount": 2, "duplicateCount": 8}
+            payload = {
+                "leaseGeneration": 1,
+                "attempt": 1,
+                "resultStatus": "succeeded",
+                "targetCount": 10,
+                "acceptedCount": 2,
+                "duplicateCount": 8,
+            }
         elif case == "zero":
             payload = {"leaseGeneration": 1, "attempt": 1, "resultStatus": "succeeded", "targetCount": 0, "acceptedCount": 0}
         else:
             evs = _make_events("dev-m", case, 2, stamp)
-            rb = client.post("/api/v1/telemetry/events/batch", json=_batch_payload("dev-m", f"b-{case}", cmd_id, 1, evs), headers=auth)
+            rb = client.post(
+                "/api/v1/telemetry/events/batch", json=_batch_payload("dev-m", f"b-{case}", cmd_id, 1, evs), headers=auth
+            )
             assert rb.status_code == 200 and len(rb.json()["acceptedEventIds"]) == 2
             if case == "good":
                 payload = {"leaseGeneration": 1, "attempt": 1, "resultStatus": "succeeded", "targetCount": 2, "acceptedCount": 2}
             elif case == "99":
-                payload = {"leaseGeneration": 1, "attempt": 1, "resultStatus": "succeeded", "targetCount": 99, "acceptedCount": 99}
+                payload = {
+                    "leaseGeneration": 1,
+                    "attempt": 1,
+                    "resultStatus": "succeeded",
+                    "targetCount": 99,
+                    "acceptedCount": 99,
+                }
             else:  # pending
-                payload = {"leaseGeneration": 1, "attempt": 1, "resultStatus": "succeeded", "targetCount": 2, "acceptedCount": 1, "pendingCount": 1}
+                payload = {
+                    "leaseGeneration": 1,
+                    "attempt": 1,
+                    "resultStatus": "succeeded",
+                    "targetCount": 2,
+                    "acceptedCount": 1,
+                    "pendingCount": 1,
+                }
 
         fin = client.post(f"/api/v1/telemetry/sync-commands/{cmd_id}/finish", json=payload, headers=auth)
         return fin.status_code, fin.json()
@@ -328,7 +367,14 @@ def test_r04_reconcile_retained_all_existing_backfilled_unrecoverable_and_cancel
     assert (
         client.post(
             "/api/v1/telemetry/events/batch",
-            json={"protocolVersion": 1, "batchId": "b-init", "installationId": "dev-rec", "firstSequence": 1, "lastSequence": 2, "events": evs},
+            json={
+                "protocolVersion": 1,
+                "batchId": "b-init",
+                "installationId": "dev-rec",
+                "firstSequence": 1,
+                "lastSequence": 2,
+                "events": evs,
+            },
             headers=auth,
         ).status_code
         == 200
@@ -342,7 +388,9 @@ def test_r04_reconcile_retained_all_existing_backfilled_unrecoverable_and_cancel
         json={
             "leaseGeneration": 1,
             "pageIndex": 0,
-            "eventRefs": [{"eventId": e["eventId"], "occurredAt": stamp, "workflowId": "hague", "sequence": e["sequence"]} for e in evs],
+            "eventRefs": [
+                {"eventId": e["eventId"], "occurredAt": stamp, "workflowId": "hague", "sequence": e["sequence"]} for e in evs
+            ],
         },
         headers=auth,
     )
@@ -355,7 +403,14 @@ def test_r04_reconcile_retained_all_existing_backfilled_unrecoverable_and_cancel
             "resultStatus": "succeeded",
             "targetCount": 2,
             "acceptedCount": 0,
-            "reconcileSummary": {"scannedCount": 2, "existingCount": 2, "missingRecoverableCount": 0, "initialMissingCount": 0, "recoveredCount": 0, "remainingMissingCount": 0},
+            "reconcileSummary": {
+                "scannedCount": 2,
+                "existingCount": 2,
+                "missingRecoverableCount": 0,
+                "initialMissingCount": 0,
+                "recoveredCount": 0,
+                "remainingMissingCount": 0,
+            },
         },
         headers=auth,
     )
@@ -393,7 +448,13 @@ def test_r04_reconcile_retained_all_existing_backfilled_unrecoverable_and_cancel
             "targetCount": 2,
             "acceptedCount": 1,
             "missingCount": 0,
-            "reconcileSummary": {"scannedCount": 2, "existingCount": 1, "initialMissingCount": 1, "recoveredCount": 1, "remainingMissingCount": 0},
+            "reconcileSummary": {
+                "scannedCount": 2,
+                "existingCount": 1,
+                "initialMissingCount": 1,
+                "recoveredCount": 1,
+                "remainingMissingCount": 0,
+            },
         },
         headers=auth,
     )
@@ -406,13 +467,21 @@ def test_r04_reconcile_retained_all_existing_backfilled_unrecoverable_and_cancel
     assert (
         client.post(
             f"/api/v1/telemetry/sync-commands/{cmd3}/reconcile",
-            json={"leaseGeneration": 1, "pageIndex": 0, "eventRefs": [{"eventId": miss3[0]["eventId"], "occurredAt": stamp, "workflowId": "hague", "sequence": 4}]},
+            json={
+                "leaseGeneration": 1,
+                "pageIndex": 0,
+                "eventRefs": [{"eventId": miss3[0]["eventId"], "occurredAt": stamp, "workflowId": "hague", "sequence": 4}],
+            },
             headers=auth,
         ).status_code
         == 200
     )
-    assert client.post(f"/api/v1/admin/sync-commands/{cmd3}/cancel", json={"reason": "补传前取消"}, headers=hdrs).status_code == 200
-    rb3 = client.post("/api/v1/telemetry/events/batch", json=_batch_payload("dev-rec", "b-repair-3", cmd3, 1, miss3), headers=auth)
+    assert (
+        client.post(f"/api/v1/admin/sync-commands/{cmd3}/cancel", json={"reason": "补传前取消"}, headers=hdrs).status_code == 200
+    )
+    rb3 = client.post(
+        "/api/v1/telemetry/events/batch", json=_batch_payload("dev-rec", "b-repair-3", cmd3, 1, miss3), headers=auth
+    )
     assert rb3.status_code == 409 and rb3.json()["detail"]["errorCode"] == "COMMAND_CANCELLED"
 
 
@@ -486,7 +555,9 @@ def test_r01_dual_backend_concurrent_cancel_and_ingest(managed_db_url: str) -> N
     evs = _make_events("dev-race", "race", 2, stamp)
 
     def _do_cancel() -> int:
-        return client.post(f"/api/v1/admin/sync-commands/{cmd_id}/cancel", json={"reason": "并发取消测试"}, headers=hdrs).status_code
+        return client.post(
+            f"/api/v1/admin/sync-commands/{cmd_id}/cancel", json={"reason": "并发取消测试"}, headers=hdrs
+        ).status_code
 
     def _do_ingest() -> tuple[int, str | None]:
         r = client.post("/api/v1/telemetry/events/batch", json=_batch_payload("dev-race", "b-race", cmd_id, 1, evs), headers=auth)
@@ -513,7 +584,9 @@ def test_r01_dual_backend_concurrent_cancel_and_ingest(managed_db_url: str) -> N
 
     # After both settle, ANY brand-new batch MUST be rejected 409 COMMAND_CANCELLED
     after_evs = _make_events("dev-race", "after", 2, stamp, start_seq=10)
-    r_after = client.post("/api/v1/telemetry/events/batch", json=_batch_payload("dev-race", "b-after", cmd_id, 1, after_evs), headers=auth)
+    r_after = client.post(
+        "/api/v1/telemetry/events/batch", json=_batch_payload("dev-race", "b-after", cmd_id, 1, after_evs), headers=auth
+    )
     assert r_after.status_code == 409 and r_after.json()["detail"]["errorCode"] == "COMMAND_CANCELLED"
 
     fin = client.post(

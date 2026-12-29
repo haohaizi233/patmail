@@ -827,9 +827,7 @@ class RemoteSyncRepository:
         and eliminate AB-BA deadlocks across concurrent workers.
         """
         cur.execute(
-            self.db.adapt_sql(
-                "SELECT organization_id, credential_revoked FROM installations WHERE installation_id = ?"
-            ),
+            self.db.adapt_sql("SELECT organization_id, credential_revoked FROM installations WHERE installation_id = ?"),
             (inst_id,),
         )
         inst_row = cur.fetchone()
@@ -843,9 +841,7 @@ class RemoteSyncRepository:
 
         for_update = " FOR UPDATE" if self.db.is_postgres else ""
         cur.execute(
-            self.db.adapt_sql(
-                f"SELECT * FROM sync_commands WHERE organization_id = ? AND command_id = ?{for_update}"
-            ),
+            self.db.adapt_sql(f"SELECT * FROM sync_commands WHERE organization_id = ? AND command_id = ?{for_update}"),
             (org_id, command_id),
         )
         cmd_row = cur.fetchone()
@@ -956,9 +952,7 @@ class RemoteSyncRepository:
                 try:
                     _d, _c, ev_us = parse_rfc3339_utc(str(ev_obj.occurredAt))
                 except ValueError as exc:
-                    raise RemoteSyncError(
-                        400, "COMMAND_FILTER_SCOPE_VIOLATION", "事件时间无效，超出冻结过滤范围"
-                    ) from exc
+                    raise RemoteSyncError(400, "COMMAND_FILTER_SCOPE_VIOLATION", "事件时间无效，超出冻结过滤范围") from exc
                 if (f_from_us is not None and ev_us < f_from_us) or (f_to_us is not None and ev_us >= f_to_us):
                     raise RemoteSyncError(
                         400, "COMMAND_FILTER_SCOPE_VIOLATION", f"事件 {ev_obj.eventId} 时间超出命令冻结过滤范围"
@@ -1174,7 +1168,9 @@ class RemoteSyncRepository:
             dead_letter_count = int(payload.get("deadLetterCount") or 0)
             missing_count = int(payload.get("missingCount") or 0)
             error_code = payload.get("errorCode")
-            reconcile_summary_out: dict[str, Any] | None = dict(reconcile_summary_in) if reconcile_summary_in is not None else None
+            reconcile_summary_out: dict[str, Any] | None = (
+                dict(reconcile_summary_in) if reconcile_summary_in is not None else None
+            )
 
             # Cancellation and expiration strictly override optimistic terminal claims
             if cmd.get("cancelled_at") and result_status in ("succeeded", "empty"):
