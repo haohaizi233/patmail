@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useDashboardFilters } from '../../composables/useDashboardFilters'
 import { usePermissions } from '../../composables/usePermissions'
 import { useSession } from '../../composables/useSession'
@@ -8,8 +9,11 @@ import type { InstallationItem } from '../../services/api'
 import {
   fetchInstallationDetail,
   fetchInstallations,
+  fetchWindowCoverage,
   issueEnrollmentToken,
   revokeInstallation,
+  type WindowCoverageDeviceItem,
+  type WindowCoverageResponse,
 } from '../../services/administration-api'
 import { CHART_COLORS } from '../../utils/chart-format'
 import { formatDateTimeInTz, formatDuration } from '../../utils/duration-format'
@@ -22,11 +26,16 @@ import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
 
+const route = useRoute()
+const router = useRouter()
 const { token } = useSession()
 const { canIssueEnrollment, canWriteInstallations } = usePermissions()
 const { reportTimezone } = useDashboardFilters()
 
 const items = ref<InstallationItem[]>([])
+const windowCoverage = ref<WindowCoverageResponse | null>(null)
+const activeCategory = ref<'all' | 'business_upload_verified' | 'empty_check_verified' | 'unverified'>('all')
+const activeReason = ref(typeof route.query.windowReason === 'string' ? route.query.windowReason : '')
 const loading = ref(false)
 const error = ref('')
 
@@ -53,13 +62,54 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    const res = await fetchInstallations(token.value)
+    const [res, cov] = await Promise.all([
+      fetchInstallations(token.value),
+      fetchWindowCoverage(token.value).catch(() => null),
+    ])
     items.value = res.items
+    windowCoverage.value = cov
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载终端列表失败'
   } finally {
     loading.value = false
   }
+}
+
+const coverageByInst = computed(() => {
+  const m = new Map<string, WindowCoverageDeviceItem>()
+  for (const d of windowCoverage.value?.devices ?? []) {
+    m.set(d.installationId, d)
+  }
+  return m
+})
+
+const filteredItems = computed(() => {
+  return items.value.filter(inst => {
+    const cov = coverageByInst.value.get(inst.installation_id)
+    if (activeReason.value) {
+      return cov?.reasonCode === activeReason.value
+    }
+    if (activeCategory.value !== 'all') {
+      return cov?.category === activeCategory.value
+    }
+    return true
+  })
+})
+
+const selectedCoverage = computed(() => {
+  const id = selectedDetail.value?.installation.installation_id
+  return id ? coverageByInst.value.get(id) ?? null : null
+})
+
+function goToDeviceRuns(instId: string): void {
+  drawerOpen.value = false
+  void router.push({
+    path: '/runs',
+    query: {
+      installationId: instId,
+      ...(windowCoverage.value?.windowDate ? { from: windowCoverage.value.windowDate, to: windowCoverage.value.windowDate } : {}),
+    },
+  })
 }
 
 async function onIssue(): Promise<void> {
@@ -151,18 +201,25 @@ const stats = computed(() => {
       <div class="card-head">
         <h3 class="card-title">
           终端健康清单
-          <span class="badge neutral">{{ items.length }}</span>
+          <span class="badge neutral">{{ filteredItems.length }}</span>
         </h3>
         <span class="card-sub">队列数量仅展示服务端已接收到的上报快照，未上报显示为未知</span>
       </div>
-      <div v-if="items.length" class="table-wrap">
+      <div v-if="windowCoverage" class="filter-bar" style="margin-bottom: 10px" data-testid="window-filter-chips">
+        <button type="button" class="btn sm" :class="activeCategory === 'all' && !activeReason ? 'primary' : 'ghost'" @click="activeCategory = 'all'; activeReason = ''">全部 ({{ items.length }})</button>
+        <button type="button" class="btn sm" :class="activeCategory === 'business_upload_verified' && !activeReason ? 'primary' : 'ghost'" @click="activeCategory = 'business_upload_verified'; activeReason = ''">业务已验证 ({{ windowCoverage.businessUploadVerifiedCount }})</button>
+        <button type="button" class="btn sm" :class="activeCategory === 'empty_check_verified' && !activeReason ? 'primary' : 'ghost'" @click="activeCategory = 'empty_check_verified'; activeReason = ''">无业务检查 ({{ windowCoverage.emptyCheckVerifiedCount }})</button>
+        <button type="button" class="btn sm" :class="activeCategory === 'unverified' && !activeReason ? 'primary' : 'ghost'" @click="activeCategory = 'unverified'; activeReason = ''">待核实 ({{ windowCoverage.unverifiedCount }})</button>
+        <button v-if="activeReason" type="button" class="btn sm primary" @click="activeReason = ''">清除原因：{{ activeReason }} ×</button>
+      </div>
+      <div v-if="filteredItems.length" class="table-wrap">
         <table>
           <thead>
             <tr>
               <th>终端 ID</th>
               <th>部门</th>
               <th>扩展版本</th>
-              <th>兼容目标</th>
+              <th>窗口判定</th>
               <th>最近业务上报</th>
               <th>最近同步错误</th>
               <th>健康状态</th>
@@ -170,11 +227,16 @@ const stats = computed(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="inst in items" :key="inst.installation_id" class="row-clickable" @click="openDetail(inst.installation_id)">
+            <tr v-for="inst in filteredItems" :key="inst.installation_id" class="row-clickable" @click="openDetail(inst.installation_id)">
               <td class="mono" :title="inst.installation_id">{{ maskInstallationId(inst.installation_id) }}</td>
               <td>{{ inst.department_id || '未分配部门' }}</td>
               <td class="mono">{{ inst.extension_version }}</td>
-              <td class="mono muted">{{ inst.compatibility_target || '—' }}</td>
+              <td>
+                <span v-if="coverageByInst.get(inst.installation_id)" class="badge" :class="coverageByInst.get(inst.installation_id)?.category === 'business_upload_verified' ? 'ok' : coverageByInst.get(inst.installation_id)?.category === 'empty_check_verified' ? 'info' : 'warn'">
+                  {{ coverageByInst.get(inst.installation_id)?.reasonLabelZh }}
+                </span>
+                <span v-else class="muted">—</span>
+              </td>
               <td class="mono nowrap">{{ formatDateTimeInTz(inst.last_received_at, reportTimezone, '从未上报') }}</td>
               <td class="text-error">{{ inst.last_sync_error || '—' }}</td>
               <td><StatusBadge :status="inst.healthStatus" :label="inst.healthStatus === 'healthy' ? '健康' : inst.healthStatus === 'delayed' ? '延迟' : inst.healthStatus === 'stale' ? '久未上报' : inst.healthStatus === 'sync_failed' ? '同步失败' : '未知'" /></td>
@@ -201,6 +263,15 @@ const stats = computed(() => {
           <div><span class="muted">完整终端 ID：</span><code class="mono">{{ selectedDetail.installation.installation_id }}</code></div>
           <div><span class="muted">策略应用：</span><StatusBadge :status="selectedDetail.policyState.state" :label="`${selectedDetail.policyState.state} (rev ${selectedDetail.policyState.appliedRevision ?? '—'} / ${selectedDetail.policyState.targetRevision ?? '—'})`" /></div>
           <div><span class="muted">已知队列快照：</span><strong>{{ selectedDetail.installation.estimated_queue_size ?? '未知' }}</strong></div>
+          <template v-if="selectedCoverage">
+            <div><span class="muted">窗口结论：</span><strong>{{ selectedCoverage.reasonLabelZh }}</strong>（<code class="mono">{{ selectedCoverage.reasonCode }}</code>）</div>
+            <div><span class="muted">会话 ID / 策略：</span><code class="mono">{{ selectedCoverage.matchedSessionId || '—' }}</code> · rev {{ selectedCoverage.policyRevision ?? '—' }}</div>
+            <div><span class="muted">期初目标 / 已确认 / 待传 / 在途：</span><span class="tabular">{{ selectedCoverage.cohortTargetCount ?? '—' }} / {{ selectedCoverage.cohortAckedCount ?? '—' }} / {{ selectedCoverage.pendingCount ?? '—' }} / {{ selectedCoverage.inFlightCount ?? '—' }}</span></div>
+            <div v-if="selectedCoverage.category === 'empty_check_verified'" class="muted" style="font-size: 12px">本次为空检查，无运行记录。</div>
+            <div v-else-if="selectedCoverage.runCount > 0">
+              <button type="button" class="btn sm ghost" @click="goToDeviceRuns(selectedDetail.installation.installation_id)">查看关联运行记录 →</button>
+            </div>
+          </template>
         </div>
         <h4>最近上报批次（发送前队列快照）</h4>
         <div v-if="selectedDetail.recentBatches.length" class="table-wrap">

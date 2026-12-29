@@ -98,6 +98,24 @@ onMounted(() => load())
 
       <ReconciliationSummary :reconciliation="report" />
 
+      <section v-if="(report as any).windowSyncEvidence" class="card" data-testid="reconciliation-window-evidence">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h3 class="card-title">午间同步证据核验</h3>
+            <span class="card-sub">与管理总览、终端健康和告警共享同一服务端验证器</span>
+          </div>
+          <span class="badge" :class="(report as any).windowSyncEvidence.scheduledBusinessUploadVerified || (report as any).windowSyncEvidence.scheduledEmptyVerified ? 'ok' : 'warn'">
+            {{ (report as any).windowSyncEvidence.receiptVerificationLabelZh || (report as any).windowSyncEvidence.receiptVerificationReason || '待核实' }}
+          </span>
+        </div>
+        <div class="kv-inline">
+          <span>原因码：<code class="mono">{{ (report as any).windowSyncEvidence.receiptVerificationReason || '—' }}</code></span>
+          <span>闭合类型：<code class="mono">{{ (report as any).windowSyncEvidence.closureKind || 'none' }}</code></span>
+          <span>匹配会话：<code class="mono">{{ (report as any).windowSyncEvidence.matchedSessionId || '—' }}</code></span>
+          <span>服务端可证上界：<strong class="tabular">{{ (report as any).windowSyncEvidence.provableBatchEventBound ?? '—' }}</strong></span>
+        </div>
+      </section>
+
       <section v-if="quality" class="card" data-testid="layered-data-quality-card">
         <div class="card-head">
           <div class="card-title-group">
@@ -152,6 +170,7 @@ onMounted(() => load())
 
 <style scoped>
 .page-stack { display: flex; flex-direction: column; gap: var(--space-4); }
+.kv-inline { display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px; color: var(--text-secondary); }
 .dq-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
 .dq-layer { border: 1px solid var(--border-default); border-radius: var(--radius-md); padding: 12px; background: var(--bg-subtle); }
 .dq-layer-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }

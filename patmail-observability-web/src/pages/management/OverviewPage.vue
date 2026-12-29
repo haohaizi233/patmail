@@ -16,6 +16,7 @@ import type {
 import { apiGet, unitLabel, type OverviewMetrics } from '../../services/api'
 import { buildQueryString } from '../../services/api-client'
 import { fetchWorkflowRanking } from '../../services/analytics-api'
+import { fetchWindowCoverage, type WindowCoverageResponse } from '../../services/administration-api'
 import { fetchActivityHeatmap, fetchAnalyticsOverview, fetchAnalyticsTrends } from '../../services/overview-api'
 import { CHART_COLORS } from '../../utils/chart-format'
 import { summarizeMultiUnitVerification } from '../../utils/metric-semantics'
@@ -55,6 +56,9 @@ const rankingErr = ref('')
 
 const heatmap = ref<ActivityHeatmapResponse | null>(null)
 const heatmapErr = ref('')
+
+const windowCoverage = ref<WindowCoverageResponse | null>(null)
+const windowCoverageErr = ref('')
 
 const trendMetric = ref<TrendMetric>('totalRuns')
 const trendStyle = ref<TrendStyle>('area')
@@ -282,8 +286,29 @@ async function loadHeatmap(): Promise<void> {
   }
 }
 
+async function loadWindowCoverage(): Promise<void> {
+  if (!token.value) return
+  const req = begin('window-coverage')
+  windowCoverageErr.value = ''
+  try {
+    const res = await fetchWindowCoverage(
+      token.value,
+      {
+        departmentId: filters.value.departmentId || undefined,
+      },
+      req.signal,
+    )
+    if (!req.isCurrent()) return
+    windowCoverage.value = res
+  } catch (err) {
+    if (!req.isCurrent()) return
+    windowCoverage.value = null
+    windowCoverageErr.value = err instanceof Error ? err.message : '同步窗口覆盖加载失败'
+  }
+}
+
 function loadAll(): void {
-  void Promise.allSettled([loadOverview(), loadTrends(), loadRanking(), loadHeatmap()])
+  void Promise.allSettled([loadOverview(), loadTrends(), loadRanking(), loadHeatmap(), loadWindowCoverage()])
 }
 
 watch(queryParamsKey, () => loadAll())
@@ -491,6 +516,51 @@ function onInsightNavigate(item: AttentionItem): void {
       @open-installations="goTo('/installations')"
       @open-reconciliation="goTo('/reconciliation')"
     />
+
+    <section v-if="windowCoverage" class="card" data-testid="window-coverage-card">
+      <div class="card-head">
+        <div class="card-title-group">
+          <h3 class="card-title">午间同步窗口覆盖（{{ windowCoverage.windowDate }}）</h3>
+          <span class="card-sub">
+            [{{ windowCoverage.windowStart }}, {{ windowCoverage.windowEnd }}) {{ windowCoverage.timezone }} · 策略 rev {{ windowCoverage.policyRevision }}
+          </span>
+        </div>
+        <span class="badge" :class="windowCoverage.inProgress ? 'info' : windowCoverage.unverifiedCount === 0 && windowCoverage.rosterCount > 0 ? 'ok' : 'warn'">
+          {{ windowCoverage.inProgress ? '窗口进行中' : '窗口已闭合' }}
+        </span>
+      </div>
+      <div v-if="windowCoverage.rosterCount === 0" class="muted" style="font-size: 13px">暂无适用终端</div>
+      <div v-else class="window-cov-grid">
+        <div class="wc-stat">
+          <span class="wc-label">按时检查覆盖</span>
+          <strong class="tabular">{{ windowCoverage.checkExecutedCount }} / {{ windowCoverage.rosterCount }}（{{ formatPercent(windowCoverage.checkCoverageRate) }}）</strong>
+        </div>
+        <div class="wc-stat">
+          <span class="wc-label">已验证业务上传</span>
+          <strong class="tabular">{{ windowCoverage.businessUploadVerifiedCount }} 台</strong>
+          <small class="muted">占名单 {{ formatPercent(windowCoverage.businessUploadShare) }}</small>
+        </div>
+        <div class="wc-stat">
+          <span class="wc-label">无业务检查已验证</span>
+          <strong class="tabular">{{ windowCoverage.emptyCheckVerifiedCount }} 台</strong>
+        </div>
+        <div class="wc-stat">
+          <span class="wc-label">待核实</span>
+          <strong class="tabular">{{ windowCoverage.unverifiedCount }} 台</strong>
+        </div>
+      </div>
+      <div v-if="Object.keys(windowCoverage.unverifiedByReason).length" class="wc-reasons">
+        <button
+          v-for="(cnt, code) in windowCoverage.unverifiedByReason"
+          :key="code"
+          type="button"
+          class="wc-chip"
+          @click="router.push({ path: '/installations', query: { windowReason: code } })"
+        >
+          {{ code }}：{{ cnt }}
+        </button>
+      </div>
+    </section>
 
     <ErrorState v-if="overviewErr && !overview" :message="overviewErr" @retry="loadOverview" />
 
@@ -709,4 +779,31 @@ function onInsightNavigate(item: AttentionItem): void {
   flex-direction: column;
   gap: var(--space-4);
 }
+.window-cov-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+}
+.wc-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+}
+.wc-label { font-size: 12px; color: var(--text-secondary); }
+.wc-stat strong { font-size: 18px; color: var(--text-primary); }
+.wc-reasons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.wc-chip {
+  font-size: 12px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.wc-chip:hover { border-color: var(--brand-primary); color: var(--brand-primary); }
 </style>

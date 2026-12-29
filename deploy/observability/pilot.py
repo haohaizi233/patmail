@@ -732,6 +732,7 @@ _PHASE_RANK = {"pre": 0, "window": 1, "post": 2}
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _COVERAGE_KEYS = (
     "reported_in_window",
+    "scheduled_empty_checked",
     "historical_only",
     "never_reported",
     "stale",
@@ -888,6 +889,8 @@ def _classify_device_coverage(
                 statuses[inst_id] = "catchup_only"
             elif trig_status == "retry_origin_unknown":
                 statuses[inst_id] = "retry_origin_unknown"
+            elif trig_status == "no_batches" and bool(dev_m.get("scheduledEmptyVerified")):
+                statuses[inst_id] = "scheduled_empty_checked"
             elif trig_status in ("trigger_missing", "no_batches", "") or not bool(dev_m.get("hasScheduledSync")):
                 statuses[inst_id] = "trigger_evidence_missing" if in_win else "post_window_backfill"
             elif dev_m.get("policyVersionMismatch") or receipt_reason == "policy_version_mismatch":
@@ -1026,7 +1029,10 @@ def _evaluate_observe_verdict(state: dict[str, Any]) -> tuple[str, list[str]]:
         f"DEVICES_{bad_key.upper()}:{cov_summary[bad_key]}" for bad_key in blocking_keys if int(cov_summary.get(bad_key) or 0) > 0
     )
     if int(cov_summary.get("reported_in_window") or 0) < 1:
-        anomalies.append("NO_DEVICE_REPORTED_IN_WINDOW")
+        if int(cov_summary.get("scheduled_empty_checked") or 0) > 0:
+            anomalies.append("NO_BUSINESS_UPLOAD_IN_WINDOW")
+        else:
+            anomalies.append("NO_DEVICE_REPORTED_IN_WINDOW")
 
     if not anomalies:
         return "FIELD_OBSERVED_OK", []
@@ -1140,22 +1146,35 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
     eff_win_end = str(getattr(args, "window_end", "") or "").strip()
     eff_tz = str(getattr(args, "timezone", "") or "").strip()
     active_policy_rev: int | None = None
+    config_fetch_failed = False
     if args.server_url and (not eff_win_start or not eff_win_end or not eff_tz):
-        with contextlib.suppress(Exception):
-            live_cfg = _fetch_json(f"{args.server_url.rstrip('/')}/api/v1/telemetry/config", timeout=5)
+        try:
+            live_cfg = _fetch_json(f"{args.server_url.rstrip('/')}/api/v1/telemetry/config", token=token, timeout=5)
             eff_win_start = eff_win_start or str(live_cfg.get("windowStart") or "")
             eff_win_end = eff_win_end or str(live_cfg.get("windowEnd") or "")
             eff_tz = eff_tz or str(live_cfg.get("timezone") or "")
             if live_cfg.get("policyRevision") is not None:
                 active_policy_rev = int(live_cfg["policyRevision"])
+        except Exception:
+            config_fetch_failed = True
     eff_win_start = eff_win_start or "12:00"
     eff_win_end = eff_win_end or "14:00"
     eff_tz = eff_tz or "Asia/Shanghai"
     win_start, win_end = _shanghai_window_bounds(args.date, eff_win_start, eff_win_end, eff_tz)
+    win_duration_sec = int((win_end - win_start).total_seconds())
+    if win_duration_sec < min_win_span_sec:
+        print(
+            f"WINDOW_TOO_SHORT_FOR_SAMPLING_PLAN: window={win_duration_sec}s < minWindowSpanSec={min_win_span_sec}s. "
+            f"Use --min-window-span-sec {max(0, win_duration_sec // 2)} or wider window bounds.",
+            file=sys.stderr,
+        )
+        return 2
     state["window"] = f"{eff_win_start}-{eff_win_end}"
     state["windowStart"] = eff_win_start
     state["windowEnd"] = eff_win_end
     state["timezone"] = eff_tz
+    if config_fetch_failed:
+        state["configFetchFailed"] = True
     if active_policy_rev is not None:
         state["activePolicyRevision"] = active_policy_rev
     deadline = time.monotonic() + duration_sec
@@ -1321,6 +1340,7 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                                 "postAckResult": post_ack_result,
                                 "receiptVerificationReason": receipt_reason,
                                 "scheduledBusinessUploadVerified": bool(wse.get("scheduledBusinessUploadVerified")),
+                                "scheduledEmptyVerified": bool(wse.get("scheduledEmptyVerified")),
                                 "latestPolicyRevision": latest_pol_rev,
                                 "policyVersionMismatch": pol_mismatch,
                                 "serverReceived": int(dev_rec.get("receivedBatchEvents") or 0) > 0,
@@ -1373,11 +1393,46 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
         time.sleep(min(interval_sec, max(0.0, deadline - time.monotonic())))
 
     status, anomalies = _evaluate_observe_verdict(state)
+    if (
+        state.get("configFetchFailed")
+        and args.profile == "pilot"
+        and not (getattr(args, "window_start", "") and getattr(args, "window_end", ""))
+    ):
+        if "CONFIG_UNAVAILABLE" not in anomalies:
+            anomalies.append("CONFIG_UNAVAILABLE")
+        if status == "FIELD_OBSERVED_OK":
+            status = "PENDING_FIELD"
     state["status"] = status
     state["anomalies"] = anomalies
     state["updatedAt"] = _now_iso()
-    out.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(json.dumps(state, indent=2, ensure_ascii=False))
+    serialized = json.dumps(state, indent=2, ensure_ascii=False) + "\n"
+    tmp_out = out.with_suffix(out.suffix + ".tmp")
+    tmp_out.write_text(serialized, encoding="utf-8")
+    tmp_out.replace(out)
+
+    sanitized_out = str(getattr(args, "sanitized_out", "") or "").strip()
+    if sanitized_out:
+        alias_map = {dev_id: f"device-{idx:02d}" for idx, dev_id in enumerate(sorted(expected_set), start=1)}
+        sanitized_state = {
+            **state,
+            "expectedDevices": [alias_map.get(d, d) for d in state.get("expectedDevices") or []],
+            "deviceCoverage": {
+                "byDevice": {alias_map.get(k, k): v for k, v in ((state.get("deviceCoverage") or {}).get("byDevice") or {}).items()},
+                "summary": (state.get("deviceCoverage") or {}).get("summary") or {},
+            },
+            "samples": [
+                {k: v for k, v in s.items() if k not in ("perDeviceMetrics", "inWindowInstallations")} for s in state.get("samples") or []
+            ],
+            "deviceTimeline": {},
+            "sanitizedCopy": True,
+        }
+        s_path = Path(sanitized_out)
+        s_path.parent.mkdir(parents=True, exist_ok=True)
+        s_tmp = s_path.with_suffix(s_path.suffix + ".tmp")
+        s_tmp.write_text(json.dumps(sanitized_state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        s_tmp.replace(s_path)
+
+    print(serialized.rstrip("\n"))
     if status == "FIELD_ANOMALY":
         return 1
     if require_field_ok and status != "FIELD_OBSERVED_OK":
@@ -1479,6 +1534,7 @@ def main() -> int:
     p_ow.add_argument("--duration-sec", type=int, default=0)
     p_ow.add_argument("--interval-sec", type=int, default=60)
     p_ow.add_argument("--out", default="")
+    p_ow.add_argument("--sanitized-out", default="", help="Optional path to write an alias-masked shareable copy")
 
     p_stop = sub.add_parser("stop", help="Stop containers while preserving database volumes")
     add_common(p_stop)

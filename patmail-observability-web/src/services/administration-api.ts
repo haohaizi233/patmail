@@ -137,6 +137,73 @@ export function fetchLayeredDataQuality(token: string, signal?: AbortSignal): Pr
   return requestJson<LayeredDataQualityResponse>('GET', '/api/v1/analytics/data-quality', token, { signal })
 }
 
+export interface WindowCoverageDeviceItem {
+  installationId: string
+  maskedInstallationId: string
+  departmentId: string
+  extensionVersion: string | null
+  category: 'business_upload_verified' | 'empty_check_verified' | 'unverified'
+  reasonCode: string
+  reasonLabelZh: string
+  closureKind: string
+  scheduledBusinessUploadVerified: boolean
+  scheduledEmptyVerified: boolean
+  scheduledCheckVerified: boolean
+  runCount: number
+  lastSyncAt: string | null
+  lastReceivedAt: string | null
+  matchedSessionId?: string | null
+  batchCount?: number
+  scheduledBatchCount?: number
+  sessionBatchCount?: number
+  provableBatchEventBound?: number | null
+  latestBatchReceivedAt?: string | null
+  receiptReceivedAt?: string | null
+  policyRevision?: number | null
+  cohortTargetCount?: number | null
+  cohortAckedCount?: number | null
+  cohortPendingCount?: number | null
+  pendingCount?: number | null
+  inFlightCount?: number | null
+  postAckQueueState?: string
+  postAckResult?: string | null
+}
+
+export interface WindowCoverageResponse {
+  organizationId: string
+  windowDate: string
+  windowStart: string
+  windowEnd: string
+  windowFromUtc: string
+  windowToUtc: string
+  timezone: string
+  policyId: string
+  policyRevision: number
+  inProgress: boolean
+  rosterCount: number
+  businessUploadVerifiedCount: number
+  emptyCheckVerifiedCount: number
+  unverifiedCount: number
+  checkExecutedCount: number
+  checkCoverageRate: number | null
+  businessUploadShare: number | null
+  unverifiedByReason: Record<string, number>
+  maxConsecutiveMissedWindows: number | null
+  missedWindowSampleSize: number
+  windowDaysEvaluated: number
+  activeTerminalsCount: number
+  devices: WindowCoverageDeviceItem[]
+}
+
+export function fetchWindowCoverage(
+  token: string,
+  params: { date?: string; departmentId?: string; days?: number } = {},
+  signal?: AbortSignal,
+): Promise<WindowCoverageResponse> {
+  const qs = buildQueryString(params)
+  return requestJson<WindowCoverageResponse>('GET', `/api/v1/analytics/window-coverage${qs}`, token, { signal })
+}
+
 export function fetchRetentionDryRun(token: string, signal?: AbortSignal): Promise<RetentionDryRunResponse> {
   return requestJson<RetentionDryRunResponse>('GET', '/api/v1/admin/retention/dry-run', token, { signal })
 }
