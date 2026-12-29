@@ -3,18 +3,26 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 import warnings
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from count_code import (
+    _hidden_subprocess_kwargs,
+    build_live_snapshot,
     classify_module,
     classify_test_suite,
+    collect_daily_git_changes,
+    create_refresh_server,
     evaluate_gates,
     main,
     normalize_repository_url,
+    save_report_html,
     save_report_json,
     scan_project,
 )
@@ -223,3 +231,160 @@ class ReportOutputTest(unittest.TestCase):
                 {"src/telemetry", "desktop-manager", "telemetry-server", "observability-web", "tests"},
             )
             self.assertEqual(set(result["by_suite"]), {"telemetry-server", "observability-web"})
+
+
+class LiveRefreshServerTest(unittest.TestCase):
+    def test_live_snapshot_contains_expected_sections(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "app.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+            result = scan_project(root, analyze_complexity=False)
+            snapshot = build_live_snapshot(result, duration_ms=123)
+            self.assertEqual(snapshot["duration_ms"], 123)
+            self.assertEqual(snapshot["kpis"]["code_files"], 1)
+            self.assertEqual(snapshot["hero"]["effective_loc"], 2)
+            self.assertIn("totals", snapshot["tables"])
+            self.assertIn("languages", snapshot["tables"])
+            self.assertIn("donut", snapshot)
+            self.assertEqual(len(snapshot["insights"]), 4)
+
+    def test_refresh_server_health_auth_cors_and_incremental_refresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            html_path = root / "code_report.html"
+            (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+            initial = scan_project(root, analyze_complexity=False)
+            test_token = f"tok-{root.name}"
+            server = create_refresh_server(
+                root,
+                html_path,
+                port=0,
+                token=test_token,
+                scan_options={"analyze_complexity": False, "no_git_daily": True},
+                idle_timeout=0,
+            )
+            cfg = server.refresh_config()
+            save_report_html(initial, html_path, refresh_config=cfg)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            thread.start()
+            try:
+                base = cfg["url"].rstrip("/")
+                with urllib.request.urlopen(f"{base}/api/health", timeout=2) as resp:  # noqa: S310
+                    self.assertEqual(resp.status, 200)
+                    health = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(health["ok"])
+                    self.assertEqual(Path(health["root"]).resolve(), root.resolve())
+
+                options_req = urllib.request.Request(f"{base}/api/refresh", method="OPTIONS")  # noqa: S310
+                with urllib.request.urlopen(options_req, timeout=2) as resp:  # noqa: S310
+                    self.assertEqual(resp.status, 204)
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Private-Network"), "true")
+
+                with urllib.request.urlopen(f"{base}/", timeout=2) as resp:  # noqa: S310
+                    self.assertEqual(resp.status, 200)
+                    html = resp.read().decode("utf-8")
+                    self.assertIn('id="report-refresh-btn"', html)
+                    self.assertIn('id="report-refresh-config"', html)
+                    self.assertIn(test_token, html)
+
+                bad_req = urllib.request.Request(f"{base}/api/refresh", method="POST", headers={"X-Report-Token": "wrong"})  # noqa: S310
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req, timeout=2)  # noqa: S310
+                self.assertEqual(ctx.exception.code, 403)
+
+                (root / "extra.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+                ok_req = urllib.request.Request(  # noqa: S310
+                    f"{base}/api/refresh",
+                    method="POST",
+                    headers={"X-Report-Token": test_token},
+                )
+                with urllib.request.urlopen(ok_req, timeout=5) as resp:  # noqa: S310
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(body["snapshot"]["kpis"]["code_files"], 2)
+                    self.assertEqual(body["snapshot"]["hero"]["effective_loc"], 3)
+
+                updated_html = html_path.read_text(encoding="utf-8")
+                self.assertIn('id="hero-effective-loc" data-num="3"', updated_html)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_hidden_subprocess_kwargs_suppresses_console_on_windows(self):
+        with patch("count_code.os.name", "nt"):
+            kwargs = _hidden_subprocess_kwargs()
+            expected_flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self.assertEqual(kwargs.get("creationflags"), expected_flag)
+            if hasattr(subprocess, "STARTUPINFO"):
+                self.assertIn("startupinfo", kwargs)
+
+    def test_scan_project_file_cache_reuses_unchanged_and_invalidates_modified_or_deleted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            f1 = root / "a.py"
+            f2 = root / "b.py"
+            f1.write_text("x = 1\n", encoding="utf-8")
+            f2.write_text("y = 2\n", encoding="utf-8")
+            file_cache = {}
+            call_count = 0
+            import count_code as cc
+
+            real_count_lines = cc.count_lines
+
+            def counting_count_lines(path):
+                nonlocal call_count
+                call_count += 1
+                return real_count_lines(path)
+
+            with patch.object(cc, "count_lines", side_effect=counting_count_lines):
+                r1 = scan_project(root, analyze_complexity=False, file_cache=file_cache, repository_url="")
+                self.assertEqual(r1["totals"]["all"]["code"], 2)
+                self.assertEqual(call_count, 2)
+
+                r2 = scan_project(root, analyze_complexity=False, file_cache=file_cache, repository_url="")
+                self.assertEqual(r2["totals"]["all"]["code"], 2)
+                self.assertEqual(call_count, 2)
+
+                f1.write_text("x = 1\nx2 = 2\n", encoding="utf-8")
+                r3 = scan_project(root, analyze_complexity=False, file_cache=file_cache, repository_url="")
+                self.assertEqual(r3["totals"]["all"]["code"], 3)
+                self.assertEqual(call_count, 3)
+
+                f2.unlink()
+                r4 = scan_project(root, analyze_complexity=False, file_cache=file_cache, repository_url="")
+                self.assertEqual(r4["totals"]["all"]["code"], 2)
+                self.assertEqual(len(file_cache), 1)
+
+    def test_collect_daily_git_changes_reuses_git_log_cache_when_head_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git_cache = {}
+            log_calls = 0
+
+            diff_calls = 0
+
+            def fake_git(_root, args, **_kwargs):
+                nonlocal log_calls, diff_calls
+                if args[:2] == ["rev-parse", "--is-inside-work-tree"]:
+                    return "true\nabcdef123456\n"
+                if args[0] == "log":
+                    log_calls += 1
+                    return "__COMMIT__\t2026-12-29T10:00:00+08:00\tabcdef123456\tDev\tfeat: init\n10\t2\tapp.py\n"
+                if args[:2] == ["diff", "HEAD"]:
+                    diff_calls += 1
+                    return "3\t1\tapp.py\n" if diff_calls == 1 else "5\t1\tapp.py\n"
+                return None
+
+            with patch("count_code._run_git_command", side_effect=fake_git):
+                d1 = collect_daily_git_changes(root, days=30, git_cache=git_cache)
+                self.assertIsNotNone(d1)
+                self.assertEqual(log_calls, 1)
+                self.assertEqual(d1["working_tree"]["added"], 3)
+
+                d2 = collect_daily_git_changes(root, days=30, git_cache=git_cache)
+                self.assertIsNotNone(d2)
+                self.assertEqual(log_calls, 1)
+                self.assertEqual(d2["working_tree"]["added"], 5)

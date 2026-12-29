@@ -3,21 +3,29 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import contextlib
+import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import site
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import unicodedata
+import urllib.error
+import urllib.request
 import warnings
 import webbrowser
 from collections import defaultdict
 from collections.abc import Sequence
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -148,17 +156,49 @@ def resolve_report_icon_path(root: Path | None = None) -> Path | None:
     return None
 
 
+_ASSET_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _hidden_subprocess_kwargs() -> dict:
+    """在 Windows 下（尤其 pythonw 守护进程中）阻止子进程弹出黑色控制台窗口。"""
+    if os.name != "nt":
+        return {}
+    kwargs: dict = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+    if startupinfo_cls is not None:
+        si = startupinfo_cls()
+        si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
+def _script_fingerprint() -> str:
+    try:
+        st = Path(__file__).resolve().stat()
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return ""
+
+
 def render_report_favicon(root: Path | None = None) -> str:
     """将图标嵌入 HTML，避免报告移动后丢失浏览器标签页图标。"""
     icon_path = resolve_report_icon_path(root)
     if icon_path is None:
         return ""
     try:
+        st = icon_path.stat()
+        cache_key = (f"icon:{icon_path}", st.st_mtime_ns, st.st_size)
+        cached = _ASSET_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
         encoded = base64.b64encode(icon_path.read_bytes()).decode("ascii")
     except OSError:
         return ""
     mime = "image/png" if icon_path.suffix.lower() == ".png" else "image/x-icon"
-    return f'<link rel="icon" type="{mime}" href="data:{mime};base64,{encoded}">'
+    html = f'<link rel="icon" type="{mime}" href="data:{mime};base64,{encoded}">'
+    _ASSET_CACHE[cache_key] = html
+    return html
 
 
 def resolve_report_background_path(root: Path | None = None) -> Path | None:
@@ -199,12 +239,17 @@ def render_report_background_css(root: Path | None = None) -> str:
     if bg_path is None:
         return ""
     try:
+        st = bg_path.stat()
+        cache_key = (f"bg:{bg_path}", st.st_mtime_ns, st.st_size)
+        cached = _ASSET_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
         encoded = base64.b64encode(bg_path.read_bytes()).decode("ascii")
     except OSError:
         return ""
     ext = bg_path.suffix.lower()
     mime = "image/png" if ext == ".png" else "image/jpeg"
-    return f"""@media screen {{
+    css = f"""@media screen {{
     html {{
         background-color: #ffd6e8 !important;
         background-image: url('data:{mime};base64,{encoded}') !important;
@@ -214,6 +259,8 @@ def render_report_background_css(root: Path | None = None) -> str:
         background-repeat: no-repeat !important;
     }}
 }}"""
+    _ASSET_CACHE[cache_key] = css
+    return css
 
 
 def normalize_repository_url(remote_url: str) -> str:
@@ -256,6 +303,7 @@ def detect_repository_url(root: Path) -> str:
             errors="replace",
             check=False,
             timeout=2,
+            **_hidden_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -1176,6 +1224,7 @@ def _run_git_command(root: Path, args: list[str], *, timeout: int = 20) -> str |
             errors="replace",
             timeout=timeout,
             check=False,
+            **_hidden_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1207,17 +1256,22 @@ def collect_daily_git_changes(
     *,
     days: int = 30,
     author: str | None = None,
+    git_cache: dict | None = None,
 ) -> dict | None:
     """按日期统计 Git 代码变更（diff +/-、净增长、提交数、生产/测试净增、全量 commit/文件下钻）及未提交工作区变更。"""
-    if _run_git_command(root, ["rev-parse", "--is-inside-work-tree"], timeout=10) is None:
-        return None
+    head_probe = _run_git_command(root, ["rev-parse", "--is-inside-work-tree", "HEAD"], timeout=10)
+    if head_probe is not None:
+        probe_lines = [line.strip() for line in head_probe.splitlines() if line.strip()]
+        if not probe_lines or probe_lines[0] != "true":
+            return None
+        head_sha = probe_lines[1] if len(probe_lines) >= 2 else ""
+    else:
+        if _run_git_command(root, ["rev-parse", "--is-inside-work-tree"], timeout=10) is None:
+            return None
+        head_sha = ""
 
     today_date = date.today()
     today_str = today_date.isoformat()
-    cmd = ["log", "--no-merges", "--numstat", "--date=iso-strict", "--format=__COMMIT__%x09%ad%x09%H%x09%an%x09%s"]
-    output = _run_git_command(root, cmd, timeout=60)
-    if output is None:
-        return None
 
     def _new_bucket(day_key: str) -> dict:
         return {
@@ -1229,125 +1283,6 @@ def collect_daily_git_changes(
             "prod_net": 0,
             "test_net": 0,
         }
-
-    all_daily_map: dict[str, dict] = {}
-    author_daily_map: dict[str, dict[str, dict]] = defaultdict(dict)
-    author_commits: dict[str, set[str]] = defaultdict(set)
-
-    # 字符串驻留字典，大幅压缩 HTML 内嵌全量 commit + 文件明细体积
-    paths_list: list[str] = []
-    path_index: dict[str, int] = {}
-    modules_list: list[str] = []
-    module_index: dict[str, int] = {}
-    author_names: list[str] = []
-    author_index: dict[str, int] = {}
-
-    def _intern(val: str, store: list[str], index: dict[str, int]) -> int:
-        idx = index.get(val)
-        if idx is None:
-            idx = len(store)
-            store.append(val)
-            index[val] = idx
-        return idx
-
-    commits_list: list[dict] = []
-    current_commit_obj: dict | None = None
-    current_date: str | None = None
-    current_author: str = "Unknown"
-
-    def _flush_commit() -> None:
-        nonlocal current_commit_obj
-        if current_commit_obj is not None and current_commit_obj["f"]:
-            commits_list.append(current_commit_obj)
-        current_commit_obj = None
-
-    for line in output.splitlines():
-        if line.startswith("__COMMIT__\t"):
-            _flush_commit()
-            parts = line.split("\t", 4)
-            if len(parts) >= 3:
-                raw_iso = parts[1].strip()
-                current_date = raw_iso[:10]
-                current_sha = parts[2].strip()
-                current_author = (parts[3].strip() if len(parts) >= 4 else "") or "Unknown"
-                subject = (parts[4].strip() if len(parts) >= 5 else "")[:160]
-                time_str = raw_iso[11:16] if len(raw_iso) >= 16 else "00:00"
-                try:
-                    hour_val = int(raw_iso[11:13]) if len(raw_iso) >= 13 else 0
-                except ValueError:
-                    hour_val = 0
-                try:
-                    weekday_val = date.fromisoformat(current_date).weekday()
-                except ValueError:
-                    weekday_val = 0
-                author_idx = _intern(current_author, author_names, author_index)
-                current_commit_obj = {
-                    "h": current_sha[:8],
-                    "d": current_date,
-                    "t": time_str,
-                    "hr": hour_val,
-                    "wd": weekday_val,
-                    "a": author_idx,
-                    "tp": _classify_commit_type(subject),
-                    "s": subject,
-                    "add": 0,
-                    "del": 0,
-                    "pn": 0,
-                    "tn": 0,
-                    "f": [],
-                }
-                all_bucket = all_daily_map.setdefault(current_date, _new_bucket(current_date))
-                author_bucket = author_daily_map[current_author].setdefault(current_date, _new_bucket(current_date))
-                if current_sha:
-                    all_bucket["commits"].add(current_sha)
-                    author_bucket["commits"].add(current_sha)
-                    author_commits[current_author].add(current_sha)
-            else:
-                current_date = None
-                current_author = "Unknown"
-            continue
-
-        if not current_date or current_commit_obj is None or not line.strip():
-            continue
-        parts = line.split("\t")
-        if len(parts) < 3:
-            continue
-        raw_added, raw_deleted, raw_path = parts[0], parts[1], parts[2]
-        if raw_added == "-" or raw_deleted == "-":
-            continue
-        rel_path = _normalize_git_numstat_path(raw_path)
-        if not _should_include_git_path(root, rel_path):
-            continue
-        try:
-            added = int(raw_added)
-            deleted = int(raw_deleted)
-        except ValueError:
-            continue
-
-        net = added - deleted
-        is_test = is_test_file(root / rel_path, root)
-        mod_name = classify_module(rel_path)
-        p_idx = _intern(rel_path, paths_list, path_index)
-        m_idx = _intern(mod_name, modules_list, module_index)
-
-        current_commit_obj["add"] += added
-        current_commit_obj["del"] += deleted
-        if is_test:
-            current_commit_obj["tn"] += net
-        else:
-            current_commit_obj["pn"] += net
-        current_commit_obj["f"].append([p_idx, m_idx, added, deleted, 1 if is_test else 0])
-
-        for bucket in (all_daily_map[current_date], author_daily_map[current_author][current_date]):
-            bucket["files"].add(rel_path)
-            bucket["added"] += added
-            bucket["deleted"] += deleted
-            if is_test:
-                bucket["test_net"] += net
-            else:
-                bucket["prod_net"] += net
-
-    _flush_commit()
 
     def _finalize_buckets(bucket_map: dict[str, dict]) -> list[dict]:
         rows: list[dict] = []
@@ -1370,12 +1305,159 @@ def collect_daily_git_changes(
             )
         return rows
 
-    all_days = _finalize_buckets(all_daily_map)
-    by_author: dict[str, list[dict]] = {name: _finalize_buckets(day_map) for name, day_map in author_daily_map.items()}
-    authors = sorted(
-        ({"name": name, "commits": len(commits)} for name, commits in author_commits.items()),
-        key=lambda item: (-item["commits"], item["name"].lower()),
-    )
+    cached_history = git_cache.get("history") if (git_cache is not None and head_sha and git_cache.get("head_sha") == head_sha) else None
+    if cached_history is not None:
+        all_days = cached_history["all_days"]
+        by_author = cached_history["by_author"]
+        authors = cached_history["authors"]
+        author_daily_map = cached_history["author_daily_map"]
+        commits_list = cached_history["commits_list"]
+        paths_list = cached_history["paths_list"]
+        modules_list = cached_history["modules_list"]
+        author_names = cached_history["author_names"]
+    else:
+        cmd = ["log", "--no-merges", "--numstat", "--date=iso-strict", "--format=__COMMIT__%x09%ad%x09%H%x09%an%x09%s"]
+        output = _run_git_command(root, cmd, timeout=60)
+        if output is None:
+            return None
+
+        all_daily_map: dict[str, dict] = {}
+        author_daily_map = defaultdict(dict)
+        author_commits: dict[str, set[str]] = defaultdict(set)
+
+        # 字符串驻留字典，大幅压缩 HTML 内嵌全量 commit + 文件明细体积
+        paths_list = []
+        path_index: dict[str, int] = {}
+        modules_list = []
+        module_index: dict[str, int] = {}
+        author_names = []
+        author_index: dict[str, int] = {}
+
+        def _intern(val: str, store: list[str], index: dict[str, int]) -> int:
+            idx = index.get(val)
+            if idx is None:
+                idx = len(store)
+                store.append(val)
+                index[val] = idx
+            return idx
+
+        commits_list = []
+        current_commit_obj: dict | None = None
+        current_date: str | None = None
+        current_author: str = "Unknown"
+
+        def _flush_commit() -> None:
+            nonlocal current_commit_obj
+            if current_commit_obj is not None and current_commit_obj["f"]:
+                commits_list.append(current_commit_obj)
+            current_commit_obj = None
+
+        for line in output.splitlines():
+            if line.startswith("__COMMIT__\t"):
+                _flush_commit()
+                parts = line.split("\t", 4)
+                if len(parts) >= 3:
+                    raw_iso = parts[1].strip()
+                    current_date = raw_iso[:10]
+                    current_sha = parts[2].strip()
+                    current_author = (parts[3].strip() if len(parts) >= 4 else "") or "Unknown"
+                    subject = (parts[4].strip() if len(parts) >= 5 else "")[:160]
+                    time_str = raw_iso[11:16] if len(raw_iso) >= 16 else "00:00"
+                    try:
+                        hour_val = int(raw_iso[11:13]) if len(raw_iso) >= 13 else 0
+                    except ValueError:
+                        hour_val = 0
+                    try:
+                        weekday_val = date.fromisoformat(current_date).weekday()
+                    except ValueError:
+                        weekday_val = 0
+                    author_idx = _intern(current_author, author_names, author_index)
+                    current_commit_obj = {
+                        "h": current_sha[:8],
+                        "d": current_date,
+                        "t": time_str,
+                        "hr": hour_val,
+                        "wd": weekday_val,
+                        "a": author_idx,
+                        "tp": _classify_commit_type(subject),
+                        "s": subject,
+                        "add": 0,
+                        "del": 0,
+                        "pn": 0,
+                        "tn": 0,
+                        "f": [],
+                    }
+                    all_bucket = all_daily_map.setdefault(current_date, _new_bucket(current_date))
+                    author_bucket = author_daily_map[current_author].setdefault(current_date, _new_bucket(current_date))
+                    if current_sha:
+                        all_bucket["commits"].add(current_sha)
+                        author_bucket["commits"].add(current_sha)
+                        author_commits[current_author].add(current_sha)
+                else:
+                    current_date = None
+                    current_author = "Unknown"
+                continue
+
+            if not current_date or current_commit_obj is None or not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            raw_added, raw_deleted, raw_path = parts[0], parts[1], parts[2]
+            if raw_added == "-" or raw_deleted == "-":
+                continue
+            rel_path = _normalize_git_numstat_path(raw_path)
+            if not _should_include_git_path(root, rel_path):
+                continue
+            try:
+                added = int(raw_added)
+                deleted = int(raw_deleted)
+            except ValueError:
+                continue
+
+            net = added - deleted
+            is_test = is_test_file(root / rel_path, root)
+            mod_name = classify_module(rel_path)
+            p_idx = _intern(rel_path, paths_list, path_index)
+            m_idx = _intern(mod_name, modules_list, module_index)
+
+            current_commit_obj["add"] += added
+            current_commit_obj["del"] += deleted
+            if is_test:
+                current_commit_obj["tn"] += net
+            else:
+                current_commit_obj["pn"] += net
+            current_commit_obj["f"].append([p_idx, m_idx, added, deleted, 1 if is_test else 0])
+
+            for bucket in (all_daily_map[current_date], author_daily_map[current_author][current_date]):
+                bucket["files"].add(rel_path)
+                bucket["added"] += added
+                bucket["deleted"] += deleted
+                if is_test:
+                    bucket["test_net"] += net
+                else:
+                    bucket["prod_net"] += net
+
+        _flush_commit()
+
+        all_days = _finalize_buckets(all_daily_map)
+        by_author = {name: _finalize_buckets(day_map) for name, day_map in author_daily_map.items()}
+        authors = sorted(
+            ({"name": name, "commits": len(commits)} for name, commits in author_commits.items()),
+            key=lambda item: (-item["commits"], item["name"].lower()),
+        )
+        if git_cache is not None and head_sha:
+            git_cache["head_sha"] = head_sha
+            git_cache["history"] = {
+                "all_days": all_days,
+                "by_author": by_author,
+                "authors": authors,
+                "author_daily_map": author_daily_map,
+                "commits_list": commits_list,
+                "paths_list": paths_list,
+                "modules_list": modules_list,
+                "author_names": author_names,
+            }
 
     working_tree: dict = {"files_changed": 0, "added": 0, "deleted": 0, "net": 0, "files": []}
     wt_output = _run_git_command(root, ["diff", "HEAD", "--numstat"], timeout=20)
@@ -1587,6 +1669,8 @@ def scan_project(
     *,
     analyze_complexity: bool = True,
     excluded_paths: frozenset[Path] = frozenset(),
+    file_cache: dict[Path, tuple[int, int, bool, dict]] | None = None,
+    repository_url: str | None = None,
 ) -> dict:
     total_dirs = 0
     total_files = 0
@@ -1608,6 +1692,7 @@ def scan_project(
     by_suite: dict[str, dict] = defaultdict(empty_suite_stat)
     largest_files = []
     complexity_hotspots: list[dict] = []
+    seen_cache_keys: set[Path] = set()
 
     for current_root, dirs, files in os.walk(root):
         current_path = Path(current_root)
@@ -1628,17 +1713,63 @@ def scan_project(
 
             code_files += 1
 
-            stat = count_lines(file_path)
             lang = CODE_EXTS.get(file_path.suffix.lower(), file_path.suffix.lower())
             test_flag = is_test_file(file_path, root)
-            file_cases = count_test_cases(file_path) if test_flag else 0
+            rel_path = normalize_rel_path(file_path.relative_to(root))
+            module = classify_module(rel_path)
+            suite = classify_test_suite(rel_path, is_test=test_flag)
+
+            cached_entry: dict | None = None
+            file_sig: tuple[int, int] | None = None
+            if file_cache is not None:
+                seen_cache_keys.add(file_path)
+                try:
+                    st = file_path.stat()
+                    file_sig = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    file_sig = None
+                if file_sig is not None:
+                    hit = file_cache.get(file_path)
+                    if hit is not None and hit[0] == file_sig[0] and hit[1] == file_sig[1] and hit[2] == analyze_complexity:
+                        cached_entry = hit[3]
+
+            if cached_entry is not None:
+                stat = cached_entry["stat"]
+                file_cases = cached_entry["test_cases"]
+                file_hotspots = cached_entry["hotspots"]
+            else:
+                stat = count_lines(file_path)
+                file_cases = count_test_cases(file_path) if test_flag else 0
+                file_hotspots = (
+                    [
+                        {
+                            "path": rel_path,
+                            "module": module,
+                            "name": hotspot["name"],
+                            "complexity": hotspot["complexity"],
+                            "lineno": hotspot["lineno"],
+                        }
+                        for hotspot in analyze_file_complexity(file_path)
+                    ]
+                    if analyze_complexity and not test_flag and lang in {"TypeScript", "Vue", "JavaScript", "Python"}
+                    else []
+                )
+                if file_cache is not None and file_sig is not None:
+                    file_cache[file_path] = (
+                        file_sig[0],
+                        file_sig[1],
+                        analyze_complexity,
+                        {
+                            "stat": stat,
+                            "test_cases": file_cases,
+                            "hotspots": file_hotspots,
+                        },
+                    )
+
             if test_flag:
                 test_cases += file_cases
 
             group = "test" if test_flag else "prod"
-            rel_path = normalize_rel_path(file_path.relative_to(root))
-            module = classify_module(rel_path)
-            suite = classify_test_suite(rel_path, is_test=test_flag)
 
             add_stat(totals["all"], stat)
             add_stat(totals[group], stat)
@@ -1665,17 +1796,13 @@ def scan_project(
                 }
             )
 
-            if analyze_complexity and not test_flag and lang in {"TypeScript", "Vue", "JavaScript", "Python"}:
-                for hotspot in analyze_file_complexity(file_path):
-                    complexity_hotspots.append(
-                        {
-                            "path": rel_path,
-                            "module": module,
-                            "name": hotspot["name"],
-                            "complexity": hotspot["complexity"],
-                            "lineno": hotspot["lineno"],
-                        }
-                    )
+            if file_hotspots:
+                complexity_hotspots.extend(file_hotspots)
+
+    if file_cache is not None:
+        for stale_key in list(file_cache.keys()):
+            if stale_key not in seen_cache_keys:
+                del file_cache[stale_key]
 
     largest_files.sort(key=lambda item: (-item["total"], item["path"]))
     complexity_hotspots.sort(key=lambda item: (-item["complexity"], item["path"], item["lineno"]))
@@ -1692,7 +1819,7 @@ def scan_project(
 
     return {
         "root": str(root),
-        "repository_url": detect_repository_url(root),
+        "repository_url": detect_repository_url(root) if repository_url is None else repository_url,
         "total_dirs": total_dirs,
         "total_files": total_files,
         "code_files": code_files,
@@ -2171,11 +2298,23 @@ def load_history_report(path: Path) -> dict | None:
     return payload
 
 
+def _atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
+    """Write via a sibling temp file and atomically replace to avoid partial reads."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        tmp_path.write_text(content, encoding=encoding)
+        tmp_path.replace(path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def save_report_json(result: dict, output_path: str | Path) -> Path:
     path = Path(output_path)
     if not path.is_absolute():
         path = Path.cwd() / path
-    path.parent.mkdir(parents=True, exist_ok=True)
     serializable = ensure_report_result(result)
     serializable["largest_files"] = serializable["largest_files"][:LARGEST_FILES_LIMIT]
     if isinstance(serializable.get("daily_changes"), dict):
@@ -2183,11 +2322,212 @@ def save_report_json(result: dict, output_path: str | Path) -> Path:
         for heavy_key in ("commits", "paths", "modules", "author_names"):
             dc_copy.pop(heavy_key, None)
         serializable["daily_changes"] = dc_copy
-    path.write_text(
+    _atomic_write_text(
+        path,
         json.dumps(serializable, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     return path.resolve()
+
+
+def build_daily_payload(result: dict) -> dict | None:
+    daily = result.get("daily_changes")
+    if not daily:
+        return None
+    today = daily.get("today") or {}
+    return {
+        "default_days": int(daily.get("days") or 0),
+        "default_author": daily.get("author") or "",
+        "today_date": str(daily.get("today_date") or today.get("date") or date.today().isoformat()),
+        "today": {
+            "date": str(today.get("date") or "-"),
+            "added": int(today.get("added", 0)),
+            "deleted": int(today.get("deleted", 0)),
+            "net": int(today.get("net", 0)),
+        },
+        "working_tree": daily.get("working_tree") or {},
+        "authors": daily.get("authors") or [],
+        "author_names": daily.get("author_names") or [],
+        "paths": daily.get("paths") or [],
+        "modules": daily.get("modules") or [],
+        "commits": daily.get("commits") or [],
+    }
+
+
+def collect_report_result(
+    project_root: Path,
+    *,
+    analyze_complexity: bool = True,
+    excluded_paths: frozenset[Path] = frozenset(),
+    no_git_daily: bool = False,
+    days: int = 30,
+    author: str | None = None,
+    history_path: Path | None = None,
+    prod_max_lines: int | None = None,
+    test_ratio_min: float | None = None,
+    file_cache: dict[Path, tuple[int, int, bool, dict]] | None = None,
+    git_cache: dict | None = None,
+    repository_url: str | None = None,
+) -> dict:
+    """Run the full project scan pipeline and return an enriched report result."""
+    result = scan_project(
+        project_root,
+        analyze_complexity=analyze_complexity,
+        excluded_paths=excluded_paths,
+        file_cache=file_cache,
+        repository_url=repository_url,
+    )
+    if not no_git_daily:
+        result["daily_changes"] = collect_daily_git_changes(
+            project_root,
+            days=days,
+            author=author,
+            git_cache=git_cache,
+        )
+    if history_path is not None:
+        previous = load_history_report(history_path)
+        if previous is None or not isinstance(previous.get("totals"), dict):
+            raise ValueError(f"无法读取历史报告：{history_path}")
+        try:
+            result["history_delta"] = compute_history_delta(result, previous)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"无法读取历史报告：{history_path}") from exc
+    result["gates"] = evaluate_gates(
+        result,
+        prod_max_lines=prod_max_lines,
+        test_ratio_min=test_ratio_min,
+    )
+    return result
+
+
+def build_insight_cards(result: dict) -> list[dict]:
+    result = ensure_report_result(result)
+    total_code = result["totals"]["all"]["code"]
+    prod_code = result["totals"]["prod"]["code"]
+    test_code = result["totals"]["test"]["code"]
+    test_ratio = percent(test_code, total_code)
+
+    if test_ratio >= 25:
+        test_message = "测试占比较高，回归保护较充分"
+        test_tone = "good"
+    elif test_ratio >= 10:
+        test_message = "测试占比中等，可继续补充关键路径测试"
+        test_tone = "watch"
+    else:
+        test_message = "测试占比较低，建议补充核心模块测试"
+        test_tone = "risk"
+
+    largest_items = result["largest_files"]
+    largest_file = largest_items[0] if largest_items else None
+    largest_total = largest_file["total"] if largest_file else 0
+    largest_path = str(largest_file["path"]) if largest_file else "无"
+    largest_risk = largest_file["risk"] if largest_file else "normal"
+    if largest_risk == "risk":
+        largest_message = "存在超大文件，建议评估拆分"
+        largest_tone = "risk"
+    elif largest_risk == "watch":
+        largest_message = "存在较大文件，建议关注复杂度"
+        largest_tone = "watch"
+    else:
+        largest_message = "单文件规模较可控"
+        largest_tone = "good"
+
+    language_rows = build_language_chart_rows(result, limit=1)
+    if language_rows:
+        primary_lang = str(language_rows[0]["lang"])
+        primary_ratio = language_rows[0]["ratio"]
+    else:
+        primary_lang = "无"
+        primary_ratio = 0.0
+
+    language_message = f"主语言：{primary_lang}，占比 {primary_ratio:.1f}%"
+    prod_ratio = percent(prod_code, total_code)
+
+    return [
+        {
+            "key": "test_ratio",
+            "label": "测试代码占比",
+            "value": f"{test_ratio:.1f}%",
+            "message": test_message,
+            "tone": test_tone,
+            "title": test_message,
+        },
+        {
+            "key": "largest_file",
+            "label": "最大文件风险",
+            "value": f"{format_num(largest_total)} 行",
+            "message": largest_message,
+            "tone": largest_tone,
+            "title": largest_path,
+        },
+        {
+            "key": "primary_lang",
+            "label": "主语言",
+            "value": primary_lang,
+            "message": language_message,
+            "tone": "neutral",
+            "title": language_message,
+        },
+        {
+            "key": "prod_ratio",
+            "label": "生产代码占比",
+            "value": f"{prod_ratio:.1f}%",
+            "message": "用于观察业务代码与测试代码结构",
+            "tone": "neutral",
+            "title": "用于观察业务代码与测试代码结构",
+        },
+    ]
+
+
+def build_live_snapshot(result: dict, duration_ms: int = 0) -> dict:
+    """Build a JSON-serializable snapshot for incremental live HTML updates."""
+    result = ensure_report_result(result)
+    totals = result["totals"]
+    all_totals = totals["all"]
+    prod_code = int(totals["prod"]["code"])
+    test_code = int(totals["test"]["code"])
+    total_pt = prod_code + test_code
+    test_ratio = percent(test_code, total_pt)
+    prod_ratio = percent(prod_code, total_pt)
+    now = datetime.now()
+    return {
+        "generated_at": now.isoformat(timespec="seconds"),
+        "updated_time": now.strftime("%H:%M:%S"),
+        "duration_ms": int(duration_ms),
+        "hero": {
+            "effective_loc": int(all_totals["code"]),
+            "root": str(result.get("root") or ""),
+            "repository_url": str(result.get("repository_url") or ""),
+        },
+        "kpis": {
+            "code_files": int(result["code_files"]),
+            "total_lines": int(all_totals["total"]),
+            "effective_loc": int(all_totals["code"]),
+            "test_code": test_code,
+            "test_cases": int(result["test_cases"]),
+        },
+        "donut": {
+            "prod_code": prod_code,
+            "test_code": test_code,
+            "prod_ratio": round(prod_ratio, 1),
+            "test_ratio": round(test_ratio, 1),
+            "test_deg": round(test_ratio / 100 * 360, 2),
+        },
+        "languages_chart": build_language_chart_rows(result),
+        "largest_files_chart": build_largest_chart_rows(result),
+        "insights": build_insight_cards(result),
+        "tables": {
+            "totals": build_total_rows(result),
+            "languages": build_language_rows(result),
+            "modules": build_module_rows(result),
+            "suites": build_suite_rows(result),
+            "complexity": build_complexity_rows(result),
+            "surface": build_surface_rows(result),
+            "delta": build_delta_rows(result),
+        },
+        "gates": result.get("gates") or {},
+        "daily_changes": build_daily_payload(result),
+    }
 
 
 def build_language_chart_rows(result: dict, limit: int = 8) -> list[dict]:
@@ -2267,14 +2607,15 @@ def render_repository_link(repository_url: str) -> str:
 """
 
 
-def render_kpi_card(label: str, value: int, hint: str, icon: str, tone: str = "sky") -> str:
+def render_kpi_card(label: str, value: int, hint: str, icon: str, tone: str = "sky", key: str = "") -> str:
+    key_attr = f' data-kpi="{escape(key, quote=True)}"' if key else ""
     return f"""
-<article class="metric-card metric-{escape(tone)}">
+<article class="metric-card metric-{escape(tone)}"{key_attr}>
 <div class="metric-top">
 <span class="metric-icon">{escape(icon)}</span>
 <span class="metric-label">{escape(label)}</span>
 </div>
-<div class="metric-value">{escape(format_num(value))}</div>
+<div class="metric-value" data-num="{int(value)}">{escape(format_num(value))}</div>
 <div class="metric-hint">{escape(hint)}</div>
 </article>
 """
@@ -2294,9 +2635,9 @@ def render_donut_card(prod_code: int, test_code: int) -> str:
 </div>
 </div>
 <div class="donut-layout">
-<div class="donut" style="--test-deg: {test_deg}deg;">
+<div class="donut" id="donut-ring" data-deg="{test_deg}" style="--test-deg: {test_deg}deg;">
 <div class="donut-hole">
-<div class="donut-value">{test_ratio:.1f}%</div>
+<div class="donut-value" id="donut-test-ratio" data-num="{test_ratio:.1f}">{test_ratio:.1f}%</div>
 <div class="donut-label">测试占比</div>
 </div>
 </div>
@@ -2304,14 +2645,14 @@ def render_donut_card(prod_code: int, test_code: int) -> str:
 <div class="legend-item">
 <span class="legend-dot legend-prod"></span>
 <span>生产代码</span>
-<strong>{format_num(prod_code)} 行</strong>
-<em>{prod_ratio:.1f}%</em>
+<strong id="donut-prod-lines" data-num="{int(prod_code)}">{format_num(prod_code)} 行</strong>
+<em id="donut-prod-ratio" data-num="{prod_ratio:.1f}">{prod_ratio:.1f}%</em>
 </div>
 <div class="legend-item">
 <span class="legend-dot legend-test"></span>
 <span>测试代码</span>
-<strong>{format_num(test_code)} 行</strong>
-<em>{test_ratio:.1f}%</em>
+<strong id="donut-test-lines" data-num="{int(test_code)}">{format_num(test_code)} 行</strong>
+<em id="donut-test-ratio-legend" data-num="{test_ratio:.1f}">{test_ratio:.1f}%</em>
 </div>
 </div>
 </div>
@@ -2323,12 +2664,13 @@ def render_language_chart(rows: list[dict]) -> str:
     body = []
     for index, row in enumerate(rows):
         highlight = " bar-fill-primary" if index == 0 else ""
+        lang_key = escape(str(row["lang"]), quote=True)
         body.append(f"""
-<div class="bar-row">
+<div class="bar-row" data-key="{lang_key}">
 <div class="bar-name">{escape(str(row["lang"]))}</div>
 <div class="bar-track"><div class="bar-fill{highlight}" style="width: {row["width"]:.2f}%"></div></div>
-<div class="bar-value">{format_num(row["code"])}</div>
-<div class="bar-ratio">{row["ratio"]:.1f}%</div>
+<div class="bar-value" data-num="{int(row["code"])}">{format_num(row["code"])}</div>
+<div class="bar-ratio" data-num="{row["ratio"]:.1f}">{row["ratio"]:.1f}%</div>
 </div>
 """)
     if not body:
@@ -2341,7 +2683,7 @@ def render_language_chart(rows: list[dict]) -> str:
 <p>按有效代码行数排序</p>
 </div>
 </div>
-<div class="bar-chart">
+<div class="bar-chart" id="lang-chart-body">
 {''.join(body)}
 </div>
 </article>
@@ -2352,15 +2694,16 @@ def render_largest_files_chart(rows: list[dict]) -> str:
     body = []
     for row in rows:
         badge_class = "badge-test" if row["is_test"] else "badge-prod"
+        path_key = escape(str(row["path"]), quote=True)
         body.append(f"""
-<div class="bar-row file-bar-row">
-<div class="file-label" title="{escape(row["path"], quote=True)}">
+<div class="bar-row file-bar-row" data-key="{path_key}">
+<div class="file-label" title="{path_key}">
 <span class="file-name">{escape(row["name"])}</span>
 <span class="file-path">{escape(row["path"])}</span>
 </div>
 <span class="badge {badge_class}">{escape(row["type"])}</span>
 <div class="bar-track"><div class="bar-fill bar-fill-file" style="width: {row["width"]:.2f}%"></div></div>
-<div class="bar-value">{format_num(row["total"])}</div>
+<div class="bar-value" data-num="{int(row["total"])}">{format_num(row["total"])}</div>
 </div>
 """)
     if not body:
@@ -2373,7 +2716,7 @@ def render_largest_files_chart(rows: list[dict]) -> str:
 <p>按文件总行数排序，提示潜在拆分风险</p>
 </div>
 </div>
-<div class="bar-chart largest-chart">
+<div class="bar-chart largest-chart" id="largest-chart-body">
 {''.join(body)}
 </div>
 </article>
@@ -2381,78 +2724,45 @@ def render_largest_files_chart(rows: list[dict]) -> str:
 
 
 def render_insights(result: dict) -> str:
-    result = ensure_report_result(result)
-    total_code = result["totals"]["all"]["code"]
-    prod_code = result["totals"]["prod"]["code"]
-    test_code = result["totals"]["test"]["code"]
-    test_ratio = percent(test_code, total_code)
-
-    if test_ratio >= 25:
-        test_message = "测试占比较高，回归保护较充分"
-        test_tone = "good"
-    elif test_ratio >= 10:
-        test_message = "测试占比中等，可继续补充关键路径测试"
-        test_tone = "watch"
-    else:
-        test_message = "测试占比较低，建议补充核心模块测试"
-        test_tone = "risk"
-
-    largest_items = result["largest_files"]
-    largest_file = largest_items[0] if largest_items else None
-    largest_total = largest_file["total"] if largest_file else 0
-    largest_path = str(largest_file["path"]) if largest_file else "无"
-    largest_risk = largest_file["risk"] if largest_file else "normal"
-    if largest_risk == "risk":
-        largest_message = "存在超大文件，建议评估拆分"
-        largest_tone = "risk"
-    elif largest_risk == "watch":
-        largest_message = "存在较大文件，建议关注复杂度"
-        largest_tone = "watch"
-    else:
-        largest_message = "单文件规模较可控"
-        largest_tone = "good"
-
-    language_rows = build_language_chart_rows(result, limit=1)
-    if language_rows:
-        primary_lang = str(language_rows[0]["lang"])
-        primary_ratio = language_rows[0]["ratio"]
-    else:
-        primary_lang = "无"
-        primary_ratio = 0.0
-
-    language_message = f"主语言：{primary_lang}，占比 {primary_ratio:.1f}%"
-    prod_ratio = percent(prod_code, total_code)
-
-    cards = [
-        ("测试代码占比", f"{test_ratio:.1f}%", test_message, test_tone),
-        ("最大文件风险", f"{format_num(largest_total)} 行", largest_message, largest_tone),
-        ("主语言", primary_lang, language_message, "neutral"),
-        ("生产代码占比", f"{prod_ratio:.1f}%", "用于观察业务代码与测试代码结构", "neutral"),
-    ]
-    markup = []
-    for label, value, message, tone in cards:
-        title = largest_path if label == "最大文件风险" else message
-        markup.append(f"""
-<article class="insight-card insight-{tone}" title="{escape(str(title), quote=True)}">
-<div class="insight-label">{escape(label)}</div>
-<div class="insight-value">{escape(str(value))}</div>
-<p>{escape(message)}</p>
+    cards = build_insight_cards(result)
+    markup = [
+        f"""
+<article class="insight-card insight-{escape(card["tone"])}" data-insight="{escape(card["key"], quote=True)}" title="{escape(str(card["title"]), quote=True)}">
+<div class="insight-label">{escape(card["label"])}</div>
+<div class="insight-value">{escape(str(card["value"]))}</div>
+<p>{escape(card["message"])}</p>
 </article>
-""")
+"""
+        for card in cards
+    ]
     return f"""
 <section class="insights">
 <div class="section-title">
 <h2>代码质量 / 风险摘要</h2>
 <p>基于当前统计结果自动生成的结构观察</p>
 </div>
-<div class="insight-grid">
+<div class="insight-grid" id="insights-grid">
 {''.join(markup)}
 </div>
 </section>
 """
 
 
-def render_table(title: str, columns: list[tuple[str, str]], rows: list[list[object]]) -> str:
+def _table_row_key(row: Sequence[object], columns: list[tuple[str, str]], row_index: int) -> str:
+    if not row:
+        return str(row_index)
+    # Complexity table has (complexity, module, symbol, location); location+symbol is stable.
+    if len(columns) >= 4 and columns[3][0] == "位置":
+        return f"{row[2]}@{row[3]}"
+    return str(row[0])
+
+
+def render_table(
+    title: str,
+    columns: list[tuple[str, str]],
+    rows: list[list[object]],
+    table_id: str = "",
+) -> str:
     path_headers = {"文件", "位置", "路径"}
 
     def column_classes(index: int) -> str:
@@ -2476,17 +2786,19 @@ def render_table(title: str, columns: list[tuple[str, str]], rows: list[list[obj
             "WATCH": "badge-watch",
             "OK": "badge-ok",
         }
-        if text in badge_map:
-            content = f'<span class="badge {badge_map[text]}">{escape(text)}</span>'
-        else:
-            content = escape(text)
+        content = f'<span class="badge {badge_map[text]}">{escape(text)}</span>' if text in badge_map else escape(text)
         return f'<td class="{classes}"{title_attr}>{content}</td>'
 
     header_cells = [f'<th class="{column_classes(index)}">{escape(str(header))}</th>' for index, (header, _justify) in enumerate(columns)]
-    body_rows = [f"<tr>{''.join(render_cell(value, index) for index, value in enumerate(row))}</tr>" for row in rows]
+    body_rows = [
+        f'<tr data-row-key="{escape(_table_row_key(row, columns, ridx), quote=True)}">'
+        f'{"".join(render_cell(value, index) for index, value in enumerate(row))}</tr>'
+        for ridx, row in enumerate(rows)
+    ]
+    data_attr = f' data-table="{escape(table_id, quote=True)}"' if table_id else ""
 
     return f"""
-<section class="report-section">
+<section class="report-section"{data_attr}>
 <h2>{escape(title)}</h2>
 <div class="table-wrap">
 <table>
@@ -3044,6 +3356,136 @@ tr:last-child td { border-bottom: none; }
 @media print {
     html, body { background: #ffffff; background-image: none; }
     .hero, .metric-card, .chart-card, .insights, .report-section { box-shadow: none; }
+    .report-refresh-controls, .refresh-toast { display: none !important; }
+}
+/* 顶部粘性 Tab 栏与实时刷新按钮 */
+.report-tabs {
+    position: sticky; top: 10px; z-index: 100;
+    backdrop-filter: blur(14px);
+}
+.report-refresh-controls {
+    margin-left: auto; display: inline-flex; align-items: center; gap: 10px;
+}
+.refresh-meta {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.refresh-dot {
+    width: 8px; height: 8px; border-radius: 999px; background: #94a3b8;
+    box-shadow: 0 0 0 3px rgba(148, 163, 184, 0.2); flex: none;
+    transition: background 180ms ease, box-shadow 180ms ease;
+}
+.refresh-dot.is-live { background: #2f9d6a; box-shadow: 0 0 0 3px rgba(47, 157, 106, 0.2); }
+.refresh-dot.is-busy { background: #ff7eb3; box-shadow: 0 0 0 3px rgba(255, 126, 179, 0.28); animation: dot-pulse 1s ease-in-out infinite; }
+.refresh-dot.is-offline { background: #e09145; box-shadow: 0 0 0 3px rgba(224, 145, 69, 0.22); }
+@keyframes dot-pulse {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.28); opacity: 0.72; }
+}
+.refresh-btn {
+    display: inline-flex; align-items: center; gap: 7px; padding: 8px 15px;
+    border: 1.5px solid #ff9ec8; border-radius: 999px;
+    background: linear-gradient(135deg, #fff0f6, #ffe0ec);
+    color: #c43a74; font-family: inherit; font-size: 13px; font-weight: 700;
+    cursor: pointer; white-space: nowrap;
+    box-shadow: 0 4px 12px rgba(255, 126, 179, 0.18);
+    transition: transform 160ms ease, box-shadow 160ms ease, background 160ms ease, border-color 160ms ease, opacity 160ms ease;
+}
+.refresh-btn:hover:not(:disabled) {
+    background: linear-gradient(135deg, #ff9ec8, #ff7eb3);
+    border-color: #ff6aa8; color: #ffffff;
+    transform: translateY(-1px);
+    box-shadow: 0 8px 18px rgba(255, 126, 179, 0.34);
+}
+.refresh-btn:active:not(:disabled) { transform: translateY(0) scale(0.98); }
+.refresh-btn:focus-visible { outline: 2px solid #d63b6a; outline-offset: 2px; }
+.refresh-btn:disabled, .refresh-btn.is-busy {
+    opacity: 0.88; cursor: wait;
+    background: linear-gradient(135deg, #ff9ec8, #ff7eb3);
+    border-color: #ff7eb3; color: #ffffff;
+}
+.refresh-icon { width: 15px; height: 15px; flex: none; }
+.refresh-btn.is-busy .refresh-icon { animation: refresh-spin 0.85s linear infinite; }
+@keyframes refresh-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+/* 增量变更动画 */
+.bar-fill, .daily-bar-add, .daily-bar-del, .rhythm-bar {
+    transition: width 550ms cubic-bezier(0.22, 1, 0.36, 1), height 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.hero-stat-value, .metric-value, .daily-stat-value { position: relative; }
+.delta-pill {
+    position: absolute; top: 10px; right: 12px; z-index: 5;
+    display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 800; line-height: 1.3; font-variant-numeric: tabular-nums;
+    pointer-events: none; animation: delta-pop-fade 2.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.hero-stat .delta-pill { top: 14px; right: 16px; }
+.delta-pill.is-up { background: #d9f8e8; color: #167a4e; border: 1px solid #8ae0b8; box-shadow: 0 4px 10px rgba(47, 157, 106, 0.22); }
+.delta-pill.is-down { background: #ffe0ec; color: #c43263; border: 1px solid #ffadc9; box-shadow: 0 4px 10px rgba(214, 59, 106, 0.22); }
+@keyframes delta-pop-fade {
+    0% { opacity: 0; transform: translateY(8px) scale(0.84); }
+    14% { opacity: 1; transform: translateY(0) scale(1.04); }
+    28% { transform: translateY(0) scale(1); }
+    72% { opacity: 1; transform: translateY(-4px); }
+    100% { opacity: 0; transform: translateY(-16px); }
+}
+.is-flash-up { animation: card-flash-up 1.15s ease-out; }
+.is-flash-down { animation: card-flash-down 1.15s ease-out; }
+@keyframes card-flash-up {
+    0% { box-shadow: 0 0 0 0 rgba(72, 187, 120, 0.48), var(--shadow-soft); }
+    35% { box-shadow: 0 0 0 6px rgba(72, 187, 120, 0.16), var(--shadow-soft); }
+    100% { box-shadow: 0 0 0 0 rgba(72, 187, 120, 0), var(--shadow-soft); }
+}
+@keyframes card-flash-down {
+    0% { box-shadow: 0 0 0 0 rgba(232, 90, 140, 0.45), var(--shadow-soft); }
+    35% { box-shadow: 0 0 0 6px rgba(232, 90, 140, 0.16), var(--shadow-soft); }
+    100% { box-shadow: 0 0 0 0 rgba(232, 90, 140, 0), var(--shadow-soft); }
+}
+.cell-changed-up { animation: cell-flash-up 1.3s ease-out; }
+.cell-changed-down { animation: cell-flash-down 1.3s ease-out; }
+@keyframes cell-flash-up {
+    0% { background-color: rgba(125, 211, 176, 0.42); color: #136c46; }
+    100% { background-color: transparent; }
+}
+@keyframes cell-flash-down {
+    0% { background-color: rgba(255, 180, 200, 0.48); color: #b52a59; }
+    100% { background-color: transparent; }
+}
+.row-enter { animation: row-slide-in 420ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+@keyframes row-slide-in {
+    from { opacity: 0; transform: translateY(-6px); background-color: rgba(255, 224, 236, 0.45); }
+    to { opacity: 1; transform: translateY(0); background-color: transparent; }
+}
+/* 刷新状态气泡 */
+.refresh-toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 1500;
+    max-width: min(420px, calc(100vw - 32px));
+    padding: 12px 16px; border-radius: 16px;
+    background: rgba(255, 250, 253, 0.96); color: #4a3040;
+    border: 1.5px solid #ffd0e4;
+    box-shadow: 0 14px 34px rgba(255, 126, 179, 0.28);
+    backdrop-filter: blur(12px);
+    font-size: 13px; line-height: 1.5;
+    display: flex; align-items: center; gap: 10px;
+    opacity: 0; transform: translateY(14px) scale(0.96);
+    pointer-events: none;
+    transition: opacity 220ms ease, transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.refresh-toast.is-visible { opacity: 1; transform: translateY(0) scale(1); pointer-events: auto; }
+.refresh-toast.is-ok { border-color: #9be7c4; background: rgba(243, 255, 248, 0.97); }
+.refresh-toast.is-warn { border-color: #ffc9a3; background: rgba(255, 249, 242, 0.97); }
+.refresh-toast.is-err { border-color: #ffb4c8; background: rgba(255, 244, 248, 0.97); }
+.refresh-toast-copy {
+    margin-left: 6px; padding: 3px 10px; border-radius: 999px;
+    border: 1px solid #ffb4c8; background: #fff; color: #c43a74;
+    font-family: inherit; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap;
+}
+.refresh-toast-copy:hover { background: #ffe4ef; }
+@media (max-width: 720px) {
+    .report-refresh-controls { width: 100%; justify-content: space-between; margin-left: 0; padding-top: 4px; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .bar-fill, .daily-bar-add, .daily-bar-del, .rhythm-bar { transition: none !important; }
+    .refresh-icon, .refresh-dot, .delta-pill, .is-flash-up, .is-flash-down, .cell-changed-up, .cell-changed-down, .row-enter { animation: none !important; }
 }
 """
 
@@ -3148,16 +3590,7 @@ def render_daily_changes_section(result: dict) -> str:
         for val, label in quick_buttons
     )
 
-    payload = {
-        "default_days": days_window,
-        "default_author": author or "",
-        "today_date": str(daily.get("today_date") or today.get("date") or date.today().isoformat()),
-        "authors": daily.get("authors") or [],
-        "author_names": daily.get("author_names") or [],
-        "paths": daily.get("paths") or [],
-        "modules": daily.get("modules") or [],
-        "commits": daily.get("commits") or [],
-    }
+    payload = build_daily_payload(result) or {}
     payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/").replace("<!--", "<\\!--")
 
     interactive_script = r"""
@@ -4293,7 +4726,17 @@ def render_daily_changes_section(result: dict) -> str:
       else if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); choose(highlight >= 0 ? highlight : 0); }
     });
     syncTrigger();
-    return { setValue: function (v) { value = String(v); syncTrigger(); } };
+    return {
+      setValue: function (v) { value = String(v); syncTrigger(); },
+      setOptions: function (nextOpts) {
+        options = Array.isArray(nextOpts) ? nextOpts : [];
+        if (value && !options.some(function (o) { return String(o.value) === value; })) {
+          value = '';
+        }
+        syncTrigger();
+        if (opened) renderOptions();
+      }
+    };
   }
 
   var fromPicker = attachWDatePicker(fromInput, {
@@ -4304,12 +4747,15 @@ def render_daily_changes_section(result: dict) -> str:
     getMin: function () { return state.from; },
     onChange: function (v) { state.to = v; render(); }
   });
-  attachThemeSelect(authorSel, {
-    options: [{ value: '', label: '全部作者' }].concat(
-      (Array.isArray(payload.authors) ? payload.authors : []).map(function (a) {
+  function buildAuthorOptions(list) {
+    return [{ value: '', label: '全部作者' }].concat(
+      (Array.isArray(list) ? list : []).map(function (a) {
         return { value: String(a.name || ''), label: String(a.name || '') + ' (' + Number(a.commits || 0) + ' 次提交)' };
       })
-    ),
+    );
+  }
+  var authorSelectApi = attachThemeSelect(authorSel, {
+    options: buildAuthorOptions(payload.authors),
     value: state.author,
     onChange: function (v) { state.author = v || ''; state.showAllBars = false; render(); }
   });
@@ -4344,13 +4790,59 @@ def render_daily_changes_section(result: dict) -> str:
       renderRhythm(getFilteredCommits(getAuthorCommits()));
     });
   });
-  if (wtToggleBtn && wtFilesWrap) {
-    wtToggleBtn.addEventListener('click', function () {
-      var collapsed = wtFilesWrap.classList.toggle('is-collapsed');
-      wtToggleBtn.textContent = collapsed
-        ? ('展开 ' + wtFilesWrap.querySelectorAll('tbody tr').length + ' 个改动文件')
-        : '收起工作区文件明细';
-    });
+  function bindWorkingTreeToggle() {
+    var btn = document.getElementById('wt-toggle-btn');
+    var wrap = document.getElementById('wt-files-wrap');
+    if (btn && wrap) {
+      btn.addEventListener('click', function () {
+        var collapsed = wrap.classList.toggle('is-collapsed');
+        btn.textContent = collapsed
+          ? ('展开 ' + wrap.querySelectorAll('tbody tr').length + ' 个改动文件')
+          : '收起工作区文件明细';
+      });
+    }
+  }
+  bindWorkingTreeToggle();
+  function renderWorkingTreeBox(wt) {
+    var slot = document.getElementById('daily-wt-slot');
+    if (!slot) return;
+    if (!wt || !wt.files_changed) {
+      slot.innerHTML = '';
+      return;
+    }
+    var prevWrap = document.getElementById('wt-files-wrap');
+    var wasExpanded = prevWrap ? !prevWrap.classList.contains('is-collapsed') : false;
+    var wtNet = Number(wt.net || 0);
+    var wtFiles = Array.isArray(wt.files) ? wt.files : [];
+    var rowsHtml = wtFiles.map(function (wf) {
+      var wnet = Number(wf.net || 0);
+      var bCls = wf.is_test ? 'badge-test' : 'badge-prod';
+      var bTxt = wf.is_test ? 'TEST' : 'PROD';
+      return '<tr>' +
+        '<td class="drawer-file-path" style="text-align:left">' + esc(wf.path || '') + '</td>' +
+        '<td>' + esc(wf.module || '') + '</td>' +
+        '<td><span class="badge ' + bCls + '">' + bTxt + '</span></td>' +
+        '<td class="diff-pos">+' + fmt(wf.added) + '</td>' +
+        '<td class="diff-neg">-' + fmt(wf.deleted) + '</td>' +
+        '<td class="' + tone(wnet) + '"><strong>' + fmtSigned(wnet) + '</strong></td>' +
+        '</tr>';
+    }).join('');
+    var toggleHtml = wtFiles.length
+      ? '<button type="button" class="wt-toggle-btn" id="wt-toggle-btn">' + (wasExpanded ? '收起工作区文件明细' : ('展开 ' + wtFiles.length + ' 个改动文件')) + '</button>'
+      : '';
+    var tableHtml = wtFiles.length
+      ? '<div class="wt-files-wrap' + (wasExpanded ? '' : ' is-collapsed') + '" id="wt-files-wrap">' +
+        '<table><thead><tr><th style="text-align:left">文件路径</th><th>模块</th><th>类型</th><th>新增</th><th>删除</th><th>净增</th></tr></thead>' +
+        '<tbody>' + rowsHtml + '</tbody></table></div>'
+      : '';
+    slot.innerHTML =
+      '<div class="wt-box" id="daily-wt-box"><div class="wt-header">' +
+      '<span>当前工作区未提交变更：<strong>' + Number(wt.files_changed || 0) + '</strong> 个源码文件，' +
+      '<span class="diff-pos">+' + fmt(wt.added) + '</span> / ' +
+      '<span class="diff-neg">-' + fmt(wt.deleted) + '</span>，' +
+      '净增 <span class="' + tone(wtNet) + '"><strong>' + fmtSigned(wtNet) + '</strong></span>（不计入下方历史提交统计）。</span>' +
+      toggleHtml + '</div>' + tableHtml + '</div>';
+    bindWorkingTreeToggle();
   }
   if (drawerBackdrop) drawerBackdrop.addEventListener('click', closeDayDrawer);
   if (drawerCloseBtn) drawerCloseBtn.addEventListener('click', closeDayDrawer);
@@ -4359,6 +4851,41 @@ def render_daily_changes_section(result: dict) -> str:
   });
 
   render();
+
+  window.__dailyReportUpdate = function (nextPayload, opts) {
+    if (!nextPayload || typeof nextPayload !== 'object') return;
+    var prevSummaryNums = [];
+    if (summaryEl && opts && opts.animate) {
+      Array.prototype.slice.call(summaryEl.querySelectorAll('.daily-stat-value')).forEach(function (el) {
+        var m = String(el.textContent || '').replace(/,/g, '').match(/[+-]?\d+/);
+        prevSummaryNums.push(m ? Number(m[0]) : 0);
+      });
+    }
+    payload = nextPayload;
+    allCommits = Array.isArray(payload.commits) ? payload.commits : [];
+    paths = Array.isArray(payload.paths) ? payload.paths : [];
+    modules = Array.isArray(payload.modules) ? payload.modules : [];
+    authorNames = Array.isArray(payload.author_names) ? payload.author_names : [];
+    if (authorSelectApi && authorSelectApi.setOptions) {
+      authorSelectApi.setOptions(buildAuthorOptions(payload.authors));
+    }
+    renderWorkingTreeBox(payload.working_tree);
+    render();
+    if (state.drawerDate) {
+      renderDrawerContent(state.drawerDate);
+    }
+    if (summaryEl && opts && opts.animate && typeof window.__reportFlashCard === 'function') {
+      var nextEls = Array.prototype.slice.call(summaryEl.querySelectorAll('.daily-stat-value'));
+      nextEls.forEach(function (el, idx) {
+        var m = String(el.textContent || '').replace(/,/g, '').match(/[+-]?\d+/);
+        var nextVal = m ? Number(m[0]) : 0;
+        var prevVal = prevSummaryNums[idx] || 0;
+        if (nextVal !== prevVal) {
+          window.__reportFlashCard(el.parentNode, nextVal - prevVal);
+        }
+      });
+    }
+  };
 })();
 </script>
 """
@@ -4396,7 +4923,7 @@ def render_daily_changes_section(result: dict) -> str:
 </label>
 </div>
 {summary_html}
-{wt_html}
+<div id="daily-wt-slot">{wt_html}</div>
 <div class="daily-viz-grid">
 <article class="viz-card viz-card-full">
 <div class="viz-head"><div><h3>开发活跃日历热力图</h3><p class="viz-sub">按日总变更行数着色，悬浮看概要，点击任意活跃格子打开当日提交与文件明细</p></div></div>
@@ -4472,30 +4999,571 @@ def render_optional_table(
     title: str,
     columns: list[tuple[str, str]],
     rows: list[list[object]],
+    table_id: str = "",
 ) -> str:
     if not rows:
         return ""
-    return render_table(title, columns, rows)
+    return render_table(title, columns, rows, table_id=table_id)
 
 
-def save_report_html(result: dict, output_path: str | Path = "code_report.html") -> Path:
+REFRESH_SCRIPT = r"""
+<script>
+(function () {
+  var cfgEl = document.getElementById('report-refresh-config');
+  var btn = document.getElementById('report-refresh-btn');
+  var dot = document.getElementById('refresh-dot');
+  var timeEl = document.getElementById('refresh-time');
+  var toastEl = document.getElementById('refresh-toast');
+  if (!btn || !cfgEl) return;
+
+  var cfg = {};
+  try {
+    cfg = JSON.parse(cfgEl.textContent || '{}');
+  } catch (e) {
+    cfg = {};
+  }
+
+  var labelEl = btn.querySelector('.refresh-btn-label');
+  var busy = false;
+  var toastTimer = null;
+  var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var donutDeg = Number((document.getElementById('donut-ring') || {}).getAttribute ? document.getElementById('donut-ring').getAttribute('data-deg') : 0) || 0;
+
+  function fmt(n) { return Number(n || 0).toLocaleString('en-US'); }
+  function fmtSigned(n) {
+    var v = Number(n || 0);
+    if (v > 0) return '+' + fmt(v);
+    if (v < 0) return '-' + fmt(Math.abs(v));
+    return '0';
+  }
+  function esc(v) {
+    return String(v)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function setStatus(mode, text) {
+    if (dot) {
+      dot.classList.remove('is-live', 'is-busy', 'is-offline');
+      if (mode) dot.classList.add('is-' + mode);
+    }
+    if (timeEl && text) timeEl.textContent = text;
+  }
+
+  function showToast(html, tone, ttl) {
+    if (!toastEl) return;
+    toastEl.innerHTML = html;
+    toastEl.className = 'refresh-toast is-visible' + (tone ? ' is-' + tone : '');
+    if (toastTimer) clearTimeout(toastTimer);
+    if (ttl !== 0) {
+      toastTimer = setTimeout(function () {
+        toastEl.classList.remove('is-visible');
+      }, ttl || 4200);
+    }
+    var copyBtn = toastEl.querySelector('.refresh-toast-copy');
+    if (copyBtn) {
+      copyBtn.addEventListener('click', function () {
+        var cmd = copyBtn.getAttribute('data-copy') || 'python count_code.py --open';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(cmd).then(function () {
+            copyBtn.textContent = '已复制';
+          }).catch(function () {});
+        }
+      });
+    }
+  }
+
+  function flashCard(cardEl, delta) {
+    if (!cardEl || !delta) return;
+    var cls = delta > 0 ? 'is-flash-up' : 'is-flash-down';
+    cardEl.classList.remove('is-flash-up', 'is-flash-down');
+    void cardEl.offsetWidth;
+    cardEl.classList.add(cls);
+    var oldPill = cardEl.querySelector('.delta-pill');
+    if (oldPill && oldPill.parentNode) oldPill.parentNode.removeChild(oldPill);
+    var pill = document.createElement('span');
+    pill.className = 'delta-pill ' + (delta > 0 ? 'is-up' : 'is-down');
+    pill.textContent = fmtSigned(delta);
+    cardEl.appendChild(pill);
+    setTimeout(function () {
+      if (pill.parentNode) pill.parentNode.removeChild(pill);
+      cardEl.classList.remove(cls);
+    }, 2500);
+  }
+  window.__reportFlashCard = flashCard;
+
+  function tweenNumber(el, fromVal, toVal, formatter, duration) {
+    if (!el) return;
+    if (reduceMotion || fromVal === toVal) {
+      el.textContent = formatter(toVal);
+      el.setAttribute('data-num', String(toVal));
+      return;
+    }
+    var start = performance.now();
+    var dur = duration || 620;
+    function step(now) {
+      var t = Math.min(1, (now - start) / dur);
+      var eased = 1 - Math.pow(1 - t, 3);
+      var cur = fromVal + (toVal - fromVal) * eased;
+      el.textContent = formatter(cur);
+      if (t < 1) {
+        requestAnimationFrame(step);
+      } else {
+        el.textContent = formatter(toVal);
+        el.setAttribute('data-num', String(toVal));
+      }
+    }
+    requestAnimationFrame(step);
+  }
+
+  function tweenDonut(nextDeg) {
+    var ring = document.getElementById('donut-ring');
+    if (!ring) return;
+    var fromDeg = donutDeg;
+    donutDeg = nextDeg;
+    ring.setAttribute('data-deg', String(nextDeg));
+    if (reduceMotion || Math.abs(nextDeg - fromDeg) < 0.05) {
+      ring.style.setProperty('--test-deg', nextDeg + 'deg');
+      return;
+    }
+    var start = performance.now();
+    function step(now) {
+      var t = Math.min(1, (now - start) / 620);
+      var eased = 1 - Math.pow(1 - t, 3);
+      var cur = fromDeg + (nextDeg - fromDeg) * eased;
+      ring.style.setProperty('--test-deg', cur.toFixed(2) + 'deg');
+      if (t < 1) requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+  }
+
+  function parseNumericToken(text) {
+    var s = String(text || '').trim().replace(/,/g, '');
+    if (/^[+-]?\d+(\.\d+)?$/.test(s)) return Number(s);
+    if (/^[+-]?\d+(\.\d+)?%$/.test(s)) return Number(s.slice(0, -1));
+    return null;
+  }
+
+  function patchLanguageChart(rows) {
+    var box = document.getElementById('lang-chart-body');
+    if (!box) return;
+    if (!Array.isArray(rows) || !rows.length) {
+      box.innerHTML = '<div class="empty-note">暂无可统计的语言数据</div>';
+      return;
+    }
+    var existing = {};
+    Array.prototype.slice.call(box.querySelectorAll('.bar-row[data-key]')).forEach(function (el) {
+      existing[el.getAttribute('data-key')] = el;
+    });
+    var empty = box.querySelector('.empty-note');
+    if (empty && empty.parentNode) empty.parentNode.removeChild(empty);
+    var seen = {};
+    rows.forEach(function (row, idx) {
+      var key = String(row.lang);
+      seen[key] = true;
+      var el = existing[key];
+      var fillCls = 'bar-fill' + (idx === 0 ? ' bar-fill-primary' : '');
+      if (!el) {
+        el = document.createElement('div');
+        el.className = 'bar-row row-enter';
+        el.setAttribute('data-key', key);
+        el.innerHTML =
+          '<div class="bar-name">' + esc(key) + '</div>' +
+          '<div class="bar-track"><div class="' + fillCls + '" style="width: 0%"></div></div>' +
+          '<div class="bar-value" data-num="' + Number(row.code) + '">' + fmt(row.code) + '</div>' +
+          '<div class="bar-ratio" data-num="' + Number(row.ratio).toFixed(1) + '">' + Number(row.ratio).toFixed(1) + '%</div>';
+        box.appendChild(el);
+        requestAnimationFrame(function () {
+          var f = el.querySelector('.bar-fill');
+          if (f) f.style.width = Number(row.width).toFixed(2) + '%';
+        });
+      } else {
+        box.appendChild(el);
+        var fill = el.querySelector('.bar-fill');
+        if (fill) {
+          fill.className = fillCls;
+          fill.style.width = Number(row.width).toFixed(2) + '%';
+        }
+        var valEl = el.querySelector('.bar-value');
+        var ratioEl = el.querySelector('.bar-ratio');
+        var prevCode = valEl ? Number(valEl.getAttribute('data-num') || 0) : 0;
+        var prevRatio = ratioEl ? Number(ratioEl.getAttribute('data-num') || 0) : 0;
+        if (valEl) tweenNumber(valEl, prevCode, Number(row.code), function (v) { return fmt(Math.round(v)); });
+        if (ratioEl) tweenNumber(ratioEl, prevRatio, Number(row.ratio), function (v) { return Number(v).toFixed(1) + '%'; });
+      }
+    });
+    Object.keys(existing).forEach(function (k) {
+      if (!seen[k] && existing[k].parentNode) existing[k].parentNode.removeChild(existing[k]);
+    });
+  }
+
+  function patchLargestFilesChart(rows) {
+    var box = document.getElementById('largest-chart-body');
+    if (!box) return;
+    if (!Array.isArray(rows) || !rows.length) {
+      box.innerHTML = '<div class="empty-note">暂无大文件数据</div>';
+      return;
+    }
+    var existing = {};
+    Array.prototype.slice.call(box.querySelectorAll('.file-bar-row[data-key]')).forEach(function (el) {
+      existing[el.getAttribute('data-key')] = el;
+    });
+    var empty = box.querySelector('.empty-note');
+    if (empty && empty.parentNode) empty.parentNode.removeChild(empty);
+    var seen = {};
+    rows.forEach(function (row) {
+      var key = String(row.path);
+      seen[key] = true;
+      var el = existing[key];
+      var bCls = row.is_test ? 'badge-test' : 'badge-prod';
+      if (!el) {
+        el = document.createElement('div');
+        el.className = 'bar-row file-bar-row row-enter';
+        el.setAttribute('data-key', key);
+        el.innerHTML =
+          '<div class="file-label" title="' + esc(key) + '"><span class="file-name">' + esc(row.name) + '</span><span class="file-path">' + esc(key) + '</span></div>' +
+          '<span class="badge ' + bCls + '">' + esc(row.type) + '</span>' +
+          '<div class="bar-track"><div class="bar-fill bar-fill-file" style="width: 0%"></div></div>' +
+          '<div class="bar-value" data-num="' + Number(row.total) + '">' + fmt(row.total) + '</div>';
+        box.appendChild(el);
+        requestAnimationFrame(function () {
+          var f = el.querySelector('.bar-fill');
+          if (f) f.style.width = Number(row.width).toFixed(2) + '%';
+        });
+      } else {
+        box.appendChild(el);
+        var fill = el.querySelector('.bar-fill');
+        if (fill) fill.style.width = Number(row.width).toFixed(2) + '%';
+        var valEl = el.querySelector('.bar-value');
+        var prevTotal = valEl ? Number(valEl.getAttribute('data-num') || 0) : 0;
+        if (valEl) tweenNumber(valEl, prevTotal, Number(row.total), function (v) { return fmt(Math.round(v)); });
+      }
+    });
+    Object.keys(existing).forEach(function (k) {
+      if (!seen[k] && existing[k].parentNode) existing[k].parentNode.removeChild(existing[k]);
+    });
+  }
+
+  function patchInsights(cards) {
+    var grid = document.getElementById('insights-grid');
+    if (!grid || !Array.isArray(cards)) return;
+    cards.forEach(function (card) {
+      var el = grid.querySelector('[data-insight="' + card.key + '"]');
+      if (!el) return;
+      var valEl = el.querySelector('.insight-value');
+      var msgEl = el.querySelector('p');
+      var prevVal = valEl ? valEl.textContent : '';
+      var prevTone = el.className;
+      el.className = 'insight-card insight-' + card.tone;
+      el.setAttribute('title', String(card.title || ''));
+      if (valEl) valEl.textContent = String(card.value);
+      if (msgEl) msgEl.textContent = String(card.message);
+      if (prevVal !== String(card.value) || prevTone !== el.className) {
+        el.classList.remove('is-flash-up');
+        void el.offsetWidth;
+        el.classList.add('is-flash-up');
+      }
+    });
+  }
+
+  var BADGE_MAP = { TEST: 'badge-test', PROD: 'badge-prod', RISK: 'badge-risk', WATCH: 'badge-watch', OK: 'badge-ok' };
+  function rowKeyFor(tableId, row, idx) {
+    if (!row || !row.length) return String(idx);
+    if (tableId === 'complexity' && row.length >= 4) return String(row[2]) + '@' + String(row[3]);
+    return String(row[0]);
+  }
+  function renderCellContent(value) {
+    var text = String(value);
+    return BADGE_MAP[text] ? '<span class="badge ' + BADGE_MAP[text] + '">' + esc(text) + '</span>' : esc(text);
+  }
+  function patchTable(tableId, title, headers, rows, slotId) {
+    var section = document.querySelector('section.report-section[data-table="' + tableId + '"]');
+    var hasRows = Array.isArray(rows) && rows.length > 0;
+    if (!hasRows) {
+      if (section && section.parentNode) section.parentNode.removeChild(section);
+      return;
+    }
+    if (!section && slotId) {
+      var slot = document.getElementById(slotId);
+      if (!slot) return;
+      var ths = headers.map(function (h) {
+        var isPath = h === '文件' || h === '位置' || h === '路径';
+        return '<th class="center' + (isPath ? ' path' : '') + '">' + esc(h) + '</th>';
+      }).join('');
+      slot.innerHTML =
+        '<section class="report-section row-enter" data-table="' + esc(tableId) + '">' +
+        '<h2>' + esc(title) + '</h2><div class="table-wrap"><table><thead><tr>' + ths + '</tr></thead><tbody></tbody></table></div></section>';
+      section = slot.querySelector('section.report-section');
+    }
+    if (!section) return;
+    var tbody = section.querySelector('tbody');
+    if (!tbody) return;
+    var existing = {};
+    Array.prototype.slice.call(tbody.querySelectorAll('tr[data-row-key]')).forEach(function (tr) {
+      existing[tr.getAttribute('data-row-key')] = tr;
+    });
+    var seen = {};
+    rows.forEach(function (row, ridx) {
+      var key = rowKeyFor(tableId, row, ridx);
+      seen[key] = true;
+      var tr = existing[key];
+      if (!tr) {
+        tr = document.createElement('tr');
+        tr.setAttribute('data-row-key', key);
+        tr.className = 'row-enter';
+        tr.innerHTML = row.map(function (val, cidx) {
+          var isPath = headers[cidx] === '文件' || headers[cidx] === '位置' || headers[cidx] === '路径';
+          var titleAttr = isPath ? ' title="' + esc(String(val)) + '"' : '';
+          return '<td class="center' + (isPath ? ' path' : '') + '"' + titleAttr + '>' + renderCellContent(val) + '</td>';
+        }).join('');
+        tbody.appendChild(tr);
+      } else {
+        tbody.appendChild(tr);
+        var tds = tr.querySelectorAll('td');
+        row.forEach(function (val, cidx) {
+          var td = tds[cidx];
+          if (!td) return;
+          var nextText = String(val);
+          var prevText = td.textContent;
+          if (prevText !== nextText) {
+            var prevNum = parseNumericToken(prevText);
+            var nextNum = parseNumericToken(nextText);
+            td.innerHTML = renderCellContent(val);
+            if (headers[cidx] === '文件' || headers[cidx] === '位置' || headers[cidx] === '路径') {
+              td.setAttribute('title', nextText);
+            }
+            var flashCls = (prevNum !== null && nextNum !== null)
+              ? (nextNum >= prevNum ? 'cell-changed-up' : 'cell-changed-down')
+              : 'cell-changed-up';
+            td.classList.remove('cell-changed-up', 'cell-changed-down');
+            void td.offsetWidth;
+            td.classList.add(flashCls);
+          }
+        });
+      }
+    });
+    Object.keys(existing).forEach(function (k) {
+      if (!seen[k] && existing[k].parentNode) existing[k].parentNode.removeChild(existing[k]);
+    });
+  }
+
+  function patchGates(gates) {
+    var slot = document.getElementById('slot-gates-banner');
+    if (!slot) return;
+    if (!gates || !gates.enabled) {
+      slot.innerHTML = '';
+      return;
+    }
+    var passed = Boolean(gates.passed);
+    var tone = passed ? 'gate-pass' : 'gate-fail';
+    var title = passed ? '质量门禁：通过' : '质量门禁：未通过';
+    var failures = Array.isArray(gates.failures) ? gates.failures : [];
+    var body = failures.length
+      ? '<ul>' + failures.map(function (f) { return '<li>' + esc(String(f)) + '</li>'; }).join('') + '</ul>'
+      : '<p>已启用门禁检查，当前无违规项。</p>';
+    slot.innerHTML = '<section class="gate-banner ' + tone + '"><h2>' + esc(title) + '</h2>' + body + '</section>';
+  }
+
+  function applySnapshot(snapshot) {
+    var summaryParts = [];
+    // 1. Hero
+    var heroEl = document.getElementById('hero-effective-loc');
+    if (heroEl && snapshot.hero) {
+      var prevHero = Number(heroEl.getAttribute('data-num') || 0);
+      var nextHero = Number(snapshot.hero.effective_loc || 0);
+      tweenNumber(heroEl, prevHero, nextHero, function (v) { return fmt(Math.round(v)); });
+      if (nextHero !== prevHero) {
+        flashCard(heroEl.closest('.hero-stat'), nextHero - prevHero);
+      }
+    }
+    // 2. KPI cards
+    var kpiLabels = {
+      code_files: '代码文件',
+      total_lines: '总行数',
+      effective_loc: '有效代码',
+      test_code: '测试代码',
+      test_cases: '测试用例'
+    };
+    if (snapshot.kpis) {
+      Object.keys(kpiLabels).forEach(function (key) {
+        var card = document.querySelector('.metric-card[data-kpi="' + key + '"]');
+        if (!card) return;
+        var valEl = card.querySelector('.metric-value');
+        if (!valEl) return;
+        var prevVal = Number(valEl.getAttribute('data-num') || 0);
+        var nextVal = Number(snapshot.kpis[key] || 0);
+        tweenNumber(valEl, prevVal, nextVal, function (v) { return fmt(Math.round(v)); });
+        if (nextVal !== prevVal) {
+          flashCard(card, nextVal - prevVal);
+          summaryParts.push(kpiLabels[key] + ' ' + fmtSigned(nextVal - prevVal));
+        }
+      });
+    }
+    // 3. Donut
+    if (snapshot.donut) {
+      var d = snapshot.donut;
+      tweenDonut(Number(d.test_deg || 0));
+      var dRatio = document.getElementById('donut-test-ratio');
+      var pLines = document.getElementById('donut-prod-lines');
+      var pRatio = document.getElementById('donut-prod-ratio');
+      var tLines = document.getElementById('donut-test-lines');
+      var tRatio = document.getElementById('donut-test-ratio-legend');
+      if (dRatio) tweenNumber(dRatio, Number(dRatio.getAttribute('data-num') || 0), Number(d.test_ratio || 0), function (v) { return Number(v).toFixed(1) + '%'; });
+      if (pLines) tweenNumber(pLines, Number(pLines.getAttribute('data-num') || 0), Number(d.prod_code || 0), function (v) { return fmt(Math.round(v)) + ' 行'; });
+      if (pRatio) tweenNumber(pRatio, Number(pRatio.getAttribute('data-num') || 0), Number(d.prod_ratio || 0), function (v) { return Number(v).toFixed(1) + '%'; });
+      if (tLines) tweenNumber(tLines, Number(tLines.getAttribute('data-num') || 0), Number(d.test_code || 0), function (v) { return fmt(Math.round(v)) + ' 行'; });
+      if (tRatio) tweenNumber(tRatio, Number(tRatio.getAttribute('data-num') || 0), Number(d.test_ratio || 0), function (v) { return Number(v).toFixed(1) + '%'; });
+    }
+    // 4. Charts & insights
+    patchLanguageChart(snapshot.languages_chart || []);
+    patchLargestFilesChart(snapshot.largest_files_chart || []);
+    patchInsights(snapshot.insights || []);
+    // 5. Tables
+    var t = snapshot.tables || {};
+    patchTable('totals', '总览：含测试 / 排除测试 / 仅测试', ['统计口径', '代码文件数', '总行数', '空行数', '注释行数', '有效代码行数'], t.totals, '');
+    patchTable('languages', '按语言统计：全部 / 排除测试 / 测试', ['语言', '全部文件', '全部行', '全部代码', '生产代码', '测试代码', '测试文件'], t.languages, '');
+    patchTable('modules', '按模块统计', ['模块', '文件数', '总行数', '有效代码', '占比'], t.modules, 'slot-table-modules');
+    patchTable('suites', '测试套件分布', ['套件', '文件数', '用例数', '总行数', '有效代码', '占比'], t.suites, 'slot-table-suites');
+    patchTable('complexity', '代码复杂度热点 Top 20', ['复杂度', '模块', '符号', '位置'], t.complexity, 'slot-table-complexity');
+    patchTable('surface', '项目表面（package.json）', ['项', '值'], t.surface, 'slot-table-surface');
+    patchTable('delta', '与历史快照对比', ['指标', '上次', '本次', '变化', '变化率'], t.delta, 'slot-table-delta');
+    patchGates(snapshot.gates);
+    // 6. Daily tab badge & daily dashboard
+    if (snapshot.daily_changes) {
+      var badge = document.getElementById('daily-tab-badge');
+      if (badge && snapshot.daily_changes.today) {
+        badge.textContent = '今日 ' + fmtSigned(snapshot.daily_changes.today.net || 0);
+      }
+      if (typeof window.__dailyReportUpdate === 'function') {
+        window.__dailyReportUpdate(snapshot.daily_changes, { animate: true });
+      }
+    }
+    return summaryParts;
+  }
+
+  function showOfflineHint() {
+    setStatus('offline', '后台服务未启动');
+    showToast(
+      '未连接到本地刷新服务，请运行 <code>python count_code.py --open</code>' +
+      '<button type="button" class="refresh-toast-copy" data-copy="python count_code.py --open">复制命令</button>',
+      'warn',
+      8000
+    );
+  }
+
+  function probeHealth() {
+    if (!cfg.health) {
+      setStatus('offline', '静态快照');
+      return;
+    }
+    fetch(cfg.health, { method: 'GET', cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (d && d.ok) {
+          setStatus('live', '更新于 ' + (cfg.updated_time || '--:--:--'));
+        } else {
+          setStatus('offline', '后台服务未启动');
+        }
+      })
+      .catch(function () { setStatus('offline', '后台服务未启动'); });
+  }
+
+  function triggerRefresh() {
+    if (busy) return;
+    if (!cfg.endpoint || !cfg.token) {
+      showOfflineHint();
+      return;
+    }
+    busy = true;
+    btn.disabled = true;
+    btn.classList.add('is-busy');
+    if (labelEl) labelEl.textContent = '静默扫描中…';
+    setStatus('busy', '后台静默重跑中…');
+
+    fetch(cfg.endpoint, {
+      method: 'POST',
+      headers: { 'X-Report-Token': cfg.token },
+      cache: 'no-store'
+    })
+      .then(function (resp) {
+        return resp.json().catch(function () { return {}; }).then(function (data) {
+          if (!resp.ok || !data.ok) {
+            throw new Error(data.error || ('HTTP ' + resp.status));
+          }
+          return data;
+        });
+      })
+      .then(function (data) {
+        var snap = data.snapshot || {};
+        var changed = applySnapshot(snap);
+        var dur = snap.duration_ms ? (' · ' + (snap.duration_ms / 1000).toFixed(2) + 's') : '';
+        setStatus('live', '更新于 ' + (snap.updated_time || '--:--:--'));
+        if (changed.length) {
+          showToast('✓ 已增量更新：<strong>' + esc(changed.slice(0, 4).join(' · ')) + '</strong>' + esc(dur), 'ok', 5000);
+        } else {
+          showToast('✓ 扫描完成，数据已是最新' + esc(dur), 'ok', 3500);
+        }
+      })
+      .catch(function (err) {
+        var msg = String(err && err.message ? err.message : err);
+        if (/Failed to fetch|NetworkError|Load failed/i.test(msg)) {
+          showOfflineHint();
+        } else {
+          setStatus('offline', '刷新失败');
+          showToast('刷新失败：' + esc(msg), 'err', 6000);
+        }
+      })
+      .finally(function () {
+        busy = false;
+        btn.disabled = false;
+        btn.classList.remove('is-busy');
+        if (labelEl) labelEl.textContent = '刷新数据';
+      });
+  }
+
+  btn.addEventListener('click', triggerRefresh);
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'r' && ev.key !== 'R') return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    var tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (ev.target && ev.target.isContentEditable)) return;
+    triggerRefresh();
+  });
+
+  probeHealth();
+})();
+</script>
+"""
+
+
+def save_report_html(
+    result: dict,
+    output_path: str | Path = "code_report.html",
+    *,
+    refresh_config: dict | None = None,
+) -> Path:
     result = ensure_report_result(result)
     totals = result["totals"]
     all_totals = totals["all"]
     prod_code = totals["prod"]["code"]
     test_code = totals["test"]["code"]
     root_path = Path(str(result.get("root") or "."))
+    updated_time = datetime.now().strftime("%H:%M:%S")
     kpi_cards = [
-        render_kpi_card("代码文件数", result["code_files"], "纳入统计的源代码文件", "✦", "strawberry"),
-        render_kpi_card("总行数", all_totals["total"], "包含空行与注释", "Σ", "peach"),
-        render_kpi_card("有效代码行数", all_totals["code"], "排除空行与注释", "</>", "mint"),
-        render_kpi_card("测试代码行数", test_code, "识别为测试文件的有效代码", "★", "sky"),
+        render_kpi_card("代码文件数", result["code_files"], "纳入统计的源代码文件", "✦", "strawberry", key="code_files"),
+        render_kpi_card("总行数", all_totals["total"], "包含空行与注释", "Σ", "peach", key="total_lines"),
+        render_kpi_card("有效代码行数", all_totals["code"], "排除空行与注释", "</>", "mint", key="effective_loc"),
+        render_kpi_card("测试代码行数", test_code, "识别为测试文件的有效代码", "★", "sky", key="test_code"),
         render_kpi_card(
             "测试用例数",
             result["test_cases"],
             "静态识别的测试用例定义",
             "♡",
             "lavender",
+            key="test_cases",
         ),
     ]
     daily_data = result.get("daily_changes")
@@ -4504,16 +5572,37 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
         today_net_val = int((daily_data.get("today") or {}).get("net", 0))
         daily_tab_html = (
             f'<button type="button" class="report-tab" role="tab" data-tab="daily" aria-selected="false">'
-            f'每日开发复盘 <span class="report-tab-badge">今日 {escape(format_signed_num(today_net_val))}</span>'
+            f'每日开发复盘 <span class="report-tab-badge" id="daily-tab-badge">今日 {escape(format_signed_num(today_net_val))}</span>'
             f'</button>'
         )
+    refresh_controls_html = (
+        '<div class="report-refresh-controls">'
+        f'<span class="refresh-meta" id="refresh-meta"><span class="refresh-dot" id="refresh-dot"></span>'
+        f'<span id="refresh-time">更新于 {escape(updated_time)}</span></span>'
+        '<button type="button" class="refresh-btn" id="report-refresh-btn" title="后台静默重跑并增量刷新 (快捷键 R)">'
+        '<svg class="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" '
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>'
+        '</svg>'
+        '<span class="refresh-btn-label">刷新数据</span>'
+        '</button>'
+        '</div>'
+    )
     tab_bar_html = (
         '<nav class="report-tabs" role="tablist" aria-label="报告视图切换">'
         '<button type="button" class="report-tab is-active" role="tab" data-tab="overview" aria-selected="true">代码规模总览</button>'
         f'{daily_tab_html}'
         '<button type="button" class="report-tab" role="tab" data-tab="quality" aria-selected="false">工程质量与明细</button>'
+        f'{refresh_controls_html}'
         '</nav>'
     )
+    refresh_payload = {
+        "endpoint": str(refresh_config["endpoint"]) if refresh_config else "",
+        "health": str(refresh_config["health"]) if refresh_config else "",
+        "token": str(refresh_config["token"]) if refresh_config else "",
+        "updated_time": updated_time,
+    }
+    refresh_config_json = json.dumps(refresh_payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     tab_script = """
 <script>
 (function () {
@@ -4576,7 +5665,7 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
 </div>
 <aside class="hero-stat">
 <div class="hero-stat-label">Effective LOC</div>
-<div class="hero-stat-value">{format_num(all_totals["code"])}</div>
+<div class="hero-stat-value" id="hero-effective-loc" data-num="{int(all_totals["code"])}">{format_num(all_totals["code"])}</div>
 <div class="hero-stat-note">有效代码行数</div>
 </aside>
 </section>
@@ -4603,6 +5692,7 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
                 ("有效代码行数", "center"),
             ],
             build_total_rows(result),
+            table_id="totals",
         )
     }
 {
@@ -4618,9 +5708,10 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
                 ("测试文件", "center"),
             ],
             build_language_rows(result),
+            table_id="languages",
         )
     }
-{
+<div id="slot-table-modules">{
         render_optional_table(
             "按模块统计",
             [
@@ -4631,15 +5722,16 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
                 ("占比", "center"),
             ],
             build_module_rows(result),
+            table_id="modules",
         )
-    }
+    }</div>
 </div>
 <div class="tab-panel is-hidden" data-panel="daily">
 {render_daily_changes_section(result)}
 </div>
 <div class="tab-panel is-hidden" data-panel="quality">
-{render_gates_banner(result)}
-{
+<div id="slot-gates-banner">{render_gates_banner(result)}</div>
+<div id="slot-table-suites">{
         render_optional_table(
             "测试套件分布",
             [
@@ -4651,9 +5743,10 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
                 ("占比", "center"),
             ],
             build_suite_rows(result),
+            table_id="suites",
         )
-    }
-{
+    }</div>
+<div id="slot-table-complexity">{
         render_optional_table(
             f"代码复杂度热点 Top {COMPLEXITY_HOTSPOT_LIMIT}",
             [
@@ -4663,9 +5756,10 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
                 ("位置", "center"),
             ],
             build_complexity_rows(result),
+            table_id="complexity",
         )
-    }
-{
+    }</div>
+<div id="slot-table-surface">{
         render_optional_table(
             "项目表面（package.json）",
             [
@@ -4673,9 +5767,10 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
                 ("值", "center"),
             ],
             build_surface_rows(result),
+            table_id="surface",
         )
-    }
-{
+    }</div>
+<div id="slot-table-delta">{
         render_optional_table(
             "与历史快照对比",
             [
@@ -4686,11 +5781,15 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
                 ("变化率", "center"),
             ],
             build_delta_rows(result),
+            table_id="delta",
         )
-    }
+    }</div>
 </div>
 </main>
+<div class="refresh-toast" id="refresh-toast" role="status" aria-live="polite"></div>
+<script type="application/json" id="report-refresh-config">{refresh_config_json}</script>
 {tab_script}
+{REFRESH_SCRIPT}
 </body>
 </html>
 """
@@ -4698,8 +5797,7 @@ def save_report_html(result: dict, output_path: str | Path = "code_report.html")
     path = Path(output_path)
     if not path.is_absolute():
         path = Path.cwd() / path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(html, encoding="utf-8")
+    _atomic_write_text(path, html, encoding="utf-8")
     return path.resolve()
 
 
@@ -4716,12 +5814,463 @@ def print_report(result: dict) -> None:
     print_gates_report(result)
 
 
-def open_report_html(report_path: str | Path) -> bool:
-    """使用系统默认浏览器打开生成后的本地 HTML 报告。"""
-    path = Path(report_path).expanduser().resolve()
+REFRESH_SERVER_PORT_BASE = 18760
+REFRESH_SERVER_PORT_SPAN = 1000
+DEFAULT_IDLE_TIMEOUT = 3600
+
+
+def _server_state_path(project_root: Path) -> Path:
+    digest = hashlib.sha256(str(project_root.resolve()).lower().encode("utf-8")).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / f"patmail-count-code-server-{digest}.json"
+
+
+def _default_server_port(project_root: Path) -> int:
+    digest = hashlib.sha256(str(project_root.resolve()).lower().encode("utf-8")).digest()
+    offset = int.from_bytes(digest[:4], "big") % REFRESH_SERVER_PORT_SPAN
+    return REFRESH_SERVER_PORT_BASE + offset
+
+
+def _read_server_state(project_root: Path) -> dict | None:
+    state_path = _server_state_path(project_root)
+    if not state_path.is_file():
+        return None
     try:
-        # 唯一 query 避免沿用旧会话滚动缓存；#report-top 定位报告顶部
-        url = f"{path.as_uri()}?v={time.time_ns()}#report-top"
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_server_state(project_root: Path, payload: dict) -> None:
+    with contextlib.suppress(OSError):
+        _atomic_write_text(_server_state_path(project_root), json.dumps(payload, ensure_ascii=False))
+
+
+def _clear_server_state(project_root: Path, pid: int | None = None) -> None:
+    state_path = _server_state_path(project_root)
+    if pid is not None:
+        current = _read_server_state(project_root)
+        if current and int(current.get("pid") or 0) != pid:
+            return
+    with contextlib.suppress(OSError):
+        state_path.unlink(missing_ok=True)
+
+
+def _probe_refresh_server(port: int, timeout: float = 0.6) -> dict | None:
+    url = f"http://127.0.0.1:{port}/api/health"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - loopback only
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+    return data if isinstance(data, dict) and data.get("ok") else None
+
+
+def _build_refresh_config(port: int, token: str) -> dict:
+    base = f"http://127.0.0.1:{port}"
+    return {
+        "port": port,
+        "token": token,
+        "endpoint": f"{base}/api/refresh",
+        "health": f"{base}/api/health",
+        "url": f"{base}/",
+    }
+
+
+def _find_existing_refresh_config(project_root: Path, html_path: Path) -> dict | None:
+    state = _read_server_state(project_root)
+    if not state:
+        return None
+    port = int(state.get("port") or 0)
+    token = str(state.get("token") or "")
+    if port <= 0 or not token:
+        return None
+    health = _probe_refresh_server(port)
+    if not health:
+        return None
+    same_root = Path(str(health.get("root") or "")).resolve() == project_root.resolve()
+    same_html = Path(str(health.get("html_path") or "")).resolve() == html_path.resolve()
+    if not (same_root and same_html):
+        return None
+    expected_fp = _script_fingerprint()
+    running_fp = str(health.get("script_fingerprint") or "")
+    if expected_fp and running_fp != expected_fp:
+        # 旧版守护进程仍在后台跑（例如更新了 count_code.py），主动请求其优雅退出并重启新版
+        shutdown_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/shutdown",
+            method="POST",
+            headers={"X-Report-Token": token},
+        )
+        with (
+            contextlib.suppress(OSError, urllib.error.URLError),
+            urllib.request.urlopen(shutdown_req, timeout=1.0),  # noqa: S310 - loopback only
+        ):
+            pass
+        time.sleep(0.15)
+        return None
+    return _build_refresh_config(port, token)
+
+
+class ReportRefreshServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_class: type[BaseHTTPRequestHandler],
+        *,
+        project_root: Path,
+        html_path: Path,
+        token: str,
+        scan_options: dict,
+        json_path: Path | None = None,
+        idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
+    ) -> None:
+        self.project_root = project_root.resolve()
+        self.html_path = html_path.resolve()
+        self.token = token
+        self.scan_options = dict(scan_options)
+        self.json_path = json_path.resolve() if json_path is not None else None
+        self.idle_timeout = int(idle_timeout)
+        self.refresh_lock = threading.Lock()
+        self.last_activity = time.monotonic()
+        self.stopping = False
+        self.file_cache: dict[Path, tuple[int, int, bool, dict]] = {}
+        self.git_cache: dict = {}
+        self.repository_url = detect_repository_url(self.project_root)
+        super().__init__(server_address, handler_class)
+
+    @property
+    def bound_port(self) -> int:
+        return int(self.server_address[1])
+
+    def refresh_config(self) -> dict:
+        return _build_refresh_config(self.bound_port, self.token)
+
+
+def create_refresh_server(
+    project_root: Path,
+    html_path: Path,
+    *,
+    port: int | None = None,
+    token: str | None = None,
+    scan_options: dict | None = None,
+    json_path: Path | None = None,
+    idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
+) -> ReportRefreshServer:
+    resolved_root = project_root.resolve()
+    resolved_html = html_path.resolve()
+    resolved_token = token or secrets.token_urlsafe(18)
+    opts = dict(scan_options or {})
+
+    class RefreshRequestHandler(BaseHTTPRequestHandler):
+        server: ReportRefreshServer
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def _send_cors_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Report-Token")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Cache-Control", "no-store")
+
+        def _send_json(self, status: int, payload: dict) -> None:
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self._send_cors_headers()
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _check_token(self) -> bool:
+            provided = str(self.headers.get("X-Report-Token") or "")
+            return bool(provided) and secrets.compare_digest(provided, self.server.token)
+
+        def do_OPTIONS(self) -> None:
+            self.server.last_activity = time.monotonic()
+            self.send_response(204)
+            self._send_cors_headers()
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            self.server.last_activity = time.monotonic()
+            route = urlsplit(self.path).path
+            if route == "/api/health":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "root": str(self.server.project_root),
+                        "html_path": str(self.server.html_path),
+                        "pid": os.getpid(),
+                        "busy": self.server.refresh_lock.locked(),
+                        "script_fingerprint": _script_fingerprint(),
+                    },
+                )
+                return
+            if route in {"/", "/code_report.html", f"/{self.server.html_path.name}"}:
+                if not self.server.html_path.is_file():
+                    self._send_json(404, {"ok": False, "error": "report_not_found"})
+                    return
+                try:
+                    data = self.server.html_path.read_bytes()
+                except OSError as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self._send_cors_headers()
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self._send_json(404, {"ok": False, "error": "not_found"})
+
+        def do_POST(self) -> None:
+            self.server.last_activity = time.monotonic()
+            route = urlsplit(self.path).path
+            if route == "/api/shutdown":
+                if not self._check_token():
+                    self._send_json(403, {"ok": False, "error": "forbidden"})
+                    return
+                self.server.stopping = True
+                self._send_json(200, {"ok": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            if route != "/api/refresh":
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            if not self._check_token():
+                self._send_json(403, {"ok": False, "error": "forbidden"})
+                return
+            if not self.server.refresh_lock.acquire(blocking=False):
+                self._send_json(409, {"ok": False, "error": "refresh_in_progress"})
+                return
+            try:
+                started = time.perf_counter()
+                result = collect_report_result(
+                    self.server.project_root,
+                    analyze_complexity=bool(self.server.scan_options.get("analyze_complexity", True)),
+                    excluded_paths=frozenset(
+                        p
+                        for p in (self.server.html_path, self.server.json_path, self.server.scan_options.get("history_path"))
+                        if p is not None
+                    ),
+                    no_git_daily=bool(self.server.scan_options.get("no_git_daily", False)),
+                    days=int(self.server.scan_options.get("days", 30)),
+                    author=self.server.scan_options.get("author"),
+                    history_path=self.server.scan_options.get("history_path"),
+                    prod_max_lines=self.server.scan_options.get("prod_max_lines"),
+                    test_ratio_min=self.server.scan_options.get("test_ratio_min"),
+                    file_cache=self.server.file_cache,
+                    git_cache=self.server.git_cache,
+                    repository_url=self.server.repository_url,
+                )
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                save_report_html(
+                    result,
+                    self.server.html_path,
+                    refresh_config=self.server.refresh_config(),
+                )
+                if self.server.json_path is not None:
+                    save_report_json(result, self.server.json_path)
+                snapshot = build_live_snapshot(result, duration_ms=duration_ms)
+                self.server.last_activity = time.monotonic()
+                self._send_json(200, {"ok": True, "snapshot": snapshot})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            finally:
+                self.server.refresh_lock.release()
+
+    if port is not None:
+        return ReportRefreshServer(
+            ("127.0.0.1", port),
+            RefreshRequestHandler,
+            project_root=resolved_root,
+            html_path=resolved_html,
+            token=resolved_token,
+            scan_options=opts,
+            json_path=json_path,
+            idle_timeout=idle_timeout,
+        )
+
+    preferred = _default_server_port(resolved_root)
+    try:
+        return ReportRefreshServer(
+            ("127.0.0.1", preferred),
+            RefreshRequestHandler,
+            project_root=resolved_root,
+            html_path=resolved_html,
+            token=resolved_token,
+            scan_options=opts,
+            json_path=json_path,
+            idle_timeout=idle_timeout,
+        )
+    except OSError:
+        return ReportRefreshServer(
+            ("127.0.0.1", 0),
+            RefreshRequestHandler,
+            project_root=resolved_root,
+            html_path=resolved_html,
+            token=resolved_token,
+            scan_options=opts,
+            json_path=json_path,
+            idle_timeout=idle_timeout,
+        )
+
+
+def _start_idle_watchdog(server: ReportRefreshServer) -> None:
+    if server.idle_timeout <= 0:
+        return
+
+    def _watch() -> None:
+        while not server.stopping:
+            time.sleep(30)
+            if server.stopping:
+                return
+            if not server.refresh_lock.locked() and (time.monotonic() - server.last_activity > server.idle_timeout):
+                server.stopping = True
+                server.shutdown()
+                return
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
+def ensure_refresh_daemon(
+    project_root: Path,
+    html_path: Path,
+    *,
+    port: int | None = None,
+    json_path: Path | None = None,
+    history_path: Path | None = None,
+    no_complexity: bool = False,
+    no_git_daily: bool = False,
+    days: int = 30,
+    author: str | None = None,
+    gates: bool = False,
+    gate_prod_max_lines: int | None = None,
+    gate_test_ratio_min: float | None = None,
+    idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
+) -> dict | None:
+    """Reuse a healthy local refresh daemon or spawn a silent detached one."""
+    resolved_root = project_root.resolve()
+    resolved_html = html_path.resolve()
+    existing = _find_existing_refresh_config(resolved_root, resolved_html)
+    if existing is not None:
+        return existing
+
+    token = secrets.token_urlsafe(18)
+    script_path = Path(__file__).resolve()
+    executable = Path(sys.executable)
+    if os.name == "nt":
+        pythonw = executable.with_name("pythonw.exe")
+        if pythonw.is_file():
+            executable = pythonw
+
+    cmd = [
+        str(executable),
+        str(script_path),
+        "--serve-daemon",
+        "--root",
+        str(resolved_root),
+        "--html",
+        str(resolved_html),
+        "--token",
+        token,
+        "--days",
+        str(days),
+        "--idle-timeout",
+        str(idle_timeout),
+    ]
+    if port is not None:
+        cmd.extend(["--port", str(port)])
+    if json_path is not None:
+        cmd.extend(["--json", str(json_path.resolve())])
+    if history_path is not None:
+        cmd.extend(["--history", str(history_path.resolve())])
+    if no_complexity:
+        cmd.append("--no-complexity")
+    if no_git_daily:
+        cmd.append("--no-git-daily")
+    if author:
+        cmd.extend(["--author", author])
+    if gates:
+        cmd.append("--gates")
+    if gate_prod_max_lines is not None:
+        cmd.extend(["--gate-prod-max-lines", str(gate_prod_max_lines)])
+    if gate_test_ratio_min is not None:
+        cmd.extend(["--gate-test-ratio-min", str(gate_test_ratio_min)])
+
+    popen_kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "cwd": str(resolved_root),
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603 - launches current script
+    except OSError:
+        return None
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        state = _read_server_state(resolved_root)
+        if state and state.get("token") == token:
+            bound_port = int(state.get("port") or 0)
+            if bound_port > 0 and _probe_refresh_server(bound_port, timeout=0.4):
+                return _build_refresh_config(bound_port, token)
+        time.sleep(0.1)
+    return None
+
+
+def run_refresh_server(server: ReportRefreshServer) -> None:
+    _write_server_state(
+        server.project_root,
+        {
+            "pid": os.getpid(),
+            "port": server.bound_port,
+            "token": server.token,
+            "root": str(server.project_root),
+            "html_path": str(server.html_path),
+        },
+    )
+    _start_idle_watchdog(server)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stopping = True
+        server.server_close()
+        _clear_server_state(server.project_root, pid=os.getpid())
+
+
+def open_report_html(report_path: str | Path, live_url: str | None = None) -> bool:
+    """使用系统默认浏览器打开生成后的报告（优先使用本地实时刷新服务 URL）。"""
+    try:
+        if live_url:
+            url = f"{live_url.rstrip('/')}/?v={time.time_ns()}#report-top"
+        else:
+            path = Path(report_path).expanduser().resolve()
+            # 唯一 query 避免沿用旧会话滚动缓存；#report-top 定位报告顶部
+            url = f"{path.as_uri()}?v={time.time_ns()}#report-top"
         return bool(webbrowser.open_new_tab(url))
     except (OSError, ValueError, webbrowser.Error):
         return False
@@ -4803,6 +6352,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="生成报告后立即使用默认浏览器打开 HTML",
     )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="启动前台本地刷新服务，支持网页按钮后台静默重跑与增量动画更新",
+    )
+    parser.add_argument(
+        "--no-server",
+        action="store_true",
+        help="仅生成静态 HTML，不自动启动后台刷新服务",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        metavar="PORT",
+        help="本地刷新服务端口（默认按项目路径确定性分配）",
+    )
+    parser.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=DEFAULT_IDLE_TIMEOUT,
+        metavar="SECONDS",
+        help=f"后台刷新服务空闲自动退出秒数（默认 {DEFAULT_IDLE_TIMEOUT}，0 表示不自动退出）",
+    )
+    parser.add_argument("--serve-daemon", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--token", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.days < 0:
         parser.error("--days 必须大于或等于 0")
@@ -4810,6 +6385,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--gate-prod-max-lines 必须大于或等于 0")
     if args.gate_test_ratio_min is not None and not 0 <= args.gate_test_ratio_min <= 100:
         parser.error("--gate-test-ratio-min 必须在 0 到 100 之间")
+    if args.port is not None and not 1 <= args.port <= 65535:
+        parser.error("--port 必须在 1 到 65535 之间")
+    if args.idle_timeout < 0:
+        parser.error("--idle-timeout 必须大于或等于 0")
     return args
 
 
@@ -4824,30 +6403,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     html_path = (Path(args.html).expanduser() if args.html else project_root / "code_report.html").resolve()
     json_path = Path(args.json).expanduser().resolve() if args.json else None
     history_path = Path(args.history).expanduser().resolve() if args.history else None
-    if html_path == json_path or html_path == history_path:
+    if html_path in (json_path, history_path):
         print("HTML 输出路径必须与 JSON 输出及历史快照路径不同。", file=sys.stderr)
         return 2
-
-    result = scan_project(
-        project_root,
-        analyze_complexity=not args.no_complexity,
-        excluded_paths=frozenset(path for path in (html_path, json_path, history_path) if path is not None),
-    )
-    if not args.no_git_daily:
-        result["daily_changes"] = collect_daily_git_changes(
-            project_root,
-            days=args.days,
-            author=args.author,
-        )
-    if history_path is not None:
-        previous = load_history_report(history_path)
-        try:
-            if previous is None or not isinstance(previous.get("totals"), dict):
-                raise ValueError("无效的历史报告")
-            result["history_delta"] = compute_history_delta(result, previous)
-        except (AttributeError, KeyError, TypeError, ValueError):
-            print(f"无法读取历史报告：{history_path}", file=sys.stderr)
-            return 2
 
     prod_max_lines = args.gate_prod_max_lines
     test_ratio_min = args.gate_test_ratio_min
@@ -4856,25 +6414,109 @@ def main(argv: Sequence[str] | None = None) -> int:
             prod_max_lines = DEFAULT_GATE_PROD_MAX_LINES
         if test_ratio_min is None:
             test_ratio_min = DEFAULT_GATE_TEST_RATIO_MIN
-    result["gates"] = evaluate_gates(
-        result,
-        prod_max_lines=prod_max_lines,
-        test_ratio_min=test_ratio_min,
-    )
+
+    scan_options = {
+        "analyze_complexity": not args.no_complexity,
+        "no_git_daily": bool(args.no_git_daily),
+        "days": args.days,
+        "author": args.author,
+        "history_path": history_path,
+        "prod_max_lines": prod_max_lines,
+        "test_ratio_min": test_ratio_min,
+    }
+
+    if args.serve_daemon:
+        server = create_refresh_server(
+            project_root,
+            html_path,
+            port=args.port,
+            token=args.token,
+            scan_options=scan_options,
+            json_path=json_path,
+            idle_timeout=args.idle_timeout,
+        )
+        run_refresh_server(server)
+        return 0
+
+    try:
+        result = collect_report_result(
+            project_root,
+            analyze_complexity=scan_options["analyze_complexity"],
+            excluded_paths=frozenset(path for path in (html_path, json_path, history_path) if path is not None),
+            no_git_daily=scan_options["no_git_daily"],
+            days=scan_options["days"],
+            author=scan_options["author"],
+            history_path=scan_options["history_path"],
+            prod_max_lines=scan_options["prod_max_lines"],
+            test_ratio_min=scan_options["test_ratio_min"],
+        )
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 2
 
     print_report(result)
 
+    if args.serve:
+        server = create_refresh_server(
+            project_root,
+            html_path,
+            port=args.port,
+            scan_options=scan_options,
+            json_path=json_path,
+            idle_timeout=args.idle_timeout,
+        )
+        refresh_config = server.refresh_config()
+        try:
+            html_path = save_report_html(result, html_path, refresh_config=refresh_config)
+            print(f"HTML 报告已生成：{html_path}")
+            if json_path is not None:
+                json_path = save_report_json(result, json_path)
+                print(f"JSON 报告已生成：{json_path}")
+            print(f"实时刷新服务已启动：{refresh_config['url']} （按 Ctrl+C 退出）")
+        except OSError as error:
+            server.server_close()
+            print(f"无法写入报告：{error}", file=sys.stderr)
+            return 1
+        if args.open and not open_report_html(html_path, live_url=refresh_config["url"]):
+            print(f"无法自动打开浏览器，请手动打开：{refresh_config['url']}", file=sys.stderr)
+        run_refresh_server(server)
+        return 0
+
+    refresh_config: dict | None = None
+    if not args.no_server:
+        if args.open or sys.stdout.isatty():
+            refresh_config = ensure_refresh_daemon(
+                project_root,
+                html_path,
+                port=args.port,
+                json_path=json_path,
+                history_path=history_path,
+                no_complexity=bool(args.no_complexity),
+                no_git_daily=bool(args.no_git_daily),
+                days=args.days,
+                author=args.author,
+                gates=bool(args.gates),
+                gate_prod_max_lines=args.gate_prod_max_lines,
+                gate_test_ratio_min=args.gate_test_ratio_min,
+                idle_timeout=args.idle_timeout,
+            )
+        else:
+            refresh_config = _find_existing_refresh_config(project_root, html_path)
+
     try:
-        html_path = save_report_html(result, html_path)
+        html_path = save_report_html(result, html_path, refresh_config=refresh_config)
         print(f"HTML 报告已生成：{html_path}")
+        if refresh_config is not None:
+            print(f"后台实时刷新已就绪：{refresh_config['url']}")
         if json_path is not None:
             json_path = save_report_json(result, json_path)
             print(f"JSON 报告已生成：{json_path}")
     except OSError as error:
         print(f"无法写入报告：{error}", file=sys.stderr)
         return 1
-    if args.open and not open_report_html(html_path):
-        print(f"无法自动打开浏览器，请手动打开：{html_path}", file=sys.stderr)
+    live_url = refresh_config["url"] if refresh_config is not None else None
+    if args.open and not open_report_html(html_path, live_url=live_url):
+        print(f"无法自动打开浏览器，请手动打开：{live_url or html_path}", file=sys.stderr)
         return 1
 
     gates = result.get("gates") or {}
