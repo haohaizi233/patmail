@@ -50,6 +50,9 @@ const draft = ref({
   retryMaxDelayMs: 3600000,
   retryMultiplier: 2,
   retryJitterRatio: 0.2,
+  remoteSyncEnabled: false,
+  remoteSyncPollMinutes: 30,
+  remoteSyncIdleGraceSeconds: 120,
   workflowOverrides: {} as Record<string, OverrideMode>,
   notes: '',
 })
@@ -72,6 +75,7 @@ function hydrateDraftFromPolicy(published: PolicyVersionItem | undefined): void 
   const sync = (p.sync ?? {}) as Record<string, unknown>
   const ret = (p.retention ?? {}) as Record<string, unknown>
   const retry = (p.retry ?? {}) as Record<string, unknown>
+  const rs = (p.remoteSync ?? {}) as Record<string, unknown>
   const rawOverrides = (p.workflowOverrides ?? {}) as Record<string, { enabled?: boolean | null }>
 
   const overrides: Record<string, OverrideMode> = {}
@@ -104,6 +108,9 @@ function hydrateDraftFromPolicy(published: PolicyVersionItem | undefined): void 
     retryMaxDelayMs: typeof retry.maxDelayMs === 'number' ? retry.maxDelayMs : 3600000,
     retryMultiplier: typeof retry.multiplier === 'number' ? retry.multiplier : 2,
     retryJitterRatio: typeof retry.jitterRatio === 'number' ? retry.jitterRatio : 0.2,
+    remoteSyncEnabled: typeof rs.enabled === 'boolean' ? rs.enabled : false,
+    remoteSyncPollMinutes: typeof rs.pollIntervalMinutes === 'number' ? rs.pollIntervalMinutes : 30,
+    remoteSyncIdleGraceSeconds: typeof rs.idleGraceSeconds === 'number' ? rs.idleGraceSeconds : 120,
     workflowOverrides: overrides,
     notes: '',
   }
@@ -342,6 +349,14 @@ async function saveAndPublish(): Promise<void> {
         retention: {
           acknowledgedDays: Number(draft.value.acknowledgedDays),
           diagnosticDays: Number(draft.value.diagnosticDays),
+        },
+        remoteSync: {
+          enabled: Boolean(draft.value.remoteSyncEnabled),
+          pollIntervalMinutes: Number(draft.value.remoteSyncPollMinutes),
+          idleGraceSeconds: Number(draft.value.remoteSyncIdleGraceSeconds),
+          allowedCommandTypes: draft.value.remoteSyncEnabled
+            ? ['FLUSH_PENDING', 'RECONCILE_RETAINED']
+            : ['FLUSH_PENDING'],
         },
         workflowOverrides: overridesPayload,
         notes: draft.value.notes || undefined,

@@ -157,3 +157,85 @@ export async function downloadRemoteSyncCsv(token: string, commandId: string): P
   a.click()
   URL.revokeObjectURL(url)
 }
+
+export interface RemoteSyncPolicyStatus {
+  revision: number
+  enabled: boolean
+  pollIntervalMinutes: number
+  idleGraceSeconds: number
+  busyRecheckMinutes: number
+  allowedCommandTypes: RemoteSyncCommandType[]
+}
+
+export async function fetchRemoteSyncPolicyStatus(
+  token: string,
+  signal?: AbortSignal,
+): Promise<RemoteSyncPolicyStatus> {
+  const res = await requestJson<{
+    versions: Array<{ revision: number; status: string; policy?: Record<string, unknown> }>
+  }>('GET', '/api/v1/policies', token, { signal })
+  const pub = (res.versions ?? []).find(v => v.status === 'published')
+  const rs = ((pub?.policy ?? {}) as Record<string, unknown>).remoteSync as Record<string, unknown> | undefined
+  const allowedRaw = Array.isArray(rs?.allowedCommandTypes) ? rs!.allowedCommandTypes : ['FLUSH_PENDING']
+  const allowed = allowedRaw.filter(
+    (t): t is RemoteSyncCommandType => t === 'FLUSH_PENDING' || t === 'RECONCILE_RETAINED',
+  )
+  return {
+    revision: pub?.revision ?? 0,
+    enabled: Boolean(rs?.enabled),
+    pollIntervalMinutes: typeof rs?.pollIntervalMinutes === 'number' ? rs.pollIntervalMinutes : 30,
+    idleGraceSeconds: typeof rs?.idleGraceSeconds === 'number' ? rs.idleGraceSeconds : 120,
+    busyRecheckMinutes: typeof rs?.busyRecheckMinutes === 'number' ? rs.busyRecheckMinutes : 5,
+    allowedCommandTypes: allowed.length ? allowed : ['FLUSH_PENDING'],
+  }
+}
+
+export async function setOrgRemoteSyncEnabled(
+  token: string,
+  enabled: boolean,
+): Promise<RemoteSyncPolicyStatus> {
+  const res = await requestJson<{
+    versions: Array<{ revision: number; status: string; policy?: Record<string, unknown> }>
+  }>('GET', '/api/v1/policies', token)
+  const pub = (res.versions ?? []).find(v => v.status === 'published')
+  const p = (pub?.policy ?? {}) as Record<string, unknown>
+  const prevRs = (p.remoteSync ?? {}) as Record<string, unknown>
+  const body = {
+    policyId: 'enterprise-default',
+    scopeType: 'organization',
+    scopeTarget: '*',
+    ...(p.collection ? { collection: p.collection } : {}),
+    ...(p.sync ? { sync: p.sync } : {}),
+    ...(p.retry ? { retry: p.retry } : {}),
+    ...(p.retention ? { retention: p.retention } : {}),
+    ...(p.workflowOverrides ? { workflowOverrides: p.workflowOverrides } : {}),
+    remoteSync: {
+      enabled,
+      pollIntervalMinutes: typeof prevRs.pollIntervalMinutes === 'number' ? prevRs.pollIntervalMinutes : 30,
+      idleGraceSeconds: typeof prevRs.idleGraceSeconds === 'number' ? prevRs.idleGraceSeconds : 120,
+      busyRecheckMinutes: typeof prevRs.busyRecheckMinutes === 'number' ? prevRs.busyRecheckMinutes : 5,
+      defaultTtlMinutes: typeof prevRs.defaultTtlMinutes === 'number' ? prevRs.defaultTtlMinutes : 240,
+      maxRetries: typeof prevRs.maxRetries === 'number' ? prevRs.maxRetries : 3,
+      allowedCommandTypes: enabled
+        ? ['FLUSH_PENDING', 'RECONCILE_RETAINED']
+        : Array.isArray(prevRs.allowedCommandTypes) && prevRs.allowedCommandTypes.length
+          ? prevRs.allowedCommandTypes
+          : ['FLUSH_PENDING'],
+      maxBatchEvents: typeof prevRs.maxBatchEvents === 'number' ? prevRs.maxBatchEvents : 250,
+      maxBatchBytes: typeof prevRs.maxBatchBytes === 'number' ? prevRs.maxBatchBytes : 262144,
+    },
+    notes: enabled ? '管理员在远程同步中心开启强制获取总开关' : '管理员在远程同步中心关闭强制获取总开关',
+  }
+  const draft = await requestJson<{ revision: number }>('POST', '/api/v1/policies/draft', token, { body })
+  await requestJson('POST', '/api/v1/policies/enterprise-default/publish', token, {
+    body: { revision: draft.revision },
+  })
+  return {
+    revision: draft.revision,
+    enabled,
+    pollIntervalMinutes: body.remoteSync.pollIntervalMinutes,
+    idleGraceSeconds: body.remoteSync.idleGraceSeconds,
+    busyRecheckMinutes: body.remoteSync.busyRecheckMinutes,
+    allowedCommandTypes: body.remoteSync.allowedCommandTypes as RemoteSyncCommandType[],
+  }
+}
