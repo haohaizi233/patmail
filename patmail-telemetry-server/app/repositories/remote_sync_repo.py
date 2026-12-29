@@ -123,7 +123,8 @@ class RemoteSyncRepository:
         kind = str(target.get("kind") or "")
         params: list[Any] = [principal.organization_id]
         clauses = ["organization_id = ?"]
-        if scope.restrict_departments:
+        is_identity_target = kind in ("account", "accounts", "business_department")
+        if scope.restrict_departments and not is_identity_target:
             if scope.department_ids:
                 dp = ", ".join(["?"] * len(scope.department_ids))
                 clauses.append(f"department_id IN ({dp})")
@@ -159,10 +160,38 @@ class RemoteSyncRepository:
         elif kind == "all_authorized":
             pass
         elif kind in ("account", "accounts", "business_department"):
-            # Phase 12.5: resolve target installations and build per-device frozen identityScope clauses.
+            # Phase 12.5-R: resolve target installations strictly from verified resolved evidence.
             scope_by_inst: dict[str, list[dict[str, Any]]] = {}
             target_account_ids: set[str] = set()
             allowed_bdept_ids: set[str] = set()
+            cur.execute(
+                self.db.adapt_sql("SELECT department_id, parent_department_id FROM departments WHERE organization_id = ?"),
+                (principal.organization_id,),
+            )
+            dept_children: dict[str, list[str]] = {}
+            for dr in cur.fetchall():
+                dd = _row_dict(dr)
+                pid = dd.get("parent_department_id")
+                if pid:
+                    dept_children.setdefault(str(pid), []).append(str(dd["department_id"]))
+
+            def _expand_depts(roots: list[str] | tuple[str, ...]) -> set[str]:
+                out: set[str] = set()
+                stack = [str(x).strip() for x in roots if str(x).strip()]
+                while stack:
+                    cur_d = stack.pop()
+                    if cur_d in out:
+                        continue
+                    out.add(cur_d)
+                    stack.extend(dept_children.get(cur_d, ()))
+                return out
+
+            manager_allowed_depts: set[str] | None = None
+            if scope.restrict_departments:
+                if not scope.department_ids or scope.department_ids == ("__denied__",):
+                    return [], [], 0, None
+                manager_allowed_depts = _expand_depts(scope.department_ids)
+
             if kind in ("account", "accounts"):
                 raw_accts = [str(x).strip() for x in (target.get("accountIds") or []) if str(x).strip()]
                 if not raw_accts:
@@ -171,61 +200,102 @@ class RemoteSyncRepository:
                     raise RemoteSyncError(400, "INVALID_TARGET", "account 模式只能指定一个 accountId")
                 target_account_ids = set(raw_accts)
                 ph_a = ", ".join(["?"] * len(target_account_ids))
-                cur.execute(
-                    self.db.adapt_sql(
-                        f"SELECT installation_id, subject_ref, binding_version FROM account_subject_bindings "
-                        f"WHERE organization_id = ? AND status = 'active' AND account_id IN ({ph_a}) "
-                        f"ORDER BY installation_id ASC, subject_ref ASC"
-                    ),
-                    tuple([principal.organization_id, *sorted(target_account_ids)]),
-                )
-                for br in cur.fetchall():
-                    bd = _row_dict(br)
-                    iid = str(bd["installation_id"])
-                    scope_by_inst.setdefault(iid, []).append(
-                        {
-                            "subjectRef": str(bd["subject_ref"]),
-                            "bindingVersion": int(bd["binding_version"]),
-                        }
+                if manager_allowed_depts is not None:
+                    if not manager_allowed_depts:
+                        return [], [], 0, None
+                    ph_md = ", ".join(["?"] * len(manager_allowed_depts))
+                    cur.execute(
+                        self.db.adapt_sql(
+                            f"SELECT DISTINCT ea.installation_id, ea.subject_ref, ea.binding_version, ea.department_observation_ref "
+                            f"FROM event_attributions ea "
+                            f"JOIN department_observations dobs ON dobs.organization_id = ea.organization_id "
+                            f"AND dobs.installation_id = ea.installation_id "
+                            f"AND dobs.observation_ref = ea.department_observation_ref "
+                            f"AND dobs.source_system_id = ea.source_system_id "
+                            f"AND dobs.subject_ref = ea.subject_ref "
+                            f"WHERE ea.organization_id = ? AND ea.account_state = 'resolved' "
+                            f"AND ea.department_state = 'resolved' AND dobs.resolution_state = 'resolved' "
+                            f"AND (dobs.binding_version IS NULL OR ea.binding_version IS NULL OR dobs.binding_version = ea.binding_version) "
+                            f"AND ea.account_id IN ({ph_a}) "
+                            f"AND ea.business_department_id IN ({ph_md}) "
+                            f"AND dobs.resolved_department_id IN ({ph_md}) "
+                            f"AND ea.subject_ref IS NOT NULL AND ea.department_observation_ref IS NOT NULL"
+                        ),
+                        tuple(
+                            [
+                                principal.organization_id,
+                                *sorted(target_account_ids),
+                                *sorted(manager_allowed_depts),
+                                *sorted(manager_allowed_depts),
+                            ]
+                        ),
                     )
+                    grouped_acct_refs: dict[tuple[str, str, int], set[str]] = {}
+                    for ar in cur.fetchall():
+                        ad = _row_dict(ar)
+                        iid = str(ad["installation_id"])
+                        sref = str(ad["subject_ref"])
+                        bver = int(ad.get("binding_version") or 1)
+                        dref = str(ad["department_observation_ref"])
+                        grouped_acct_refs.setdefault((iid, sref, bver), set()).add(dref)
+                    for (iid, sref, bver), drefs in sorted(grouped_acct_refs.items()):
+                        if drefs:
+                            scope_by_inst.setdefault(iid, []).append(
+                                {
+                                    "subjectRef": sref,
+                                    "bindingVersion": bver,
+                                    "departmentObservationRefs": sorted(drefs),
+                                }
+                            )
+                else:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            f"SELECT installation_id, subject_ref, binding_version FROM account_subject_bindings "
+                            f"WHERE organization_id = ? AND status = 'active' AND account_id IN ({ph_a}) "
+                            f"ORDER BY installation_id ASC, subject_ref ASC"
+                        ),
+                        tuple([principal.organization_id, *sorted(target_account_ids)]),
+                    )
+                    for br in cur.fetchall():
+                        bd = _row_dict(br)
+                        iid = str(bd["installation_id"])
+                        scope_by_inst.setdefault(iid, []).append(
+                            {
+                                "subjectRef": str(bd["subject_ref"]),
+                                "bindingVersion": int(bd["binding_version"]),
+                            }
+                        )
             else:
                 bdept = str(target.get("businessDepartmentId") or "").strip()
                 if not bdept:
                     raise RemoteSyncError(400, "INVALID_TARGET", "business_department 模式必须指定 businessDepartmentId")
                 include_desc = bool(target.get("includeDescendants", True))
-                if include_desc:
-                    cur.execute(
-                        self.db.adapt_sql(
-                            "SELECT department_id, parent_department_id FROM departments WHERE organization_id = ?"
-                        ),
-                        (principal.organization_id,),
-                    )
-                    children: dict[str, list[str]] = {}
-                    for dr in cur.fetchall():
-                        dd = _row_dict(dr)
-                        pid = dd.get("parent_department_id")
-                        if pid:
-                            children.setdefault(str(pid), []).append(str(dd["department_id"]))
-                    stack = [bdept]
-                    while stack:
-                        cur_d = stack.pop()
-                        if cur_d in allowed_bdept_ids:
-                            continue
-                        allowed_bdept_ids.add(cur_d)
-                        stack.extend(children.get(cur_d, ()))
-                else:
-                    allowed_bdept_ids = {bdept}
+                allowed_bdept_ids = _expand_depts([bdept]) if include_desc else {bdept}
+                if manager_allowed_depts is not None:
+                    allowed_bdept_ids &= manager_allowed_depts
+                if not allowed_bdept_ids:
+                    return [], [], 0, None
 
                 ph_d = ", ".join(["?"] * len(allowed_bdept_ids))
-                # Resolve ONLY verified historical event/department observation clauses per (installation, subjectRef, bindingVersion)
+                # Resolve ONLY verified resolved historical event/department observation clauses
+                # joined with department_observations matching (org, inst, ref, source, subject, bindingVersion).
                 cur.execute(
                     self.db.adapt_sql(
-                        f"SELECT DISTINCT installation_id, subject_ref, binding_version, department_observation_ref "
-                        f"FROM event_attributions "
-                        f"WHERE organization_id = ? AND account_state = 'resolved' "
-                        f"AND subject_ref IS NOT NULL AND business_department_id IN ({ph_d})"
+                        f"SELECT DISTINCT ea.installation_id, ea.subject_ref, ea.binding_version, ea.department_observation_ref "
+                        f"FROM event_attributions ea "
+                        f"JOIN department_observations dobs ON dobs.organization_id = ea.organization_id "
+                        f"AND dobs.installation_id = ea.installation_id "
+                        f"AND dobs.observation_ref = ea.department_observation_ref "
+                        f"AND dobs.source_system_id = ea.source_system_id "
+                        f"AND dobs.subject_ref = ea.subject_ref "
+                        f"WHERE ea.organization_id = ? AND ea.account_state = 'resolved' "
+                        f"AND ea.department_state = 'resolved' AND dobs.resolution_state = 'resolved' "
+                        f"AND (dobs.binding_version IS NULL OR ea.binding_version IS NULL OR dobs.binding_version = ea.binding_version) "
+                        f"AND ea.subject_ref IS NOT NULL AND ea.department_observation_ref IS NOT NULL "
+                        f"AND ea.business_department_id IN ({ph_d}) "
+                        f"AND dobs.resolved_department_id IN ({ph_d})"
                     ),
-                    tuple([principal.organization_id, *sorted(allowed_bdept_ids)]),
+                    tuple([principal.organization_id, *sorted(allowed_bdept_ids), *sorted(allowed_bdept_ids)]),
                 )
                 grouped_refs: dict[tuple[str, str, int], set[str]] = {}
                 for ar in cur.fetchall():
@@ -233,16 +303,20 @@ class RemoteSyncRepository:
                     iid = str(ad["installation_id"])
                     sref = str(ad["subject_ref"])
                     bver = int(ad.get("binding_version") or 1)
-                    dref = ad.get("department_observation_ref")
-                    gkey = (iid, sref, bver)
-                    grouped_refs.setdefault(gkey, set())
-                    if dref:
-                        grouped_refs[gkey].add(str(dref))
+                    dref_raw = ad.get("department_observation_ref")
+                    if not dref_raw:
+                        continue
+                    grouped_refs.setdefault((iid, sref, bver), set()).add(str(dref_raw))
                 for (iid, sref, bver), drefs in sorted(grouped_refs.items()):
-                    clause: dict[str, Any] = {"subjectRef": sref, "bindingVersion": bver}
-                    if drefs:
-                        clause["departmentObservationRefs"] = sorted(drefs)
-                    scope_by_inst.setdefault(iid, []).append(clause)
+                    if not drefs:
+                        continue
+                    scope_by_inst.setdefault(iid, []).append(
+                        {
+                            "subjectRef": sref,
+                            "bindingVersion": bver,
+                            "departmentObservationRefs": sorted(drefs),
+                        }
+                    )
 
             if not scope_by_inst:
                 return [], [], 0, None
@@ -1123,20 +1197,38 @@ class RemoteSyncRepository:
                 return True
             return False
 
-        # Guard: when clause specifies departmentObservationRefs, verify ownership against department_observations (10.4)
-        def _verify_dept_obs_owner(sref: str, dref: str) -> bool:
+        # Guard: when clause specifies departmentObservationRefs, verify ownership, binding_version, source, and resolved state.
+        require_dept_obs = bool(
+            id_scope and any(bool(cl.get("departmentObservationRefs")) for cl in (id_scope.get("clauses") or []))
+        )
+
+        def _verify_dept_obs_owner(
+            sref: str,
+            dref: str,
+            bver: int | None,
+            src: str | None,
+            *,
+            require_exists: bool,
+        ) -> bool:
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT subject_ref FROM department_observations "
+                    "SELECT source_system_id, subject_ref, binding_version, resolution_state "
+                    "FROM department_observations "
                     "WHERE organization_id = ? AND installation_id = ? AND observation_ref = ?"
                 ),
                 (org_id, inst_id, dref),
             )
             row = cur.fetchone()
             if not row:
-                return True
-            owner = _row_dict(row).get("subject_ref")
-            return not owner or str(owner) == sref
+                return not require_exists
+            d = _row_dict(row)
+            if str(d.get("subject_ref") or "") != sref:
+                return False
+            if str(d.get("resolution_state") or "") != "resolved":
+                return False
+            if src and d.get("source_system_id") and str(d["source_system_id"]).strip().lower() != src.strip().lower():
+                return False
+            return d.get("binding_version") is None or bver is None or int(d["binding_version"]) == int(bver)
 
         if operation == "ingest_batch" and events:
             f_from_us = parse_rfc3339_utc(str(flt["occurredFrom"]))[2] if flt.get("occurredFrom") else None
@@ -1160,13 +1252,19 @@ class RemoteSyncRepository:
                     act = ev_obj.actor
                     sref_v = act.subjectRef if act else None
                     dref_v = act.departmentObservationRef if act else None
+                    bver_v = act.bindingVersion if act else None
+                    src_v = act.sourceSystemId if act else None
                     if not _matches_identity_clauses(
                         sref_v,
-                        act.bindingVersion if act else None,
+                        bver_v,
                         dref_v,
                         act.attributionState if act else None,
                         ev_us,
-                    ) or (sref_v and dref_v and not _verify_dept_obs_owner(sref_v, dref_v)):
+                    ) or (
+                        sref_v
+                        and dref_v
+                        and not _verify_dept_obs_owner(sref_v, dref_v, bver_v, src_v, require_exists=require_dept_obs)
+                    ):
                         raise RemoteSyncError(
                             400,
                             "COMMAND_IDENTITY_SCOPE_VIOLATION",
@@ -1650,8 +1748,31 @@ class RemoteSyncRepository:
                             if cl.get("bindingVersion") is not None and int(cl["bindingVersion"]) != int(r_bver or -1):
                                 continue
                             drefs = cl.get("departmentObservationRefs")
-                            if drefs and (not r_dref or str(r_dref) not in drefs):
-                                continue
+                            if drefs:
+                                if not r_dref or str(r_dref) not in drefs:
+                                    continue
+                                cur.execute(
+                                    self.db.adapt_sql(
+                                        "SELECT subject_ref, binding_version, resolution_state "
+                                        "FROM department_observations "
+                                        "WHERE organization_id = ? AND installation_id = ? AND observation_ref = ?"
+                                    ),
+                                    (org_id, inst_id, str(r_dref)),
+                                )
+                                drow = cur.fetchone()
+                                if not drow:
+                                    continue
+                                dd = _row_dict(drow)
+                                if str(dd.get("subject_ref") or "") != str(r_sref):
+                                    continue
+                                if str(dd.get("resolution_state") or "") != "resolved":
+                                    continue
+                                if (
+                                    dd.get("binding_version") is not None
+                                    and r_bver is not None
+                                    and int(dd["binding_version"]) != int(r_bver)
+                                ):
+                                    continue
                             if cl.get("fromInclusive") and r_us < parse_rfc3339_utc(str(cl["fromInclusive"]))[2]:
                                 continue
                             if cl.get("toExclusive") and r_us >= parse_rfc3339_utc(str(cl["toExclusive"]))[2]:

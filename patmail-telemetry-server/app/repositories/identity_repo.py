@@ -10,6 +10,7 @@ from typing import Any
 
 from app.core.database import Database
 from app.domain.timestamps import parse_rfc3339_utc
+from app.repositories.telemetry_repo import recompute_run_attribution_in_tx
 
 
 class IdentityError(Exception):
@@ -64,6 +65,220 @@ def _make_alias(source_system_id: str, account_id: str, provided: str | None = N
         return provided.strip()[:80]
     short = account_id.replace("acct_", "")[:8].upper()
     return f"{source_system_id.upper()}-{short}"
+
+
+def rebuild_org_attributions_in_tx(
+    cur: Any,
+    db: Database,
+    org_id: str,
+    *,
+    dry_run: bool = False,
+    verify_only: bool = False,
+) -> dict[str, Any]:
+    """Verify or idempotently rebuild event_attributions, business_outcome_facts, and workflow_runs_v2 attributions."""
+    now_iso, _now_us = _now_utc()
+    mutate = not (dry_run or verify_only)
+
+    # 1. Prefetch active bindings and department observations for this org.
+    cur.execute(
+        db.adapt_sql(
+            "SELECT installation_id, source_system_id, subject_ref, binding_version, account_id "
+            "FROM account_subject_bindings WHERE organization_id = ? AND status = 'active'"
+        ),
+        (org_id,),
+    )
+    bindings_map: dict[tuple[str, str, str, int], str] = {}
+    for raw in cur.fetchall():
+        d = _row_dict(raw)
+        bindings_map[
+            (
+                str(d["installation_id"]),
+                str(d["source_system_id"]).strip().lower(),
+                str(d["subject_ref"]).strip(),
+                int(d.get("binding_version") or 1),
+            )
+        ] = str(d["account_id"])
+
+    cur.execute(
+        db.adapt_sql(
+            "SELECT installation_id, observation_ref, source_system_id, subject_ref, binding_version, "
+            "resolved_department_id, resolution_state "
+            "FROM department_observations WHERE organization_id = ?"
+        ),
+        (org_id,),
+    )
+    dept_obs_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for raw in cur.fetchall():
+        d = _row_dict(raw)
+        dept_obs_map[(str(d["installation_id"]), str(d["observation_ref"]).strip())] = {
+            "source_system_id": str(d["source_system_id"]).strip().lower() if d.get("source_system_id") else None,
+            "subject_ref": str(d["subject_ref"]).strip() if d.get("subject_ref") else None,
+            "binding_version": int(d["binding_version"]) if d.get("binding_version") is not None else None,
+            "resolved_department_id": str(d["resolved_department_id"]) if d.get("resolved_department_id") else None,
+            "resolution_state": str(d.get("resolution_state") or "unassigned"),
+        }
+
+    # 2. Re-verify every event_attributions row against bindings + department_observations.
+    cur.execute(
+        db.adapt_sql(
+            "SELECT event_id, installation_id, source_system_id, subject_ref, binding_version, "
+            "department_observation_ref, account_id, business_department_id, account_state, department_state "
+            "FROM event_attributions WHERE organization_id = ?"
+        ),
+        (org_id,),
+    )
+    ev_attr_rows = [_row_dict(r) for r in cur.fetchall()]
+    event_drift = 0
+    updated_events = 0
+    effective_ev_attr: dict[str, tuple[str | None, str, str | None, str]] = {}
+
+    for ea in ev_attr_rows:
+        ev_id = str(ea["event_id"])
+        inst_id = str(ea["installation_id"])
+        src = str(ea["source_system_id"]).strip().lower() if ea.get("source_system_id") else None
+        sref = str(ea["subject_ref"]).strip() if ea.get("subject_ref") else None
+        bver = int(ea["binding_version"]) if ea.get("binding_version") is not None else (1 if sref else None)
+        dref = str(ea["department_observation_ref"]).strip() if ea.get("department_observation_ref") else None
+
+        cur_acct = str(ea["account_id"]) if ea.get("account_id") else None
+        cur_astate = str(ea.get("account_state") or "unknown")
+        cur_bdept = str(ea["business_department_id"]) if ea.get("business_department_id") else None
+        cur_dstate = str(ea.get("department_state") or "unassigned")
+
+        if cur_astate in ("conflict", "legacy", "system", "unknown") and not (src and sref):
+            exp_acct, exp_astate = cur_acct, cur_astate
+        elif src and sref and bver is not None:
+            if cur_astate == "conflict":
+                exp_acct, exp_astate = None, "conflict"
+            else:
+                bound = bindings_map.get((inst_id, src, sref, bver))
+                if bound:
+                    exp_acct, exp_astate = bound, "resolved"
+                else:
+                    exp_acct, exp_astate = None, "pending_mapping"
+        else:
+            exp_acct, exp_astate = cur_acct, cur_astate
+
+        exp_bdept: str | None = None
+        exp_dstate = "unassigned"
+        if dref:
+            dobs = dept_obs_map.get((inst_id, dref))
+            if dobs is not None:
+                d_src_ok = bool(src) and dobs["source_system_id"] == src
+                d_ref_ok = bool(sref) and dobs["subject_ref"] == sref
+                d_ver_ok = dobs["binding_version"] is None or bver is None or int(dobs["binding_version"]) == int(bver)
+                if d_src_ok and d_ref_ok and d_ver_ok:
+                    exp_dstate = str(dobs["resolution_state"] or "unassigned")
+                    exp_bdept = dobs["resolved_department_id"] if exp_dstate == "resolved" else None
+                else:
+                    exp_bdept = None
+                    exp_dstate = "conflict"
+            else:
+                exp_bdept = None
+                exp_dstate = "unassigned"
+        elif cur_dstate in ("conflict", "ambiguous", "pending_review"):
+            exp_bdept = None
+            exp_dstate = cur_dstate
+
+        effective_ev_attr[ev_id] = (exp_acct, exp_astate, exp_bdept, exp_dstate)
+        if (cur_acct != exp_acct) or (cur_astate != exp_astate) or (cur_bdept != exp_bdept) or (cur_dstate != exp_dstate):
+            event_drift += 1
+            if mutate:
+                cur.execute(
+                    db.adapt_sql(
+                        "UPDATE event_attributions SET "
+                        "account_id = ?, account_state = ?, business_department_id = ?, department_state = ?, "
+                        "revision_source = 'rebuild', updated_at = ? "
+                        "WHERE organization_id = ? AND event_id = ?"
+                    ),
+                    (exp_acct, exp_astate, exp_bdept, exp_dstate, now_iso, org_id, ev_id),
+                )
+                updated_events += 1
+
+    # 3. Re-sync every business_outcome_facts row strictly from its verified event_attributions state.
+    cur.execute(
+        db.adapt_sql("SELECT event_id, account_id, business_department_id FROM business_outcome_facts WHERE organization_id = ?"),
+        (org_id,),
+    )
+    bof_rows = [_row_dict(r) for r in cur.fetchall()]
+    outcome_drift = 0
+    updated_outcomes = 0
+    for bof in bof_rows:
+        ev_id = str(bof["event_id"])
+        ea_info = effective_ev_attr.get(ev_id)
+        if ea_info is None:
+            continue
+        ea_acct, ea_astate, ea_bdept, ea_dstate = ea_info
+        exp_bof_acct = ea_acct if ea_astate == "resolved" else None
+        exp_bof_bdept = ea_bdept if ea_dstate == "resolved" else None
+        cur_bof_acct = str(bof["account_id"]) if bof.get("account_id") else None
+        cur_bof_bdept = str(bof["business_department_id"]) if bof.get("business_department_id") else None
+        if (cur_bof_acct != exp_bof_acct) or (cur_bof_bdept != exp_bof_bdept):
+            outcome_drift += 1
+            if mutate:
+                cur.execute(
+                    db.adapt_sql(
+                        "UPDATE business_outcome_facts SET account_id = ?, business_department_id = ? "
+                        "WHERE organization_id = ? AND event_id = ?"
+                    ),
+                    (exp_bof_acct, exp_bof_bdept, org_id, ev_id),
+                )
+                updated_outcomes += 1
+
+    # 4. Recompute every workflow_runs_v2 row deterministically using the shared helper.
+    cur.execute(
+        db.adapt_sql(
+            "SELECT installation_id, run_id, account_id, account_state, business_department_id, department_state "
+            "FROM workflow_runs_v2 WHERE organization_id = ?"
+        ),
+        (org_id,),
+    )
+    runs = [_row_dict(r) for r in cur.fetchall()]
+    run_drift = 0
+    updated_runs = 0
+    for r in runs:
+        inst_id = str(r["installation_id"])
+        run_id = str(r["run_id"])
+        cur_acct = str(r["account_id"]) if r.get("account_id") else None
+        cur_state = str(r.get("account_state") or "unknown")
+        cur_dept = str(r["business_department_id"]) if r.get("business_department_id") else None
+        cur_dstate = str(r.get("department_state") or "unassigned")
+        exp_acct, exp_dept, exp_state, exp_dstate, exp_src, exp_sref = recompute_run_attribution_in_tx(
+            cur, db, org_id, inst_id, run_id
+        )
+        if (cur_acct != exp_acct) or (cur_state != exp_state) or (cur_dept != exp_dept) or (cur_dstate != exp_dstate):
+            run_drift += 1
+            if mutate:
+                cur.execute(
+                    db.adapt_sql(
+                        "UPDATE workflow_runs_v2 SET account_id = ?, account_state = ?, "
+                        "business_department_id = ?, department_state = ?, "
+                        "source_system_id = COALESCE(?, source_system_id), "
+                        "subject_ref = COALESCE(?, subject_ref), "
+                        "updated_at = ? "
+                        "WHERE organization_id = ? AND installation_id = ? AND run_id = ?"
+                    ),
+                    (exp_acct, exp_state, exp_dept, exp_dstate, exp_src, exp_sref, now_iso, org_id, inst_id, run_id),
+                )
+                updated_runs += 1
+
+    total_drift = event_drift + outcome_drift + run_drift
+    return {
+        "organizationId": org_id,
+        "checkedEvents": len(ev_attr_rows),
+        "eventDriftCount": event_drift,
+        "updatedEvents": updated_events,
+        "checkedOutcomes": len(bof_rows),
+        "outcomeDriftCount": outcome_drift,
+        "updatedOutcomes": updated_outcomes,
+        "checkedRuns": len(runs),
+        "runDriftCount": run_drift,
+        "updatedRuns": updated_runs,
+        "driftCount": total_drift,
+        "consistent": total_drift == 0,
+        "dryRun": dry_run,
+        "verifyOnly": verify_only,
+    }
 
 
 class IdentityRepository:
@@ -459,104 +674,144 @@ class IdentityRepository:
         binding_version: int,
         account_id: str,
         dept_obs_ref: str | None,
-        dept_id: str | None,
-        dept_state: str,
         now_iso: str,
     ) -> int:
+        # Select events whose account is still pending OR whose own department observation just arrived.
         cur.execute(
             self.db.adapt_sql(
-                "SELECT event_id, department_observation_ref FROM event_attributions "
-                "WHERE organization_id = ? AND installation_id = ? AND subject_ref = ? "
-                "AND (source_system_id = ? OR source_system_id IS NULL) "
-                "AND account_state IN ('pending_mapping', 'confirmed_local')"
+                "SELECT ea.event_id, ea.department_observation_ref, ea.occurred_at_us, te.event_type, te.occurred_at "
+                "FROM event_attributions ea "
+                "LEFT JOIN telemetry_events te ON te.organization_id = ea.organization_id AND te.event_id = ea.event_id "
+                "WHERE ea.organization_id = ? AND ea.installation_id = ? AND ea.subject_ref = ? "
+                "AND (ea.source_system_id = ? OR ea.source_system_id IS NULL) "
+                "AND (ea.binding_version = ? OR ea.binding_version IS NULL) "
+                "AND ("
+                "  ea.account_state IN ('pending_mapping', 'confirmed_local') "
+                "  OR (? IS NOT NULL AND ea.department_observation_ref = ? AND ea.department_state != 'resolved')"
+                ")"
             ),
-            (org_id, inst_id, subject_ref, source_system_id),
+            (org_id, inst_id, subject_ref, source_system_id, binding_version, dept_obs_ref, dept_obs_ref),
         )
         pending_rows = [_row_dict(r) for r in cur.fetchall()]
         if not pending_rows:
             return 0
 
+        # Prefetch all referenced department observations strictly bound to (org, inst, source, subject, bindingVersion).
+        dept_refs = sorted({str(r["department_observation_ref"]) for r in pending_rows if r.get("department_observation_ref")})
+        dept_obs_map: dict[str, dict[str, Any]] = {}
+        if dept_refs:
+            ph_d = ", ".join(["?"] * len(dept_refs))
+            cur.execute(
+                self.db.adapt_sql(
+                    f"SELECT observation_ref, source_system_id, subject_ref, binding_version, "
+                    f"resolved_department_id, resolution_state "
+                    f"FROM department_observations "
+                    f"WHERE organization_id = ? AND installation_id = ? AND observation_ref IN ({ph_d})"
+                ),
+                tuple([org_id, inst_id, *dept_refs]),
+            )
+            for dr in cur.fetchall():
+                dd = _row_dict(dr)
+                dept_obs_map[str(dd["observation_ref"])] = dd
+
         event_ids = [str(r["event_id"]) for r in pending_rows]
         resolved_count = 0
+        latest_biz_us: int | None = None
+        latest_biz_iso: str | None = None
         for row in pending_rows:
             ev_id = str(row["event_id"])
-            ev_dept_ref = row.get("department_observation_ref")
-            ev_dept_id = dept_id if (not ev_dept_ref or ev_dept_ref == dept_obs_ref) else None
-            ev_dept_state = dept_state if (not ev_dept_ref or ev_dept_ref == dept_obs_ref) else "unassigned"
-            if ev_dept_ref and ev_dept_ref != dept_obs_ref:
-                cur.execute(
-                    self.db.adapt_sql(
-                        "SELECT resolved_department_id, resolution_state FROM department_observations "
-                        "WHERE organization_id = ? AND installation_id = ? AND observation_ref = ?"
-                    ),
-                    (org_id, inst_id, str(ev_dept_ref)),
-                )
-                drow = _row_dict(cur.fetchone())
-                if drow:
-                    ev_dept_id = drow.get("resolved_department_id")
+            ev_dept_ref = str(row["department_observation_ref"]).strip() if row.get("department_observation_ref") else None
+            ev_dept_id: str | None = None
+            ev_dept_state = "unassigned"
+            # Strictly resolve department from THIS event's OWN department_observation_ref (never borrow incoming obs's dept).
+            if ev_dept_ref and ev_dept_ref in dept_obs_map:
+                drow = dept_obs_map[ev_dept_ref]
+                d_src = str(drow.get("source_system_id") or "").strip().lower()
+                d_ref = str(drow.get("subject_ref") or "").strip()
+                d_bver = drow.get("binding_version")
+                if d_src == source_system_id and d_ref == subject_ref and (d_bver is None or int(d_bver) == int(binding_version)):
                     ev_dept_state = str(drow.get("resolution_state") or "unassigned")
+                    if ev_dept_state == "resolved" and drow.get("resolved_department_id"):
+                        ev_dept_id = str(drow["resolved_department_id"])
+                else:
+                    ev_dept_id = None
+                    ev_dept_state = "conflict"
+
             cur.execute(
                 self.db.adapt_sql(
                     "UPDATE event_attributions SET "
-                    "account_id = ?, business_department_id = COALESCE(?, business_department_id), "
+                    "account_id = ?, business_department_id = ?, "
                     "account_state = 'resolved', department_state = ?, binding_version = ?, "
+                    "source_system_id = COALESCE(source_system_id, ?), "
                     "revision_source = 'deferred_mapping', updated_at = ? "
                     "WHERE organization_id = ? AND event_id = ?"
                 ),
-                (account_id, ev_dept_id, ev_dept_state, binding_version, now_iso, org_id, ev_id),
+                (account_id, ev_dept_id, ev_dept_state, binding_version, source_system_id, now_iso, org_id, ev_id),
             )
             cur.execute(
                 self.db.adapt_sql(
                     "UPDATE business_outcome_facts SET "
-                    "account_id = ?, business_department_id = COALESCE(?, business_department_id) "
+                    "account_id = ?, business_department_id = ? "
                     "WHERE organization_id = ? AND event_id = ?"
                 ),
                 (account_id, ev_dept_id, org_id, ev_id),
             )
+            ev_type = str(row.get("event_type") or "")
+            if ev_type and not ev_type.startswith("sync.") and ev_type != "workflow.opened":
+                occ_us = row.get("occurred_at_us")
+                occ_iso = str(row.get("occurred_at") or "")
+                if occ_us is not None and (latest_biz_us is None or int(occ_us) > latest_biz_us):
+                    latest_biz_us = int(occ_us)
+                    latest_biz_iso = occ_iso
             resolved_count += 1
 
-        # Update affected workflow_runs_v2 rows without overwriting conflict state
+        if latest_biz_us is not None and latest_biz_iso:
+            cur.execute(
+                self.db.adapt_sql(
+                    "UPDATE telemetry_accounts SET "
+                    "last_business_at = CASE WHEN last_business_at_us IS NULL OR ? > last_business_at_us THEN ? ELSE last_business_at END, "
+                    "last_business_at_us = CASE WHEN last_business_at_us IS NULL OR ? > last_business_at_us THEN ? ELSE last_business_at_us END, "
+                    "updated_at = ? WHERE account_id = ?"
+                ),
+                (latest_biz_us, latest_biz_iso, latest_biz_us, latest_biz_us, now_iso, account_id),
+            )
+
+        # Deterministically recompute every affected workflow_runs_v2 row from event_attributions.
         placeholders = ", ".join(["?"] * len(event_ids))
         cur.execute(
             self.db.adapt_sql(
-                f"SELECT DISTINCT run_id FROM telemetry_events WHERE organization_id = ? AND installation_id = ? AND event_id IN ({placeholders}) AND run_id IS NOT NULL"
+                f"SELECT DISTINCT run_id FROM telemetry_events "
+                f"WHERE organization_id = ? AND installation_id = ? AND event_id IN ({placeholders}) AND run_id IS NOT NULL"
             ),
             tuple([org_id, inst_id, *event_ids]),
         )
         run_ids = [str(_row_dict(r)["run_id"]) for r in cur.fetchall() if _row_dict(r).get("run_id")]
         for rid in run_ids:
+            run_acct_id, run_bdept_id, run_acct_state, run_dept_state, run_src_sys, run_subj_ref = (
+                recompute_run_attribution_in_tx(cur, self.db, org_id, inst_id, rid)
+            )
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT account_id, account_state, business_department_id FROM workflow_runs_v2 "
+                    "UPDATE workflow_runs_v2 SET account_id = ?, business_department_id = ?, "
+                    "account_state = ?, department_state = ?, "
+                    "source_system_id = COALESCE(?, source_system_id), "
+                    "subject_ref = COALESCE(?, subject_ref), "
+                    "updated_at = ? "
                     "WHERE organization_id = ? AND installation_id = ? AND run_id = ?"
                 ),
-                (org_id, inst_id, rid),
+                (
+                    run_acct_id,
+                    run_bdept_id,
+                    run_acct_state,
+                    run_dept_state,
+                    run_src_sys,
+                    run_subj_ref,
+                    now_iso,
+                    org_id,
+                    inst_id,
+                    rid,
+                ),
             )
-            rr = _row_dict(cur.fetchone())
-            if not rr:
-                continue
-            cur_state = str(rr.get("account_state") or "")
-            cur_acct = rr.get("account_id")
-            if cur_state == "conflict":
-                continue
-            if cur_acct and str(cur_acct) != account_id:
-                cur.execute(
-                    self.db.adapt_sql(
-                        "UPDATE workflow_runs_v2 SET account_id = NULL, account_state = 'conflict' "
-                        "WHERE organization_id = ? AND installation_id = ? AND run_id = ?"
-                    ),
-                    (org_id, inst_id, rid),
-                )
-            else:
-                cur.execute(
-                    self.db.adapt_sql(
-                        "UPDATE workflow_runs_v2 SET account_id = ?, account_state = 'resolved', "
-                        "business_department_id = COALESCE(business_department_id, ?), "
-                        "department_state = CASE WHEN business_department_id IS NULL THEN ? ELSE department_state END "
-                        "WHERE organization_id = ? AND installation_id = ? AND run_id = ?"
-                    ),
-                    (account_id, dept_id, dept_state, org_id, inst_id, rid),
-                )
         return resolved_count
 
     def record_identity_observations(self, inst: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
@@ -685,9 +940,9 @@ class IdentityRepository:
                     if self.db.is_postgres:
                         cur.execute(
                             "INSERT INTO department_observations "
-                            "(organization_id, installation_id, observation_ref, source_system_id, subject_ref, "
+                            "(organization_id, installation_id, observation_ref, source_system_id, subject_ref, binding_version, "
                             "external_dept_key, resolved_department_id, method, resolution_state, observed_at, observed_at_us, created_at) "
-                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
                             "ON CONFLICT (organization_id, installation_id, observation_ref) DO NOTHING",
                             (
                                 org_id,
@@ -695,6 +950,7 @@ class IdentityRepository:
                                 dept_obs_ref,
                                 source_id,
                                 subject_ref,
+                                binding_version,
                                 dept_in.get("sourceDepartmentKey"),
                                 resolved_dept_id,
                                 str(dept_in.get("method") or "unassigned"),
@@ -707,15 +963,16 @@ class IdentityRepository:
                     else:
                         cur.execute(
                             "INSERT OR IGNORE INTO department_observations "
-                            "(organization_id, installation_id, observation_ref, source_system_id, subject_ref, "
+                            "(organization_id, installation_id, observation_ref, source_system_id, subject_ref, binding_version, "
                             "external_dept_key, resolved_department_id, method, resolution_state, observed_at, observed_at_us, created_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             (
                                 org_id,
                                 inst_id,
                                 dept_obs_ref,
                                 source_id,
                                 subject_ref,
+                                binding_version,
                                 dept_in.get("sourceDepartmentKey"),
                                 resolved_dept_id,
                                 str(dept_in.get("method") or "unassigned"),
@@ -750,8 +1007,6 @@ class IdentityRepository:
                     binding_version=binding_version,
                     account_id=acct_id,
                     dept_obs_ref=dept_obs_ref,
-                    dept_id=resolved_dept_id,
-                    dept_state=dept_state,
                     now_iso=now_iso,
                 )
 

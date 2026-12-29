@@ -42,6 +42,117 @@ VALID_COMPARISONS = frozenset({"none", "previous_period", "previous_month", "sam
 VALID_GRANULARITIES = frozenset({"auto", "hour", "day", "week", "month"})
 
 
+def _effective_run_dept_expr(alias: str = "") -> str:
+    """Resolve a run's effective department SQL expression.
+
+    Phase 12.5 identity-attributed runs strictly use resolved business_department_id
+    (never falling back to terminal registration department_id such as OPS).
+    Legacy non-identity runs keep department_id for backward compatibility.
+    """
+    pfx = f"{alias}." if alias else ""
+    is_identity_run = (
+        f"({pfx}source_system_id IS NOT NULL "
+        f"OR {pfx}subject_ref IS NOT NULL "
+        f"OR {pfx}account_id IS NOT NULL "
+        f"OR LOWER(COALESCE({pfx}account_state, 'unknown')) IN ('resolved', 'pending_mapping', 'conflict', 'confirmed_local'))"
+    )
+    resolved_bdept = (
+        f"CASE WHEN {pfx}department_state = 'resolved' "
+        f"AND {pfx}business_department_id IS NOT NULL "
+        f"AND TRIM({pfx}business_department_id) != '' "
+        f"THEN {pfx}business_department_id ELSE NULL END"
+    )
+    legacy_dept = f"NULLIF(TRIM(COALESCE({pfx}department_id, '')), '')"
+    return f"CASE WHEN {is_identity_run} THEN {resolved_bdept} ELSE {legacy_dept} END"
+
+
+def _effective_event_dept_expr(te_alias: str = "te", ea_alias: str = "ea") -> str:
+    """Same rule as _effective_run_dept_expr for telemetry_events LEFT JOIN event_attributions."""
+    is_identity_ev = (
+        f"({ea_alias}.source_system_id IS NOT NULL "
+        f"OR {ea_alias}.subject_ref IS NOT NULL "
+        f"OR {ea_alias}.account_id IS NOT NULL "
+        f"OR LOWER(COALESCE({ea_alias}.account_state, 'unknown')) IN ('resolved', 'pending_mapping', 'conflict', 'confirmed_local'))"
+    )
+    resolved_bdept = (
+        f"CASE WHEN {ea_alias}.department_state = 'resolved' "
+        f"AND {ea_alias}.business_department_id IS NOT NULL "
+        f"AND TRIM({ea_alias}.business_department_id) != '' "
+        f"THEN {ea_alias}.business_department_id ELSE NULL END"
+    )
+    legacy_dept = f"NULLIF(TRIM(COALESCE({te_alias}.department_id, '')), '')"
+    return f"CASE WHEN {is_identity_ev} THEN {resolved_bdept} ELSE {legacy_dept} END"
+
+
+def _dept_expr_clause(dept_ids: set[str] | None, expr: str) -> tuple[str, list[Any]]:
+    if dept_ids is None:
+        return "", []
+    if not dept_ids:
+        return " AND 1 = 0", []
+    has_unassigned = "unassigned" in dept_ids
+    named = sorted(d for d in dept_ids if d != "unassigned")
+    parts: list[str] = []
+    params: list[Any] = []
+    if has_unassigned:
+        parts.append(f"({expr} IS NULL OR TRIM({expr}) = '' OR {expr} = ?)")
+        params.append("unassigned")
+    if named:
+        ph = ", ".join(["?"] * len(named))
+        parts.append(f"{expr} IN ({ph})")
+        params.extend(named)
+    return f" AND ({' OR '.join(parts)})", params
+
+
+def _load_dept_tree_map_analytics(cur: Any, db: Database, org_id: str) -> dict[str, dict[str, Any]]:
+    cur.execute(
+        db.adapt_sql("SELECT department_id, name, parent_department_id FROM departments WHERE organization_id = ?"),
+        (org_id,),
+    )
+    out: dict[str, dict[str, Any]] = {}
+    for row in cur.fetchall():
+        d = _row_to_dict(row)
+        out[str(d["department_id"])] = d
+    return out
+
+
+def _expand_scope_dept_ids(cur: Any, db: Database, scope: TenantScope) -> tuple[dict[str, dict[str, Any]], set[str] | None]:
+    dept_map = _load_dept_tree_map_analytics(cur, db, scope.organization_id)
+    if not scope.restrict_departments:
+        return dept_map, None
+    if not scope.department_ids or scope.department_ids == ("__denied__",):
+        return dept_map, set()
+    children: dict[str, list[str]] = defaultdict(list)
+    for did, meta in dept_map.items():
+        pid = meta.get("parent_department_id")
+        if pid:
+            children[str(pid)].append(did)
+    allowed: set[str] = set()
+    stack = [str(d) for d in scope.department_ids if d]
+    while stack:
+        cur_id = stack.pop()
+        if cur_id in allowed:
+            continue
+        allowed.add(cur_id)
+        for ch in children.get(cur_id, ()):
+            if ch not in allowed:
+                stack.append(ch)
+    return dept_map, allowed
+
+
+def _compute_identity_mode(
+    total: int, active_accounts: int, account_run_count: int, active_users: int, user_run_count: int
+) -> str:
+    if total == 0:
+        return "none"
+    if active_accounts > 0:
+        return "account_identity" if account_run_count >= total else "mixed"
+    if active_users == 0:
+        return "terminal_only"
+    if user_run_count < total:
+        return "mixed"
+    return "pseudonymous_user"
+
+
 def _compute_delta(
     current: float | int | None,
     previous: float | int | None,
@@ -517,9 +628,8 @@ class AnalyticsRepository:
         category: str | None = None,
         include_ops: bool = True,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        dept_sql, dept_params = _dept_clause(scope)
         time_sql, time_params = tr.sql_clause("started_at_us")
-        op_time_sql, op_time_params = tr.sql_clause("last_occurred_at_us")
+        op_time_sql, op_time_params = _aliased_time_sql(tr, "last_occurred_at_us", "o")
 
         extra_run = ""
         extra_run_params: list[Any] = []
@@ -529,12 +639,12 @@ class AnalyticsRepository:
         if workflow_id:
             extra_run += " AND workflow_id = ?"
             extra_run_params.append(workflow_id)
-            extra_op += " AND workflow_id = ?"
+            extra_op += " AND o.workflow_id = ?"
             extra_op_params.append(workflow_id)
         if installation_id:
             extra_run += " AND installation_id = ?"
             extra_run_params.append(installation_id)
-            extra_op += " AND installation_id = ?"
+            extra_op += " AND o.installation_id = ?"
             extra_op_params.append(installation_id)
         if extension_version:
             extra_run += " AND extension_version = ?"
@@ -545,11 +655,24 @@ class AnalyticsRepository:
 
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            if scope.restrict_departments:
+                _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
+                dept_sql, dept_params = _dept_expr_clause(exp_depts, _effective_run_dept_expr())
+                op_dept_expr = (
+                    f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} "
+                    "ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
+                )
+                op_dept_sql, op_dept_params = _dept_expr_clause(exp_depts, op_dept_expr)
+            else:
+                dept_sql, dept_params = "", []
+                op_dept_sql, op_dept_params = "", []
+
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT installation_id, run_id, department_id, workflow_id, category_id, "
                     "extension_version, pseudonymous_user_id, status, started_at, started_at_us, "
-                    "duration_ms, error_count, has_wal_pending, completeness_status, parent_run_id "
+                    "duration_ms, error_count, has_wal_pending, completeness_status, parent_run_id, "
+                    "account_id, account_state, business_department_id, department_state "
                     f"FROM workflow_runs_v2 WHERE organization_id = ?{dept_sql}{extra_run}{time_sql}"
                 ),
                 tuple([scope.organization_id, *dept_params, *extra_run_params, *time_params]),
@@ -558,12 +681,15 @@ class AnalyticsRepository:
             if include_ops:
                 cur.execute(
                     self.db.adapt_sql(
-                        "SELECT installation_id, workflow_id, operation_id, run_id, department_id, "
-                        "metric_id, business_unit, measurement_version, effective_outcome, certainty, "
-                        "item_count, failure_attempt_count, first_occurred_at, last_occurred_at, last_occurred_at_us "
-                        f"FROM business_operation_states WHERE organization_id = ?{dept_sql}{extra_op}{op_time_sql}"
+                        "SELECT o.installation_id, o.workflow_id, o.operation_id, o.run_id, o.department_id, "
+                        "o.metric_id, o.business_unit, o.measurement_version, o.effective_outcome, o.certainty, "
+                        "o.item_count, o.failure_attempt_count, o.first_occurred_at, o.last_occurred_at, o.last_occurred_at_us "
+                        "FROM business_operation_states o "
+                        "LEFT JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
+                        "AND r.installation_id = o.installation_id AND r.run_id = o.run_id "
+                        f"WHERE o.organization_id = ?{op_dept_sql}{extra_op}{op_time_sql}"
                     ),
-                    tuple([scope.organization_id, *dept_params, *extra_op_params, *op_time_params]),
+                    tuple([scope.organization_id, *op_dept_params, *extra_op_params, *op_time_params]),
                 )
                 op_rows = [_row_to_dict(r) for r in cur.fetchall()]
             else:
@@ -585,9 +711,17 @@ class AnalyticsRepository:
         extension_version: str | None = None,
         category: str | None = None,
         alias: str = "",
+        expanded_depts: set[str] | None = None,
     ) -> tuple[str, list[Any]]:
         pfx = f"{alias}." if alias else ""
-        dept_sql, dept_params = _dept_clause(scope, f"{pfx}department_id")
+        if scope.restrict_departments:
+            if expanded_depts is None:
+                with self.db.transaction() as conn:
+                    cur = conn.cursor()
+                    _, expanded_depts = _expand_scope_dept_ids(cur, self.db, scope)
+            dept_sql, dept_params = _dept_expr_clause(expanded_depts, _effective_run_dept_expr(alias))
+        else:
+            dept_sql, dept_params = "", []
         time_sql, time_params = _aliased_time_sql(tr, "started_at_us", alias)
         extra = ""
         extra_params: list[Any] = []
@@ -694,7 +828,6 @@ class AnalyticsRepository:
             f"  OR LOWER(TRIM(COALESCE(status, ''))) IN ({term_list})"
             ")"
         )
-        op_dept_sql, op_dept_params = _dept_clause(scope, "o.department_id")
         op_time_sql, op_time_params = _aliased_time_sql(tr, "last_occurred_at_us", "o")
         op_extra = ""
         op_extra_params: list[Any] = []
@@ -704,12 +837,20 @@ class AnalyticsRepository:
         if installation_id:
             op_extra += " AND o.installation_id = ?"
             op_extra_params.append(installation_id)
+        op_from = (
+            "business_operation_states o "
+            "LEFT JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
+            "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
+        )
+        op_dept_expr = f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
+        if scope.restrict_departments:
+            with self.db.transaction() as conn:
+                cur = conn.cursor()
+                _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
+            op_dept_sql, op_dept_params = _dept_expr_clause(exp_depts, op_dept_expr)
+        else:
+            op_dept_sql, op_dept_params = "", []
         if extension_version or category:
-            op_from = (
-                "business_operation_states o "
-                "JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
-                "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
-            )
             r_where, r_params = self._build_run_base_filter_sql(
                 scope,
                 tr,
@@ -719,10 +860,9 @@ class AnalyticsRepository:
                 category=category,
                 alias="r",
             )
-            op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql} AND {r_where}"
+            op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql} AND r.run_id IS NOT NULL AND {r_where}"
             op_params: list[Any] = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params, *r_params]
         else:
-            op_from = "business_operation_states o"
             op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql}"
             op_params = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params]
 
@@ -744,6 +884,8 @@ class AnalyticsRepository:
                     f"SUM(CASE WHEN NOT {child_pred} AND NOT ({counted_pred}) THEN 1 ELSE 0 END) AS incomplete_count, "
                     f"SUM(CASE WHEN {counted_pred} AND COALESCE(completeness_status,'') = 'missing_terminal' THEN 1 ELSE 0 END) AS missing_term, "
                     f"COUNT(DISTINCT CASE WHEN {counted_pred} THEN installation_id END) AS active_terminals, "
+                    f"COUNT(DISTINCT CASE WHEN {counted_pred} AND account_id IS NOT NULL AND account_state = 'resolved' THEN account_id END) AS active_accounts, "
+                    f"SUM(CASE WHEN {counted_pred} AND account_id IS NOT NULL AND account_state = 'resolved' THEN 1 ELSE 0 END) AS account_run_count, "
                     f"COUNT(DISTINCT CASE WHEN {counted_pred} AND pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
                     f"SUM(CASE WHEN {counted_pred} AND pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
                     f"SUM(CASE WHEN {counted_pred} THEN COALESCE(duration_ms, 0) ELSE 0 END) AS wall_ms "
@@ -806,17 +948,12 @@ class AnalyticsRepository:
         wf_completed = int(rr.get("wf_completed") or 0)
         wf_partial = int(rr.get("wf_partial") or 0)
         wf_failed = int(rr.get("wf_failed") or 0)
+        active_accounts = int(rr.get("active_accounts") or 0)
+        account_run_count = int(rr.get("account_run_count") or 0)
         active_users = int(rr.get("active_users") or 0)
         user_run_count = int(rr.get("user_run_count") or 0)
         active_terminals = int(rr.get("active_terminals") or 0)
-        if total == 0:
-            identity_mode = "none"
-        elif active_users == 0:
-            identity_mode = "terminal_only"
-        elif user_run_count < total:
-            identity_mode = "mixed"
-        else:
-            identity_mode = "pseudonymous_user"
+        identity_mode = _compute_identity_mode(total, active_accounts, account_run_count, active_users, user_run_count)
 
         active_wfs = {str(w["workflow_id"]) for w in wf_stats if w.get("workflow_id")}
         vol_by_unit = _compute_volume_by_unit_from_agg(op_agg_rows)
@@ -855,6 +992,7 @@ class AnalyticsRepository:
             "subWorkflowRunCount": int(rr.get("sub_count") or 0),
             "missingTerminalRuns": int(rr.get("missing_term") or 0),
             "identityMode": identity_mode,
+            "activeAccounts": active_accounts,
             "activeUsers": active_users,
             "activeTerminals": active_terminals,
             "activeWorkflowIds": active_wfs,
@@ -937,6 +1075,7 @@ class AnalyticsRepository:
                     "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
                     "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
                     "COUNT(DISTINCT installation_id) AS active_terminals, "
+                    "COUNT(DISTINCT CASE WHEN account_id IS NOT NULL AND account_state = 'resolved' THEN account_id END) AS active_accounts, "
                     "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
                     "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
                     "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
@@ -966,6 +1105,7 @@ class AnalyticsRepository:
                         "failedRuns": fail,
                         "otherRuns": max(0, total - comp - part - fail),
                         "activeTerminals": int(row["active_terminals"] or 0),
+                        "activeAccounts": int(row["active_accounts"] or 0),
                         "activeUsers": int(row["active_users"] or 0) if has_u else None,
                         "automationDurationMs": int(row["automation_duration_ms"] or 0),
                     }
@@ -985,6 +1125,7 @@ class AnalyticsRepository:
                     "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
                     "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
                     "COUNT(DISTINCT installation_id) AS active_terminals, "
+                    "COUNT(DISTINCT CASE WHEN account_id IS NOT NULL AND account_state = 'resolved' THEN account_id END) AS active_accounts, "
                     "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
                     "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
                     "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
@@ -1011,6 +1152,7 @@ class AnalyticsRepository:
                         "failedRuns": fail,
                         "otherRuns": max(0, total - comp - part - fail),
                         "activeTerminals": int(row["active_terminals"] or 0),
+                        "activeAccounts": int(row["active_accounts"] or 0),
                         "activeUsers": int(row["active_users"] or 0) if has_u else None,
                         "automationDurationMs": int(row["automation_duration_ms"] or 0),
                     }
@@ -1041,9 +1183,9 @@ class AnalyticsRepository:
                         "GROUP BY bkey ORDER BY bkey ASC"
                     )
                     term_sql = (
-                        f"SELECT {sql_b_expr} AS bkey, installation_id, pseudonymous_user_id "
+                        f"SELECT {sql_b_expr} AS bkey, installation_id, pseudonymous_user_id, account_id, account_state "
                         f"FROM workflow_runs_v2 WHERE {where} "
-                        "GROUP BY bkey, installation_id, pseudonymous_user_id"
+                        "GROUP BY bkey, installation_id, pseudonymous_user_id, account_id, account_state"
                     )
                     with self.db.transaction() as conn:
                         cur = conn.cursor()
@@ -1053,6 +1195,7 @@ class AnalyticsRepository:
                         id_rows = [_row_to_dict(r) for r in cur.fetchall()]
                     week_terms: dict[str, set[str]] = defaultdict(set)
                     week_users: dict[str, set[str]] = defaultdict(set)
+                    week_accounts: dict[str, set[str]] = defaultdict(set)
                     for ir in id_rows:
                         d = date.fromisoformat(str(ir["bkey"]))
                         mon = (d - timedelta(days=d.weekday())).isoformat()
@@ -1060,6 +1203,8 @@ class AnalyticsRepository:
                             week_terms[mon].add(str(ir["installation_id"]))
                         if ir.get("pseudonymous_user_id"):
                             week_users[mon].add(str(ir["pseudonymous_user_id"]))
+                        if ir.get("account_id") and str(ir.get("account_state")) == "resolved":
+                            week_accounts[mon].add(str(ir["account_id"]))
                     for row in rows:
                         d = date.fromisoformat(str(row["bkey"]))
                         mon = (d - timedelta(days=d.weekday())).isoformat()
@@ -1073,6 +1218,7 @@ class AnalyticsRepository:
                                 "failedRuns": 0,
                                 "otherRuns": 0,
                                 "activeTerminals": len(week_terms.get(mon, set())),
+                                "activeAccounts": len(week_accounts.get(mon, set())),
                                 "activeUsers": None,
                                 "automationDurationMs": 0,
                                 "_hasUser": False,
@@ -1105,6 +1251,7 @@ class AnalyticsRepository:
                             "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
                             "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
                             "COUNT(DISTINCT installation_id) AS active_terminals, "
+                            "COUNT(DISTINCT CASE WHEN account_id IS NOT NULL AND account_state = 'resolved' THEN account_id END) AS active_accounts, "
                             "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
                             "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
                             "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
@@ -1130,6 +1277,7 @@ class AnalyticsRepository:
                                 "failedRuns": fail,
                                 "otherRuns": max(0, total - comp - part - fail),
                                 "activeTerminals": int(row["active_terminals"] or 0),
+                                "activeAccounts": int(row["active_accounts"] or 0),
                                 "activeUsers": int(row["active_users"] or 0) if has_u else None,
                                 "automationDurationMs": int(row["automation_duration_ms"] or 0),
                             }
@@ -1142,6 +1290,7 @@ class AnalyticsRepository:
                             "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
                             "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
                             "COUNT(DISTINCT installation_id) AS active_terminals, "
+                            "COUNT(DISTINCT CASE WHEN account_id IS NOT NULL AND account_state = 'resolved' THEN account_id END) AS active_accounts, "
                             "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
                             "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
                             "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
@@ -1168,6 +1317,7 @@ class AnalyticsRepository:
                                 "failedRuns": fail,
                                 "otherRuns": max(0, total - comp - part - fail),
                                 "activeTerminals": int(row["active_terminals"] or 0),
+                                "activeAccounts": int(row["active_accounts"] or 0),
                                 "activeUsers": int(row["active_users"] or 0) if has_u else None,
                                 "automationDurationMs": int(row["automation_duration_ms"] or 0),
                             }
@@ -1179,6 +1329,7 @@ class AnalyticsRepository:
                             "SUM(CASE WHEN LOWER(status) = 'partial_success' THEN 1 ELSE 0 END) AS partial_runs, "
                             "SUM(CASE WHEN LOWER(status) = 'failed' THEN 1 ELSE 0 END) AS failed_runs, "
                             "COUNT(DISTINCT installation_id) AS active_terminals, "
+                            "COUNT(DISTINCT CASE WHEN account_id IS NOT NULL AND account_state = 'resolved' THEN account_id END) AS active_accounts, "
                             "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
                             "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_count, "
                             "SUM(COALESCE(duration_ms, 0)) AS automation_duration_ms "
@@ -1204,6 +1355,7 @@ class AnalyticsRepository:
                                 "failedRuns": fail,
                                 "otherRuns": max(0, total - comp - part - fail),
                                 "activeTerminals": int(row["active_terminals"] or 0),
+                                "activeAccounts": int(row["active_accounts"] or 0),
                                 "activeUsers": int(row["active_users"] or 0) if has_u else None,
                                 "automationDurationMs": int(row["automation_duration_ms"] or 0),
                             }
@@ -1234,6 +1386,7 @@ class AnalyticsRepository:
                             "failedRuns": 0,
                             "otherRuns": 0,
                             "terminals": set(),
+                            "accounts": set(),
                             "users": set(),
                             "hasUser": False,
                             "automationDurationMs": 0,
@@ -1251,6 +1404,8 @@ class AnalyticsRepository:
                         b["otherRuns"] += 1
                     if r.get("installation_id"):
                         b["terminals"].add(str(r["installation_id"]))
+                    if r.get("account_id") and str(r.get("account_state")) == "resolved":
+                        b["accounts"].add(str(r["account_id"]))
                     if r.get("pseudonymous_user_id"):
                         b["users"].add(str(r["pseudonymous_user_id"]))
                         b["hasUser"] = True
@@ -1264,6 +1419,7 @@ class AnalyticsRepository:
                         "failedRuns": b["failedRuns"],
                         "otherRuns": b["otherRuns"],
                         "activeTerminals": len(b["terminals"]),
+                        "activeAccounts": len(b["accounts"]),
                         "activeUsers": len(b["users"]) if b["hasUser"] else None,
                         "automationDurationMs": b["automationDurationMs"],
                     }
@@ -1443,6 +1599,12 @@ class AnalyticsRepository:
             1 for r in all_runs if not RunEligibilityPolicy.is_child_run(r) and not RunEligibilityPolicy.is_counted_run(r)
         )
         identity_mode, active_users, active_terminals = _group_identity_mode(counted_runs)
+        active_accounts = len(
+            {str(r["account_id"]) for r in counted_runs if r.get("account_id") and str(r.get("account_state")) == "resolved"}
+        )
+        if active_accounts > 0:
+            acct_runs = sum(1 for r in counted_runs if r.get("account_id") and str(r.get("account_state")) == "resolved")
+            identity_mode = "account_identity" if acct_runs >= total else "mixed"
         active_wfs = {str(r["workflow_id"]) for r in counted_runs if r.get("workflow_id")}
         wall_ms = sum(int(r.get("duration_ms") or 0) for r in counted_runs)
 
@@ -1473,6 +1635,7 @@ class AnalyticsRepository:
             "incompleteRunCount": incomplete_count,
             "subWorkflowRunCount": sub_count,
             "identityMode": identity_mode,
+            "activeAccounts": active_accounts,
             "activeUsers": active_users,
             "activeTerminals": active_terminals,
             "activeWorkflowIds": active_wfs,
@@ -1519,44 +1682,49 @@ class AnalyticsRepository:
         tr = self._resolve_range(date_from, date_to, timezone)
         comp_mode = self._validate_comparison(comparison)
         dept_sql, dept_params = _dept_clause(scope)
-        visit_time_sql, visit_time_params = tr.sql_clause("occurred_at_us")
+        visit_time_sql, visit_time_params = _aliased_time_sql(tr, "occurred_at_us", "te")
 
         extra_ev = ""
         extra_ev_params: list[Any] = []
         if workflow_id:
-            extra_ev += " AND workflow_id = ?"
+            extra_ev += " AND te.workflow_id = ?"
             extra_ev_params.append(workflow_id)
         if installation_id:
-            extra_ev += " AND installation_id = ?"
+            extra_ev += " AND te.installation_id = ?"
             extra_ev_params.append(installation_id)
         if extension_version:
-            extra_ev += " AND extension_version = ?"
+            extra_ev += " AND te.extension_version = ?"
             extra_ev_params.append(extension_version)
         if category:
-            extra_ev += " AND category_id = ?"
+            extra_ev += " AND te.category_id = ?"
             extra_ev_params.append(category)
 
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
+            ev_dept_expr = _effective_event_dept_expr("te", "ea")
+            ev_dept_sql, ev_dept_params = _dept_expr_clause(exp_depts, ev_dept_expr)
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT COUNT(*) AS cnt FROM telemetry_events "
-                    f"WHERE organization_id = ? AND event_type = 'workflow.opened'{dept_sql}{extra_ev}{visit_time_sql}"
+                    "SELECT COUNT(*) AS cnt FROM telemetry_events te "
+                    "LEFT JOIN event_attributions ea ON ea.organization_id = te.organization_id AND ea.event_id = te.event_id "
+                    f"WHERE te.organization_id = ? AND te.event_type = 'workflow.opened'{ev_dept_sql}{extra_ev}{visit_time_sql}"
                 ),
-                tuple([scope.organization_id, *dept_params, *extra_ev_params, *visit_time_params]),
+                tuple([scope.organization_id, *ev_dept_params, *extra_ev_params, *visit_time_params]),
             )
             page_visits = int(_row_to_dict(cur.fetchone()).get("cnt") or 0)
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT measurement_classification, COUNT(*) AS cnt FROM telemetry_events "
-                    "WHERE organization_id = ? AND measurement_eligible = 0 "
-                    "AND event_type IN ("
+                    "SELECT te.measurement_classification, COUNT(*) AS cnt FROM telemetry_events te "
+                    "LEFT JOIN event_attributions ea ON ea.organization_id = te.organization_id AND ea.event_id = te.event_id "
+                    "WHERE te.organization_id = ? AND te.measurement_eligible = 0 "
+                    "AND te.event_type IN ("
                     "'business.item.detected', 'business.item.processed', 'business.item.verified', "
                     "'business.item.failed', 'business.item.skipped', 'business.item.pending', 'business.item.unknown'"
-                    f"){dept_sql}{extra_ev}{visit_time_sql} "
-                    "GROUP BY measurement_classification"
+                    f"){ev_dept_sql}{extra_ev}{visit_time_sql} "
+                    "GROUP BY te.measurement_classification"
                 ),
-                tuple([scope.organization_id, *dept_params, *extra_ev_params, *visit_time_params]),
+                tuple([scope.organization_id, *ev_dept_params, *extra_ev_params, *visit_time_params]),
             )
             inelig: dict[str, int] = {}
             for row in cur.fetchall():
@@ -1583,11 +1751,11 @@ class AnalyticsRepository:
                         "SELECT COUNT(DISTINCT ef.fingerprint) AS cnt FROM error_fingerprints ef "
                         "WHERE ef.organization_id = ? AND ef.status = 'open' "
                         "AND EXISTS (SELECT 1 FROM telemetry_events te "
+                        "LEFT JOIN event_attributions ea ON ea.organization_id = te.organization_id AND ea.event_id = te.event_id "
                         "WHERE te.organization_id = ef.organization_id "
-                        "AND te.error_fingerprint = ef.fingerprint"
-                        f"{dept_sql.replace('department_id', 'te.department_id')})"
+                        f"AND te.error_fingerprint = ef.fingerprint{ev_dept_sql})"
                     ),
-                    tuple([scope.organization_id, *dept_params]),
+                    tuple([scope.organization_id, *ev_dept_params]),
                 )
             else:
                 cur.execute(
@@ -1645,9 +1813,10 @@ class AnalyticsRepository:
                 "completedRate": _compute_delta(current["completedRate"], prev["completedRate"], is_ratio=True),
                 "failedRate": _compute_delta(current["failedRate"], prev["failedRate"], is_ratio=True),
                 "activeTerminals": _compute_delta(current["activeTerminals"], prev["activeTerminals"]),
+                "activeAccounts": _compute_delta(current["activeAccounts"], prev["activeAccounts"]),
                 "activeUsers": _compute_delta(
-                    current["activeUsers"] if current["identityMode"] != "terminal_only" else None,
-                    prev["activeUsers"] if prev["identityMode"] != "terminal_only" else None,
+                    current["activeUsers"] if current["identityMode"] not in ("terminal_only", "account_identity") else None,
+                    prev["activeUsers"] if prev["identityMode"] not in ("terminal_only", "account_identity") else None,
                 ),
                 "activeWorkflows": _compute_delta(len(active_wfs), len(prev_wfs)),
                 "baselineWorkloadHours": _compute_delta(current["baselineWorkloadHours"], prev["baselineWorkloadHours"]),
@@ -1975,19 +2144,26 @@ class AnalyticsRepository:
             category=category,
         )
 
-        op_dept_sql, op_dept_params = _dept_clause(scope, "o.department_id")
         op_time_sql, op_time_params = _aliased_time_sql(tr, "last_occurred_at_us", "o")
         op_extra = ""
         op_extra_params: list[Any] = []
         if installation_id:
             op_extra += " AND o.installation_id = ?"
             op_extra_params.append(installation_id)
+        op_from = (
+            "business_operation_states o "
+            "LEFT JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
+            "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
+        )
+        op_dept_expr = f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
+        if scope.restrict_departments:
+            with self.db.transaction() as conn:
+                cur = conn.cursor()
+                _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
+            op_dept_sql, op_dept_params = _dept_expr_clause(exp_depts, op_dept_expr)
+        else:
+            op_dept_sql, op_dept_params = "", []
         if extension_version or category:
-            op_from = (
-                "business_operation_states o "
-                "JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
-                "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
-            )
             r_where, r_params = self._build_run_base_filter_sql(
                 scope,
                 tr,
@@ -1996,10 +2172,9 @@ class AnalyticsRepository:
                 category=category,
                 alias="r",
             )
-            op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql} AND {r_where}"
+            op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql} AND r.run_id IS NOT NULL AND {r_where}"
             op_params: list[Any] = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params, *r_params]
         else:
-            op_from = "business_operation_states o"
             op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql}"
             op_params = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params]
 
@@ -2019,6 +2194,8 @@ class AnalyticsRepository:
                     "SUM(CASE WHEN LOWER(COALESCE(status,'')) = 'partial_success' THEN 1 ELSE 0 END) AS partial_cnt, "
                     "SUM(CASE WHEN LOWER(COALESCE(status,'')) = 'failed' THEN 1 ELSE 0 END) AS failed_cnt, "
                     "COUNT(DISTINCT installation_id) AS active_terms, "
+                    "COUNT(DISTINCT CASE WHEN account_id IS NOT NULL AND account_state = 'resolved' THEN account_id END) AS active_accounts, "
+                    "SUM(CASE WHEN account_id IS NOT NULL AND account_state = 'resolved' THEN 1 ELSE 0 END) AS account_run_cnt, "
                     "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
                     "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_cnt, "
                     "AVG(CASE WHEN duration_ms IS NOT NULL THEN duration_ms END) AS avg_dur_ms, "
@@ -2158,16 +2335,11 @@ class AnalyticsRepository:
             failed = int(agg.get("failed_cnt") or 0) if agg else 0
             other = max(0, run_count - completed - partial - failed)
             active_terms = int(agg.get("active_terms") or 0) if agg else 0
+            active_accounts = int(agg.get("active_accounts") or 0) if agg else 0
+            account_run_cnt = int(agg.get("account_run_cnt") or 0) if agg else 0
             active_users = int(agg.get("active_users") or 0) if agg else 0
             user_run_cnt = int(agg.get("user_run_cnt") or 0) if agg else 0
-            if run_count == 0:
-                id_mode = "none"
-            elif active_users == 0:
-                id_mode = "terminal_only"
-            elif user_run_cnt < run_count:
-                id_mode = "mixed"
-            else:
-                id_mode = "pseudonymous_user"
+            id_mode = _compute_identity_mode(run_count, active_accounts, account_run_cnt, active_users, user_run_cnt)
             avg_dur = float(agg["avg_dur_ms"]) if agg and agg.get("avg_dur_ms") is not None else None
             pct_pair = pcts_by_wf.get((wf_id,))
             err_affected = int(agg.get("err_affected") or 0) if agg else 0
@@ -2185,6 +2357,7 @@ class AnalyticsRepository:
                     "status": usage_status,
                     "runCount": run_count,
                     "activeTerminals": active_terms,
+                    "activeAccounts": active_accounts,
                     "activeUsers": active_users,
                     "groupIdentityMode": id_mode,
                     "completedCount": completed,
@@ -2271,12 +2444,16 @@ class AnalyticsRepository:
         tr = self._resolve_range(date_from, date_to, timezone)
         catalog_map = self._load_catalog_map(scope.organization_id, trusted_catalog)
         meta = catalog_map.get(workflow_id)
-        dept_sql, dept_params = _dept_clause(scope)
-        ev_time_sql, ev_time_params = tr.sql_clause("occurred_at_us")
+        ev_time_sql, ev_time_params = _aliased_time_sql(tr, "occurred_at_us", "te")
 
         _all, counted, w_ops = self._fetch_runs_and_ops(scope, tr, workflow_id=workflow_id, extension_version=extension_version)
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            if scope.restrict_departments:
+                _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
+                ev_dept_sql, ev_dept_params = _dept_expr_clause(exp_depts, _effective_event_dept_expr("te", "ea"))
+            else:
+                ev_dept_sql, ev_dept_params = "", []
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT * FROM manual_efficiency_baselines "
@@ -2297,11 +2474,12 @@ class AnalyticsRepository:
             top_errors = [_row_to_dict(r) for r in cur.fetchall()]
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT error_fingerprint, installation_id, run_id FROM telemetry_events "
-                    "WHERE organization_id = ? AND workflow_id = ? AND error_fingerprint IS NOT NULL"
-                    f"{dept_sql}{ev_time_sql}"
+                    "SELECT te.error_fingerprint, te.installation_id, te.run_id FROM telemetry_events te "
+                    "LEFT JOIN event_attributions ea ON ea.organization_id = te.organization_id AND ea.event_id = te.event_id "
+                    "WHERE te.organization_id = ? AND te.workflow_id = ? AND te.error_fingerprint IS NOT NULL"
+                    f"{ev_dept_sql}{ev_time_sql}"
                 ),
-                tuple([scope.organization_id, workflow_id, *dept_params, *ev_time_params]),
+                tuple([scope.organization_id, workflow_id, *ev_dept_params, *ev_time_params]),
             )
             fp_runs: dict[str, set[tuple[str, str]]] = defaultdict(set)
             for er in cur.fetchall():
@@ -2319,7 +2497,14 @@ class AnalyticsRepository:
         failed = sum(1 for r in counted if r.get("status") == "failed")
         other = max(0, run_count - completed - partial - failed)
         durations = [float(r["duration_ms"]) for r in counted if r.get("duration_ms") is not None]
-        id_mode, active_users, active_terms = _group_identity_mode(counted)
+        _legacy_mode, active_users, active_terms = _group_identity_mode(counted)
+        active_acct_set = {
+            str(r["account_id"]) for r in counted if r.get("account_id") and str(r.get("account_state")) == "resolved"
+        }
+        acct_run_cnt = sum(1 for r in counted if r.get("account_id") and str(r.get("account_state")) == "resolved")
+        user_run_cnt = sum(1 for r in counted if r.get("pseudonymous_user_id"))
+        active_accounts = len(active_acct_set)
+        id_mode = _compute_identity_mode(run_count, active_accounts, acct_run_cnt, active_users or 0, user_run_cnt)
         err_affected = sum(1 for r in counted if int(r.get("error_count") or 0) > 0)
         err_total = sum(int(r.get("error_count") or 0) for r in counted)
         has_meas = bool(meta and meta.get("metrics")) or bool(w_ops)
@@ -2345,6 +2530,7 @@ class AnalyticsRepository:
             ),
             "runCount": run_count,
             "activeTerminals": active_terms,
+            "activeAccounts": active_accounts,
             "activeUsers": active_users,
             "groupIdentityMode": id_mode,
             "completedCount": completed,
@@ -2389,6 +2575,7 @@ class AnalyticsRepository:
                         "failedRuns": 0,
                         "otherRuns": 0,
                         "terminals": set(),
+                        "accounts": set(),
                         "users": set(),
                         "automationDurationMs": 0,
                         "hasUser": False,
@@ -2406,6 +2593,8 @@ class AnalyticsRepository:
                     tb["otherRuns"] += 1
                 if r.get("installation_id"):
                     tb["terminals"].add(str(r["installation_id"]))
+                if r.get("account_id") and str(r.get("account_state")) == "resolved":
+                    tb["accounts"].add(str(r["account_id"]))
                 if r.get("pseudonymous_user_id"):
                     tb["users"].add(str(r["pseudonymous_user_id"]))
                     tb["hasUser"] = True
@@ -2421,6 +2610,7 @@ class AnalyticsRepository:
                 "failedRuns": b["failedRuns"],
                 "otherRuns": b["otherRuns"],
                 "activeTerminals": len(b["terminals"]),
+                "activeAccounts": len(b["accounts"]),
                 "activeUsers": len(b["users"]) if b["hasUser"] else None,
                 "automationDurationMs": b["automationDurationMs"],
                 "estimatedSavedHours": None,
@@ -2484,35 +2674,37 @@ class AnalyticsRepository:
     ) -> dict[str, Any]:
         tr = self._resolve_range(date_from, date_to, timezone)
         dept_sql, dept_params = _dept_clause(scope)
+        eff_run_dept = _effective_run_dept_expr()
         run_where, run_params = self._build_run_filter_sql(
             scope,
             tr,
             workflow_id=workflow_id,
             extension_version=extension_version,
         )
-        op_dept_sql, op_dept_params = _dept_clause(scope, "o.department_id")
         op_time_sql, op_time_params = _aliased_time_sql(tr, "last_occurred_at_us", "o")
         op_extra = " AND o.workflow_id = ?" if workflow_id else ""
         op_extra_params = [workflow_id] if workflow_id else []
-        if extension_version:
-            op_from = (
-                "business_operation_states o "
-                "JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
-                "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
-            )
-            r_where, r_params = self._build_run_base_filter_sql(
-                scope, tr, workflow_id=workflow_id, extension_version=extension_version, alias="r"
-            )
-            op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql} AND {r_where}"
-            op_params: list[Any] = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params, *r_params]
-        else:
-            op_from = "business_operation_states o"
-            op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql}"
-            op_params = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params]
-
-        offset_sec = _fixed_tz_offset_seconds(tr.timezone, tr)
+        op_from = (
+            "business_operation_states o "
+            "LEFT JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
+            "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
+        )
+        op_dept_expr = f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            dept_map, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
+            op_dept_sql, op_dept_params = _dept_expr_clause(exp_depts, op_dept_expr)
+            if extension_version:
+                r_where, r_params = self._build_run_base_filter_sql(
+                    scope, tr, workflow_id=workflow_id, extension_version=extension_version, alias="r", expanded_depts=exp_depts
+                )
+                op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql} AND r.run_id IS NOT NULL AND {r_where}"
+                op_params: list[Any] = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params, *r_params]
+            else:
+                op_where = f"o.organization_id = ?{op_dept_sql}{op_extra}{op_time_sql}"
+                op_params = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params]
+
+            offset_sec = _fixed_tz_offset_seconds(tr.timezone, tr)
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT COALESCE(NULLIF(department_id, ''), 'unassigned') AS dept_id, COUNT(*) AS cnt "
@@ -2524,12 +2716,14 @@ class AnalyticsRepository:
 
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT COALESCE(NULLIF(department_id, ''), 'unassigned') AS dept_id, "
+                    f"SELECT COALESCE({eff_run_dept}, 'unassigned') AS dept_id, "
                     "COUNT(*) AS run_count, "
                     "SUM(CASE WHEN LOWER(COALESCE(status,'')) IN ('success','completed') THEN 1 ELSE 0 END) AS completed_cnt, "
                     "SUM(CASE WHEN LOWER(COALESCE(status,'')) = 'partial_success' THEN 1 ELSE 0 END) AS partial_cnt, "
                     "SUM(CASE WHEN LOWER(COALESCE(status,'')) = 'failed' THEN 1 ELSE 0 END) AS failed_cnt, "
                     "COUNT(DISTINCT installation_id) AS active_terms, "
+                    "COUNT(DISTINCT CASE WHEN account_id IS NOT NULL AND account_state = 'resolved' THEN account_id END) AS active_accounts, "
+                    "SUM(CASE WHEN account_id IS NOT NULL AND account_state = 'resolved' THEN 1 ELSE 0 END) AS account_run_cnt, "
                     "COUNT(DISTINCT CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN pseudonymous_user_id END) AS active_users, "
                     "SUM(CASE WHEN pseudonymous_user_id IS NOT NULL AND pseudonymous_user_id != '' THEN 1 ELSE 0 END) AS user_run_cnt, "
                     "COUNT(DISTINCT workflow_id) AS wf_cnt, "
@@ -2542,7 +2736,7 @@ class AnalyticsRepository:
 
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT COALESCE(NULLIF(department_id, ''), 'unassigned') AS dept_id, workflow_id, "
+                    f"SELECT COALESCE({eff_run_dept}, 'unassigned') AS dept_id, workflow_id, "
                     "COUNT(*) AS run_count, "
                     "SUM(CASE WHEN LOWER(COALESCE(status,'')) IN ('success','completed') THEN 1 ELSE 0 END) AS ok_cnt "
                     f"FROM workflow_runs_v2 WHERE {run_where} GROUP BY dept_id, workflow_id"
@@ -2555,7 +2749,7 @@ class AnalyticsRepository:
                 cur.execute(
                     self.db.adapt_sql(
                         "SELECT to_char(to_timestamp(started_at_us / 1000000.0) AT TIME ZONE ?, 'YYYY-MM-DD') AS bkey, "
-                        "COALESCE(NULLIF(department_id, ''), 'unassigned') AS dept_id, "
+                        f"COALESCE({eff_run_dept}, 'unassigned') AS dept_id, "
                         "COUNT(DISTINCT installation_id) AS active_terms "
                         f"FROM workflow_runs_v2 WHERE {run_where} GROUP BY bkey, dept_id ORDER BY bkey ASC"
                     ),
@@ -2565,7 +2759,7 @@ class AnalyticsRepository:
             elif offset_sec is not None and tr.from_us is not None and tr.from_us >= 0:
                 cur.execute(
                     "SELECT ((started_at_us / 1000000) + ?) / 86400 AS bnum, "
-                    "COALESCE(NULLIF(department_id, ''), 'unassigned') AS dept_id, "
+                    f"COALESCE({eff_run_dept}, 'unassigned') AS dept_id, "
                     "COUNT(DISTINCT installation_id) AS active_terms "
                     f"FROM workflow_runs_v2 WHERE {run_where} GROUP BY bnum, dept_id ORDER BY bnum ASC",
                     tuple([offset_sec, *run_params]),
@@ -2583,7 +2777,7 @@ class AnalyticsRepository:
 
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT COALESCE(NULLIF(o.department_id, ''), 'unassigned') AS dept_id, "
+                    f"SELECT COALESCE({op_dept_expr}, 'unassigned') AS dept_id, "
                     "o.workflow_id, o.metric_id, o.business_unit, o.measurement_version, "
                     "o.effective_outcome, o.certainty, "
                     "COUNT(*) AS op_cnt, SUM(COALESCE(o.item_count, 0)) AS item_sum, "
@@ -2597,7 +2791,7 @@ class AnalyticsRepository:
 
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT COALESCE(NULLIF(o.department_id, ''), 'unassigned') AS dept_id, o.workflow_id, "
+                    f"SELECT COALESCE({op_dept_expr}, 'unassigned') AS dept_id, o.workflow_id, "
                     "SUBSTR(COALESCE(NULLIF(o.first_occurred_at, ''), o.last_occurred_at), 1, 10) AS op_day, "
                     "SUM(COALESCE(o.item_count, 0)) AS item_sum "
                     f"FROM {op_from} WHERE {op_where} AND LOWER(COALESCE(o.effective_outcome,'')) = 'verified' "
@@ -2615,6 +2809,16 @@ class AnalyticsRepository:
                 (scope.organization_id,),
             )
             baselines = [_row_to_dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COUNT(DISTINCT CASE WHEN account_id IS NOT NULL AND account_state = 'resolved' THEN account_id END) AS total_accts, "
+                    "SUM(CASE WHEN account_id IS NOT NULL AND account_state = 'resolved' THEN 1 ELSE 0 END) AS acct_runs "
+                    f"FROM workflow_runs_v2 WHERE {run_where}"
+                ),
+                tuple(run_params),
+            )
+            tot_acct_row = _row_to_dict(cur.fetchone())
 
         catalog_map = self._load_catalog_map(scope.organization_id, trusted_catalog)
         bl_by_wf: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -2634,7 +2838,14 @@ class AnalyticsRepository:
         for op in op_agg_rows:
             ops_by_dept[str(op.get("dept_id") or "unassigned")].append(op)
 
-        all_depts = sorted(set(inst_by_dept.keys()) | set(dept_agg_map.keys()))
+        total_accts_all = int(tot_acct_row.get("total_accts") or 0)
+        total_acct_runs_all = int(tot_acct_row.get("acct_runs") or 0)
+        if total_acct_runs_all > 0:
+            # Identity-enabled org: show business departments from runs, NOT empty registration buckets like OPS.
+            all_depts = sorted(dept_agg_map.keys())
+        else:
+            all_depts = sorted(set(inst_by_dept.keys()) | set(dept_agg_map.keys()))
+
         items: list[dict[str, Any]] = []
         total_runs_all = 0
         total_user_runs_all = 0
@@ -2646,26 +2857,23 @@ class AnalyticsRepository:
             partial = int(agg.get("partial_cnt") or 0) if agg else 0
             failed = int(agg.get("failed_cnt") or 0) if agg else 0
             active_terms = int(agg.get("active_terms") or 0) if agg else 0
+            active_accounts = int(agg.get("active_accounts") or 0) if agg else 0
+            account_run_cnt = int(agg.get("account_run_cnt") or 0) if agg else 0
             active_users = int(agg.get("active_users") or 0) if agg else 0
             user_run_cnt = int(agg.get("user_run_cnt") or 0) if agg else 0
             total_runs_all += run_count
             total_user_runs_all += user_run_cnt
             total_users_seen += active_users
-            if run_count == 0:
-                id_mode = "none"
-            elif active_users == 0:
-                id_mode = "terminal_only"
-            elif user_run_cnt < run_count:
-                id_mode = "mixed"
-            else:
-                id_mode = "pseudonymous_user"
+            id_mode = _compute_identity_mode(run_count, active_accounts, account_run_cnt, active_users, user_run_cnt)
             has_incomplete = int(agg.get("incomplete_cnt") or 0) > 0 if agg else False
+            display_name = "未分配部门" if d_id == "unassigned" else str(dept_map.get(d_id, {}).get("name") or d_id)
             items.append(
                 {
                     "departmentId": d_id,
-                    "displayName": "未分配部门" if d_id == "unassigned" else d_id,
+                    "displayName": display_name,
                     "enrolledTerminals": inst_by_dept.get(d_id, 0),
                     "activeTerminals": active_terms,
+                    "activeAccounts": active_accounts,
                     "activeUsers": active_users,
                     "groupIdentityMode": id_mode,
                     "workflowCount": int(agg.get("wf_cnt") or 0) if agg else 0,
@@ -2700,14 +2908,9 @@ class AnalyticsRepository:
         total_inst = sum(inst_by_dept.values())
         unassigned_inst = inst_by_dept.get("unassigned", 0)
         assigned_inst = max(0, total_inst - unassigned_inst)
-        if total_runs_all == 0:
-            overall_id = "none"
-        elif total_users_seen == 0:
-            overall_id = "terminal_only"
-        elif total_user_runs_all < total_runs_all:
-            overall_id = "mixed"
-        else:
-            overall_id = "pseudonymous_user"
+        overall_id = _compute_identity_mode(
+            total_runs_all, total_accts_all, total_acct_runs_all, total_users_seen, total_user_runs_all
+        )
 
         return {
             "organizationId": scope.organization_id,
@@ -2716,6 +2919,7 @@ class AnalyticsRepository:
             "summary": {
                 "identifiedDepartments": sum(1 for d in all_depts if d != "unassigned"),
                 "activeDepartments": sum(1 for i in items if i["runCount"] > 0),
+                "activeAccounts": total_accts_all,
                 "totalTerminals": total_inst,
                 "assignedTerminals": assigned_inst,
                 "unassignedTerminals": unassigned_inst,
@@ -2739,15 +2943,25 @@ class AnalyticsRepository:
     ) -> dict[str, Any]:
         tr = self._resolve_range(date_from, date_to, timezone)
         run_where, run_params = self._build_run_filter_sql(scope, tr, workflow_id=workflow_id)
-        op_dept_sql, op_dept_params = _dept_clause(scope, "department_id")
-        op_time_sql, op_time_params = tr.sql_clause("last_occurred_at_us")
-        op_wf_sql = " AND workflow_id = ?" if workflow_id else ""
+        op_time_sql, op_time_params = _aliased_time_sql(tr, "last_occurred_at_us", "o")
+        op_wf_sql = " AND o.workflow_id = ?" if workflow_id else ""
         op_wf_params = [workflow_id] if workflow_id else []
-        op_where = f"organization_id = ?{op_dept_sql}{op_wf_sql}{op_time_sql}"
-        op_params: list[Any] = [scope.organization_id, *op_dept_params, *op_wf_params, *op_time_params]
+        op_from = (
+            "business_operation_states o "
+            "LEFT JOIN workflow_runs_v2 r ON r.organization_id = o.organization_id "
+            "AND r.installation_id = o.installation_id AND r.run_id = o.run_id"
+        )
+        op_dept_expr = f"CASE WHEN r.run_id IS NOT NULL THEN {_effective_run_dept_expr('r')} ELSE NULLIF(TRIM(COALESCE(o.department_id, '')), '') END"
 
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            if scope.restrict_departments:
+                _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
+                op_dept_sql, op_dept_params = _dept_expr_clause(exp_depts, op_dept_expr)
+            else:
+                op_dept_sql, op_dept_params = "", []
+            op_where = f"o.organization_id = ?{op_dept_sql}{op_wf_sql}{op_time_sql}"
+            op_params: list[Any] = [scope.organization_id, *op_dept_params, *op_wf_params, *op_time_params]
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT workflow_id, COUNT(*) AS run_cnt, SUM(COALESCE(duration_ms, 0)) AS wall_ms "
@@ -2759,11 +2973,11 @@ class AnalyticsRepository:
 
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT workflow_id, MAX(business_unit) AS business_unit, "
-                    "SUBSTR(COALESCE(NULLIF(first_occurred_at, ''), last_occurred_at), 1, 10) AS op_day, "
-                    "COUNT(*) AS op_cnt, SUM(COALESCE(item_count, 0)) AS item_sum "
-                    f"FROM business_operation_states WHERE {op_where} AND LOWER(COALESCE(effective_outcome,'')) = 'verified' "
-                    "GROUP BY workflow_id, op_day"
+                    "SELECT o.workflow_id, MAX(o.business_unit) AS business_unit, "
+                    "SUBSTR(COALESCE(NULLIF(o.first_occurred_at, ''), o.last_occurred_at), 1, 10) AS op_day, "
+                    "COUNT(*) AS op_cnt, SUM(COALESCE(o.item_count, 0)) AS item_sum "
+                    f"FROM {op_from} WHERE {op_where} AND LOWER(COALESCE(o.effective_outcome,'')) = 'verified' "
+                    "GROUP BY o.workflow_id, op_day"
                 ),
                 tuple(op_params),
             )
@@ -2897,28 +3111,33 @@ class AnalyticsRepository:
     ) -> dict[str, Any]:
         tr = self._resolve_range(date_from, date_to, timezone)
         catalog_map = self._load_catalog_map(scope.organization_id, trusted_catalog)
-        dept_sql, dept_params = _dept_clause(scope)
-        ev_time_sql, ev_time_params = tr.sql_clause("occurred_at_us")
+        ev_time_sql, ev_time_params = _aliased_time_sql(tr, "occurred_at_us", "te")
         ev_extra = ""
         ev_extra_params: list[Any] = []
         if workflow_id:
-            ev_extra += " AND workflow_id = ?"
+            ev_extra += " AND te.workflow_id = ?"
             ev_extra_params.append(workflow_id)
         if extension_version:
-            ev_extra += " AND extension_version = ?"
+            ev_extra += " AND te.extension_version = ?"
             ev_extra_params.append(extension_version)
 
         with self.db.transaction() as conn:
             cur = conn.cursor()
+            if scope.restrict_departments:
+                _, exp_depts = _expand_scope_dept_ids(cur, self.db, scope)
+                ev_dept_sql, ev_dept_params = _dept_expr_clause(exp_depts, _effective_event_dept_expr("te", "ea"))
+            else:
+                ev_dept_sql, ev_dept_params = "", []
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT event_id, installation_id, run_id, workflow_id, extension_version, "
-                    "error_category, error_code, error_fingerprint, occurred_at_us "
-                    "FROM telemetry_events "
-                    "WHERE organization_id = ? AND (error_code IS NOT NULL OR event_type LIKE ?)"
-                    f"{dept_sql}{ev_extra}{ev_time_sql}"
+                    "SELECT te.event_id, te.installation_id, te.run_id, te.workflow_id, te.extension_version, "
+                    "te.error_category, te.error_code, te.error_fingerprint, te.occurred_at_us "
+                    "FROM telemetry_events te "
+                    "LEFT JOIN event_attributions ea ON ea.organization_id = te.organization_id AND ea.event_id = te.event_id "
+                    "WHERE te.organization_id = ? AND (te.error_code IS NOT NULL OR te.event_type LIKE ?)"
+                    f"{ev_dept_sql}{ev_extra}{ev_time_sql}"
                 ),
-                tuple([scope.organization_id, "%.failed", *dept_params, *ev_extra_params, *ev_time_params]),
+                tuple([scope.organization_id, "%.failed", *ev_dept_params, *ev_extra_params, *ev_time_params]),
             )
             err_events = [_row_to_dict(r) for r in cur.fetchall()]
             cur.execute(

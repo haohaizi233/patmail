@@ -193,6 +193,7 @@ class BatchResponse(BaseModel):
     serverCatalogVersion: str | None = None
     serverCatalogDigest: str | None = None
     catalogStatus: str | None = None
+    serverProtocolCapabilities: list[str] | None = None
     serverTime: str
 
 

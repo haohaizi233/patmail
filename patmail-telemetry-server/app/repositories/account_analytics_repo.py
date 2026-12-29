@@ -119,7 +119,7 @@ class AccountAnalyticsRepository:
             if not allowed_depts:
                 return []
             ph = ", ".join(["?"] * len(allowed_depts))
-            clauses.append(f"business_department_id IN ({ph})")
+            clauses.append(f"department_state = 'resolved' AND business_department_id IN ({ph})")
             params.extend(sorted(allowed_depts))
         sql = (
             "SELECT installation_id, run_id, workflow_id, status, started_at, started_at_us, "
@@ -144,36 +144,38 @@ class AccountAnalyticsRepository:
         account_id: str | None = None,
         allowed_depts: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        clauses = ["organization_id = ?"]
+        clauses = ["bof.organization_id = ?"]
         params: list[Any] = [org_id]
         if from_us is not None:
-            clauses.append("occurred_at_us >= ?")
+            clauses.append("bof.occurred_at_us >= ?")
             params.append(from_us)
         if to_us is not None:
-            clauses.append("occurred_at_us < ?")
+            clauses.append("bof.occurred_at_us < ?")
             params.append(to_us)
         if source_system_id:
-            clauses.append("source_system_id = ?")
+            clauses.append("bof.source_system_id = ?")
             params.append(source_system_id.strip().lower())
         if workflow_id:
-            clauses.append("workflow_id = ?")
+            clauses.append("bof.workflow_id = ?")
             params.append(workflow_id)
         if account_id:
-            clauses.append("account_id = ?")
+            clauses.append("bof.account_id = ?")
             params.append(account_id)
         if allowed_depts is not None:
             if not allowed_depts:
                 return []
             ph = ", ".join(["?"] * len(allowed_depts))
-            clauses.append(f"business_department_id IN ({ph})")
+            clauses.append(f"ea.department_state = 'resolved' AND bof.business_department_id IN ({ph})")
             params.extend(sorted(allowed_depts))
         sql = (
-            "SELECT outcome_fact_id, source_system_id, outcome_key, workflow_id, metric_id, "
-            "business_unit, measurement_version, operation_semantic, business_period, "
-            "account_id, business_department_id, installation_id, run_id, event_id, "
-            "occurred_at, occurred_at_us, has_stable_key "
-            f"FROM business_outcome_facts WHERE {' AND '.join(clauses)} "
-            "ORDER BY occurred_at_us ASC, installation_id ASC, event_id ASC"
+            "SELECT bof.outcome_fact_id, bof.source_system_id, bof.outcome_key, bof.workflow_id, bof.metric_id, "
+            "bof.business_unit, bof.measurement_version, bof.operation_semantic, bof.business_period, "
+            "bof.account_id, bof.business_department_id, bof.installation_id, bof.run_id, bof.event_id, "
+            "bof.occurred_at, bof.occurred_at_us, bof.has_stable_key, COALESCE(bof.item_count, 1) AS item_count "
+            "FROM business_outcome_facts bof "
+            "LEFT JOIN event_attributions ea ON ea.organization_id = bof.organization_id AND ea.event_id = bof.event_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY bof.occurred_at_us ASC, bof.installation_id ASC, bof.event_id ASC"
         )
         cur.execute(self.db.adapt_sql(sql), tuple(params))
         return [_row_dict(r) for r in cur.fetchall()]
@@ -181,6 +183,7 @@ class AccountAnalyticsRepository:
     @staticmethod
     def _compute_outcome_stats(outcomes: list[dict[str, Any]]) -> dict[str, Any]:
         verified_records = len(outcomes)
+        verified_item_count = sum(max(1, int(o.get("item_count") or 1)) for o in outcomes)
         keyed = [o for o in outcomes if int(o.get("has_stable_key") or 0) == 1 and o.get("outcome_key")]
         keyed_count = len(keyed)
         outcome_key_coverage: float | None = round(keyed_count / verified_records, 4) if verified_records > 0 else None
@@ -188,6 +191,7 @@ class AccountAnalyticsRepository:
         if verified_records == 0:
             return {
                 "verifiedRecords": 0,
+                "verifiedItemCount": 0,
                 "uniqueOutcomes": 0,
                 "repeatedVerifications": 0,
                 "sharedOutcomes": 0,
@@ -200,6 +204,7 @@ class AccountAnalyticsRepository:
         if keyed_count == 0:
             return {
                 "verifiedRecords": verified_records,
+                "verifiedItemCount": verified_item_count,
                 "uniqueOutcomes": None,
                 "repeatedVerifications": None,
                 "sharedOutcomes": None,
@@ -240,6 +245,7 @@ class AccountAnalyticsRepository:
                 dept_first_credit[str(bd)] += 1
         return {
             "verifiedRecords": verified_records,
+            "verifiedItemCount": verified_item_count,
             "uniqueOutcomes": unique_outcomes,
             "repeatedVerifications": repeated,
             "sharedOutcomes": shared_outcomes,
@@ -257,6 +263,8 @@ class AccountAnalyticsRepository:
         to_date: str | None = None,
         timezone: str = DEFAULT_REPORT_TIMEZONE,
         source_system_id: str | None = None,
+        business_department_id: str | None = None,
+        include_descendants: bool = True,
         workflow_id: str | None = None,
     ) -> dict[str, Any]:
         from_us, to_us, tz = _time_bounds(from_date, to_date, timezone)
@@ -264,6 +272,9 @@ class AccountAnalyticsRepository:
             cur = conn.cursor()
             dept_map = _load_dept_tree_map(cur, self.db, scope.organization_id)
             allowed_depts = _expand_allowed_depts(dept_map, scope)
+            if business_department_id:
+                req_set = _descendants_of(dept_map, business_department_id) if include_descendants else {business_department_id}
+                allowed_depts = req_set if allowed_depts is None else (allowed_depts & req_set)
             runs = self._query_runs(
                 cur,
                 org_id=scope.organization_id,
@@ -299,20 +310,37 @@ class AccountAnalyticsRepository:
                 if st != "resolved" or not r.get("account_id"):
                     unresolved_by_state[st] += 1
 
-            # Page visits (strictly separate from active accounts / executions)
-            visit_clauses = ["organization_id = ?", "event_type = 'workflow.opened'"]
-            visit_params: list[Any] = [scope.organization_id]
-            if from_us is not None:
-                visit_clauses.append("occurred_at_us >= ?")
-                visit_params.append(from_us)
-            if to_us is not None:
-                visit_clauses.append("occurred_at_us < ?")
-                visit_params.append(to_us)
-            cur.execute(
-                self.db.adapt_sql(f"SELECT COUNT(*) AS cnt FROM telemetry_events WHERE {' AND '.join(visit_clauses)}"),
-                tuple(visit_params),
-            )
-            page_visits = int(_row_dict(cur.fetchone()).get("cnt") or 0)
+            # Page visits strictly scoped by org, time, workflow, sourceSystemId, and authorized resolved business department.
+            if allowed_depts is not None and not allowed_depts:
+                page_visits = 0
+            else:
+                visit_clauses = ["te.organization_id = ?", "te.event_type = 'workflow.opened'"]
+                visit_params: list[Any] = [scope.organization_id]
+                if from_us is not None:
+                    visit_clauses.append("te.occurred_at_us >= ?")
+                    visit_params.append(from_us)
+                if to_us is not None:
+                    visit_clauses.append("te.occurred_at_us < ?")
+                    visit_params.append(to_us)
+                if workflow_id:
+                    visit_clauses.append("te.workflow_id = ?")
+                    visit_params.append(workflow_id)
+                if source_system_id:
+                    visit_clauses.append("ea.source_system_id = ?")
+                    visit_params.append(source_system_id.strip().lower())
+                if allowed_depts is not None:
+                    ph_v = ", ".join(["?"] * len(allowed_depts))
+                    visit_clauses.append(f"ea.department_state = 'resolved' AND ea.business_department_id IN ({ph_v})")
+                    visit_params.extend(sorted(allowed_depts))
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT COUNT(*) AS cnt FROM telemetry_events te "
+                        "LEFT JOIN event_attributions ea ON ea.organization_id = te.organization_id AND ea.event_id = te.event_id "
+                        f"WHERE {' AND '.join(visit_clauses)}"
+                    ),
+                    tuple(visit_params),
+                )
+                page_visits = int(_row_dict(cur.fetchone()).get("cnt") or 0)
 
             outcome_stats = self._compute_outcome_stats(outcomes)
             identity_cov: float | None = round(identified_runs / executions, 4) if executions > 0 else None
@@ -397,7 +425,7 @@ class AccountAnalyticsRepository:
                     },
                 )
                 rec["installations"].add(str(r["installation_id"]))
-                if r.get("business_department_id"):
+                if r.get("business_department_id") and str(r.get("department_state")) == "resolved":
                     rec["departmentsInRange"].add(str(r["business_department_id"]))
                 rec["executions"] += 1
                 if int(r.get("error_count") or 0) > 0 or str(r.get("status")) == "failed":
@@ -446,6 +474,7 @@ class AccountAnalyticsRepository:
                         "executions": rec["executions"],
                         "errorRuns": rec["errorRuns"],
                         "verifiedRecords": ost["verifiedRecords"],
+                        "verifiedItemCount": ost["verifiedItemCount"],
                         "uniqueOutcomes": ost["uniqueOutcomes"],
                         "dedupCapability": ost["dedupCapability"],
                         "lastBusinessAt": rec["lastBusinessAt"],
@@ -523,7 +552,7 @@ class AccountAnalyticsRepository:
                 ir["executions"] += 1
                 if not ir["lastBusinessAt"] or str(r.get("started_at") or "") > str(ir["lastBusinessAt"]):
                     ir["lastBusinessAt"] = r.get("started_at")
-                if r.get("business_department_id"):
+                if r.get("business_department_id") and str(r.get("department_state")) == "resolved":
                     depts_in_range.add(str(r["business_department_id"]))
 
             cur.execute(
@@ -551,6 +580,7 @@ class AccountAnalyticsRepository:
                 "activeInstallations": len(by_inst),
                 "executions": len(runs),
                 "verifiedRecords": ost["verifiedRecords"],
+                "verifiedItemCount": ost["verifiedItemCount"],
                 "uniqueOutcomes": ost["uniqueOutcomes"],
                 "repeatedVerifications": ost["repeatedVerifications"],
                 "dedupCapability": ost["dedupCapability"],
@@ -600,7 +630,7 @@ class AccountAnalyticsRepository:
             unassigned_runs = 0
             conflict_runs = 0
             for r in runs:
-                bd = r.get("business_department_id")
+                bd = r.get("business_department_id") if str(r.get("department_state")) == "resolved" else None
                 if not bd:
                     if str(r.get("department_state")) == "conflict":
                         conflict_runs += 1

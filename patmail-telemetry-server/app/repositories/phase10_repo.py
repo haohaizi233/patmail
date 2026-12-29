@@ -746,13 +746,30 @@ class Phase10Repository:
                 )
         return len(payload.workflows)
 
-    def list_workflow_catalog(self, organization_id: str) -> list[dict[str, Any]]:
+    def list_workflow_catalog(
+        self,
+        organization_id: str,
+        *,
+        include_all_versions: bool = False,
+    ) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT * FROM workflow_catalog_entries WHERE organization_id = ? ORDER BY workflow_id ASC, measurement_version DESC"
+                    "SELECT * FROM workflow_catalog_entries WHERE organization_id = ? "
+                    "ORDER BY workflow_id ASC, measurement_version DESC, last_seen_at DESC"
                 ),
                 (organization_id,),
             )
-            return [_row_to_dict(r) for r in cur.fetchall()]
+            rows = [_row_to_dict(r) for r in cur.fetchall()]
+        if include_all_versions:
+            return rows
+        deduped: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in rows:
+            wf_id = str(row.get("workflow_id") or "")
+            if not wf_id or wf_id in seen:
+                continue
+            seen.add(wf_id)
+            deduped.append(row)
+        return deduped

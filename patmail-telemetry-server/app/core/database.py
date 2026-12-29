@@ -1692,6 +1692,12 @@ class Database:
                 "sync_command_targets": [
                     ("identity_scope_json", "TEXT"),
                 ],
+                "department_observations": [
+                    ("binding_version", "INTEGER DEFAULT 1"),
+                ],
+                "business_outcome_facts": [
+                    ("item_count", "INTEGER NOT NULL DEFAULT 1"),
+                ],
             }
             for tbl, cols in _add_cols.items():
                 if self.is_postgres:
@@ -1712,6 +1718,10 @@ class Database:
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_runs_v2_org_bdept_started "
                 "ON workflow_runs_v2 (organization_id, business_department_id, started_at_us)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_event_attr_dept_obs "
+                "ON event_attributions (organization_id, installation_id, department_observation_ref)"
             )
 
     def health_check(self) -> bool:

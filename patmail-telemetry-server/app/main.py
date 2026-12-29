@@ -825,6 +825,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "supportsCatalogQuarantine": True,
             "supportsSyncSessionReceipts": True,
             "supportsScheduledEmptyChecks": True,
+            "supportsIdentityProtocol": True,
+            "protocolCapabilities": ["identity_scope_v1"],
         }
 
     # --- Streaming bounded idempotent ingestion (P0-08 + P1-05) ---
@@ -1075,6 +1077,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             serverCatalogVersion=cat_summary.get("catalogVersion"),
             serverCatalogDigest=cat_summary.get("contentDigest"),
             catalogStatus=catalog_status,
+            serverProtocolCapabilities=["identity_scope_v1"],
             serverTime=utc_now_iso(),
         )
 
@@ -1603,8 +1606,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True, "catalogRevision": payload.catalogRevision, "upserted": count}
 
     @app.get("/api/v1/catalog/workflows")
-    def catalog_workflows(principal: AuthPrincipal = Depends(require_permission("metrics:read"))) -> dict[str, Any]:
-        return {"items": p10.list_workflow_catalog(principal.organization_id)}
+    def catalog_workflows(
+        include_legacy: bool = Query(default=False, alias="includeLegacy"),
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+    ) -> dict[str, Any]:
+        items = p10.list_workflow_catalog(principal.organization_id)
+        if not include_legacy:
+            legacy_ids = set(measurement_catalog.get_legacy_workflows().keys())
+            items = [item for item in items if str(item.get("workflow_id") or "") not in legacy_ids]
+        return {"items": items}
 
     @app.get("/api/v1/measurement-catalog")
     def get_measurement_catalog(principal: AuthPrincipal = Depends(require_permission("metrics:read"))) -> dict[str, Any]:
@@ -2866,11 +2876,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         source_system_id: str | None = Query(default=None, alias="sourceSystemId"),
         workflow_id: str | None = Query(default=None, alias="workflowId"),
         business_department_id: str | None = Query(default=None, alias="businessDepartmentId"),
+        include_descendants: bool = Query(default=True, alias="includeDescendants"),
         principal: AuthPrincipal = Depends(resolve_principal),
     ) -> dict[str, Any]:
         if not principal.has_permission("accounts:read") and not principal.has_permission("metrics:read"):
             raise HTTPException(status_code=403, detail="forbidden")
-        scope = principal.tenant_scope(business_department_id)
+        scope = principal.tenant_scope(None)
         try:
             return account_analytics_repo.get_account_coverage(
                 scope,
@@ -2878,6 +2889,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 to_date=to_date,
                 timezone=timezone,
                 source_system_id=source_system_id,
+                business_department_id=business_department_id,
+                include_descendants=include_descendants,
                 workflow_id=workflow_id,
             )
         except ReportTimeRangeError as exc:

@@ -313,73 +313,17 @@ def cmd_identity_audit(args: argparse.Namespace) -> int:
 def cmd_rebuild_attributions(args: argparse.Namespace) -> int:
     import json
 
+    from app.repositories.identity_repo import rebuild_org_attributions_in_tx
+
     repo = _init_repo()
     org_id = str(args.org_id)
     dry_run = bool(args.dry_run)
     verify_only = bool(args.verify_only)
     with repo.db.transaction(immediate=not (dry_run or verify_only)) as conn:
         cur = conn.cursor()
-        cur.execute(
-            repo.db.adapt_sql(
-                "SELECT installation_id, run_id, account_id, account_state, business_department_id "
-                "FROM workflow_runs_v2 WHERE organization_id = ?"
-            ),
-            (org_id,),
-        )
-        runs = cur.fetchall()
-        drift = 0
-        updated = 0
-        for r in runs:
-            inst_id = r["installation_id"]
-            run_id = r["run_id"]
-            cur_acct = r["account_id"]
-            cur_state = r["account_state"]
-            cur_dept = r["business_department_id"]
-            cur.execute(
-                repo.db.adapt_sql(
-                    "SELECT ea.account_id, ea.account_state, ea.business_department_id, ea.department_state "
-                    "FROM telemetry_events e "
-                    "JOIN event_attributions ea ON ea.organization_id = e.organization_id AND ea.event_id = e.event_id "
-                    "WHERE e.organization_id = ? AND e.installation_id = ? AND e.run_id = ? "
-                    "AND e.event_type != 'workflow.opened'"
-                ),
-                (org_id, inst_id, run_id),
-            )
-            arows = cur.fetchall()
-            if not arows:
-                continue
-            distinct_accts = {str(a["account_id"]) for a in arows if a["account_id"] and str(a["account_state"]) == "resolved"}
-            has_conflict = any(str(a["account_state"]) == "conflict" for a in arows) or len(distinct_accts) > 1
-            if has_conflict:
-                exp_acct, exp_state, exp_dept, exp_dstate = None, "conflict", None, "conflict"
-            else:
-                picked = next((a for a in arows if a["account_id"] and str(a["account_state"]) == "resolved"), arows[0])
-                exp_acct, exp_state = picked["account_id"], str(picked["account_state"] or "unknown")
-                dp = next((a for a in arows if a["business_department_id"]), picked)
-                exp_dept, exp_dstate = dp["business_department_id"], str(dp["department_state"] or "unassigned")
-            if (cur_acct != exp_acct) or (cur_state != exp_state) or (cur_dept != exp_dept):
-                drift += 1
-                if not dry_run and not verify_only:
-                    cur.execute(
-                        repo.db.adapt_sql(
-                            "UPDATE workflow_runs_v2 SET account_id = ?, account_state = ?, "
-                            "business_department_id = ?, department_state = ? "
-                            "WHERE organization_id = ? AND installation_id = ? AND run_id = ?"
-                        ),
-                        (exp_acct, exp_state, exp_dept, exp_dstate, org_id, inst_id, run_id),
-                    )
-                    updated += 1
-    out = {
-        "organizationId": org_id,
-        "checkedRuns": len(runs),
-        "driftCount": drift,
-        "updatedRuns": updated,
-        "consistent": drift == 0,
-        "dryRun": dry_run,
-        "verifyOnly": verify_only,
-    }
+        out = rebuild_org_attributions_in_tx(cur, repo.db, org_id, dry_run=dry_run, verify_only=verify_only)
     print(json.dumps(out, indent=2, ensure_ascii=False))
-    return 1 if (verify_only and drift > 0) else 0
+    return 1 if (verify_only and int(out["driftCount"]) > 0) else 0
 
 
 def cmd_retention_dry_run(args: argparse.Namespace) -> int:
