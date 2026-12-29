@@ -116,6 +116,10 @@ const secondFailedAssociation = new Promise(resolve => {
 let liveRequeueGateUsed = false
 let liveRequeueUploadActive = false
 let failAssociationAttempts = 0
+let resolveInitialSixUploads
+const initialSixUploads = new Promise(resolve => {
+  resolveInitialSixUploads = resolve
+})
 let recoveryScenarioActive = false
 let recoveryUploadStarts = 0
 let recoveryPeakUploads = 0
@@ -189,6 +193,9 @@ try {
       assert.ok(body.includes('PAT_PATENT_PARAMETER'))
       assert.ok(body.includes('%PDF-1.7'))
       uploadedNames.push(name)
+      if (!recoveryScenarioActive && activeUploads >= 6) {
+        resolveInitialSixUploads()
+      }
       if (recoveryScenarioActive) {
         recoveryUploadStarts++
         if (recoveryUploadStarts <= 6) recoveryInitialBatchFiles.push(name)
@@ -217,6 +224,9 @@ try {
             contentType: 'text/html;charset=utf-8',
             body: '<html><title>fixture 524</title><body>fixture gateway timeout</body></html>',
           })
+        } else if (!recoveryScenarioActive && report.peakUploads < 6) {
+          // Wait until all 6 upload lanes overlap (capped at 5s) so CI staging jitter cannot flake peakUploads.
+          await Promise.race([initialSixUploads, new Promise(resolve => setTimeout(resolve, 5000))])
         } else {
           // Hold a complete upload window so source-page staging jitter cannot hide the six lanes.
           await new Promise(resolve => setTimeout(resolve, 1200))
