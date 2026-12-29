@@ -73,6 +73,9 @@ export function runGroupLabelZh(group: string | null | undefined): string {
 }
 
 export function formatIdentityCount(identityMode: string | undefined, activeUsers: number, activeTerminals?: number): string {
+  if (identityMode === 'account_identity') {
+    return `${activeUsers} 个账号`
+  }
   if (identityMode === 'terminal_only') {
     return `未采集（活跃安装 ${activeTerminals ?? activeUsers} 台）`
   }
@@ -84,6 +87,9 @@ export function formatGroupIdentityLabel(
   activeUsers: number,
   activeTerminals?: number,
 ): string {
+  if (identityMode === 'account_identity') {
+    return `${activeUsers} 个账号`
+  }
   if (identityMode === 'terminal_only' || (!identityMode && activeUsers === 0)) {
     return activeTerminals !== undefined ? `未采集（活跃终端 ${activeTerminals} 台）` : '未采集'
   }

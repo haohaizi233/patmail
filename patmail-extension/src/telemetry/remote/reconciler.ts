@@ -109,16 +109,42 @@ export async function runRetainedReconciliation(options: ReconcileRetainedOption
     const token = await options.getAuthToken().catch(() => null)
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     if (token) headers.Authorization = `Bearer ${token}`
-    const resp = await fetchImpl(`${baseUrl}/api/v1/telemetry/sync-commands/${encodeURIComponent(options.command.commandId)}/reconcile`, {
+    const syncStateRec = await options.store.getSyncState().catch(() => null)
+    const isLegacyCmd = !options.command.filter.identityScope
+    const stripIdentityFields = isLegacyCmd && syncStateRec?.serverIdentityProtocol === 'unsupported'
+    const serializeRefs = (strip: boolean) =>
+      strip
+        ? page.refs.map(({ subjectRef: _s, bindingVersion: _b, departmentObservationRef: _d, ...rest }) => rest)
+        : page.refs
+    let resp = await fetchImpl(`${baseUrl}/api/v1/telemetry/sync-commands/${encodeURIComponent(options.command.commandId)}/reconcile`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
         leaseGeneration: options.command.leaseGeneration,
         pageIndex,
-        eventRefs: page.refs,
+        eventRefs: serializeRefs(stripIdentityFields),
         ackRetentionMs: options.ackRetentionMs,
       }),
     })
+    if (resp.status === 422 && isLegacyCmd && !stripIdentityFields) {
+      await options.store
+        .updateSyncState({
+          serverIdentityProtocol: 'unsupported',
+          serverIdentityCheckedAtMs: Date.now(),
+          identityProtocolIncompatible: true,
+        })
+        .catch(() => undefined)
+      resp = await fetchImpl(`${baseUrl}/api/v1/telemetry/sync-commands/${encodeURIComponent(options.command.commandId)}/reconcile`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          leaseGeneration: options.command.leaseGeneration,
+          pageIndex,
+          eventRefs: serializeRefs(true),
+          ackRetentionMs: options.ackRetentionMs,
+        }),
+      })
+    }
     if (!resp.ok) {
       const code = await parseErrorCode(resp)
       stopStatus = resp.status === 409 && CANCEL_STOP_CODES.has(code) ? 'cancelled' : 'failed'

@@ -438,6 +438,25 @@ export class RemoteSyncCommandPoller {
         const claimRequestId = state.pendingClaimRequestId || `cr_${nowMs}_${Math.random().toString(36).slice(2, 10)}`
         await this.store.updateRemoteCommandState({ pendingClaimRequestId: claimRequestId })
         const counts = await this.store.getCounts().catch(() => null)
+        const syncStateForClaim = await this.store.getSyncState().catch(() => null)
+        const includeCaps = syncStateForClaim?.serverIdentityProtocol !== 'unsupported'
+        const claimBody: Record<string, unknown> = {
+          claimRequestId,
+          protocolVersion: REMOTE_SYNC_PROTOCOL_VERSION,
+          supportedCommandTypes: policy.allowedCommandTypes,
+          ...(includeCaps ? { supportedCapabilities: ['identity_scope_v1'] } : {}),
+          activity: {
+            businessState: snap.businessState,
+            syncState: snap.syncState,
+            activeRunCount: snap.activeRunCount,
+            activeOperationCount: snap.activeOperationCount,
+            recoveryInProgress: snap.recoveryInProgress,
+            pendingCount: counts?.pendingCount ?? null,
+            pendingSampledAt: counts ? new Date(nowMs).toISOString() : null,
+            ackRetentionMs: this.getAckRetentionMs(),
+            observedAt: new Date(nowMs).toISOString(),
+          },
+        }
         httpClaimRequests = 1
         let resp: Response
         try {
@@ -447,24 +466,28 @@ export class RemoteSyncCommandPoller {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${token}`,
             },
-            body: JSON.stringify({
-              claimRequestId,
-              protocolVersion: REMOTE_SYNC_PROTOCOL_VERSION,
-              supportedCommandTypes: policy.allowedCommandTypes,
-              supportedCapabilities: ['identity_scope_v1'],
-              activity: {
-                businessState: snap.businessState,
-                syncState: snap.syncState,
-                activeRunCount: snap.activeRunCount,
-                activeOperationCount: snap.activeOperationCount,
-                recoveryInProgress: snap.recoveryInProgress,
-                pendingCount: counts?.pendingCount ?? null,
-                pendingSampledAt: counts ? new Date(nowMs).toISOString() : null,
-                ackRetentionMs: this.getAckRetentionMs(),
-                observedAt: new Date(nowMs).toISOString(),
-              },
-            }),
+            body: JSON.stringify(claimBody),
           })
+          // R4: Gracefully fall back once if an older server rejects `supportedCapabilities` with HTTP 422.
+          if (resp.status === 422 && includeCaps) {
+            await this.store
+              .updateSyncState({
+                serverIdentityProtocol: 'unsupported',
+                serverIdentityCheckedAtMs: nowMs,
+                identityProtocolIncompatible: true,
+              })
+              .catch(() => undefined)
+            const legacyBody = { ...claimBody }
+            delete legacyBody.supportedCapabilities
+            resp = await this.fetchImpl(`${baseUrl}/api/v1/telemetry/sync-commands/claim`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify(legacyBody),
+            })
+          }
         } catch {
           return { action: 'skipped_offline', httpClaimRequests }
         }

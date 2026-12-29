@@ -91,3 +91,46 @@ test('403/error preserves previously cached catalog items', async () => {
     clearCatalogCache()
   }
 })
+
+test('deduplicates multiple measurement_version entries for the same workflow_id keeping highest version', async () => {
+  clearCatalogCache()
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async () =>
+    jsonResponse({
+      items: [
+        {
+          workflow_id: 'qihu360Workspace',
+          measurement_version: 1,
+          display_name: '360 专利工作台 (旧)',
+          category_id: 'proposal-management',
+          last_seen_at: '2026-12-28T00:00:00Z',
+        },
+        {
+          workflow_id: 'qihu360Workspace',
+          measurement_version: 2,
+          display_name: '360 专利工作台',
+          category_id: 'proposal-management',
+          last_seen_at: '2026-12-29T00:00:00Z',
+        },
+        {
+          workflow_id: 'hague',
+          measurement_version: 1,
+          display_name: '海牙新申请',
+          category_id: 'patent-application',
+          last_seen_at: '2026-12-29T00:00:00Z',
+        },
+      ],
+    })
+  try {
+    const res = await fetchWorkflowCatalog('tok-dedup', { force: true })
+    assert.equal(res.status, 'loaded')
+    assert.equal(res.items.length, 2)
+    const q360 = res.items.find(i => i.workflow_id === 'qihu360Workspace')
+    assert.ok(q360)
+    assert.equal(q360.measurement_version, 2)
+    assert.equal(q360.display_name, '360 专利工作台')
+  } finally {
+    globalThis.fetch = origFetch
+    clearCatalogCache()
+  }
+})

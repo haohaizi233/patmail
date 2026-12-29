@@ -14,6 +14,8 @@ export interface EnrollClientOptions {
   extensionVersion?: string
   compatibilityTarget?: string
   fetchImpl?: typeof fetch
+  store?: TelemetryOutboxStore
+  onBeforeOrgSwitch?: () => Promise<void> | void
 }
 
 export type EnrollClientResult =
@@ -82,9 +84,23 @@ export async function enrollInstallation(options: EnrollClientOptions): Promise<
       return { ok: false, error: '服务器返回的注册响应格式无效' }
     }
 
+    const store = options.store ?? new TelemetryOutboxStore()
     const prevCfg = await loadTelemetryConfig().catch(() => null)
-    if (prevCfg?.organizationId && prevCfg.organizationId !== body.organizationId) {
-      await new TelemetryOutboxStore().quarantineForOrgChange(body.organizationId).catch(() => undefined)
+    const instBefore = await store.getOrCreateInstallation().catch(() => null)
+    const prevOrgId = prevCfg?.organizationId ?? instBefore?.organizationId
+    if (prevOrgId && prevOrgId !== body.organizationId) {
+      try {
+        await options.onBeforeOrgSwitch?.()
+        await store.quarantineForOrgChange(body.organizationId)
+      } catch (qErr) {
+        await saveTelemetryConfig({ enrollmentStatus: 'blocked' })
+        return {
+          ok: false,
+          error: `跨组织队列隔离失败，已中止切换以防数据串组织：${qErr instanceof Error ? qErr.message : String(qErr)}`,
+        }
+      }
+    } else {
+      await store.setInstallationOrganization(body.organizationId).catch(() => undefined)
     }
     await saveTelemetryCredential(body.token)
     const config = await saveTelemetryConfig({
@@ -134,9 +150,23 @@ export async function autoEnrollInstallation(
     if (!body.token || !body.organizationId) {
       return { ok: false, error: '服务器返回的注册响应格式无效' }
     }
+    const store = options.store ?? new TelemetryOutboxStore()
     const prevCfg = await loadTelemetryConfig().catch(() => null)
-    if (prevCfg?.organizationId && prevCfg.organizationId !== body.organizationId) {
-      await new TelemetryOutboxStore().quarantineForOrgChange(body.organizationId).catch(() => undefined)
+    const instBefore = await store.getOrCreateInstallation().catch(() => null)
+    const prevOrgId = prevCfg?.organizationId ?? instBefore?.organizationId
+    if (prevOrgId && prevOrgId !== body.organizationId) {
+      try {
+        await options.onBeforeOrgSwitch?.()
+        await store.quarantineForOrgChange(body.organizationId)
+      } catch (qErr) {
+        await saveTelemetryConfig({ enrollmentStatus: 'blocked' })
+        return {
+          ok: false,
+          error: `跨组织队列隔离失败，已中止切换以防数据串组织：${qErr instanceof Error ? qErr.message : String(qErr)}`,
+        }
+      }
+    } else {
+      await store.setInstallationOrganization(body.organizationId).catch(() => undefined)
     }
     await saveTelemetryCredential(body.token)
     const config = await saveTelemetryConfig({

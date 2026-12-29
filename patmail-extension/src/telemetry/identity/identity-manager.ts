@@ -59,6 +59,7 @@ export class TelemetryIdentityManager {
   private readonly bindingsCache = new Map<string, LocalIdentityBindingRecord>()
   private currentSnapshot: RunIdentitySnapshot | null = null
   private activeConnectionVersion = -1
+  private updateSeq = 0
   private activeIdentityFingerprint = ''
   private lastObservedDeptKey = ''
   private hasConflict = false
@@ -111,9 +112,19 @@ export class TelemetryIdentityManager {
     })
   }
 
+  private makeUnknownSnapshot(capturedAt?: string): RunIdentitySnapshot {
+    return Object.freeze({
+      version: 1,
+      state: 'unknown',
+      capturedAt: capturedAt ?? new Date(this.now()).toISOString(),
+      evidenceSource: 'none',
+    })
+  }
+
   /**
    * Handles confirmed EasyConnectionContext transitions.
    * Ignores stale connectionVersion callbacks and never uses lastOperatorId or accountOffer.
+   * Uses a monotonic updateSeq so slow async operations can never publish stale default snapshots.
    */
   async onConnectionUpdated(
     ctx: EasyConnectionContext,
@@ -125,6 +136,9 @@ export class TelemetryIdentityManager {
       return this.captureRunIdentitySnapshot()
     }
 
+    const seq = ++this.updateSeq
+    this.activeConnectionVersion = incomingVersion
+
     const orgId = this.getOrganizationId()
     if (this.orgIdCache && orgId && this.orgIdCache !== orgId) {
       this.bindingsCache.clear()
@@ -135,18 +149,17 @@ export class TelemetryIdentityManager {
     }
     this.orgIdCache = orgId
 
+    const isCurrent = (): boolean =>
+      this.updateSeq === seq &&
+      this.activeConnectionVersion === incomingVersion &&
+      this.orgIdCache === orgId &&
+      !this.hasConflict
+
     if (ctx.sessionStatus !== 'authenticated') {
-      this.activeConnectionVersion = incomingVersion
-      if (ctx.sessionStatus === 'unauthenticated' || ctx.sessionStatus === 'expired' || ctx.sessionStatus === 'disconnected') {
-        this.activeIdentityFingerprint = ''
-        this.lastObservedDeptKey = ''
-        this.currentSnapshot = Object.freeze({
-          version: 1,
-          state: 'unknown',
-          capturedAt: new Date(this.now()).toISOString(),
-          evidenceSource: 'none',
-        })
-      }
+      // Synchronously revoke previous subject as the default for any new runs (including pending/unauth/expired).
+      this.activeIdentityFingerprint = ''
+      this.lastObservedDeptKey = ''
+      this.currentSnapshot = this.makeUnknownSnapshot()
       return this.captureRunIdentitySnapshot()
     }
 
@@ -154,20 +167,22 @@ export class TelemetryIdentityManager {
     const normalizedGuid = normalizeEasyUserGuid(ctx.operatorId)
     const sourceSystemId = normalizeSourceSystemId(ctx.easyOrigin)
     if (!normalizedGuid || !sourceSystemId || !orgId) {
-      this.activeConnectionVersion = incomingVersion
-      this.currentSnapshot = Object.freeze({
-        version: 1,
-        state: 'unknown',
-        capturedAt: new Date(this.now()).toISOString(),
-        evidenceSource: 'none',
-      })
+      this.activeIdentityFingerprint = ''
+      this.lastObservedDeptKey = ''
+      this.currentSnapshot = this.makeUnknownSnapshot()
       return this.captureRunIdentitySnapshot()
     }
 
     const identityFingerprint = `${orgId}\u0000${sourceSystemId}\u0000${normalizedGuid}`
     const identityChanged = identityFingerprint !== this.activeIdentityFingerprint
-    this.activeConnectionVersion = incomingVersion
     this.hasConflict = false
+
+    // Immediately invalidate prior subject default BEFORE any async work when switching accounts (R1).
+    if (identityChanged) {
+      this.activeIdentityFingerprint = ''
+      this.lastObservedDeptKey = ''
+      this.currentSnapshot = this.makeUnknownSnapshot()
+    }
 
     const subjectKey = await deriveDeterministicSubjectKey({
       organizationId: orgId,
@@ -176,13 +191,16 @@ export class TelemetryIdentityManager {
       keyVersion: 1,
     })
 
-    // Guard against connection changing during async digest computation (T06)
-    if (this.activeConnectionVersion !== incomingVersion) {
+    // Guard against superseded update during async digest computation (T06 / R1)
+    if (!isCurrent()) {
       return this.captureRunIdentitySnapshot()
     }
 
     const bindingKey = `${orgId}\u0000${sourceSystemId}\u0000${subjectKey}`
     let record = this.bindingsCache.get(bindingKey) ?? (await this.storage?.getBinding(bindingKey)) ?? null
+    if (!isCurrent()) {
+      return this.captureRunIdentitySnapshot()
+    }
     const nowIso = new Date(this.now()).toISOString()
 
     let isNewBinding = false
@@ -211,8 +229,8 @@ export class TelemetryIdentityManager {
       deptFullName: ctx.deptFullName,
     })
 
-    // Guard again after async dept resolution (T06)
-    if (this.activeConnectionVersion !== incomingVersion) {
+    // Guard again after async dept resolution (T06 / R1)
+    if (!isCurrent()) {
       return this.captureRunIdentitySnapshot()
     }
 
@@ -230,31 +248,31 @@ export class TelemetryIdentityManager {
       this.bindingsCache.set(bindingKey, record)
       await this.storage?.saveBinding(record)
 
-      const obs: IdentityObservationPayload = {
-        schemaVersion: 1,
-        observationId: genObsId(),
-        sourceSystemId,
-        subjectRef: record.subjectRef,
-        sourceSubjectKey: record.subjectKey,
-        keyVersion: record.keyVersion,
-        bindingVersion: record.bindingVersion,
-        observedAt: nowIso,
-        protocolCapabilities: this.capabilities,
-        departmentObservation: {
-          ref: deptObsRef,
-          ...(deptResult.sourceDepartmentKey ? { sourceDepartmentKey: deptResult.sourceDepartmentKey } : {}),
-          ...(deptResult.deptName ? { deptName: deptResult.deptName } : {}),
-          ...(deptResult.deptFullName ? { deptFullName: deptResult.deptFullName } : {}),
-          method: deptResult.method,
+      if (isCurrent()) {
+        const obs: IdentityObservationPayload = {
+          schemaVersion: 1,
+          observationId: genObsId(),
+          sourceSystemId,
+          subjectRef: record.subjectRef,
+          sourceSubjectKey: record.subjectKey,
+          keyVersion: record.keyVersion,
+          bindingVersion: record.bindingVersion,
           observedAt: nowIso,
-        },
+          protocolCapabilities: this.capabilities,
+          departmentObservation: {
+            ref: deptObsRef,
+            ...(deptResult.sourceDepartmentKey ? { sourceDepartmentKey: deptResult.sourceDepartmentKey } : {}),
+            ...(deptResult.deptName ? { deptName: deptResult.deptName } : {}),
+            ...(deptResult.deptFullName ? { deptFullName: deptResult.deptFullName } : {}),
+            method: deptResult.method,
+            observedAt: nowIso,
+          },
+        }
+        await this.storage?.enqueueObservation(obs)
       }
-      await this.storage?.enqueueObservation(obs)
-      this.activeIdentityFingerprint = identityFingerprint
-      this.lastObservedDeptKey = deptKey
     }
 
-    this.currentSnapshot = Object.freeze({
+    const localSnapshot: RunIdentitySnapshot = Object.freeze({
       version: 1,
       sourceSystemId,
       subjectRef: record.subjectRef,
@@ -264,7 +282,14 @@ export class TelemetryIdentityManager {
       capturedAt: nowIso,
       evidenceSource: 'easy_session',
     })
-    return this.currentSnapshot
+
+    // Only publish as the default snapshot if this call is STILL the latest update sequence (R1).
+    if (isCurrent()) {
+      this.activeIdentityFingerprint = identityFingerprint
+      this.lastObservedDeptKey = deptKey
+      this.currentSnapshot = localSnapshot
+    }
+    return localSnapshot
   }
 
   resetForTests(): void {
@@ -272,6 +297,7 @@ export class TelemetryIdentityManager {
     this.deptResolver.invalidate()
     this.currentSnapshot = null
     this.activeConnectionVersion = -1
+    this.updateSeq += 1
     this.activeIdentityFingerprint = ''
     this.lastObservedDeptKey = ''
     this.hasConflict = false

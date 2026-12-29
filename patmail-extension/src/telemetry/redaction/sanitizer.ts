@@ -8,6 +8,12 @@ import {
   type TelemetryEventV1,
   type TelemetrySeverity,
 } from '../contracts/events'
+import {
+  BUSINESS_PERIOD_RE,
+  OPERATION_SEMANTIC_RE,
+  OUTCOME_KEY_RE,
+  SOURCE_SYSTEM_ID_RE,
+} from './outcome-key'
 
 /**
  * Multi-layer allow-list and redaction engine.
@@ -71,6 +77,10 @@ export const ALLOWED_ATTRIBUTE_KEYS = new Set<string>([
   'resolutionSource',
   'rootRunId',
   'diagnosticSessionId',
+  'outcomeKey',
+  'operationSemantic',
+  'businessPeriod',
+  'sourceSystemId',
 ])
 
 const FORBIDDEN_KEY_RE =
@@ -114,7 +124,12 @@ export function sanitizeAttributes(
     if (!ALLOWED_ATTRIBUTE_KEYS.has(key)) continue
     if (FORBIDDEN_KEY_RE.test(key)) continue
     if (typeof value === 'string') {
-      out[key] = sanitizeTelemetryString(value, 160)
+      const cleaned = sanitizeTelemetryString(value, 160)
+      if (key === 'outcomeKey' && !OUTCOME_KEY_RE.test(cleaned)) continue
+      if (key === 'businessPeriod' && !BUSINESS_PERIOD_RE.test(cleaned)) continue
+      if (key === 'operationSemantic' && !OPERATION_SEMANTIC_RE.test(cleaned)) continue
+      if (key === 'sourceSystemId' && !SOURCE_SYSTEM_ID_RE.test(cleaned)) continue
+      out[key] = cleaned
       count += 1
     } else if (typeof value === 'number' && Number.isFinite(value)) {
       out[key] = value

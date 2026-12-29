@@ -11,6 +11,7 @@ export interface AccountCoverageResponse {
   unresolvedByState: Record<string, number>
   pageVisits: number
   verifiedRecords: number
+  verifiedItemCount?: number
   uniqueOutcomes: number | null
   repeatedVerifications: number | null
   sharedOutcomes: number | null
@@ -29,6 +30,7 @@ export interface AccountSummaryItem {
   executions: number
   errorRuns: number
   verifiedRecords: number
+  verifiedItemCount?: number
   uniqueOutcomes: number | null
   dedupCapability: 'full' | 'partial' | 'unavailable'
   lastBusinessAt: string | null
@@ -51,6 +53,7 @@ export interface AccountDetailResponse {
   activeInstallations: number
   executions: number
   verifiedRecords: number
+  verifiedItemCount?: number
   uniqueOutcomes: number | null
   repeatedVerifications: number | null
   dedupCapability: 'full' | 'partial' | 'unavailable'

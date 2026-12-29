@@ -9,7 +9,15 @@ import type {
 
 export function fetchAccountCoverage(
   token: string,
-  params: { from?: string; to?: string; timezone?: string; sourceSystemId?: string; workflowId?: string } = {},
+  params: {
+    from?: string
+    to?: string
+    timezone?: string
+    sourceSystemId?: string
+    businessDepartmentId?: string
+    includeDescendants?: boolean
+    workflowId?: string
+  } = {},
   signal?: AbortSignal,
 ): Promise<AccountCoverageResponse> {
   return requestJson<AccountCoverageResponse>(

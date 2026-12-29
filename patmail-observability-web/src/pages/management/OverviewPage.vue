@@ -334,6 +334,9 @@ const runSharesText = computed(() => {
 const identityValue = computed(() => {
   const c = cur.value
   if (!c) return '—'
+  if (overview.value?.identityMode === 'account_identity' || (c.activeAccounts ?? 0) > 0) {
+    return `${c.activeAccounts ?? 0} 个账号 / ${c.activeTerminals} 台`
+  }
   if (overview.value?.identityMode === 'pseudonymous_user') {
     return `${c.activeUsers} 人 / ${c.activeTerminals} 台`
   }
@@ -343,10 +346,16 @@ const identityValue = computed(() => {
 const identitySub = computed(() => {
   const c = cur.value
   if (!c) return ''
+  if (overview.value?.identityMode === 'account_identity') {
+    return `已识别 ${c.activeAccounts ?? 0} 个知易通账号（不将终端数视为员工人数）`
+  }
   if (overview.value?.identityMode === 'terminal_only') {
     return `用户身份未采集（不将终端数视为员工人数）`
   }
   if (overview.value?.identityMode === 'mixed') {
+    if ((c.activeAccounts ?? 0) > 0) {
+      return `混合身份：已识别 ${c.activeAccounts} 个账号，部分运行待归属`
+    }
     return `混合身份：已识别 ${c.activeUsers} 人，部分终端未上报用户身份`
   }
   return `已识别 ${c.activeUsers} 名去重用户`

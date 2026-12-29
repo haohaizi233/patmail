@@ -17,6 +17,8 @@ import { workflowLifecycleBus } from '../../workflow/runtime/lifecycle-bus'
 import { registerIdentitySnapshotProvider } from '../../workflow/runtime/execution-runtime'
 import type { EasyConnectionContext } from '../../shared/connection'
 import { TelemetryIdentityManager } from '../identity/identity-manager'
+import { DepartmentResolver } from '../identity/department-resolver'
+import { createEasyDirectoryFetcher } from '../identity/directory-adapter'
 import type { IdentityObservationPayload, LocalIdentityBindingRecord } from '../identity/contracts'
 import { createTelemetryWorkflowObserver } from '../lifecycle/observer'
 import { DefaultCollectionGate, type CollectionGateStats } from './collection-gate'
@@ -41,6 +43,7 @@ let sharedPolicyManager: TelemetryPolicyManager | null = null
 let sharedCollectionGate: DefaultCollectionGate | null = null
 let sharedIdentityManager: TelemetryIdentityManager | null = null
 let cachedOrganizationId: string | null = null
+let cachedEasyOrigin: string | null = null
 let lifecycleObserverUnsub: (() => void) | null = null
 let localPermissions: LocalTelemetryPermissions = {
   enabled: true,
@@ -392,6 +395,9 @@ export function getTelemetryIdentityManager(): TelemetryIdentityManager {
     const store = getTelemetryStore()
     sharedIdentityManager = new TelemetryIdentityManager({
       getOrganizationId: () => cachedOrganizationId,
+      departmentResolver: new DepartmentResolver({
+        fetcher: createEasyDirectoryFetcher(() => cachedEasyOrigin),
+      }),
       storage: {
         getBinding: key => store.getIdentityBinding<LocalIdentityBindingRecord>(key),
         saveBinding: record => store.saveIdentityBinding(record),
@@ -405,18 +411,36 @@ export function getTelemetryIdentityManager(): TelemetryIdentityManager {
 
 export async function syncTelemetryIdentityFromConnection(ctx: EasyConnectionContext): Promise<void> {
   try {
-    const cfg = await loadTelemetryConfig()
-    if (cfg.organizationId) cachedOrganizationId = cfg.organizationId
+    if (ctx.easyOrigin) cachedEasyOrigin = ctx.easyOrigin
+    if (ctx.sessionStatus !== 'authenticated') {
+      await getTelemetryIdentityManager().onConnectionUpdated(ctx, { directDeptId: ctx.deptId })
+      return
+    }
+    if (!cachedOrganizationId) {
+      const cfg = await loadTelemetryConfig()
+      if (cfg.organizationId) cachedOrganizationId = cfg.organizationId
+    }
     await getTelemetryIdentityManager().onConnectionUpdated(ctx, { directDeptId: ctx.deptId })
   } catch {
     // Offline-first invariant: identity resolution failure must never break business execution.
   }
 }
 
+export function stopTelemetryForOrgSwitch(): void {
+  try {
+    sharedScheduler?.abortActiveSync('org_changed')
+  } catch {
+    // ignore
+  }
+  sharedIdentityManager?.resetForTests()
+  cachedOrganizationId = null
+}
+
 export function getTelemetryStore(): TelemetryOutboxStore {
   if (!sharedStore) {
     sharedStore = new TelemetryOutboxStore({
       release: resolveRelease(),
+      getOrganizationId: () => cachedOrganizationId,
       getCatalogRef: () => {
         const meta = getBundledMeasurementCatalogIdentity(resolveRelease().extensionVersion)
         return {

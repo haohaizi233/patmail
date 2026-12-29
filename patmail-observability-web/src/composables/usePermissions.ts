@@ -111,6 +111,8 @@ export function usePermissions() {
   const canCreateSingleRemoteSync = computed(() => hasPermission('remote_sync:create_single'))
   const canCreateBatchRemoteSync = computed(() => hasPermission('remote_sync:create_batch'))
   const canCreateOrgRemoteSync = computed(() => hasPermission('remote_sync:create_org_all'))
+  const canCreateAccountRemoteSync = computed(() => hasPermission('remote_sync:create_account'))
+  const canCreateBusinessDeptRemoteSync = computed(() => hasPermission('remote_sync:create_business_dept'))
   const canCreateReconcile = computed(() => hasPermission('remote_sync:reconcile'))
   const canCancelRemoteSync = computed(() => hasPermission('remote_sync:cancel'))
   const canRetryRemoteSync = computed(() => hasPermission('remote_sync:retry'))
@@ -138,6 +140,8 @@ export function usePermissions() {
     canCreateSingleRemoteSync,
     canCreateBatchRemoteSync,
     canCreateOrgRemoteSync,
+    canCreateAccountRemoteSync,
+    canCreateBusinessDeptRemoteSync,
     canCreateReconcile,
     canCancelRemoteSync,
     canRetryRemoteSync,

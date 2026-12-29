@@ -59,7 +59,7 @@ const sum = computed(() => data.value?.summary ?? null)
       <MetricCard title="未分配终端" :value="sum?.unassignedTerminals ?? '—'" clickable @click="goTo('/installations')" :loading="loading && !data" />
       <MetricCard
         title="身份覆盖模式"
-        :value="sum?.userIdentityCoverage === 'pseudonymous_user' ? '全员可识别' : sum?.userIdentityCoverage === 'mixed' ? '混合身份' : '仅终端'"
+        :value="sum?.userIdentityCoverage === 'account_identity' ? '账号口径' : sum?.userIdentityCoverage === 'pseudonymous_user' ? '全员可识别' : sum?.userIdentityCoverage === 'mixed' ? '混合身份' : '仅终端'"
         :loading="loading && !data"
       />
     </KpiGrid>
@@ -111,6 +111,7 @@ const sum = computed(() => data.value?.summary ?? null)
               <th>部门</th>
               <th>已接入终端</th>
               <th>活跃终端</th>
+              <th>活跃账号</th>
               <th>活跃用户</th>
               <th>覆盖工作流</th>
               <th>有效执行</th>
@@ -124,7 +125,8 @@ const sum = computed(() => data.value?.summary ?? null)
               <td><strong>{{ dm.displayName }}</strong></td>
               <td class="tabular">{{ dm.enrolledTerminals }}</td>
               <td class="tabular">{{ dm.activeTerminals }}</td>
-              <td class="tabular">{{ dm.runCount > 0 ? formatGroupIdentityLabel(dm.groupIdentityMode, dm.activeUsers) : '—' }}</td>
+              <td class="tabular">{{ dm.activeAccounts ?? 0 }}</td>
+              <td class="tabular">{{ dm.runCount > 0 ? formatGroupIdentityLabel(dm.groupIdentityMode, dm.groupIdentityMode === 'account_identity' ? (dm.activeAccounts ?? 0) : dm.activeUsers) : '—' }}</td>
               <td class="tabular">{{ dm.workflowCount }}</td>
               <td class="tabular"><strong>{{ dm.runCount }}</strong></td>
               <td class="tabular">{{ formatPercent(dm.completedRate) }}</td>

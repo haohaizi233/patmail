@@ -5,13 +5,16 @@ import { usePermissions } from '../composables/usePermissions'
 import { useSession } from '../composables/useSession'
 import {
   buildHalfOpenDateRange,
+  buildRemoteSyncTargetPayload,
   type RemoteSyncCommandSummary,
   type RemoteSyncCommandType,
   type RemoteSyncPreviewResponse,
   type RemoteSyncTargetKind,
 } from '../models/remote-sync'
+import type { AccountSummaryItem, DepartmentTreeNode } from '../models/identity'
 import type { InstallationItem } from '../services/api'
 import { fetchInstallations } from '../services/administration-api'
+import { fetchAccounts, fetchDepartmentTree } from '../services/identity-api'
 import {
   createRemoteSyncCommand,
   fetchRemoteSyncCommands,
@@ -49,7 +52,14 @@ const emit = defineEmits<{
 
 const { token } = useSession()
 const { catalogItems, loadCatalog } = useCatalog()
-const { canCreateBatchRemoteSync, canCreateOrgRemoteSync, canCreateReconcile, canWritePolicy } = usePermissions()
+const {
+  canCreateBatchRemoteSync,
+  canCreateOrgRemoteSync,
+  canCreateAccountRemoteSync,
+  canCreateBusinessDeptRemoteSync,
+  canCreateReconcile,
+  canWritePolicy,
+} = usePermissions()
 
 // Compact 2-step flow: 1 = Configure, 2 = Preview & Confirm
 const step = ref<1 | 2>(1)
@@ -71,6 +81,12 @@ const confirmLargeScope = ref(false)
 
 const installations = ref<InstallationItem[]>([])
 const installationsLoading = ref(false)
+const accountOptions = ref<AccountSummaryItem[]>([])
+const selectedAccountIds = ref<string[]>([])
+const accountSearch = ref('')
+const businessDeptOptions = ref<DepartmentTreeNode[]>([])
+const businessDepartmentId = ref('')
+const includeDescendants = ref(true)
 const preview = ref<RemoteSyncPreviewResponse | null>(null)
 const idempotencyKey = ref('')
 const busy = ref(false)
@@ -110,10 +126,14 @@ async function loadDevices(): Promise<void> {
   if (!token.value) return
   installationsLoading.value = true
   try {
-    const res = await fetchInstallations(token.value)
-    installations.value = res.items ?? []
-  } catch {
-    installations.value = []
+    const [instRes, acctRes, deptRes] = await Promise.allSettled([
+      fetchInstallations(token.value),
+      fetchAccounts(token.value, { page: 1, pageSize: 200 }),
+      fetchDepartmentTree(token.value, { includeDescendants: true }),
+    ])
+    installations.value = instRes.status === 'fulfilled' ? (instRes.value.items ?? []) : []
+    accountOptions.value = acctRes.status === 'fulfilled' ? (acctRes.value.items ?? []) : []
+    businessDeptOptions.value = deptRes.status === 'fulfilled' ? (deptRes.value.nodes ?? []) : []
   } finally {
     installationsLoading.value = false
   }
@@ -133,6 +153,10 @@ watch(
     manualPasteOpen.value = false
     manualIdsText.value = ''
     deviceSearch.value = ''
+    accountSearch.value = ''
+    selectedAccountIds.value = []
+    businessDepartmentId.value = ''
+    includeDescendants.value = true
     workflowSearch.value = ''
     confirmLargeScope.value = false
     idempotencyKey.value = `ui_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
@@ -249,20 +273,36 @@ function toggleWorkflow(wfId: string): void {
   else selectedWorkflowIds.value.push(wfId)
 }
 
+const filteredAccounts = computed(() => {
+  const q = accountSearch.value.trim().toLowerCase()
+  if (!q) return accountOptions.value
+  return accountOptions.value.filter(a => {
+    return (
+      a.accountId.toLowerCase().includes(q) ||
+      a.displayAlias.toLowerCase().includes(q) ||
+      (a.sourceSystemId || '').toLowerCase().includes(q) ||
+      a.departmentsInRange.some(d => d.toLowerCase().includes(q))
+    )
+  })
+})
+
+function toggleAccount(id: string): void {
+  const idx = selectedAccountIds.value.indexOf(id)
+  if (idx >= 0) selectedAccountIds.value.splice(idx, 1)
+  else if (targetKind.value === 'account') selectedAccountIds.value = [id]
+  else selectedAccountIds.value.push(id)
+}
+
 function buildTarget() {
-  if (targetKind.value === 'single') {
-    return { kind: 'single' as const, installationIds: effectiveSelectedIds.value.slice(0, 1) }
-  }
-  if (targetKind.value === 'selected') {
-    return { kind: 'selected' as const, installationIds: effectiveSelectedIds.value }
-  }
-  if (targetKind.value === 'department') {
-    return { kind: 'department' as const, departmentId: departmentId.value.trim() }
-  }
-  if (targetKind.value === 'extension_version') {
-    return { kind: 'extension_version' as const, extensionVersion: extensionVersion.value.trim() }
-  }
-  return { kind: 'all_authorized' as const }
+  return buildRemoteSyncTargetPayload({
+    kind: targetKind.value,
+    installationIds: effectiveSelectedIds.value,
+    departmentId: departmentId.value,
+    extensionVersion: extensionVersion.value,
+    accountIds: selectedAccountIds.value,
+    businessDepartmentId: businessDepartmentId.value,
+    includeDescendants: includeDescendants.value,
+  })
 }
 
 function buildFilter() {
@@ -303,6 +343,14 @@ async function runPreview(): Promise<void> {
   }
   if (targetKind.value === 'extension_version' && !extensionVersion.value.trim()) {
     error.value = '请选择一个扩展版本'
+    return
+  }
+  if ((targetKind.value === 'account' || targetKind.value === 'accounts') && selectedAccountIds.value.length === 0) {
+    error.value = '请至少选择一个知易通账号'
+    return
+  }
+  if (targetKind.value === 'business_department' && !businessDepartmentId.value.trim()) {
+    error.value = '请选择一个业务部门'
     return
   }
   busy.value = true
@@ -431,7 +479,34 @@ async function submitCreate(): Promise<void> {
               :class="{ active: targetKind === 'department' }"
               @click="targetKind = 'department'"
             >
-              按部门
+              按设备登记部门
+            </button>
+            <button
+              v-if="canCreateAccountRemoteSync"
+              type="button"
+              class="pill-btn"
+              :class="{ active: targetKind === 'account' }"
+              @click="targetKind = 'account'; selectedAccountIds = selectedAccountIds.slice(0, 1)"
+            >
+              按单账号
+            </button>
+            <button
+              v-if="canCreateAccountRemoteSync"
+              type="button"
+              class="pill-btn"
+              :class="{ active: targetKind === 'accounts' }"
+              @click="targetKind = 'accounts'"
+            >
+              按多账号 ({{ selectedAccountIds.length }})
+            </button>
+            <button
+              v-if="canCreateBusinessDeptRemoteSync"
+              type="button"
+              class="pill-btn"
+              :class="{ active: targetKind === 'business_department' }"
+              @click="targetKind = 'business_department'"
+            >
+              按业务部门
             </button>
             <button
               v-if="canCreateBatchRemoteSync"
@@ -482,6 +557,41 @@ async function submitCreate(): Promise<void> {
             rows="2"
             placeholder="换行或逗号分隔终端 ID"
           />
+        </div>
+
+        <div v-else-if="targetKind === 'account' || targetKind === 'accounts'" class="picker-box">
+          <div class="picker-toolbar">
+            <input v-model="accountSearch" class="field-input compact" placeholder="搜索账号别名、来源或部门…" style="flex: 1" />
+            <button type="button" class="btn sm ghost" @click="selectedAccountIds = []">清空</button>
+          </div>
+          <div v-if="filteredAccounts.length" class="device-list">
+            <label v-for="a in filteredAccounts" :key="a.accountId" class="device-row">
+              <input
+                :type="targetKind === 'account' ? 'radio' : 'checkbox'"
+                :checked="selectedAccountIds.includes(a.accountId)"
+                @change="toggleAccount(a.accountId)"
+              />
+              <span class="device-main">
+                <strong>{{ a.displayAlias }}</strong>
+                <small class="muted">{{ a.sourceSystemId || '未知来源' }} · {{ a.departmentsInRange.join('/') || '待识别部门' }}</small>
+              </span>
+              <span class="device-meta">{{ a.activeInstallations }} 台 · {{ a.executions }} 次</span>
+            </label>
+          </div>
+          <p v-else class="muted" style="font-size: 12px; margin: 4px 0">暂无已识别账号可选。</p>
+        </div>
+
+        <div v-else-if="targetKind === 'business_department'" class="picker-box">
+          <select v-model="businessDepartmentId" class="field-input">
+            <option value="">请选择业务部门…</option>
+            <option v-for="node in businessDeptOptions" :key="node.departmentId" :value="node.departmentId">
+              {{ node.name }}（{{ node.departmentId }} · {{ node.activeAccounts }} 账号）
+            </option>
+          </select>
+          <label style="display: flex; align-items: center; gap: 6px; font-size: 12px">
+            <input v-model="includeDescendants" type="checkbox" />
+            包含子部门已确认的历史记录
+          </label>
         </div>
 
         <div v-else-if="targetKind === 'department'" class="picker-box">

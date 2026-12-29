@@ -49,6 +49,7 @@ export interface AnalyticsOverviewResponse {
     incompleteRunCount: number
     subWorkflowRunCount: number
     activeTerminals: number
+    activeAccounts?: number
     activeUsers: number
     confirmedOperationCount: number
     measurementFactCount: number
@@ -72,6 +73,7 @@ export interface AnalyticsOverviewResponse {
     completedRate: ComparisonDelta
     failedRate: ComparisonDelta
     activeTerminals: ComparisonDelta
+    activeAccounts?: ComparisonDelta
     activeUsers: ComparisonDelta
     activeWorkflows: ComparisonDelta
     baselineWorkloadHours: ComparisonDelta
@@ -93,6 +95,7 @@ export interface TrendPoint {
   failedRuns: number | null
   otherRuns: number | null
   activeTerminals: number | null
+  activeAccounts?: number | null
   activeUsers: number | null
   automationDurationMs: number | null
   estimatedSavedHours: number | null
@@ -147,6 +150,7 @@ export interface WorkflowRankingItem {
   status: WorkflowUsageStatus
   runCount: number
   activeTerminals: number
+  activeAccounts?: number
   activeUsers: number
   groupIdentityMode: IdentityMode | 'none'
   completedCount: number
@@ -240,6 +244,7 @@ export interface DepartmentAnalyticsItem {
   displayName: string
   enrolledTerminals: number
   activeTerminals: number
+  activeAccounts?: number
   activeUsers: number
   groupIdentityMode: IdentityMode | 'none'
   workflowCount: number
@@ -261,6 +266,7 @@ export interface DepartmentAnalyticsResponse {
   summary: {
     identifiedDepartments: number
     activeDepartments: number
+    activeAccounts?: number
     totalTerminals: number
     assignedTerminals: number
     unassignedTerminals: number

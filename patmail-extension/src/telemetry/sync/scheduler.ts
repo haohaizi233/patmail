@@ -6,6 +6,7 @@ import {
   type PendingSyncSessionReceipt,
   type TelemetryBatchRequest,
   type TelemetryBatchResponse,
+  type TelemetryEventV1,
   type TelemetrySyncPolicy,
   type TelemetrySyncSessionReceipt,
 } from '../contracts/events'
@@ -114,6 +115,29 @@ function deriveIdentityObservationsEndpointUrl(batchEndpointUrl: string): string
   }
   return ''
 }
+
+function deriveConfigEndpointUrl(batchEndpointUrl: string): string {
+  const trimmed = batchEndpointUrl.trim()
+  if (!trimmed) return ''
+  if (trimmed.includes('/api/v1/telemetry/events/batch')) {
+    return trimmed.replace('/api/v1/telemetry/events/batch', '/api/v1/telemetry/config')
+  }
+  return ''
+}
+
+export function hasPhase125ActorFields(ev: TelemetryEventV1): boolean {
+  const a = ev.actor
+  if (!a) return false
+  return Boolean(
+    a.sourceSystemId !== undefined ||
+      a.subjectRef !== undefined ||
+      a.bindingVersion !== undefined ||
+      a.departmentObservationRef !== undefined ||
+      a.attributionState !== undefined,
+  )
+}
+
+const IDENTITY_PROTO_RECHECK_MS = 10 * 60 * 1000
 
 function deriveSyncSessionEndpointUrl(batchEndpointUrl: string, explicit?: string): string {
   if (explicit && explicit.trim()) return explicit.trim()
@@ -566,6 +590,20 @@ export class TelemetrySyncScheduler {
 
         const claimed = step.claimed
         const sanitizedEvents = claimed.events.map(ev => sanitizeTelemetryEvent(ev))
+        const remoteProtoState = await this.store.getSyncState().catch(() => null)
+        if (sanitizedEvents.some(hasPhase125ActorFields) && remoteProtoState?.serverIdentityProtocol === 'unsupported') {
+          await this.store.releaseBatchToPending(claimed.batch.batchId, 'IDENTITY_SERVER_UPGRADE_REQUIRED', this.now())
+          await this.store
+            .updateSyncState({
+              identityProtocolIncompatible: true,
+              lastSyncError: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+              lastSyncErrorCode: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+            })
+            .catch(() => undefined)
+          stopReason = 'failed'
+          lastErrCode = 'IDENTITY_SERVER_UPGRADE_REQUIRED'
+          break
+        }
         const binding = resolveEventCatalogBinding(claimed.batch.catalogBinding, claimed.batch.catalogRef)
         const catalogMeta = binding.state === 'known' ? binding.ref : undefined
         const payload: TelemetryBatchRequest = {
@@ -702,14 +740,32 @@ export class TelemetrySyncScheduler {
           break
         }
 
-        const body = validated.body
-        const permRejIds = body.rejectedEvents.filter(r => r.permanent).map(r => r.eventId)
+        const body = validated.body as TelemetryBatchResponse & {
+          serverProtocolCapabilities?: string[]
+        }
+        const serverSupportsIdentityProtocol =
+          Array.isArray(body.serverProtocolCapabilities) && body.serverProtocolCapabilities.includes('identity_scope_v1')
+        const identityEventIds = new Set(sanitizedEvents.filter(hasPhase125ActorFields).map(e => e.eventId))
+        const identityCompatRejections: string[] = []
+        const settleRejections = body.rejectedEvents.filter(r => {
+          if (
+            !serverSupportsIdentityProtocol &&
+            r.permanent &&
+            r.errorCode === 'SCHEMA_INVALID' &&
+            identityEventIds.has(r.eventId)
+          ) {
+            identityCompatRejections.push(r.eventId)
+            return false
+          }
+          return true
+        })
+        const permRejIds = settleRejections.filter(r => r.permanent).map(r => r.eventId)
         await this.store.settleBatch(
           claimed.batch.batchId,
           {
             acceptedEventIds: body.acceptedEventIds,
             duplicateEventIds: body.duplicateEventIds,
-            rejectedEvents: body.rejectedEvents,
+            rejectedEvents: settleRejections,
           },
           this.now(),
         )
@@ -720,6 +776,21 @@ export class TelemetrySyncScheduler {
             duplicateEventIds: body.duplicateEventIds,
             quarantinedEventIds: permRejIds,
           })) ?? currentCohort
+        if (identityCompatRejections.length > 0) {
+          await this.store.releaseBatchToPending(claimed.batch.batchId, 'IDENTITY_SERVER_UPGRADE_REQUIRED', this.now())
+          await this.store
+            .updateSyncState({
+              serverIdentityProtocol: 'unsupported',
+              serverIdentityCheckedAtMs: this.now(),
+              identityProtocolIncompatible: true,
+              lastSyncError: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+              lastSyncErrorCode: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+            })
+            .catch(() => undefined)
+          stopReason = 'failed'
+          lastErrCode = 'IDENTITY_SERVER_UPGRADE_REQUIRED'
+          break
+        }
         uploadedBatches += 1
 
         const doneCount = alreadyDone().size
@@ -797,6 +868,11 @@ export class TelemetrySyncScheduler {
     const claimed = await this.store.claimExplicitEventIdsForRepair(options.eventIds, this.now())
     if (!claimed) return { accepted: 0, duplicate: 0, rejected: 0, ok: true }
     const sanitizedEvents = claimed.events.map(ev => sanitizeTelemetryEvent(ev))
+    const repairState = await this.store.getSyncState().catch(() => null)
+    const repairHasIdentity = sanitizedEvents.some(hasPhase125ActorFields)
+    if (repairHasIdentity && repairState?.serverIdentityProtocol === 'unsupported') {
+      return { accepted: 0, duplicate: 0, rejected: 0, ok: false, errorCode: 'IDENTITY_SERVER_UPGRADE_REQUIRED' }
+    }
     const binding = resolveEventCatalogBinding(claimed.batch.catalogBinding, claimed.batch.catalogRef)
     const catalogMeta = binding.state === 'known' ? binding.ref : undefined
     const payload: TelemetryBatchRequest = {
@@ -851,11 +927,86 @@ export class TelemetrySyncScheduler {
     if (!validated.ok) {
       return { accepted: 0, duplicate: 0, rejected: 0, ok: false, errorCode: validated.reason }
     }
+    const body = validated.body as TelemetryBatchResponse & {
+      serverProtocolCapabilities?: string[]
+    }
+    const serverSupportsIdentityProtocol =
+      Array.isArray(body.serverProtocolCapabilities) && body.serverProtocolCapabilities.includes('identity_scope_v1')
+    const identityEventIds = new Set(sanitizedEvents.filter(hasPhase125ActorFields).map(e => e.eventId))
+    const identityCompatRejections = body.rejectedEvents.filter(
+      r => !serverSupportsIdentityProtocol && r.permanent && r.errorCode === 'SCHEMA_INVALID' && identityEventIds.has(r.eventId),
+    )
+    if (identityCompatRejections.length > 0) {
+      const nonCompatRejected = body.rejectedEvents.filter(r => !identityCompatRejections.includes(r))
+      await this.store
+        .updateSyncState({
+          serverIdentityProtocol: 'unsupported',
+          serverIdentityCheckedAtMs: this.now(),
+          identityProtocolIncompatible: true,
+          lastSyncError: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+          lastSyncErrorCode: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+        })
+        .catch(() => undefined)
+      return {
+        accepted: body.acceptedEventIds.length,
+        duplicate: body.duplicateEventIds.length,
+        rejected: nonCompatRejected.length,
+        ok: false,
+        errorCode: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+      }
+    }
     return {
-      accepted: validated.body.acceptedEventIds.length,
-      duplicate: validated.body.duplicateEventIds.length,
-      rejected: validated.body.rejectedEvents.length,
+      accepted: body.acceptedEventIds.length,
+      duplicate: body.duplicateEventIds.length,
+      rejected: body.rejectedEvents.length,
       ok: true,
+    }
+  }
+
+  /**
+   * Re-probe /api/v1/telemetry/config ONLY when the server was previously detected as
+   * lacking identity_scope_v1, so legacy/normal runs emit zero extra HTTP requests.
+   */
+  private async recheckIdentityProtocolIfUnsupported(
+    nowMs: number,
+    trigger: 'scheduled' | 'retry' | 'manual' | 'catchup',
+  ): Promise<void> {
+    const configUrl = deriveConfigEndpointUrl(this.policy.endpointUrl)
+    if (!configUrl) return
+    const syncState = await this.store.getSyncState().catch(() => null)
+    if (!syncState || syncState.serverIdentityProtocol !== 'unsupported') return
+    if (
+      trigger !== 'manual' &&
+      syncState.serverIdentityCheckedAtMs &&
+      nowMs - syncState.serverIdentityCheckedAtMs <= IDENTITY_PROTO_RECHECK_MS
+    ) {
+      return
+    }
+    try {
+      const cfgHeaders: Record<string, string> = {}
+      const cfgTok = await this.getAuthToken?.().catch(() => null)
+      if (cfgTok) cfgHeaders.Authorization = `Bearer ${cfgTok}`
+      const cfgResp = await this.fetchImpl(configUrl, { method: 'GET', headers: cfgHeaders })
+      if (cfgResp && cfgResp.ok) {
+        const cfgBody = (await cfgResp.json().catch(() => null)) as {
+          supportsIdentityProtocol?: boolean
+          protocolCapabilities?: string[]
+        } | null
+        if (cfgBody && typeof cfgBody === 'object') {
+          const supports =
+            cfgBody.supportsIdentityProtocol === true ||
+            (Array.isArray(cfgBody.protocolCapabilities) && cfgBody.protocolCapabilities.includes('identity_scope_v1'))
+          await this.store
+            .updateSyncState({
+              serverIdentityProtocol: supports ? 'supported' : 'unsupported',
+              serverIdentityCheckedAtMs: nowMs,
+              identityProtocolIncompatible: !supports,
+            })
+            .catch(() => undefined)
+        }
+      }
+    } catch {
+      // Offline or proxy blocked: retain previous state.
     }
   }
 
@@ -886,6 +1037,14 @@ export class TelemetrySyncScheduler {
         signal: controller.signal,
       })
       if (resp && (resp.status === 404 || resp.status === 405)) {
+        await this.store
+          .updateSyncState({
+            serverIdentityProtocol: 'unsupported',
+            serverIdentityCheckedAtMs: this.now(),
+            identityProtocolIncompatible: true,
+            lastSyncErrorCode: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+          })
+          .catch(() => undefined)
         return { sent: 0, unsupported: true }
       }
       if (!resp || !resp.ok) {
@@ -895,6 +1054,13 @@ export class TelemetrySyncScheduler {
       const refs = [...new Set(pending.map(p => p.subjectRef).filter((x): x is string => Boolean(x)))]
       await this.store.ackIdentityObservations(ids)
       await this.store.markIdentityBindingsSynced(refs)
+      await this.store
+        .updateSyncState({
+          serverIdentityProtocol: 'supported',
+          serverIdentityCheckedAtMs: this.now(),
+          identityProtocolIncompatible: false,
+        })
+        .catch(() => undefined)
       return { sent: ids.length, unsupported: false }
     } catch {
       return { sent: 0, unsupported: false }
@@ -928,9 +1094,6 @@ export class TelemetrySyncScheduler {
       if (!this.policy.endpointUrl) {
         return { status: 'offline', uploadedBatches: 0, acceptedCount: 0, duplicateCount: 0, rejectedCount: 0, error: 'telemetry_endpoint_unconfigured' }
       }
-
-      // Phase 12.5: flush identity observations before batch upload (never blocks on 404/405 or offline).
-      await this.flushIdentityOutbox().catch(() => undefined)
 
       const nowMs = this.now()
       const syncState = await this.store.getSyncState()
@@ -979,6 +1142,11 @@ export class TelemetrySyncScheduler {
           }
         }
       }
+
+      // Phase 12.5-R: only re-probe /config after a server downgrade was detected (zero extra calls on healthy/legacy paths).
+      await this.recheckIdentityProtocolIfUnsupported(nowMs, trigger).catch(() => undefined)
+      // Phase 12.5: flush identity observations before batch upload (never blocks on 404/405 or offline; zero calls when empty).
+      await this.flushIdentityOutbox().catch(() => undefined)
 
       await this.store.updateSyncState({ lastSyncAttemptAtMs: nowMs, authPaused: false, lastSyncSessionId: syncSessionId })
       let sessionInstallationId: string | undefined
@@ -1099,6 +1267,35 @@ export class TelemetrySyncScheduler {
 
         await this.store.updateSyncState({ activeBatchId: claimed.batch.batchId })
         const sanitizedEvents = claimed.events.map(ev => sanitizeTelemetryEvent(ev))
+        // R4: Never send Phase 12.5 actor-shaped events to a known-legacy server that would permanently reject them.
+        const latestProtoState = await this.store.getSyncState().catch(() => syncState)
+        const batchHasIdentityEvents = sanitizedEvents.some(hasPhase125ActorFields)
+        if (batchHasIdentityEvents && latestProtoState.serverIdentityProtocol === 'unsupported') {
+          const errNow = this.now()
+          const failures = syncState.consecutiveFailures + 1
+          const retryAfterMs = computeBackoffDelayMs(failures, this.policy.retryPolicy, this.random())
+          const nextRetryAtMs = errNow + retryAfterMs
+          await this.store.releaseBatchToPending(claimed.batch.batchId, 'IDENTITY_SERVER_UPGRADE_REQUIRED', errNow)
+          await this.store.updateSyncState({
+            activeBatchId: undefined,
+            consecutiveFailures: failures,
+            nextRetryAtMs,
+            identityProtocolIncompatible: true,
+            lastSyncError: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+            lastSyncErrorCode: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+            ...retryOriginPatch,
+          })
+          scheduleTelemetryRetryAlarm(nextRetryAtMs)
+          return {
+            status: 'failed',
+            uploadedBatches,
+            acceptedCount,
+            duplicateCount,
+            rejectedCount,
+            error: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+            retryAfterMs,
+          }
+        }
         // R901.4: NEVER infer or backfill catalog identity from extensionVersion or current runtime catalog.
         const binding = resolveEventCatalogBinding(claimed.batch.catalogBinding, claimed.batch.catalogRef)
         const bindingKey = catalogBindingKey(binding)
@@ -1218,8 +1415,10 @@ export class TelemetrySyncScheduler {
           this.activeAbortController = null
           const abortReason = this.abortReason
           this.abortReason = null
-          if (abortReason === 'permission_revoked') {
-            await this.store.releaseBatchToPending(claimed.batch.batchId, 'permission_revoked_in_flight', this.now())
+          if (abortReason === 'permission_revoked' || abortReason === 'org_changed') {
+            const releaseReason =
+              abortReason === 'org_changed' ? 'org_changed_in_flight' : 'permission_revoked_in_flight'
+            await this.store.releaseBatchToPending(claimed.batch.batchId, releaseReason, this.now())
             await this.store.updateSyncState({ activeBatchId: undefined })
             return {
               status: 'skipped_local_disabled',
@@ -1468,17 +1667,34 @@ export class TelemetrySyncScheduler {
           serverCatalogVersion?: string
           serverCatalogDigest?: string
           catalogStatus?: string
+          serverProtocolCapabilities?: string[]
         }
         const serverSupportsCatalogProtocol = Boolean(body.serverCatalogVersion || body.serverCatalogDigest)
+        const serverSupportsIdentityProtocol =
+          Array.isArray(body.serverProtocolCapabilities) && body.serverProtocolCapabilities.includes('identity_scope_v1')
+        const identityEventIds = new Set(sanitizedEvents.filter(hasPhase125ActorFields).map(e => e.eventId))
+        const identityCompatRejections: string[] = []
+        const settleRejections = body.rejectedEvents.filter(r => {
+          if (
+            !serverSupportsIdentityProtocol &&
+            r.permanent &&
+            r.errorCode === 'SCHEMA_INVALID' &&
+            identityEventIds.has(r.eventId)
+          ) {
+            identityCompatRejections.push(r.eventId)
+            return false
+          }
+          return true
+        })
         const hasLegacyPermanentWorkflowUnknown =
           !serverSupportsCatalogProtocol &&
-          body.rejectedEvents.some(r => r.permanent && r.errorCode === 'WORKFLOW_UNKNOWN')
+          settleRejections.some(r => r.permanent && r.errorCode === 'WORKFLOW_UNKNOWN')
         await this.store.settleBatch(
           claimed.batch.batchId,
           {
             acceptedEventIds: body.acceptedEventIds,
             duplicateEventIds: body.duplicateEventIds,
-            rejectedEvents: body.rejectedEvents.map(r =>
+            rejectedEvents: settleRejections.map(r =>
               !serverSupportsCatalogProtocol && r.permanent && r.errorCode === 'WORKFLOW_UNKNOWN'
                 ? { ...r, recoverableCompatibility: true }
                 : r,
@@ -1486,6 +1702,32 @@ export class TelemetrySyncScheduler {
           },
           this.now()
         )
+        if (identityCompatRejections.length > 0) {
+          // Keep identity-protocol-incompatible events pending (never dead-letter/quarantine them as corrupt).
+          await this.store.releaseBatchToPending(claimed.batch.batchId, 'IDENTITY_SERVER_UPGRADE_REQUIRED', this.now())
+          await this.store.updateSyncState({
+            serverIdentityProtocol: 'unsupported',
+            serverIdentityCheckedAtMs: this.now(),
+            identityProtocolIncompatible: true,
+            lastSyncError: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+            lastSyncErrorCode: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+          })
+          return {
+            status: 'failed',
+            uploadedBatches: uploadedBatches + (body.acceptedEventIds.length + body.duplicateEventIds.length > 0 ? 1 : 0),
+            acceptedCount: acceptedCount + (body.acceptedEventIds?.length ?? 0),
+            duplicateCount: duplicateCount + (body.duplicateEventIds?.length ?? 0),
+            rejectedCount: rejectedCount + settleRejections.length,
+            error: 'IDENTITY_SERVER_UPGRADE_REQUIRED',
+          }
+        }
+        if (serverSupportsIdentityProtocol) {
+          await this.store.updateSyncState({
+            serverIdentityProtocol: 'supported',
+            serverIdentityCheckedAtMs: this.now(),
+            identityProtocolIncompatible: false,
+          })
+        }
         if (serverSupportsCatalogProtocol || hasLegacyPermanentWorkflowUnknown) {
           await this.store.updateSyncState({
             catalogIdentityUnavailable: false,
@@ -1500,7 +1742,7 @@ export class TelemetrySyncScheduler {
         uploadedBatches += 1
         acceptedCount += body.acceptedEventIds?.length ?? 0
         duplicateCount += body.duplicateEventIds?.length ?? 0
-        rejectedCount += body.rejectedEvents?.length ?? 0
+        rejectedCount += settleRejections.length
 
         const counts = await this.store.getCounts()
         this.onProgress?.({

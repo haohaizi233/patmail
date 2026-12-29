@@ -79,6 +79,7 @@ import {
   saveTelemetryConfig,
   saveTelemetryCredential,
   scheduleTelemetryRetryAlarm,
+  stopTelemetryForOrgSwitch,
   testTelemetryConnection,
   type TelemetryEventInput,
 } from '../telemetry'
@@ -709,6 +710,8 @@ const messageRegistry = createBackgroundMessageRegistry({
         enrollmentToken,
         extensionVersion: client.getRelease().extensionVersion,
         compatibilityTarget: client.getRelease().compatibilityTarget,
+        store: getTelemetryStore(),
+        onBeforeOrgSwitch: stopTelemetryForOrgSwitch,
       })
       if (res.ok) await refreshTelemetrySchedulerConfig()
       return res.ok
@@ -739,6 +742,8 @@ const messageRegistry = createBackgroundMessageRegistry({
           installationId: health.installationId,
           extensionVersion: client.getRelease().extensionVersion,
           compatibilityTarget: client.getRelease().compatibilityTarget,
+          store: getTelemetryStore(),
+          onBeforeOrgSwitch: stopTelemetryForOrgSwitch,
         })
       }
       await refreshTelemetrySchedulerConfig()
@@ -750,6 +755,8 @@ const messageRegistry = createBackgroundMessageRegistry({
           installationId: health.installationId,
           extensionVersion: client.getRelease().extensionVersion,
           compatibilityTarget: client.getRelease().compatibilityTarget,
+          store: getTelemetryStore(),
+          onBeforeOrgSwitch: stopTelemetryForOrgSwitch,
         })
         if (reEnrolled.ok) {
           await refreshTelemetrySchedulerConfig()
@@ -893,6 +900,8 @@ if (chrome.alarms) {
             installationId: health.installationId,
             extensionVersion: client.getRelease().extensionVersion,
             compatibilityTarget: client.getRelease().compatibilityTarget,
+            store: getTelemetryStore(),
+            onBeforeOrgSwitch: stopTelemetryForOrgSwitch,
           })
         }
         const refreshedPerms = await getEffectiveTelemetryPermissions()
@@ -912,6 +921,8 @@ if (chrome.alarms) {
             installationId: health.installationId,
             extensionVersion: client.getRelease().extensionVersion,
             compatibilityTarget: client.getRelease().compatibilityTarget,
+            store: getTelemetryStore(),
+            onBeforeOrgSwitch: stopTelemetryForOrgSwitch,
           })
           if (reEnrolled.ok) {
             await refreshTelemetrySchedulerConfig()

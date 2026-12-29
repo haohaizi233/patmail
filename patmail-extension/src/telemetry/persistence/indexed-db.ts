@@ -32,6 +32,7 @@ const RECOVERABLE_COMPAT_ERROR_CODES = new Set([
   'WORKFLOW_UNKNOWN',
   'METRIC_UNKNOWN',
   'UNSUPPORTED_MEASUREMENT_VERSION',
+  'IDENTITY_PROTOCOL_INCOMPATIBLE',
 ])
 
 const BLOCKED_RECOVERY_ERROR_CODES = new Set([
@@ -257,6 +258,7 @@ export interface OutboxStoreOptions {
   now?: () => number
   release?: TelemetryReleaseInfo
   getCatalogRef?: () => EventCatalogRef | null
+  getOrganizationId?: () => string | null
 }
 
 /**
@@ -269,6 +271,7 @@ export class TelemetryOutboxStore {
   private readonly now: () => number
   private readonly release: TelemetryReleaseInfo
   private readonly getCatalogRef?: () => EventCatalogRef | null
+  private readonly getOrganizationId?: () => string | null
   private dbPromise: Promise<IDBDatabase> | null = null
   private lastExcludedScanSeq = 0
 
@@ -278,6 +281,7 @@ export class TelemetryOutboxStore {
     this.now = options.now ?? (() => Date.now())
     this.release = options.release ?? {}
     this.getCatalogRef = options.getCatalogRef
+    this.getOrganizationId = options.getOrganizationId
   }
 
   get isAvailable(): boolean {
@@ -546,10 +550,13 @@ export class TelemetryOutboxStore {
         : captureFallbackBinding(this.getCatalogRef, this.release.extensionVersion, nowMs)
     const catalogRef: EventCatalogRef | undefined =
       catalogBinding.state === 'known' && catalogBinding.ref ? catalogBinding.ref : undefined
+    const orgIdForRecord = this.getOrganizationId?.() ?? inst.organizationId
     const record: OutboxRecord = {
       eventId: sanitized.eventId,
       sequence,
       installationId: inst.installationId,
+      ...(orgIdForRecord ? { organizationId: orgIdForRecord } : {}),
+      enrollmentGeneration: inst.enrollmentGeneration ?? 1,
       status: 'pending',
       event: sanitized,
       byteSize: sizeCheck.byteSize,
@@ -705,10 +712,13 @@ export class TelemetryOutboxStore {
         explicitBinding !== undefined ? resolveEventCatalogBinding(explicitBinding) : fallbackBinding
       const catalogRef: EventCatalogRef | undefined =
         catalogBinding.state === 'known' && catalogBinding.ref ? catalogBinding.ref : undefined
+      const orgIdForRecord = this.getOrganizationId?.() ?? inst.organizationId
       const record: OutboxRecord = {
         eventId: sanitized.eventId,
         sequence,
         installationId: inst.installationId,
+        ...(orgIdForRecord ? { organizationId: orgIdForRecord } : {}),
+        enrollmentGeneration: inst.enrollmentGeneration ?? 1,
         status: 'pending',
         event: sanitized,
         byteSize: sizeCheck.byteSize,
@@ -807,13 +817,61 @@ export class TelemetryOutboxStore {
     return written
   }
 
+  private isRecordInActiveOrg(
+    inst: InstallationRecord | undefined,
+    rec: { organizationId?: string; enrollmentGeneration?: number },
+  ): boolean {
+    if (!inst) return true
+    const activeOrgId = inst.organizationId
+    const activeGen = inst.enrollmentGeneration ?? 1
+    if (activeOrgId && rec.organizationId && rec.organizationId !== activeOrgId) {
+      return false
+    }
+    if (activeGen > 1) {
+      if (activeOrgId && !rec.organizationId) return false
+      if (rec.enrollmentGeneration === undefined || rec.enrollmentGeneration < activeGen) return false
+    } else if (rec.enrollmentGeneration !== undefined && rec.enrollmentGeneration < activeGen) {
+      return false
+    }
+    return true
+  }
+
+  async setInstallationOrganization(organizationId: string): Promise<void> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_INSTALLATIONS], 'readwrite')
+    const instStore = tx.objectStore(STORE_INSTALLATIONS)
+    const nowMs = this.now()
+    const existing = await reqPromise(instStore.get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    const next: InstallationRecord = existing
+      ? {
+          ...existing,
+          organizationId,
+          enrollmentGeneration: existing.enrollmentGeneration ?? 1,
+        }
+      : {
+          id: 'singleton',
+          installationId: randomUuid(),
+          createdAtMs: nowMs,
+          nextSequence: 1,
+          extensionVersion: this.release.extensionVersion ?? 'unknown',
+          compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
+          enrolled: true,
+          organizationId,
+          enrollmentGeneration: 1,
+        }
+    instStore.put(next)
+    await txDone(tx)
+  }
+
   /**
    * Recover any in_flight records whose upload lease expired (e.g., after crash/restart).
    */
   async recoverExpiredLeases(nowMs = this.now()): Promise<number> {
     const db = await this.open()
-    const tx = db.transaction([STORE_EVENTS, STORE_BATCHES], 'readwrite')
+    const tx = db.transaction([STORE_EVENTS, STORE_BATCHES, STORE_INSTALLATIONS], 'readwrite')
     const store = tx.objectStore(STORE_EVENTS)
+    const inst = await reqPromise(tx.objectStore(STORE_INSTALLATIONS).get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    const activeOrgId = inst?.organizationId
     const index = store.index('by_status_sequence')
     const range =
       typeof IDBKeyRange !== 'undefined'
@@ -830,13 +888,24 @@ export class TelemetryOutboxStore {
           return
         }
         const rec = cursor.value as OutboxRecord
-        if (rec.status === 'in_flight' && (!rec.leaseExpiresAtMs || rec.leaseExpiresAtMs <= nowMs)) {
-          rec.status = 'pending'
-          rec.batchId = undefined
-          rec.leaseExpiresAtMs = undefined
-          rec.updatedAtMs = nowMs
-          cursor.update(rec)
-          recovered += 1
+        if (rec.status === 'in_flight') {
+          if (!this.isRecordInActiveOrg(inst, rec)) {
+            const crossOrg = Boolean(activeOrgId && rec.organizationId && rec.organizationId !== activeOrgId)
+            // NEVER return a previous-org or previous-generation in_flight record back to pending (R8).
+            rec.status = 'quarantined'
+            rec.batchId = undefined
+            rec.leaseExpiresAtMs = undefined
+            rec.lastErrorCode = crossOrg ? `org_changed:${activeOrgId}` : 'enrollment_generation_superseded'
+            rec.updatedAtMs = nowMs
+            cursor.update(rec)
+          } else if (!rec.leaseExpiresAtMs || rec.leaseExpiresAtMs <= nowMs) {
+            rec.status = 'pending'
+            rec.batchId = undefined
+            rec.leaseExpiresAtMs = undefined
+            rec.updatedAtMs = nowMs
+            cursor.update(rec)
+            recovered += 1
+          }
         }
         cursor.continue()
       }
@@ -938,6 +1007,11 @@ export class TelemetryOutboxStore {
           return
         }
         if (rec.status !== 'pending') {
+          cursor.continue()
+          return
+        }
+        // R8: Never claim events from a previous organization or enrollment generation.
+        if (!this.isRecordInActiveOrg(inst, rec)) {
           cursor.continue()
           return
         }
@@ -1886,7 +1960,8 @@ export class TelemetryOutboxStore {
     pageSize?: number
   }): Promise<{ refs: RetainedEventRef[]; nextAfterSequence: number; done: boolean; oldestRetainedAtMs?: number }> {
     const db = await this.open()
-    const tx = db.transaction([STORE_EVENTS], 'readonly')
+    const tx = db.transaction([STORE_EVENTS, STORE_INSTALLATIONS], 'readonly')
+    const inst = await reqPromise(tx.objectStore(STORE_INSTALLATIONS).get('singleton') as IDBRequest<InstallationRecord | undefined>)
     const index = tx.objectStore(STORE_EVENTS).index('by_sequence')
     const startSeq = Math.max(0, options.afterSequence ?? 0)
     const pageSize = Math.max(1, Math.min(options.pageSize ?? 200, 500))
@@ -1911,6 +1986,10 @@ export class TelemetryOutboxStore {
         }
         const rec = cursor.value as OutboxRecord
         lastSeq = rec.sequence
+        if (!this.isRecordInActiveOrg(inst, rec)) {
+          cursor.continue()
+          return
+        }
         const occMs = Date.parse(rec.event.occurredAt)
         if (Number.isFinite(occMs) && (oldestRetainedAtMs === undefined || occMs < oldestRetainedAtMs)) {
           oldestRetainedAtMs = occMs
@@ -1961,7 +2040,7 @@ export class TelemetryOutboxStore {
     const chosen: OutboxRecord[] = []
     for (const eid of Array.from(new Set(eventIds))) {
       const rec = await reqPromise(eventStore.get(eid) as IDBRequest<OutboxRecord | undefined>)
-      if (rec && (rec.status === 'acknowledged' || rec.status === 'pending')) {
+      if (rec && this.isRecordInActiveOrg(inst, rec) && (rec.status === 'acknowledged' || rec.status === 'pending')) {
         chosen.push(rec)
       }
     }
@@ -2013,17 +2092,32 @@ export class TelemetryOutboxStore {
 
   async enqueueIdentityObservation<T extends { observationId: string }>(payload: T): Promise<void> {
     const db = await this.open()
-    const tx = db.transaction([STORE_IDENTITY_OUTBOX], 'readwrite')
-    tx.objectStore(STORE_IDENTITY_OUTBOX).put(payload)
+    const tx = db.transaction([STORE_IDENTITY_OUTBOX, STORE_INSTALLATIONS], 'readwrite')
+    const inst = await reqPromise(tx.objectStore(STORE_INSTALLATIONS).get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    const orgId = this.getOrganizationId?.() ?? inst?.organizationId
+    tx.objectStore(STORE_IDENTITY_OUTBOX).put({
+      ...payload,
+      ...(orgId ? { organizationId: orgId } : {}),
+      enrollmentGeneration: inst?.enrollmentGeneration ?? 1,
+    })
     await txDone(tx)
   }
 
   async claimPendingIdentityObservations<T = Record<string, unknown>>(limit = 50): Promise<T[]> {
     const db = await this.open()
-    const tx = db.transaction([STORE_IDENTITY_OUTBOX], 'readonly')
-    const all = await reqPromise(tx.objectStore(STORE_IDENTITY_OUTBOX).getAll() as IDBRequest<T[]>)
+    const tx = db.transaction([STORE_IDENTITY_OUTBOX, STORE_INSTALLATIONS], 'readonly')
+    const inst = await reqPromise(tx.objectStore(STORE_INSTALLATIONS).get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    const all = await reqPromise(
+      tx.objectStore(STORE_IDENTITY_OUTBOX).getAll() as IDBRequest<Array<T & { organizationId?: string; enrollmentGeneration?: number }>>,
+    )
     await txDone(tx)
-    return (all ?? []).slice(0, Math.max(1, limit))
+    const filtered = (all ?? []).filter(item => this.isRecordInActiveOrg(inst, item))
+    return filtered.slice(0, Math.max(1, limit)).map(item => {
+      const copy = { ...(item as Record<string, unknown>) }
+      delete copy.organizationId
+      delete copy.enrollmentGeneration
+      return copy as T
+    })
   }
 
   async ackIdentityObservations(observationIds: string[]): Promise<void> {
@@ -2054,28 +2148,110 @@ export class TelemetryOutboxStore {
 
   async quarantineForOrgChange(newOrganizationId: string): Promise<{ quarantinedEvents: number; clearedBindings: number }> {
     const db = await this.open()
-    const tx = db.transaction([STORE_EVENTS, STORE_IDENTITY_BINDINGS, STORE_IDENTITY_OUTBOX, STORE_DEPT_OBSERVATIONS], 'readwrite')
+    const tx = db.transaction(
+      [
+        STORE_EVENTS,
+        STORE_BATCHES,
+        STORE_SYNC_STATE,
+        STORE_INSTALLATIONS,
+        STORE_REMOTE_COHORTS,
+        STORE_REMOTE_STATE,
+        STORE_IDENTITY_BINDINGS,
+        STORE_IDENTITY_OUTBOX,
+        STORE_DEPT_OBSERVATIONS,
+      ],
+      'readwrite',
+    )
     const evStore = tx.objectStore(STORE_EVENTS)
-    const statusIdx = evStore.index('by_status')
-    const pending = await reqPromise(statusIdx.getAll('pending') as IDBRequest<OutboxRecord[]>)
+    const batchStore = tx.objectStore(STORE_BATCHES)
+    const syncStore = tx.objectStore(STORE_SYNC_STATE)
+    const instStore = tx.objectStore(STORE_INSTALLATIONS)
+    const remoteStateStore = tx.objectStore(STORE_REMOTE_STATE)
     const nowMs = this.now()
     let quarantinedEvents = 0
-    for (const rec of pending ?? []) {
+
+    // R8: Quarantine ALL previous-org records across pending, in_flight, AND acknowledged.
+    const allEvents = await reqPromise(evStore.getAll() as IDBRequest<OutboxRecord[]>)
+    for (const rec of allEvents ?? []) {
+      if (rec.status === 'quarantined') continue
+      if (rec.organizationId === newOrganizationId) continue
       const updated: OutboxRecord = {
         ...rec,
         status: 'quarantined',
+        batchId: undefined,
+        leaseExpiresAtMs: undefined,
         lastErrorCode: `org_changed:${newOrganizationId}`,
         updatedAtMs: nowMs,
       }
       evStore.put(updated)
       quarantinedEvents += 1
     }
+
+    const allBatches = await reqPromise(batchStore.getAll() as IDBRequest<SyncBatchRecord[]>)
+    for (const batch of allBatches ?? []) {
+      if (batch.status === 'in_flight') {
+        batchStore.put({
+          ...batch,
+          status: 'failed',
+          lastError: `org_changed:${newOrganizationId}`,
+          updatedAtMs: nowMs,
+        })
+      }
+    }
+
     const bStore = tx.objectStore(STORE_IDENTITY_BINDINGS)
     const bindings = await reqPromise(bStore.getAllKeys())
     bStore.clear()
     tx.objectStore(STORE_IDENTITY_OUTBOX).clear()
     tx.objectStore(STORE_DEPT_OBSERVATIONS).clear()
+    tx.objectStore(STORE_REMOTE_COHORTS).clear()
+
+    const curRemote = await reqPromise(remoteStateStore.get('singleton') as IDBRequest<RemoteCommandStateRecord | undefined>)
+    if (curRemote) {
+      remoteStateStore.put({
+        ...curRemote,
+        activeCommand: null,
+        pendingFinish: null,
+        pendingClaimRequestId: null,
+        lastErrorCode: `org_changed:${newOrganizationId}`,
+      })
+    }
+
+    const curSync = await reqPromise(syncStore.get('singleton') as IDBRequest<SyncStateRecord | undefined>)
+    if (curSync) {
+      syncStore.put({
+        ...curSync,
+        activeBatchId: undefined,
+        pendingSyncReceipts: [],
+        scanResumeAfterSequence: 0,
+        lastEmptyCheckKey: undefined,
+        lastEmptyCheckSessionId: undefined,
+      })
+    }
+
+    const inst = await reqPromise(instStore.get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    if (inst) {
+      instStore.put({
+        ...inst,
+        organizationId: newOrganizationId,
+        enrollmentGeneration: (inst.enrollmentGeneration ?? 1) + 1,
+      })
+    } else {
+      instStore.put({
+        id: 'singleton',
+        installationId: randomUuid(),
+        createdAtMs: nowMs,
+        nextSequence: 1,
+        extensionVersion: this.release.extensionVersion ?? 'unknown',
+        compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
+        enrolled: true,
+        organizationId: newOrganizationId,
+        enrollmentGeneration: 2,
+      })
+    }
+
     await txDone(tx)
+    this.lastExcludedScanSeq = 0
     return { quarantinedEvents, clearedBindings: bindings.length }
   }
 }

@@ -1,4 +1,4 @@
-export type IdentityMode = 'pseudonymous_user' | 'terminal_only' | 'mixed'
+export type IdentityMode = 'account_identity' | 'pseudonymous_user' | 'terminal_only' | 'mixed'
 
 export type RunStatus =
   | 'success'

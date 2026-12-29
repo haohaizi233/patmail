@@ -191,6 +191,76 @@ export function getRetryableTargetCount(cmd: RemoteSyncCommandSummary): number {
   return (sc.failed ?? 0) + (sc.partial ?? 0) + (sc.expired ?? 0)
 }
 
+export function buildRemoteSyncTargetPayload(input: {
+  kind: string
+  installationIds?: string[]
+  departmentId?: string
+  extensionVersion?: string
+  accountIds?: string[]
+  businessDepartmentId?: string
+  includeDescendants?: boolean
+}): RemoteSyncTargetSelector {
+  switch (input.kind) {
+    case 'single': {
+      const ids = (input.installationIds ?? []).map(s => s.trim()).filter(Boolean)
+      if (ids.length !== 1) {
+        throw new Error('单台终端模式必须且只能选择 1 台终端')
+      }
+      return { kind: 'single', installationIds: [ids[0]] }
+    }
+    case 'selected': {
+      const ids = Array.from(new Set((input.installationIds ?? []).map(s => s.trim()).filter(Boolean)))
+      if (ids.length === 0) {
+        throw new Error('多台终端模式至少选择 1 台终端')
+      }
+      return { kind: 'selected', installationIds: ids }
+    }
+    case 'department': {
+      const deptId = (input.departmentId ?? '').trim()
+      if (!deptId) {
+        throw new Error('按设备登记部门模式必须指定 departmentId')
+      }
+      return { kind: 'department', departmentId: deptId }
+    }
+    case 'extension_version': {
+      const ver = (input.extensionVersion ?? '').trim()
+      if (!ver) {
+        throw new Error('按扩展版本模式必须指定 extensionVersion')
+      }
+      return { kind: 'extension_version', extensionVersion: ver }
+    }
+    case 'all_authorized':
+      return { kind: 'all_authorized' }
+    case 'account': {
+      const ids = (input.accountIds ?? []).map(s => s.trim()).filter(Boolean)
+      if (ids.length !== 1) {
+        throw new Error('单账号模式必须且只能选择 1 个账号')
+      }
+      return { kind: 'account', accountIds: [ids[0]] }
+    }
+    case 'accounts': {
+      const ids = Array.from(new Set((input.accountIds ?? []).map(s => s.trim()).filter(Boolean)))
+      if (ids.length === 0) {
+        throw new Error('多账号模式至少选择 1 个账号')
+      }
+      return { kind: 'accounts', accountIds: ids }
+    }
+    case 'business_department': {
+      const bdept = (input.businessDepartmentId ?? '').trim()
+      if (!bdept) {
+        throw new Error('按业务部门模式必须指定 businessDepartmentId')
+      }
+      return {
+        kind: 'business_department',
+        businessDepartmentId: bdept,
+        includeDescendants: input.includeDescendants ?? true,
+      }
+    }
+    default:
+      throw new Error(`不支持的目标范围类型：${String(input.kind)}`)
+  }
+}
+
 export function formatFreshnessLabel(iso: string | null | undefined, state: string | null | undefined, nowMs = Date.now()): string {
   if (!iso) return '等待终端联系'
   const ts = Date.parse(iso)

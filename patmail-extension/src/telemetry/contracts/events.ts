@@ -326,6 +326,8 @@ export interface OutboxRecord {
   eventId: string
   sequence: number
   installationId: string
+  organizationId?: string
+  enrollmentGeneration?: number
   status: OutboxStatus
   event: TelemetryEventV1
   byteSize: number
@@ -346,6 +348,8 @@ export interface OutboxRecord {
 export interface SyncBatchRecord {
   batchId: string
   installationId: string
+  organizationId?: string
+  enrollmentGeneration?: number
   firstSequence: number
   lastSequence: number
   eventIds: string[]
@@ -423,6 +427,9 @@ export interface SyncStateRecord {
   lastServerCatalogVersion?: string
   lastServerCatalogDigest?: string
   lastCatalogStatus?: string
+  serverIdentityProtocol?: 'supported' | 'unsupported' | 'unknown'
+  serverIdentityCheckedAtMs?: number
+  identityProtocolIncompatible?: boolean
   lastReceiptRecoveryAtMs?: number
   scanResumeAfterSequence?: number
   pendingRetryRootTrigger?: 'scheduled' | 'manual' | 'catchup'
@@ -437,6 +444,8 @@ export interface SyncStateRecord {
 export interface InstallationRecord {
   id: 'singleton'
   installationId: string
+  organizationId?: string
+  enrollmentGeneration?: number
   createdAtMs: number
   nextSequence: number
   extensionVersion: string

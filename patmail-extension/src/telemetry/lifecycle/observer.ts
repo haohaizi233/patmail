@@ -17,6 +17,12 @@ function actorFromContext(ctx: WorkflowExecutionContext): TelemetryActorInfo | u
   }
 }
 import { buildErrorFingerprint } from '../redaction/sanitizer'
+import {
+  BUSINESS_PERIOD_RE,
+  OPERATION_SEMANTIC_RE,
+  OUTCOME_KEY_RE,
+  deriveStableOutcomeKey,
+} from '../redaction/outcome-key'
 
 /**
  * Decoupled telemetry observer subscribing to the single WorkflowLifecycleBus.
@@ -327,6 +333,32 @@ export function createTelemetryWorkflowObserver(options: {
         for (const fact of facts) {
           const isPending = resolved.isPending
           const actor = actorFromContext(ctx)
+          const rawSemantic = typeof safeExtraAttrs?.operationSemantic === 'string'
+            ? safeExtraAttrs.operationSemantic.trim().toLowerCase()
+            : ''
+          const fallbackSemantic = `verified_${def.metricId}`.toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 64)
+          const operationSemantic = OPERATION_SEMANTIC_RE.test(rawSemantic)
+            ? rawSemantic
+            : OPERATION_SEMANTIC_RE.test(fallbackSemantic)
+              ? fallbackSemantic
+              : 'verified'
+          const rawPeriod = typeof safeExtraAttrs?.businessPeriod === 'string' ? safeExtraAttrs.businessPeriod.trim() : ''
+          const businessPeriod = BUSINESS_PERIOD_RE.test(rawPeriod) ? rawPeriod : new Date().toISOString().slice(0, 7)
+          const rawOutcomeKey = typeof safeExtraAttrs?.outcomeKey === 'string' ? safeExtraAttrs.outcomeKey.trim() : ''
+          const outcomeKey = OUTCOME_KEY_RE.test(rawOutcomeKey)
+            ? rawOutcomeKey
+            : fact.businessItemId && !isPending && fact.outcome === 'verified'
+              ? deriveStableOutcomeKey({
+                  sourceSystemId: actor?.sourceSystemId,
+                  workflowId: ctx.workflowId,
+                  metricId: def.metricId,
+                  businessUnit: def.unit,
+                  measurementVersion: def.measurementVersion,
+                  operationSemantic,
+                  businessPeriod,
+                  stableBusinessId: fact.businessItemId,
+                })
+              : null
           emitTelemetryEvent({
             eventType: isPending ? 'business.item.pending' : `business.item.${fact.outcome}`,
             eventClass: 'audit',
@@ -363,6 +395,10 @@ export function createTelemetryWorkflowObserver(options: {
               measurementConfirmation: def.confirmation,
               ...(fact.operationId ? { operationId: fact.operationId } : {}),
               ...(fact.businessItemId ? { businessItemId: fact.businessItemId } : {}),
+              ...(actor?.sourceSystemId ? { sourceSystemId: actor.sourceSystemId } : {}),
+              operationSemantic,
+              businessPeriod,
+              ...(outcomeKey ? { outcomeKey } : {}),
               ...(event.result.confirmationId ? { confirmationId: event.result.confirmationId } : {}),
               ...(event.result.reasonCode ? { reason: event.result.reasonCode } : {}),
               ...(policyRevision !== undefined ? { policyRevision } : {}),

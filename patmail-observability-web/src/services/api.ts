@@ -417,6 +417,30 @@ export function getCachedWorkflowCatalog(): WorkflowCatalogEntry[] {
   return [...cachedCatalogItems]
 }
 
+export function dedupeWorkflowCatalog(items: readonly WorkflowCatalogEntry[]): WorkflowCatalogEntry[] {
+  const byId = new Map<string, WorkflowCatalogEntry>()
+  for (const item of items) {
+    const id = String(item.workflow_id || (item as { workflowId?: string }).workflowId || '').trim()
+    if (!id) {
+      continue
+    }
+    const prev = byId.get(id)
+    if (!prev) {
+      byId.set(id, item)
+      continue
+    }
+    const prevVer = Number(prev.measurement_version ?? 0)
+    const nextVer = Number(item.measurement_version ?? 0)
+    if (
+      nextVer > prevVer ||
+      (nextVer === prevVer && String(item.last_seen_at ?? '') > String(prev.last_seen_at ?? ''))
+    ) {
+      byId.set(id, item)
+    }
+  }
+  return [...byId.values()]
+}
+
 export async function fetchWorkflowCatalog(
   token: string,
   options: { force?: boolean; signal?: AbortSignal } = {},
@@ -440,7 +464,7 @@ export async function fetchWorkflowCatalog(
     if (!Array.isArray(res?.items)) {
       throw new Error('INVALID_CATALOG_RESPONSE')
     }
-    return res.items
+    return dedupeWorkflowCatalog(res.items)
   })
   inflightCatalog = req
   try {

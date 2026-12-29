@@ -1,13 +1,26 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { useSession } from '../../composables/useSession'
+import { useDashboardFilters } from '../../composables/useDashboardFilters'
 import { useRequestCancellation } from '../../composables/useRequestCancellation'
-import { fetchAccountCoverage, fetchAccounts } from '../../services/identity-api'
+import { useSession } from '../../composables/useSession'
 import type { AccountCoverageResponse, AccountSummaryItem } from '../../models/identity'
+import { fetchAccountCoverage, fetchAccounts } from '../../services/identity-api'
+import { CHART_COLORS } from '../../utils/chart-format'
+import { formatDateTimeInTz } from '../../utils/duration-format'
+import EmptyState from '../../components/common/EmptyState.vue'
+import ErrorState from '../../components/common/ErrorState.vue'
+import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
+import Pagination from '../../components/common/Pagination.vue'
+import StatusBadge from '../../components/common/StatusBadge.vue'
+import KpiGrid from '../../components/dashboard/KpiGrid.vue'
+import MetricCard from '../../components/dashboard/MetricCard.vue'
+
+const PAGE_SIZE = 20
 
 const router = useRouter()
 const { token } = useSession()
+const { filters, queryParamsKey, reportTimezone } = useDashboardFilters()
 const { begin } = useRequestCancellation()
 
 const loading = ref(false)
@@ -19,9 +32,47 @@ const page = ref(1)
 const sourceSystemId = ref('')
 const businessDepartmentId = ref('')
 
+const offset = computed(() => (page.value - 1) * PAGE_SIZE)
+
 function fmtPct(v: number | null | undefined): string {
   if (v === null || v === undefined) return '—'
   return `${(v * 100).toFixed(1)}%`
+}
+
+function sourceSystemLabel(source: string | null | undefined): string {
+  if (source === 'large') return '大客户'
+  if (source === 'sme') return '中小客户'
+  if (source === 'pcl') return 'PCL'
+  return source || '未知来源'
+}
+
+function sourceSystemBadgeClass(source: string | null | undefined): string {
+  if (source === 'large') return 'badge info'
+  if (source === 'sme') return 'badge brand'
+  if (source === 'pcl') return 'badge ok'
+  return 'badge neutral'
+}
+
+function dedupLabel(cap: AccountSummaryItem['dedupCapability']): string {
+  if (cap === 'full') return '完整去重'
+  if (cap === 'partial') return '部分去重'
+  return '不可去重'
+}
+
+function dedupStatus(cap: AccountSummaryItem['dedupCapability']): string {
+  if (cap === 'full') return 'complete'
+  if (cap === 'partial') return 'partial'
+  return 'unknown'
+}
+
+function onPageChange(nextOffset: number): void {
+  page.value = Math.floor(nextOffset / PAGE_SIZE) + 1
+}
+
+function resetLocalFilters(): void {
+  sourceSystemId.value = ''
+  businessDepartmentId.value = ''
+  page.value = 1
 }
 
 async function load(): Promise<void> {
@@ -30,15 +81,23 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
+    const deptFilter = businessDepartmentId.value.trim() || filters.value.departmentId || undefined
+    const commonParams = {
+      from: filters.value.from || undefined,
+      to: filters.value.to || undefined,
+      timezone: reportTimezone.value,
+      sourceSystemId: sourceSystemId.value || undefined,
+      businessDepartmentId: deptFilter,
+      workflowId: filters.value.workflowId || undefined,
+    }
     const [cov, list] = await Promise.all([
-      fetchAccountCoverage(token.value, { sourceSystemId: sourceSystemId.value || undefined }, req.signal),
+      fetchAccountCoverage(token.value, commonParams, req.signal),
       fetchAccounts(
         token.value,
         {
-          sourceSystemId: sourceSystemId.value || undefined,
-          businessDepartmentId: businessDepartmentId.value || undefined,
+          ...commonParams,
           page: page.value,
-          pageSize: 20,
+          pageSize: PAGE_SIZE,
         },
         req.signal,
       ),
@@ -49,6 +108,7 @@ async function load(): Promise<void> {
       total.value = list.total
     }
   } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') return
     if (req.isCurrent()) {
       error.value = err instanceof Error ? err.message : '加载账号统计失败'
     }
@@ -57,7 +117,15 @@ async function load(): Promise<void> {
   }
 }
 
-watch([sourceSystemId, businessDepartmentId, page], () => {
+watch([sourceSystemId, businessDepartmentId], () => {
+  if (page.value !== 1) {
+    page.value = 1
+    return
+  }
+  void load()
+})
+
+watch([page, queryParamsKey], () => {
   void load()
 })
 
@@ -67,94 +135,196 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="page-section">
-    <div v-if="coverage" class="card" style="margin-bottom: 16px; padding: 16px">
-      <div style="display: flex; flex-wrap: wrap; gap: 24px">
-        <div>
-          <div class="muted">活跃知易通账号</div>
-          <div class="tabular" style="font-size: 24px; font-weight: 600">{{ coverage.activeAccounts }}</div>
-        </div>
-        <div>
-          <div class="muted">活跃终端（安装实例）</div>
-          <div class="tabular" style="font-size: 24px; font-weight: 600">{{ coverage.activeInstallations }}</div>
-        </div>
-        <div>
-          <div class="muted">有效运行次数</div>
-          <div class="tabular" style="font-size: 24px; font-weight: 600">{{ coverage.executions }}</div>
-        </div>
-        <div>
-          <div class="muted">账号识别率</div>
-          <div class="tabular" style="font-size: 24px; font-weight: 600">{{ fmtPct(coverage.identityCoverage) }}</div>
-        </div>
-        <div>
-          <div class="muted">业务部门识别率</div>
-          <div class="tabular" style="font-size: 24px; font-weight: 600">{{ fmtPct(coverage.departmentCoverage) }}</div>
-        </div>
-        <div>
-          <div class="muted">核验记录 / 唯一成果</div>
-          <div class="tabular" style="font-size: 24px; font-weight: 600">
-            {{ coverage.verifiedRecords }} /
-            {{ coverage.uniqueOutcomes === null ? '不可确定' : coverage.uniqueOutcomes }}
-          </div>
-        </div>
-      </div>
-      <p class="muted" style="margin-top: 8px; font-size: 12px">
-        知易通账号数不等于自然人数；同一账号可在多台终端使用；跨部门活跃账号不可直接相加。
-      </p>
+  <div class="page-stack">
+    <ErrorState v-if="error && !coverage && !items.length" :message="error" @retry="load" />
+
+    <KpiGrid :columns="6">
+      <MetricCard
+        title="活跃知易通账号"
+        :value="coverage?.activeAccounts ?? '—'"
+        :subtext="coverage ? `页面访问 ${coverage.pageVisits} 次` : ''"
+        :accent-color="CHART_COLORS.blue"
+        definition="统计周期内产生有效工作流运行的唯一知易通账号数量。"
+        note="账号数不等于自然人数，同一账号可能在多台终端登录。"
+        :loading="loading && !coverage"
+      />
+      <MetricCard
+        title="活跃终端"
+        :value="coverage?.activeInstallations ?? '—'"
+        subtext="已产生业务运行的安装实例"
+        :accent-color="CHART_COLORS.cyan"
+        definition="统计周期内上报过有效业务运行的插件安装实例数。"
+        :loading="loading && !coverage"
+      />
+      <MetricCard
+        title="有效运行次数"
+        :value="coverage?.executions ?? '—'"
+        :subtext="coverage ? `已识别账号 ${coverage.identifiedRuns} 次` : ''"
+        :accent-color="CHART_COLORS.purple"
+        definition="纳入统计口径的工作流执行总次数。"
+        :loading="loading && !coverage"
+      />
+      <MetricCard
+        title="账号识别率"
+        :value="fmtPct(coverage?.identityCoverage)"
+        :subtext="coverage ? `${coverage.identifiedRuns} / ${coverage.executions} 次运行` : ''"
+        :accent-color="CHART_COLORS.success"
+        definition="能够明确归属到唯一知易通账号的有效运行占比。"
+        denominator="有效运行次数"
+        :loading="loading && !coverage"
+      />
+      <MetricCard
+        title="业务部门识别率"
+        :value="fmtPct(coverage?.departmentCoverage)"
+        :subtext="coverage ? `${coverage.departmentResolvedRuns} / ${coverage.executions} 次运行` : ''"
+        :accent-color="CHART_COLORS.warn"
+        definition="按发生时刻历史部门关系成功解析业务部门的运行占比。"
+        denominator="有效运行次数"
+        :loading="loading && !coverage"
+      />
+      <MetricCard
+        title="核验记录 / 业务量 / 唯一成果"
+        :value="coverage ? `${coverage.verifiedRecords}条 / ${coverage.verifiedItemCount ?? coverage.verifiedRecords}件 / ${coverage.uniqueOutcomes === null ? '不可确定' : coverage.uniqueOutcomes}` : '—'"
+        :subtext="coverage && coverage.repeatedVerifications !== null ? `跨端重复核验 ${coverage.repeatedVerifications} 条` : '记录数、业务件数与去重成果分列展示'"
+        :accent-color="CHART_COLORS.brand"
+        definition="核验记录数（条）、核验业务量（件，按 itemCount 累加）与按跨设备去重键聚合的唯一成果数。"
+        :loading="loading && !coverage"
+      />
+    </KpiGrid>
+
+    <div class="alert-banner info">
+      口径说明：知易通账号数不等于自然人数；同一账号可在多台终端使用，业务成果按跨设备去重键聚合；跨部门活跃账号不可直接相加。
     </div>
 
-    <div class="card" style="padding: 16px">
-      <div style="display: flex; gap: 12px; align-items: center; margin-bottom: 12px; flex-wrap: wrap">
-        <select v-model="sourceSystemId" class="input" style="max-width: 180px">
-          <option value="">全部来源系统</option>
-          <option value="large">large（大客户）</option>
-          <option value="sme">sme（中小客户）</option>
-          <option value="pcl">pcl</option>
-        </select>
-        <input v-model="businessDepartmentId" class="input" placeholder="业务部门 ID 筛选" style="max-width: 220px" />
-        <button class="btn" :disabled="loading" @click="load">刷新</button>
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title-group">
+          <h3 class="card-title">
+            账号明细
+            <span class="badge neutral tabular">{{ total }}</span>
+          </h3>
+          <span class="card-sub">点击任意账号行查看工作流分布、历史部门变更与关联终端</span>
+        </div>
+        <div class="filter-bar" style="margin-bottom: 0">
+          <select v-model="sourceSystemId" class="field-select compact" aria-label="来源系统">
+            <option value="">全部来源系统</option>
+            <option value="large">大客户 (large)</option>
+            <option value="sme">中小客户 (sme)</option>
+            <option value="pcl">PCL (pcl)</option>
+          </select>
+          <input
+            v-model="businessDepartmentId"
+            class="field-input compact"
+            placeholder="按业务部门 ID 筛选"
+            style="width: 190px"
+            @keyup.enter="load"
+          />
+          <button
+            v-if="sourceSystemId || businessDepartmentId"
+            type="button"
+            class="btn sm ghost"
+            @click="resetLocalFilters"
+          >
+            重置
+          </button>
+          <button type="button" class="btn sm ghost" :disabled="loading" @click="load">刷新</button>
+        </div>
       </div>
 
-      <p v-if="error" class="muted" style="color: var(--color-danger, #c0392b)">{{ error }}</p>
-      <div v-else-if="loading" class="muted">加载中...</div>
-      <div v-else-if="!items.length" class="muted">当前范围尚无已识别账号。</div>
-      <table v-else class="data-table" style="width: 100%">
-        <thead>
-          <tr>
-            <th>账号别名</th>
-            <th>来源</th>
-            <th>发生时部门</th>
-            <th>活跃终端</th>
-            <th>运行次数</th>
-            <th>异常运行</th>
-            <th>核验记录</th>
-            <th>唯一成果</th>
-            <th>最近业务时间</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="row in items" :key="row.accountId">
-            <td>{{ row.displayAlias }}</td>
-            <td>{{ row.sourceSystemId || '—' }}</td>
-            <td>{{ row.departmentsInRange.length ? row.departmentsInRange.join(', ') : '待识别部门' }}</td>
-            <td class="tabular">{{ row.activeInstallations }}</td>
-            <td class="tabular">{{ row.executions }}</td>
-            <td class="tabular">{{ row.errorRuns }}</td>
-            <td class="tabular">{{ row.verifiedRecords }}</td>
-            <td class="tabular">{{ row.uniqueOutcomes === null ? '不可确定' : row.uniqueOutcomes }}</td>
-            <td>{{ row.lastBusinessAt || '—' }}</td>
-            <td>
-              <button class="btn btn-sm" @click="router.push(`/accounts/${encodeURIComponent(row.accountId)}`)">详情</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-      <div v-if="total > 20" style="display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px">
-        <button class="btn btn-sm" :disabled="page <= 1" @click="page -= 1">上一页</button>
-        <span class="muted">第 {{ page }} 页 / 共 {{ total }} 个账号</span>
-        <button class="btn btn-sm" :disabled="page * 20 >= total" @click="page += 1">下一页</button>
+      <div v-if="error && items.length" class="alert-banner err" style="margin-bottom: 12px">{{ error }}</div>
+
+      <LoadingSkeleton v-if="loading && !items.length" :rows="6" height="22px" />
+      <div v-else-if="items.length" class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>账号别名</th>
+              <th>来源</th>
+              <th>发生时部门</th>
+              <th>活跃终端</th>
+              <th>运行次数</th>
+              <th>异常运行</th>
+              <th>核验记录（条）</th>
+              <th>核验业务量（件）</th>
+              <th>唯一成果（去重）</th>
+              <th>去重状态</th>
+              <th>最近业务时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="row in items"
+              :key="row.accountId"
+              class="row-clickable"
+              @click="router.push(`/accounts/${encodeURIComponent(row.accountId)}`)"
+            >
+              <td>
+                <div class="wf-cell">
+                  <strong>{{ row.displayAlias }}</strong>
+                  <small>{{ row.accountId }}</small>
+                </div>
+              </td>
+              <td>
+                <span :class="sourceSystemBadgeClass(row.sourceSystemId)">
+                  {{ sourceSystemLabel(row.sourceSystemId) }}
+                </span>
+              </td>
+              <td>
+                <div v-if="row.departmentsInRange.length" class="unit-badges">
+                  <span v-for="dept in row.departmentsInRange" :key="dept" class="badge neutral">{{ dept }}</span>
+                </div>
+                <span v-else class="badge warn">待识别部门</span>
+              </td>
+              <td class="tabular">{{ row.activeInstallations }}</td>
+              <td class="tabular"><strong>{{ row.executions }}</strong></td>
+              <td class="tabular" :class="{ 'err-num': row.errorRuns > 0 }">{{ row.errorRuns }}</td>
+              <td class="tabular">{{ row.verifiedRecords }}</td>
+              <td class="tabular">{{ row.verifiedItemCount ?? row.verifiedRecords }}</td>
+              <td class="tabular">
+                <strong>{{ row.uniqueOutcomes === null ? '不可确定' : row.uniqueOutcomes }}</strong>
+              </td>
+              <td><StatusBadge :status="dedupStatus(row.dedupCapability)" :label="dedupLabel(row.dedupCapability)" /></td>
+              <td class="nowrap muted">{{ formatDateTimeInTz(row.lastBusinessAt, reportTimezone, '—') }}</td>
+              <td>
+                <button
+                  type="button"
+                  class="btn sm ghost"
+                  @click.stop="router.push(`/accounts/${encodeURIComponent(row.accountId)}`)"
+                >
+                  详情
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-    </div>
-  </section>
+      <EmptyState
+        v-else
+        title="当前范围尚无已识别账号"
+        description="请尝试放宽日期范围、来源系统或业务部门筛选条件。"
+        :action-label="sourceSystemId || businessDepartmentId ? '清空筛选' : ''"
+        @action="resetLocalFilters"
+      />
+
+      <Pagination
+        v-if="total > 0"
+        :total="total"
+        :limit="PAGE_SIZE"
+        :offset="offset"
+        @change="onPageChange"
+      />
+    </section>
+  </div>
 </template>
+
+<style scoped>
+.err-num {
+  color: var(--status-error-text);
+  font-weight: 600;
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+</style>
