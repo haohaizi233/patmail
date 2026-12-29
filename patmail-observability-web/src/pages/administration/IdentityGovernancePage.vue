@@ -15,7 +15,11 @@ import StatusBadge from '../../components/common/StatusBadge.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
 
-type ResolutionAction = 'bind_department' | 'register_department' | 'revert_revision'
+type ResolutionAction =
+  | 'bind_department'
+  | 'review_department_observation'
+  | 'register_department'
+  | 'revert_revision'
 
 const { token } = useSession()
 const { hasPermission } = usePermissions()
@@ -29,6 +33,8 @@ const issues = ref<IdentityIssuesResponse | null>(null)
 
 const resAction = ref<ResolutionAction>('bind_department')
 const resTargetId = ref('')
+const resInstallationId = ref('')
+const resDecision = ref<'approve' | 'reject'>('approve')
 const resDepartmentId = ref('')
 const resDeptName = ref('')
 const resParentId = ref('')
@@ -83,6 +89,8 @@ function switchAction(next: ResolutionAction): void {
 
 function resetForm(): void {
   resTargetId.value = ''
+  resInstallationId.value = ''
+  resDecision.value = 'approve'
   resDepartmentId.value = ''
   resDeptName.value = ''
   resParentId.value = ''
@@ -90,6 +98,17 @@ function resetForm(): void {
   resReason.value = ''
   previewResult.value = null
   error.value = ''
+}
+
+function prefillFromObservation(obsRef: string, installationId: string): void {
+  resAction.value = 'review_department_observation'
+  resTargetId.value = obsRef
+  resInstallationId.value = installationId
+  resDecision.value = 'approve'
+  resDepartmentId.value = ''
+  resReason.value = ''
+  previewResult.value = null
+  window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 function prefillFromConflict(accountId: string, departmentId: string | null, validFrom: string): void {
@@ -137,6 +156,12 @@ async function submitResolution(previewOnly: boolean): Promise<void> {
       ...(resDeptName.value.trim() ? { deptName: resDeptName.value.trim() } : {}),
       ...(resParentId.value.trim() ? { parentDepartmentId: resParentId.value.trim() } : {}),
       ...(resEffectiveFrom.value.trim() ? { effectiveFrom: resEffectiveFrom.value.trim() } : {}),
+      ...(resAction.value === 'review_department_observation'
+        ? {
+            decision: resDecision.value,
+            ...(resInstallationId.value.trim() ? { installationId: resInstallationId.value.trim() } : {}),
+          }
+        : {}),
     }
     const res = await applyIdentityResolution(token.value, body)
     if (previewOnly) {
@@ -208,7 +233,15 @@ onMounted(() => {
             :class="{ active: resAction === 'bind_department' }"
             @click="switchAction('bind_department')"
           >
-            绑定账号部门
+            绑定账号当前部门
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            :class="{ active: resAction === 'review_department_observation' }"
+            @click="switchAction('review_department_observation')"
+          >
+            审核候选观测
           </button>
           <button
             type="button"
@@ -229,17 +262,50 @@ onMounted(() => {
         </div>
       </div>
 
+      <p v-if="resAction === 'bind_department'" class="muted" style="font-size: 12px; margin: 0 0 8px">
+        仅调整账号当前及未来部门归属，不会自动确认待审核的候选部门观测证据。如需确认历史观测，请切换至「审核候选观测」。
+      </p>
+
       <div class="res-form-grid">
         <label class="field-label">
-          <span>{{ resAction === 'revert_revision' ? '修订 ID *' : resAction === 'register_department' ? '部门 ID *' : '账号 ID *' }}</span>
+          <span>{{
+            resAction === 'revert_revision'
+              ? '修订 ID *'
+              : resAction === 'register_department'
+                ? '部门 ID *'
+                : resAction === 'review_department_observation'
+                  ? '观测引用 (observationRef) *'
+                  : '账号 ID *'
+          }}</span>
           <input
             v-model="resTargetId"
             class="field-input"
-            :placeholder="resAction === 'revert_revision' ? '输入要撤回的 revisionId' : resAction === 'register_department' ? '如 dept_ip' : '如 acct_xxx'"
+            :placeholder="
+              resAction === 'revert_revision'
+                ? '输入要撤回的 revisionId'
+                : resAction === 'register_department'
+                  ? '如 dept_ip'
+                  : resAction === 'review_department_observation'
+                    ? '如 dobs_xxx'
+                    : '如 acct_xxx'
+            "
           />
         </label>
 
-        <label v-if="resAction !== 'revert_revision'" class="field-label">
+        <label v-if="resAction === 'review_department_observation'" class="field-label">
+          <span>终端 ID（可选）</span>
+          <input v-model="resInstallationId" class="field-input" placeholder="多设备同 ref 时必填" />
+        </label>
+
+        <label v-if="resAction === 'review_department_observation'" class="field-label">
+          <span>审核结论</span>
+          <select v-model="resDecision" class="field-input">
+            <option value="approve">批准并绑定部门</option>
+            <option value="reject">驳回（保持未归属）</option>
+          </select>
+        </label>
+
+        <label v-if="resAction !== 'revert_revision' && !(resAction === 'review_department_observation' && resDecision === 'reject')" class="field-label">
           <span>业务部门 ID</span>
           <input v-model="resDepartmentId" class="field-input" placeholder="如 dept_ip_patent" />
         </label>
@@ -289,6 +355,8 @@ onMounted(() => {
           <div v-if="previewResult.action"><span class="muted">操作类型：</span><code class="mono">{{ String(previewResult.action) }}</code></div>
           <div v-if="previewResult.targetId"><span class="muted">目标 ID：</span><code class="mono">{{ String(previewResult.targetId) }}</code></div>
           <div v-if="previewResult.departmentId"><span class="muted">业务部门：</span><code class="mono">{{ String(previewResult.departmentId) }}</code></div>
+          <div v-if="previewResult.affectedEvents !== undefined"><span class="muted">影响事件/运行：</span><span class="tabular">{{ String(previewResult.affectedEvents) }} / {{ String(previewResult.affectedRuns ?? 0) }}</span></div>
+          <div v-if="previewResult.affectedTimeRange"><span class="muted">影响时间段：</span><span class="mono">{{ String((previewResult.affectedTimeRange as Record<string, unknown>).earliestOccurredAt ?? '—') }} ~ {{ String((previewResult.affectedTimeRange as Record<string, unknown>).latestOccurredAt ?? '—') }}</span></div>
           <div v-if="previewResult.status"><span class="muted">校验状态：</span>{{ String(previewResult.status) }}</div>
         </div>
         <details class="preview-raw">
@@ -399,10 +467,11 @@ onMounted(() => {
                 <th>采集方式</th>
                 <th>解析状态</th>
                 <th>观测时间</th>
+                <th v-if="hasPermission('identity:resolutions:write')">操作</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="obs in issues.departmentObservationIssues" :key="obs.observation_ref">
+              <tr v-for="obs in issues.departmentObservationIssues" :key="`${obs.installation_id}-${obs.observation_ref}`">
                 <td class="mono">{{ obs.observation_ref }}</td>
                 <td>{{ obs.source_system_id }}</td>
                 <td class="mono">{{ obs.subject_ref }}</td>
@@ -410,6 +479,15 @@ onMounted(() => {
                 <td>{{ observationMethodLabel(obs.method) }}</td>
                 <td><StatusBadge :status="obs.resolution_state" :label="departmentStateLabel(obs.resolution_state)" /></td>
                 <td class="nowrap muted">{{ formatDateTimeInTz(obs.observed_at, reportTimezone, obs.observed_at) }}</td>
+                <td v-if="hasPermission('identity:resolutions:write')">
+                  <button
+                    type="button"
+                    class="btn sm ghost"
+                    @click="prefillFromObservation(obs.observation_ref, obs.installation_id)"
+                  >
+                    审核
+                  </button>
+                </td>
               </tr>
             </tbody>
           </table>

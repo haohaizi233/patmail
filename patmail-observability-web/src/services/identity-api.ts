@@ -38,6 +38,7 @@ export function fetchAccounts(
     businessDepartmentId?: string
     includeDescendants?: boolean
     workflowId?: string
+    q?: string
     page?: number
     pageSize?: number
   } = {},

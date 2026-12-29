@@ -436,7 +436,7 @@ jobs:
   chromium-observability-e2e:
     name: Chromium Observability E2E (PostgreSQL 16)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16-alpine
@@ -460,6 +460,7 @@ jobs:
           cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
       - name: 缓存 Playwright 浏览器
+        id: playwright-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
@@ -481,7 +482,8 @@ jobs:
           PYTHON_CMD: python
         run: |
           node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
-          npx playwright install --with-deps chromium
+          timeout 180 npx playwright install-deps chromium || timeout 180 npx playwright install-deps chromium
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then npx playwright install chromium; fi
           xvfb-run -a node tests/e2e/observability-fullstack.e2e.mjs
           xvfb-run -a node tests/e2e/observability-business-ui.e2e.mjs
           xvfb-run -a node tests/e2e/observability-monthly-hague-ui.e2e.mjs
@@ -510,7 +512,7 @@ jobs:
   chromium-observability-console-e2e:
     name: Chromium Observability Console E2E (PostgreSQL 16)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16-alpine
@@ -534,6 +536,7 @@ jobs:
           cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
       - name: 缓存 Playwright 浏览器
+        id: playwright-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
@@ -555,7 +558,8 @@ jobs:
           PYTHON_CMD: python
         run: |
           node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
-          npx playwright install --with-deps chromium
+          timeout 180 npx playwright install-deps chromium || timeout 180 npx playwright install-deps chromium
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then npx playwright install chromium; fi
           xvfb-run -a node tests/e2e/observability-phase11-1-pilot-drill.e2e.mjs
           xvfb-run -a node tests/e2e/observability-phase12-0-web-ui.e2e.mjs
           xvfb-run -a node tests/e2e/observability-phase12-1-dashboard.e2e.mjs
@@ -603,6 +607,7 @@ jobs:
           cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
       - name: 缓存 Playwright 浏览器
+        id: playwright-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
@@ -619,7 +624,8 @@ jobs:
           PYTHON_CMD: python
         run: |
           node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
-          npx playwright install --with-deps chromium
+          timeout 180 npx playwright install-deps chromium || timeout 180 npx playwright install-deps chromium
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then npx playwright install chromium; fi
           xvfb-run -a node tests/e2e/observability-f3-chromium-idb-faults.e2e.mjs
       - name: Upload AC1178 Chromium IDB evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -656,6 +662,7 @@ jobs:
           cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
       - name: 缓存 Playwright 浏览器
+        id: playwright-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
@@ -672,7 +679,8 @@ jobs:
           PYTHON_CMD: python
         run: |
           node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
-          npx playwright install --with-deps chromium
+          timeout 180 npx playwright install-deps chromium || timeout 180 npx playwright install-deps chromium
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then npx playwright install chromium; fi
           for tier in 1000 10000 overload recovery; do
             xvfb-run -a node tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs --tier "$tier"
           done
@@ -715,6 +723,7 @@ jobs:
           cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
       - name: 缓存 Playwright 浏览器
+        id: playwright-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
@@ -731,7 +740,8 @@ jobs:
           PYTHON_CMD: python
         run: |
           node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
-          npx playwright install --with-deps chromium
+          timeout 180 npx playwright install-deps chromium || timeout 180 npx playwright install-deps chromium
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then npx playwright install chromium; fi
           xvfb-run -a node tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs --tier 50000
       - name: Upload AC1203 SDK tier=50000 evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

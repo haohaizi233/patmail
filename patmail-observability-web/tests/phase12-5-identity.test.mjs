@@ -79,3 +79,27 @@ test('Phase 12.5-R CreateRemoteSyncModal gates account and business_department s
   assert.ok(modal.includes('v-if="canCreateAccountRemoteSync"'))
   assert.ok(modal.includes('v-if="canCreateBusinessDeptRemoteSync"'))
 })
+
+test('Phase 12.5-R2 OverviewPage and WorkflowEfficiencyPage do not fall back on legitimate empty Phase 12.1 items', () => {
+  const overview = readFileSync(resolve(webRoot, 'src/pages/management/OverviewPage.vue'), 'utf8')
+  const wf = readFileSync(resolve(webRoot, 'src/pages/management/WorkflowEfficiencyPage.vue'), 'utf8')
+  assert.ok(overview.includes('res.summary !== undefined || res.organizationId !== undefined'))
+  assert.ok(wf.includes('res.summary !== undefined || res.organizationId !== undefined'))
+})
+
+test('Phase 12.5-R2 IdentityGovernancePage exposes review_department_observation tab and affected counts', () => {
+  const gov = readFileSync(resolve(webRoot, 'src/pages/administration/IdentityGovernancePage.vue'), 'utf8')
+  assert.ok(gov.includes('review_department_observation'))
+  assert.ok(gov.includes('审核候选观测'))
+  assert.ok(gov.includes('affectedEvents'))
+  assert.ok(gov.includes('affectedRuns'))
+})
+
+test('Phase 12.5-R2 CreateRemoteSyncModal uses server-backed debounced account search and pagination', () => {
+  const modal = readFileSync(resolve(webRoot, 'src/components/CreateRemoteSyncModal.vue'), 'utf8')
+  const api = readFileSync(resolve(webRoot, 'src/services/identity-api.ts'), 'utf8')
+  assert.ok(api.includes('q?: string'))
+  assert.ok(modal.includes('ACCOUNT_PAGE_SIZE = 50'))
+  assert.ok(modal.includes('selectedAccountMeta'))
+  assert.ok(modal.includes('accountLoadError'))
+})

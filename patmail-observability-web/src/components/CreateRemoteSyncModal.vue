@@ -82,8 +82,16 @@ const confirmLargeScope = ref(false)
 const installations = ref<InstallationItem[]>([])
 const installationsLoading = ref(false)
 const accountOptions = ref<AccountSummaryItem[]>([])
+const accountTotal = ref(0)
+const accountPage = ref(1)
+const ACCOUNT_PAGE_SIZE = 50
+const accountsLoading = ref(false)
+const accountLoadError = ref('')
 const selectedAccountIds = ref<string[]>([])
+const selectedAccountMeta = ref<Record<string, AccountSummaryItem>>({})
 const accountSearch = ref('')
+let accountSearchTimer: ReturnType<typeof setTimeout> | null = null
+let accountReqSeq = 0
 const businessDeptOptions = ref<DepartmentTreeNode[]>([])
 const businessDepartmentId = ref('')
 const includeDescendants = ref(true)
@@ -122,21 +130,44 @@ function applyDatePreset(kind: 'all' | 'today' | '3d' | '7d'): void {
   }
 }
 
+async function loadAccountPage(page = 1): Promise<void> {
+  if (!token.value) return
+  const seq = ++accountReqSeq
+  accountsLoading.value = true
+  accountLoadError.value = ''
+  try {
+    const q = accountSearch.value.trim() || undefined
+    const res = await fetchAccounts(token.value, { q, page, pageSize: ACCOUNT_PAGE_SIZE })
+    if (seq !== accountReqSeq) return
+    accountOptions.value = res.items ?? []
+    accountTotal.value = Number(res.total ?? accountOptions.value.length)
+    accountPage.value = Number(res.page ?? page)
+    for (const item of accountOptions.value) {
+      selectedAccountMeta.value[item.accountId] = item
+    }
+  } catch (err) {
+    if (seq !== accountReqSeq) return
+    accountOptions.value = []
+    accountLoadError.value = err instanceof Error ? err.message : '加载授权账号列表失败'
+  } finally {
+    if (seq === accountReqSeq) accountsLoading.value = false
+  }
+}
+
 async function loadDevices(): Promise<void> {
   if (!token.value) return
   installationsLoading.value = true
   try {
-    const [instRes, acctRes, deptRes] = await Promise.allSettled([
+    const [instRes, deptRes] = await Promise.allSettled([
       fetchInstallations(token.value),
-      fetchAccounts(token.value, { page: 1, pageSize: 200 }),
       fetchDepartmentTree(token.value, { includeDescendants: true }),
     ])
     installations.value = instRes.status === 'fulfilled' ? (instRes.value.items ?? []) : []
-    accountOptions.value = acctRes.status === 'fulfilled' ? (acctRes.value.items ?? []) : []
     businessDeptOptions.value = deptRes.status === 'fulfilled' ? (deptRes.value.nodes ?? []) : []
   } finally {
     installationsLoading.value = false
   }
+  await loadAccountPage(1)
 }
 
 watch(
@@ -154,7 +185,10 @@ watch(
     manualIdsText.value = ''
     deviceSearch.value = ''
     accountSearch.value = ''
+    accountPage.value = 1
+    accountLoadError.value = ''
     selectedAccountIds.value = []
+    selectedAccountMeta.value = {}
     businessDepartmentId.value = ''
     includeDescendants.value = true
     workflowSearch.value = ''
@@ -273,24 +307,27 @@ function toggleWorkflow(wfId: string): void {
   else selectedWorkflowIds.value.push(wfId)
 }
 
-const filteredAccounts = computed(() => {
-  const q = accountSearch.value.trim().toLowerCase()
-  if (!q) return accountOptions.value
-  return accountOptions.value.filter(a => {
-    return (
-      a.accountId.toLowerCase().includes(q) ||
-      a.displayAlias.toLowerCase().includes(q) ||
-      (a.sourceSystemId || '').toLowerCase().includes(q) ||
-      a.departmentsInRange.some(d => d.toLowerCase().includes(q))
-    )
-  })
+const accountTotalPages = computed(() => Math.max(1, Math.ceil(accountTotal.value / ACCOUNT_PAGE_SIZE)))
+
+watch(accountSearch, () => {
+  if (!props.open) return
+  if (accountSearchTimer) clearTimeout(accountSearchTimer)
+  accountSearchTimer = setTimeout(() => {
+    void loadAccountPage(1)
+  }, 250)
 })
 
-function toggleAccount(id: string): void {
+function toggleAccount(item: AccountSummaryItem): void {
+  const id = item.accountId
+  selectedAccountMeta.value[id] = item
   const idx = selectedAccountIds.value.indexOf(id)
   if (idx >= 0) selectedAccountIds.value.splice(idx, 1)
   else if (targetKind.value === 'account') selectedAccountIds.value = [id]
   else selectedAccountIds.value.push(id)
+}
+
+function removeSelectedAccount(id: string): void {
+  selectedAccountIds.value = selectedAccountIds.value.filter(x => x !== id)
 }
 
 function buildTarget() {
@@ -561,24 +598,49 @@ async function submitCreate(): Promise<void> {
 
         <div v-else-if="targetKind === 'account' || targetKind === 'accounts'" class="picker-box">
           <div class="picker-toolbar">
-            <input v-model="accountSearch" class="field-input compact" placeholder="搜索账号别名、来源或部门…" style="flex: 1" />
-            <button type="button" class="btn sm ghost" @click="selectedAccountIds = []">清空</button>
+            <input
+              v-model="accountSearch"
+              class="field-input compact"
+              placeholder="服务端搜索账号 ID、别名、来源或部门…"
+              style="flex: 1"
+              @keydown.enter.prevent="loadAccountPage(1)"
+            />
+            <button type="button" class="btn sm ghost" :disabled="accountsLoading" @click="loadAccountPage(1)">搜索</button>
+            <button type="button" class="btn sm ghost" @click="selectedAccountIds = []">清空已选</button>
           </div>
-          <div v-if="filteredAccounts.length" class="device-list">
-            <label v-for="a in filteredAccounts" :key="a.accountId" class="device-row">
+          <div v-if="selectedAccountIds.length" style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px">
+            <span v-for="sid in selectedAccountIds" :key="sid" class="pill-btn active" style="font-size: 11px; padding: 2px 8px">
+              {{ selectedAccountMeta[sid]?.displayAlias || sid }}
+              <button type="button" class="link-btn" style="margin-left: 4px; color: inherit" @click="removeSelectedAccount(sid)">×</button>
+            </span>
+          </div>
+          <div v-if="accountLoadError" class="alert-banner warn" role="alert" style="font-size: 12px">
+            <span>{{ accountLoadError }}</span>
+            <button type="button" class="btn sm ghost" @click="loadAccountPage(accountPage)">重试</button>
+          </div>
+          <div v-else-if="accountsLoading" class="muted" style="font-size: 12px; margin: 4px 0">正在查询授权账号…</div>
+          <div v-else-if="accountOptions.length" class="device-list">
+            <label v-for="a in accountOptions" :key="a.accountId" class="device-row">
               <input
                 :type="targetKind === 'account' ? 'radio' : 'checkbox'"
                 :checked="selectedAccountIds.includes(a.accountId)"
-                @change="toggleAccount(a.accountId)"
+                @change="toggleAccount(a)"
               />
               <span class="device-main">
                 <strong>{{ a.displayAlias }}</strong>
-                <small class="muted">{{ a.sourceSystemId || '未知来源' }} · {{ a.departmentsInRange.join('/') || '待识别部门' }}</small>
+                <small class="muted">{{ a.accountId }} · {{ a.sourceSystemId || '未知来源' }} · {{ a.departmentsInRange.join('/') || '待识别部门' }}</small>
               </span>
               <span class="device-meta">{{ a.activeInstallations }} 台 · {{ a.executions }} 次</span>
             </label>
           </div>
-          <p v-else class="muted" style="font-size: 12px; margin: 4px 0">暂无已识别账号可选。</p>
+          <p v-else class="muted" style="font-size: 12px; margin: 4px 0">未找到匹配的授权账号。</p>
+          <div v-if="accountTotal > 0" class="picker-toolbar" style="justify-content: space-between; font-size: 12px; margin-top: 6px">
+            <span class="muted">第 {{ accountPage }} / {{ accountTotalPages }} 页 · 共 {{ accountTotal }} 个授权账号</span>
+            <div style="display: flex; gap: 6px">
+              <button type="button" class="btn sm ghost" :disabled="accountPage <= 1 || accountsLoading" @click="loadAccountPage(accountPage - 1)">上一页</button>
+              <button type="button" class="btn sm ghost" :disabled="accountPage >= accountTotalPages || accountsLoading" @click="loadAccountPage(accountPage + 1)">下一页</button>
+            </div>
+          </div>
         </div>
 
         <div v-else-if="targetKind === 'business_department'" class="picker-box">

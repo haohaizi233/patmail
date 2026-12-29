@@ -56,7 +56,8 @@ async function load(): Promise<void> {
     )
     if (!req.isCurrent()) return
     const items = Array.isArray(res?.items) ? res.items : []
-    if (items.length > 0 && 'displayName' in items[0]) {
+    // CR-03: Legitimate empty ranking response from Phase 12.1 API must stay empty (never fall back to legacy /metrics/workflows).
+    if (res && Array.isArray(res.items) && (res.summary !== undefined || res.organizationId !== undefined || (items.length > 0 && 'displayName' in items[0]))) {
       data.value = res
       return
     }
