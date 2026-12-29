@@ -7,9 +7,9 @@ import { createServer } from 'vite'
 // Fresh isolated browser, synthetic diagnostic records, no business executor calls.
 const output = path.resolve('test-results/hague-diagnostics-ui')
 await mkdir(output, { recursive: true })
-const server = await createServer({ server: { host: '127.0.0.1', port: 0, watch: null }, optimizeDeps: { entries: ['tests/e2e/hague-harness.html'] } })
+const server = await createServer({ server: { host: '127.0.0.1', port: 0, watch: null, hmr: false }, optimizeDeps: { entries: ['tests/e2e/hague-harness.html'] } })
 await server.listen()
-const browser = await chromium.launch({ executablePath: process.env.HAGUE_TEST_CHROME, headless: true })
+const browser = await chromium.launch({ executablePath: process.env.HAGUE_TEST_CHROME, headless: true, args: ['--disable-dev-shm-usage'] })
 const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, acceptDownloads: true })
 const external = []
 await context.route(/^https?:/, route => {

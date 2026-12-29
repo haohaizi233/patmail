@@ -8,9 +8,9 @@ import { resultPath } from './support/paths.mjs'
 
 // UI integration only: all external requests are denied; every destination reply is synthetic.
 const fixture=await createHagueFixture({designCount:2})
-const server=await createServer({server:{host:'127.0.0.1',port:0,watch:null},optimizeDeps:{entries:['tests/e2e/hague-harness.html']}})
+const server=await createServer({server:{host:'127.0.0.1',port:0,watch:null,hmr:false},optimizeDeps:{entries:['tests/e2e/hague-harness.html']}})
 await server.listen()
-const browser=await chromium.launch({executablePath:process.env.HAGUE_TEST_CHROME,headless:true})
+const browser=await chromium.launch({executablePath:process.env.HAGUE_TEST_CHROME,headless:true,args:['--disable-dev-shm-usage']})
 const context=await browser.newContext({viewport:{width:1440,height:1000}})
 context.setDefaultTimeout(15_000)
 await context.route(/^https?:/,route=>new URL(route.request().url()).hostname==='127.0.0.1'?route.continue():route.abort())
