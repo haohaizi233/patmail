@@ -130,9 +130,9 @@ describe('Phase 12.5 IDB v3, identityScope filter & cross-org quarantine (T22-T2
           db.close()
           resolve()
         }
-        tx.onerror = () => reject(tx.error)
+        tx.onerror = () => reject(tx.error ?? new Error('idb_tx_failed'))
       }
-      req.onerror = () => reject(req.error)
+      req.onerror = () => reject(req.error ?? new Error('idb_open_failed'))
     })
 
     const store = new TelemetryOutboxStore({ indexedDB: factory, dbName })

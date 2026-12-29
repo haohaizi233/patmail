@@ -332,7 +332,7 @@ def test_t39_old_client_without_identity_scope_v1_marked_unsupported(managed_db_
     with app.state.db.transaction() as conn:
         cur = conn.cursor()
         cur.execute("SELECT account_id FROM telemetry_accounts WHERE organization_id = 'org-rs-125'")
-        acct_a = str(cur.fetchone()[0])
+        acct_a = str(cur.fetchone()["account_id"])
     assert accts is not None
 
     cmd = _create_scoped_cmd(client, hdrs, {"kind": "account", "accountIds": [acct_a]}, "k-t39-old")
@@ -347,12 +347,14 @@ def test_t39_old_client_without_identity_scope_v1_marked_unsupported(managed_db_
     with app.state.db.transaction() as conn:
         cur = conn.cursor()
         cur.execute(
-            "SELECT status, wait_reason FROM sync_command_targets WHERE command_id = ? AND installation_id = 'D-OLD'",
+            app.state.db.adapt_sql(
+                "SELECT status, wait_reason FROM sync_command_targets WHERE command_id = ? AND installation_id = 'D-OLD'"
+            ),
             (cmd["commandId"],),
         )
         row = cur.fetchone()
-        assert str(row[0]) == "unsupported"
-        assert str(row[1]) == "client_missing_identity_scope_v1"
+        assert str(row["status"]) == "unsupported"
+        assert str(row["wait_reason"]) == "client_missing_identity_scope_v1"
 
 
 @pytest.mark.dual_backend

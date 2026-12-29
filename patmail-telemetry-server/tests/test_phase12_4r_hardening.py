@@ -579,8 +579,8 @@ def test_r01_dual_backend_concurrent_cancel_and_ingest(managed_db_url: str) -> N
         assert i_code == "COMMAND_CANCELLED"
         with app.state.db.transaction() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT COUNT(*) FROM telemetry_events WHERE installation_id = 'dev-race'")
-            assert int(cur.fetchone()[0]) == 0
+            cur.execute("SELECT COUNT(*) AS cnt FROM telemetry_events WHERE installation_id = 'dev-race'")
+            assert int(cur.fetchone()["cnt"]) == 0
 
     # After both settle, ANY brand-new batch MUST be rejected 409 COMMAND_CANCELLED
     after_evs = _make_events("dev-race", "after", 2, stamp, start_seq=10)

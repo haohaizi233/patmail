@@ -261,25 +261,25 @@ def cmd_identity_audit(args: argparse.Namespace) -> int:
     with repo.db.transaction() as conn:
         cur = conn.cursor()
         cur.execute(
-            repo.db.adapt_sql("SELECT COUNT(*) FROM telemetry_accounts WHERE organization_id = ?"),
+            repo.db.adapt_sql("SELECT COUNT(*) AS cnt FROM telemetry_accounts WHERE organization_id = ?"),
             (org_id,),
         )
-        accounts = int(cur.fetchone()[0])
+        accounts = int(cur.fetchone()["cnt"])
         cur.execute(
-            repo.db.adapt_sql("SELECT COUNT(*) FROM account_installations WHERE organization_id = ?"),
+            repo.db.adapt_sql("SELECT COUNT(*) AS cnt FROM account_installations WHERE organization_id = ?"),
             (org_id,),
         )
-        account_installs = int(cur.fetchone()[0])
+        account_installs = int(cur.fetchone()["cnt"])
         cur.execute(
             repo.db.adapt_sql(
                 "SELECT account_state, COUNT(*) AS cnt FROM event_attributions WHERE organization_id = ? GROUP BY account_state"
             ),
             (org_id,),
         )
-        by_state = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+        by_state = {str(r["account_state"]): int(r["cnt"]) for r in cur.fetchall()}
         cur.execute(
             repo.db.adapt_sql(
-                "SELECT COUNT(*), SUM(CASE WHEN has_stable_key = 1 THEN 1 ELSE 0 END) "
+                "SELECT COUNT(*) AS total_cnt, SUM(CASE WHEN has_stable_key = 1 THEN 1 ELSE 0 END) AS keyed_cnt "
                 "FROM business_outcome_facts WHERE organization_id = ?"
             ),
             (org_id,),
@@ -287,11 +287,11 @@ def cmd_identity_audit(args: argparse.Namespace) -> int:
         bof_row = cur.fetchone()
         cur.execute(
             repo.db.adapt_sql(
-                "SELECT COUNT(*) FROM account_department_history WHERE organization_id = ? AND status = 'conflict'"
+                "SELECT COUNT(*) AS cnt FROM account_department_history WHERE organization_id = ? AND status = 'conflict'"
             ),
             (org_id,),
         )
-        dept_conflicts = int(cur.fetchone()[0])
+        dept_conflicts = int(cur.fetchone()["cnt"])
     print(
         json.dumps(
             {
@@ -299,8 +299,8 @@ def cmd_identity_audit(args: argparse.Namespace) -> int:
                 "telemetryAccounts": accounts,
                 "accountInstallations": account_installs,
                 "eventAttributionsByState": by_state,
-                "businessOutcomeFacts": int(bof_row[0] or 0),
-                "keyedOutcomeFacts": int(bof_row[1] or 0),
+                "businessOutcomeFacts": int(bof_row["total_cnt"] or 0),
+                "keyedOutcomeFacts": int(bof_row["keyed_cnt"] or 0),
                 "departmentConflicts": dept_conflicts,
             },
             indent=2,
@@ -330,7 +330,11 @@ def cmd_rebuild_attributions(args: argparse.Namespace) -> int:
         drift = 0
         updated = 0
         for r in runs:
-            inst_id, run_id, cur_acct, cur_state, cur_dept = r[0], r[1], r[2], r[3], r[4]
+            inst_id = r["installation_id"]
+            run_id = r["run_id"]
+            cur_acct = r["account_id"]
+            cur_state = r["account_state"]
+            cur_dept = r["business_department_id"]
             cur.execute(
                 repo.db.adapt_sql(
                     "SELECT ea.account_id, ea.account_state, ea.business_department_id, ea.department_state "
@@ -344,15 +348,15 @@ def cmd_rebuild_attributions(args: argparse.Namespace) -> int:
             arows = cur.fetchall()
             if not arows:
                 continue
-            distinct_accts = {str(a[0]) for a in arows if a[0] and str(a[1]) == "resolved"}
-            has_conflict = any(str(a[1]) == "conflict" for a in arows) or len(distinct_accts) > 1
+            distinct_accts = {str(a["account_id"]) for a in arows if a["account_id"] and str(a["account_state"]) == "resolved"}
+            has_conflict = any(str(a["account_state"]) == "conflict" for a in arows) or len(distinct_accts) > 1
             if has_conflict:
                 exp_acct, exp_state, exp_dept, exp_dstate = None, "conflict", None, "conflict"
             else:
-                picked = next((a for a in arows if a[0] and str(a[1]) == "resolved"), arows[0])
-                exp_acct, exp_state = picked[0], str(picked[1] or "unknown")
-                dp = next((a for a in arows if a[2]), picked)
-                exp_dept, exp_dstate = dp[2], str(dp[3] or "unassigned")
+                picked = next((a for a in arows if a["account_id"] and str(a["account_state"]) == "resolved"), arows[0])
+                exp_acct, exp_state = picked["account_id"], str(picked["account_state"] or "unknown")
+                dp = next((a for a in arows if a["business_department_id"]), picked)
+                exp_dept, exp_dstate = dp["business_department_id"], str(dp["department_state"] or "unassigned")
             if (cur_acct != exp_acct) or (cur_state != exp_state) or (cur_dept != exp_dept):
                 drift += 1
                 if not dry_run and not verify_only:

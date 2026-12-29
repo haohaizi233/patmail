@@ -81,10 +81,10 @@ def test_t25_concurrent_first_bind_same_account_3_devices(managed_db_url: str) -
 
     with app.state.db.transaction() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM telemetry_accounts WHERE organization_id = 'org-id-125'")
-        assert int(cur.fetchone()[0]) == 1
-        cur.execute("SELECT COUNT(*) FROM account_installations WHERE organization_id = 'org-id-125'")
-        assert int(cur.fetchone()[0]) == 3
+        cur.execute("SELECT COUNT(*) AS cnt FROM telemetry_accounts WHERE organization_id = 'org-id-125'")
+        assert int(cur.fetchone()["cnt"]) == 1
+        cur.execute("SELECT COUNT(*) AS cnt FROM account_installations WHERE organization_id = 'org-id-125'")
+        assert int(cur.fetchone()["cnt"]) == 3
 
 
 @pytest.mark.dual_backend
@@ -220,11 +220,11 @@ def test_t13_t14_dept_heartbeat_dedup_late_arrival_and_conflict(managed_db_url: 
     with app.state.db.transaction() as conn:
         cur = conn.cursor()
         cur.execute("SELECT current_business_department_id FROM telemetry_accounts WHERE organization_id = 'org-id-125'")
-        assert str(cur.fetchone()[0]) == "Q"
+        assert str(cur.fetchone()["current_business_department_id"]) == "Q"
         cur.execute(
-            "SELECT COUNT(*) FROM account_department_history WHERE organization_id = 'org-id-125' AND status = 'conflict'"
+            "SELECT COUNT(*) AS cnt FROM account_department_history WHERE organization_id = 'org-id-125' AND status = 'conflict'"
         )
-        assert int(cur.fetchone()[0]) >= 1
+        assert int(cur.fetchone()["cnt"]) >= 1
 
 
 @pytest.mark.dual_backend
