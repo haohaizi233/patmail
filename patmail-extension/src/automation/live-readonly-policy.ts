@@ -6,6 +6,7 @@ export const LIVE_WRITE_CALLS = [
   'LimitMailCustomer',
   'SaveMailInfo',
   'SaveMailRalteCaseFile',
+  'InsSelectFiles',
   'MailSubmit',
   'FlowSubmit',
   'EndEmailFlowd'

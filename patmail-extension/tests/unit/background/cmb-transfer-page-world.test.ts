@@ -124,7 +124,11 @@ describe('cmb-transfer-page-world', () => {
     let savedCc = ''
     let savedBcc = ''
     let boundFileIds = ''
+    let boundFileNames = ''
+    let boundLogPage = ''
+    let mailFileCalls = 0
     let submittedNextCode = ''
+    const REBOUND_NEW_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
@@ -152,9 +156,17 @@ describe('cmb-transfer-page-world', () => {
         })
       }
       if (params.Call === 'GetMailFile') {
+        mailFileCalls += 1
+        // Simulate real EASY .66 behavior: InsSelectFiles creates a brand new mail-attachment file_id.
+        const rows = mailFileCalls >= 2
+          ? [
+              { file_id: FILE_1, file_name: 'PA260001CN-专利申请受理通知书.pdf', file_type: '专利申请受理通知书' },
+              { file_id: REBOUND_NEW_ID, file_name: 'PA260001CN-递交文件合并档.pdf', file_type: '递交文件合并档' },
+            ]
+          : [{ file_id: FILE_1, file_name: 'PA260001CN-专利申请受理通知书.pdf', file_type: '专利申请受理通知书' }]
         return Response.json({
           ClientInfo: { IsLogin: true, Status: true },
-          TableRows: [{ file_id: FILE_1, file_name: '受理通知书.pdf' }],
+          TableRows: rows,
         })
       }
       if (params.Call === 'GetCaseContact') {
@@ -172,15 +184,22 @@ describe('cmb-transfer-page-world', () => {
           Signature: [{ signature_name: '张志梅', signature_content: '<p>张志梅</p>' }],
         })
       }
-      if (params.Call === 'GetSearchFiles') {
+      if (params.Call === 'GetAllFiles') {
         return Response.json({
           ClientInfo: { IsLogin: true, Status: true },
-          rows: [{ file_id: FILE_EXTRA, file_name: '递交文件合并档.pdf', file_desc: '递交文件合并档' }],
+          TableRows: [
+            { file_id: FILE_EXTRA, case_volume: 'PA260001CN', file_name: '递交文件合并档.pdf', file_desc: '递交文件合并档' },
+          ],
         })
       }
-      if (params.Call === 'SaveMailRalteCaseFile') {
+      if (params.Call === 'InsSelectFiles') {
         boundFileIds = params.file_ids
+        boundFileNames = params.file_names
+        boundLogPage = params.log_pagename
         return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'SaveMailRalteCaseFile') {
+        throw new Error('SaveMailRalteCaseFile must not be used to attach new case files')
       }
       if (params.Call === 'SaveMailInfo') {
         savedBody = params.mail_body
@@ -224,7 +243,13 @@ describe('cmb-transfer-page-world', () => {
     expect(res.ok).toBe(true)
     expect(res.receipt?.status).toBe('submitted')
     expect(res.receipt?.mailId).toBe(MAIL_ID)
-    expect(boundFileIds).toBe(`${FILE_1};${FILE_EXTRA}`)
+    expect(boundFileIds).toBe(FILE_EXTRA)
+    expect(boundFileNames).toBe('PA260001CN-递交文件合并档.pdf')
+    expect(boundLogPage).toBe('SelectAllFiles.aspx')
+    expect(res.receipt?.attachmentNames).toEqual([
+      'PA260001CN-专利申请受理通知书.pdf',
+      'PA260001CN-递交文件合并档.pdf',
+    ])
     expect(savedTo).toBe('zhangmihao2@cmbchina.com(zhangmihao2@cmbchina.com);')
     expect(savedCc).toBe('miaoyang_sz@cmbchina.com(miaoyang_sz@cmbchina.com);严有强(yanyouqiang@cmbchina.com);')
     expect(savedBcc).toBe('csm24@centips.com(csm24@centips.com);sjhcip23@centips.com(sjhcip23@centips.com);')
@@ -314,6 +339,211 @@ describe('cmb-transfer-page-world', () => {
     const params = buildCmbCaseSearchParams('PA260001CN')
     expect(params.case_volume).toBe('PA260001CN')
     expect(params.fileclass).toBe('')
+  })
+
+  it('falls back to GetSearchFiles when GetAllFiles is empty and filters to PDF when onlyPdf is true', async () => {
+    const FILE_ZIP = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const FILE_PDF_NEW = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    let boundFileIds = ''
+    let boundFileNames = ''
+    let searchFallbackCalls = 0
+    let mailFileCalls = 0
+
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'MailinfoInit') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          mailsettinglist: [{ mailset_id: MAILSET_ID, SMTPFromEmail: 'sjhcip23@centips.com', is_default: true }],
+        })
+      }
+      if (params.Call === 'GetMailInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          MailInfo: [{
+            mail_id: MAIL_ID,
+            customer_id: CUST_ID,
+            mail_type_id: MAIL_TYPE_1,
+            mailset_id: MAILSET_ID,
+            mail_subject: '递交报告',
+            mail_body: '<p>正文</p>',
+            is_zip: '0',
+          }],
+        })
+      }
+      if (params.Call === 'GetMailFile') {
+        mailFileCalls += 1
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRows: mailFileCalls >= 2
+            ? [
+                { file_id: FILE_1, file_name: 'PA260001CN-专利申请受理通知书.pdf', file_type: '专利申请受理通知书' },
+                { file_id: FILE_PDF_NEW, file_name: 'PA260001CN-递交文件合并档.pdf', file_type: '递交文件合并档' },
+              ]
+            : [{ file_id: FILE_1, file_name: 'PA260001CN-专利申请受理通知书.pdf', file_type: '专利申请受理通知书' }],
+        })
+      }
+      if (params.Call === 'GetCaseContact') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, CaseContact: [] })
+      }
+      if (params.Call === 'GetAllFiles') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+      }
+      if (params.Call === 'GetSearchFiles') {
+        searchFallbackCalls += 1
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRows: [
+            { file_id: FILE_ZIP, case_volume: 'PA260001CN', file_name: '递交文件合并档.zip', file_desc: '递交文件合并档' },
+            { file_id: FILE_EXTRA, case_volume: 'PA260001CN', file_name: '递交文件合并档.pdf', file_desc: '递交文件合并档' },
+          ],
+        })
+      }
+      if (params.Call === 'InsSelectFiles') {
+        boundFileIds = params.file_ids
+        boundFileNames = params.file_names
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'SaveMailInfo') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false } })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+    })
+
+    const res = await runCmbEasySendTaskPageWorld(
+      sampleTask({ submitFlow: false, mailConfig: { ...CMB_MAIL_DEFAULTS, fixedBcc: [...CMB_MAIL_DEFAULTS.fixedBcc], onlyPdf: true } }),
+      MAIL_ID,
+      { Call: 'GetSearchFiles', fileclass: '' }
+    )
+    expect(res.ok).toBe(true)
+    expect(searchFallbackCalls).toBe(1)
+    expect(boundFileIds).toBe(FILE_EXTRA)
+    expect(boundFileNames).toBe('PA260001CN-递交文件合并档.pdf')
+  })
+
+  it('fails closed into pending_verification when InsSelectFiles succeeds but GetMailFile readback lacks the attachment', async () => {
+    let insCalls = 0
+    let saveCalled = false
+    let submitCalled = false
+
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'MailinfoInit') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          mailsettinglist: [{ mailset_id: MAILSET_ID, SMTPFromEmail: 'sjhcip23@centips.com', is_default: true }],
+        })
+      }
+      if (params.Call === 'GetMailInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          MailInfo: [{
+            mail_id: MAIL_ID,
+            customer_id: CUST_ID,
+            mail_type_id: MAIL_TYPE_1,
+            mailset_id: MAILSET_ID,
+            mail_subject: '递交报告',
+            mail_body: '<p>正文</p>',
+            is_zip: '0',
+          }],
+        })
+      }
+      if (params.Call === 'GetMailFile') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRows: [{ file_id: FILE_1, file_name: 'PA260001CN-专利申请受理通知书.pdf', file_type: '专利申请受理通知书' }],
+        })
+      }
+      if (params.Call === 'GetCaseContact') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, CaseContact: [] })
+      }
+      if (params.Call === 'GetAllFiles') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRows: [{ file_id: FILE_EXTRA, case_volume: 'PA260001CN', file_name: '递交文件合并档.pdf', file_desc: '递交文件合并档' }],
+        })
+      }
+      if (params.Call === 'InsSelectFiles') {
+        insCalls += 1
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'SaveMailInfo') {
+        saveCalled = true
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true } })
+      }
+      if (params.Call === 'MailSubmit') {
+        submitCalled = true
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+    })
+
+    const res = await runCmbEasySendTaskPageWorld(sampleTask(), MAIL_ID, { Call: 'GetSearchFiles', fileclass: '' })
+    expect(res.ok).toBe(false)
+    expect(res.receipt?.status).toBe('pending_verification')
+    if (!res.ok) expect(res.error).toContain('GetMailFile')
+    expect(insCalls).toBe(1)
+    expect(saveCalled).toBe(false)
+    expect(submitCalled).toBe(false)
+  })
+
+  it('skips InsSelectFiles when resumed draft already contains the target attachment', async () => {
+    let allFilesCalled = false
+    let insCalled = false
+
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const params = Object.fromEntries(new URLSearchParams(typeof init?.body === 'string' ? init.body : ''))
+      if (params.Call === 'MailinfoInit') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          mailsettinglist: [{ mailset_id: MAILSET_ID, SMTPFromEmail: 'sjhcip23@centips.com', is_default: true }],
+        })
+      }
+      if (params.Call === 'GetMailInfo') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          MailInfo: [{
+            mail_id: MAIL_ID,
+            customer_id: CUST_ID,
+            mail_type_id: MAIL_TYPE_1,
+            mailset_id: MAILSET_ID,
+            mail_subject: '递交报告',
+            mail_body: '<p>正文</p>',
+            is_zip: '0',
+          }],
+        })
+      }
+      if (params.Call === 'GetMailFile') {
+        return Response.json({
+          ClientInfo: { IsLogin: true, Status: true },
+          TableRows: [
+            { file_id: FILE_1, file_name: 'PA260001CN-专利申请受理通知书.pdf', file_type: '专利申请受理通知书' },
+            { file_id: FILE_EXTRA, file_name: 'PA260001CN-递交文件合并档.pdf', file_type: '递交文件合并档' },
+          ],
+        })
+      }
+      if (params.Call === 'GetCaseContact') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, CaseContact: [] })
+      }
+      if (params.Call === 'GetAllFiles') {
+        allFilesCalled = true
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true }, TableRows: [] })
+      }
+      if (params.Call === 'InsSelectFiles') {
+        insCalled = true
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+      }
+      if (params.Call === 'SaveMailInfo') {
+        return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false } })
+      }
+      return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: true } })
+    })
+
+    const res = await runCmbEasySendTaskPageWorld(sampleTask({ submitFlow: false }), MAIL_ID, { Call: 'GetSearchFiles', fileclass: '' })
+    expect(res.ok).toBe(true)
+    expect(allFilesCalled).toBe(false)
+    expect(insCalled).toBe(false)
+    expect(res.receipt?.steps.some(s => (s.detail ?? '').includes('跳过重复补挂'))).toBe(true)
   })
 
   it('retries EASY 系统繁忙 on SaveFileReceiveInfo and confirms via GetFileReceiveInfo (Result=false, Status=true)', async () => {
@@ -435,14 +665,17 @@ describe('cmb-transfer-page-world', () => {
       if (params.Call === 'GetMailSignatureSettingList') {
         return Response.json({ ClientInfo: { IsLogin: true, Status: true, Result: false }, TableRows: [] })
       }
-      if (params.Call === 'GetSearchFiles') {
+      if (params.Call === 'GetAllFiles') {
         return Response.json({
           ClientInfo: { IsLogin: true, Status: true, Result: false },
-          TableRows: [{ file_id: FILE_EXTRA, file_name: '递交文件合并档.pdf', file_desc: '递交文件合并档' }],
+          TableRows: [{ file_id: FILE_EXTRA, case_volume: 'PA260001CN', file_name: '递交文件合并档.pdf', file_desc: '递交文件合并档' }],
         })
       }
-      if (params.Call === 'SaveMailRalteCaseFile') {
+      if (params.Call === 'InsSelectFiles') {
         return Response.json({ ClientInfo: { IsLogin: true, Status: false, Message: '系统繁忙，请求失败，请稍后重试！' } })
+      }
+      if (params.Call === 'SaveMailRalteCaseFile') {
+        throw new Error('SaveMailRalteCaseFile must not be used to attach new case files')
       }
       if (params.Call === 'SaveMailInfo') {
         saveCalls += 1

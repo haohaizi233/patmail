@@ -669,6 +669,22 @@ export async function runCmbEasySendTaskPageWorld(
     return next
   }
 
+  const formatAttachmentName = (vol: string, desc: string, orig: string): string => {
+    const v = vol.trim()
+    const d = desc.trim()
+    const o = orig.trim()
+    if (!v || !d) return o.replace(/;/g, ' ')
+    const extMatch = o.match(/(\.[a-z0-9]{1,8})$/i)
+    const ext = extMatch ? extMatch[1].toLowerCase() : '.pdf'
+    const raw = `${v}-${d}`
+      .replace(/;/g, ' ')
+      .split('')
+      .map(ch => (/[<>:"/\\|?*]/.test(ch) || ch.charCodeAt(0) < 0x20 ? '_' : ch))
+      .join('')
+      .replace(/^[. ]+|[. ]+$/g, '')
+    return `${raw.slice(0, Math.max(10, 180 - ext.length))}${ext}`
+  }
+
   try {
     // 1. Create or reuse draft
     if (mailId) {
@@ -677,21 +693,6 @@ export async function runCmbEasySendTaskPageWorld(
       currentStep = '创建发文草稿'
       writeStarted = true
       let createErr = ''
-      const formatAttachmentName = (vol: string, desc: string, orig: string): string => {
-        const v = vol.trim()
-        const d = desc.trim()
-        const o = orig.trim()
-        if (!v || !d) return o.replace(/;/g, ' ')
-        const extMatch = o.match(/(\.[a-z0-9]{1,8})$/i)
-        const ext = extMatch ? extMatch[1].toLowerCase() : '.pdf'
-        const raw = `${v}-${d}`
-          .replace(/;/g, ' ')
-          .split('')
-          .map(ch => (/[<>:"/\\|?*]/.test(ch) || ch.charCodeAt(0) < 0x20 ? '_' : ch))
-          .join('')
-          .replace(/^[. ]+|[. ]+$/g, '')
-        return `${raw.slice(0, Math.max(10, 180 - ext.length))}${ext}`
-      }
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         // Strict single-attempt invariant on HTTP 502 / timeout / network errors (postFormOnce throws).
         const createRes = await postFormOnce('Notice.ashx', {
@@ -859,92 +860,164 @@ export async function runCmbEasySendTaskPageWorld(
 
     // 3. Branch 1 extra attachment: 递交文件合并档
     const existingMailFiles = asArr(existingFilesRes.TableRows)
-    const attachedIds = new Set<string>(existingMailFiles.map(f => asText(f.file_id).trim()).filter(Boolean))
     attachmentNames = existingMailFiles.map(f => asText(f.file_name).trim()).filter(Boolean)
 
     if (task.needAttachments && task.attachmentKeyword && task.caseVolume) {
-      currentStep = `补挂附件(${task.attachmentKeyword})`
-      const searchRes = await postReadForm('CaseInfo.ashx', {
-        ...caseSearchParams,
-        case_volume: task.caseVolume,
+      const keyword = task.attachmentKeyword.trim()
+      const keywordLower = keyword.toLowerCase()
+      currentStep = `补挂附件(${keyword})`
+      const alreadyAttached = existingMailFiles.some(f => {
+        const fn = asText(f.file_name).trim().toLowerCase()
+        const ft = asText(f.file_type).trim().toLowerCase()
+        return fn.includes(keywordLower) || ft.includes(keywordLower)
       })
-      const candidates = asArr(searchRes.rows ?? searchRes.TableRows).filter(r => {
-        const desc = asText(r.file_desc ?? r.fileDescription)
-        const fname = asText(r.file_name ?? r.fileName)
-        return desc.includes(task.attachmentKeyword!) || fname.includes(task.attachmentKeyword!)
-      })
-      const extraIds = candidates.map(r => asText(r.file_id ?? r.fileId).trim()).filter(id => GUID_RE_LOCAL.test(id))
-      if (extraIds.length > 0) {
-        const mergedIds = Array.from(new Set([...attachedIds, ...extraIds]))
-        const verifyAttached = async (): Promise<boolean> => {
-          try {
-            const filesCheck = await postReadForm('Mail.ashx', {
-              Call: 'GetMailFile',
-              mail_id: mailId,
-              pageIndex: '1',
-              pageSize: '100',
-              searchKey: '',
-              _PK: 'file_id',
-              colsel: ';is_ralte_mail;file_name;file_type;upload_user;undefined;upload_time;customer_id;',
-              log_pagename: 'mail.aspx',
-            })
-            const idsNow = new Set(asArr(filesCheck.TableRows).map(f => asText(f.file_id).trim().toLowerCase()))
-            return extraIds.every(id => idsNow.has(id.toLowerCase()))
-          } catch {
-            return false
-          }
-        }
-        let bindConfirmed = false
-        let bindErr = '关联附件未确认'
-        for (let attempt = 1; attempt <= 3; attempt += 1) {
-          try {
-            const bindRes = await postFormOnce('Mail.ashx', {
-              Call: 'SaveMailRalteCaseFile',
-              file_ids: mergedIds.join(';'),
-              mail_id: mailId,
-              log_pagename: 'mail.aspx',
-            })
-            const bindCi = asRec(bindRes.ClientInfo)
-            if (bindCi.Status === true) {
-              bindConfirmed = true
-              break
-            }
-            bindErr = asText(bindCi.Message).trim() || '关联附件被拒绝'
-            if (await verifyAttached()) {
-              bindConfirmed = true
-              break
-            }
-            if (isBusyText(bindErr) && attempt < 3) {
-              await waitMs(300 * attempt)
-              continue
-            }
-            if (bindCi.Status === false) break
-            // Ambiguous status (undefined): require readback proof before proceeding.
-            break
-          } catch (err) {
-            bindErr = err instanceof Error ? err.message : '关联附件失败'
-            const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
-            if (e.nonRetryable) break
-            if (await verifyAttached()) {
-              bindConfirmed = true
-              break
-            }
-            if (e.retryable && attempt < 3) {
-              await waitMs(300 * attempt)
-              continue
-            }
-            break
-          }
-        }
-        if (!bindConfirmed) {
-          steps.push({ name: currentStep, ok: false, detail: bindErr })
-          return fail(bindErr)
-        }
-        const extraNames = candidates.map(r => asText(r.file_name ?? r.fileName).trim()).filter(Boolean)
-        attachmentNames = Array.from(new Set([...attachmentNames, ...extraNames]))
-        steps.push({ name: currentStep, ok: true, detail: extraNames.join('、') || `已追加 ${extraIds.length} 个` })
+      if (alreadyAttached) {
+        steps.push({ name: currentStep, ok: true, detail: `草稿已包含「${keyword}」，跳过重复补挂` })
       } else {
-        steps.push({ name: currentStep, ok: true, detail: `案件下暂未查到「${task.attachmentKeyword}」，保留原附件` })
+        const matchCandidates = (rows: Record<string, unknown>[]): Record<string, unknown>[] => {
+          const matched = rows.filter(r => {
+            const desc = asText(r.file_desc ?? r.fileDescription).toLowerCase()
+            const fname = asText(r.file_name ?? r.fileName).toLowerCase()
+            const fid = asText(r.file_id ?? r.fileId).trim()
+            return GUID_RE_LOCAL.test(fid) && (desc.includes(keywordLower) || fname.includes(keywordLower))
+          })
+          const dedup = new Map<string, Record<string, unknown>>()
+          for (const row of matched) {
+            const fidKey = asText(row.file_id ?? row.fileId).trim().toLowerCase()
+            if (!dedup.has(fidKey)) dedup.set(fidKey, row)
+          }
+          const unique = Array.from(dedup.values())
+          if (task.mailConfig.onlyPdf !== false) {
+            const pdfOnly = unique.filter(r => asText(r.file_name ?? r.fileName).trim().toLowerCase().endsWith('.pdf'))
+            if (pdfOnly.length > 0) return pdfOnly
+          }
+          return unique
+        }
+
+        const allFilesRes = await postReadForm('Mail.ashx', {
+          Call: 'GetAllFiles',
+          mail_id: mailId,
+          pageIndex: '1',
+          pageSize: '200',
+          _PK: 'file_id',
+          colsel: ';case_volume;file_desc;file_name;file_type;upload_time;',
+          log_pagename: 'SelectAllFiles.aspx',
+        }).catch(emptyResponse)
+        let candidates = matchCandidates(asArr(allFilesRes.TableRows ?? allFilesRes.rows))
+
+        if (candidates.length === 0 && caseSearchParams.Call === 'GetSearchFiles') {
+          const searchRes = await postReadForm('CaseInfo.ashx', {
+            ...caseSearchParams,
+            case_volume: task.caseVolume,
+          })
+          candidates = matchCandidates(asArr(searchRes.rows ?? searchRes.TableRows))
+        }
+
+        const extraIds = candidates.map(r => asText(r.file_id ?? r.fileId).trim())
+        if (extraIds.length > 0) {
+          const extraFormattedNames = candidates.map(r =>
+            formatAttachmentName(
+              asText(r.case_volume ?? r.caseVolume).trim() || task.caseVolume,
+              asText(r.file_desc ?? r.fileDescription).trim() || keyword,
+              asText(r.file_name ?? r.fileName).trim()
+            )
+          )
+          const extraFormattedLower = extraFormattedNames.map(n => n.toLowerCase())
+          const verifyAttached = async (): Promise<{ confirmed: boolean; latestNames: string[] }> => {
+            try {
+              const filesCheck = await postReadForm('Mail.ashx', {
+                Call: 'GetMailFile',
+                mail_id: mailId,
+                pageIndex: '1',
+                pageSize: '100',
+                searchKey: '',
+                _PK: 'file_id',
+                colsel: ';is_ralte_mail;file_name;file_type;upload_user;undefined;upload_time;customer_id;',
+                log_pagename: 'mail.aspx',
+              })
+              const rows = asArr(filesCheck.TableRows)
+              const latestNames = rows.map(f => asText(f.file_name).trim()).filter(Boolean)
+              const namesLower = new Set(latestNames.map(n => n.toLowerCase()))
+              const idsNow = new Set(rows.map(f => asText(f.file_id).trim().toLowerCase()))
+              const matchedByName = extraFormattedLower.every(n => namesLower.has(n))
+              const keywordRowCount = rows.filter(f => {
+                const fn = asText(f.file_name).trim().toLowerCase()
+                const ft = asText(f.file_type).trim().toLowerCase()
+                return fn.includes(keywordLower) || ft.includes(keywordLower)
+              }).length
+              const matchedByCountAndKeyword =
+                rows.length >= existingMailFiles.length + extraIds.length && keywordRowCount >= extraIds.length
+              const matchedById = extraIds.every(id => idsNow.has(id.toLowerCase()))
+              return { confirmed: matchedByName || matchedByCountAndKeyword || matchedById, latestNames }
+            } catch {
+              return { confirmed: false, latestNames: [] }
+            }
+          }
+          let bindConfirmed = false
+          let confirmedNames: string[] = []
+          let bindErr = '补挂附件未确认'
+          for (let attempt = 1; attempt <= 3; attempt += 1) {
+            try {
+              const bindRes = await postFormOnce('Mail.ashx', {
+                Call: 'InsSelectFiles',
+                file_ids: extraIds.join(';'),
+                mail_id: mailId,
+                file_names: extraFormattedNames.join(';'),
+                log_pagename: 'SelectAllFiles.aspx',
+              })
+              const bindCi = asRec(bindRes.ClientInfo)
+              const check = await verifyAttached()
+              if (check.confirmed) {
+                bindConfirmed = true
+                confirmedNames = check.latestNames
+                break
+              }
+              if (bindCi.Status !== false && bindCi.Result === true) {
+                // Avoid replaying InsSelectFiles to prevent duplicate inserts; re-read GetMailFile once.
+                await waitMs(300)
+                const secondCheck = await verifyAttached()
+                if (secondCheck.confirmed) {
+                  bindConfirmed = true
+                  confirmedNames = secondCheck.latestNames
+                } else {
+                  bindErr = 'InsSelectFiles 返回成功但 GetMailFile 回读未确认目标附件已挂载'
+                }
+                break
+              }
+              bindErr = asText(bindCi.Message).trim() || 'InsSelectFiles 补挂附件失败'
+              if (isBusyText(bindErr) && attempt < 3) {
+                await waitMs(300 * attempt)
+                continue
+              }
+              break
+            } catch (err) {
+              bindErr = err instanceof Error ? err.message : 'InsSelectFiles 补挂附件失败'
+              const e = err && typeof err === 'object' ? (err as { nonRetryable?: boolean; retryable?: boolean }) : {}
+              if (e.nonRetryable) break
+              const check = await verifyAttached()
+              if (check.confirmed) {
+                bindConfirmed = true
+                confirmedNames = check.latestNames
+                break
+              }
+              if (e.retryable && attempt < 3) {
+                await waitMs(300 * attempt)
+                continue
+              }
+              break
+            }
+          }
+          if (!bindConfirmed) {
+            steps.push({ name: currentStep, ok: false, detail: bindErr })
+            return fail(bindErr)
+          }
+          attachmentNames = confirmedNames.length
+            ? confirmedNames
+            : Array.from(new Set([...attachmentNames, ...extraFormattedNames]))
+          steps.push({ name: currentStep, ok: true, detail: extraFormattedNames.join('、') || `已追加 ${extraIds.length} 个` })
+        } else {
+          steps.push({ name: currentStep, ok: true, detail: `案件下暂未查到「${keyword}」，保留原附件` })
+        }
       }
     }
 

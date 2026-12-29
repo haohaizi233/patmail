@@ -1,12 +1,14 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { MessageType, type ForwardTelemetryContext } from '../../src/shared/message'
+import { isMessage, MessageType, type ForwardTelemetryContext } from '../../src/shared/message'
 
 const emitted: Array<Record<string, unknown>> = []
 const activeStack: Array<{ workflowId: string; runId: string; traceId: string }> = []
 const forwarded: Array<Record<string, unknown>> = []
+const rawMessages: unknown[] = []
 
 vi.mock('../../src/utils/runtime', () => ({
   sendToBackground: vi.fn(async (msg: { payload?: { telemetryContext?: Record<string, unknown> } }) => {
+    rawMessages.push(msg)
     forwarded.push(msg.payload?.telemetryContext ?? {})
     return { type: MessageType.WorkspaceResult, payload: { ok: true, response: { type: MessageType.SearchFilesResult, payload: { ok: true, data: { total: 0, items: [] } } } } }
   }),
@@ -36,6 +38,7 @@ describe('full-page-bridge scoped concurrency (Phase 12.0 W4)', () => {
     emitted.length = 0
     activeStack.length = 0
     forwarded.length = 0
+    rawMessages.length = 0
   })
 
   it('resolves canonical workflowId and emits no runId when unscoped with empty stack', async () => {
@@ -99,5 +102,48 @@ describe('full-page-bridge scoped concurrency (Phase 12.0 W4)', () => {
     const failed = emitted.find(e => e.eventType === 'api.request.failed') as { workflow: Record<string, unknown>; attributes: Record<string, unknown> }
     expect(failed.workflow.runId).toBe('run-A')
     expect(failed.attributes.contextSource).toBe('explicit')
+  })
+
+  it('passes runtime isMessage validation when createScopedBridge forwards telemetryContext with SEARCH_FILES', async () => {
+    const bridge = createWorkflowBridge('cmb-transfer')
+    const scoped = createScopedBridge(bridge, {
+      runId: 'run-cmb-1',
+      traceId: 'trc-cmb-1',
+      attemptId: 'att-cmb-1',
+      spanId: 'spn-cmb-1',
+      parentSpanId: 'pspn-cmb-1',
+      operationId: 'op-cmb-1',
+    })
+    await scoped.request({
+      type: MessageType.SearchFiles,
+      payload: {
+        query: { resolvedFields: { customer_name_vague: '招商银行' }, pageIndex: 1, pageSize: 100 },
+        timeoutMs: 300_000,
+        batch: true,
+      },
+    })
+    expect(rawMessages).toHaveLength(1)
+    expect(isMessage(rawMessages[0])).toBe(true)
+
+    const makeForward = (telemetryContext: unknown) => ({
+      type: MessageType.Workspace,
+      payload: {
+        action: 'forward',
+        workflowId: 'cmb-transfer',
+        message: {
+          type: MessageType.SearchFiles,
+          payload: {
+            query: { resolvedFields: { customer_name_vague: '招商银行' }, pageIndex: 1, pageSize: 100 },
+            timeoutMs: 300_000,
+            batch: true,
+          },
+        },
+        telemetryContext,
+      },
+    })
+
+    expect(isMessage(makeForward({ traceId: 'trc-only' }))).toBe(false)
+    expect(isMessage(makeForward({ runId: 'r1', traceId: 't'.repeat(97) }))).toBe(false)
+    expect(isMessage(makeForward({ runId: 'r1', traceId: 't1', extra: 'nope' }))).toBe(false)
   })
 })

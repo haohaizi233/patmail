@@ -1666,6 +1666,29 @@ function isDualSystemStatusSnapshot(value: unknown): value is DualSystemStatusSn
   )
 }
 
+const FORWARD_TELEMETRY_CONTEXT_KEYS = new Set([
+  'runId',
+  'traceId',
+  'attemptId',
+  'spanId',
+  'parentSpanId',
+  'operationId',
+])
+
+function isTelemetryToken(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 96
+}
+
+function isForwardTelemetryContext(value: unknown): value is ForwardTelemetryContext {
+  if (!isRecord(value)) return false
+  if (!Object.keys(value).every(key => FORWARD_TELEMETRY_CONTEXT_KEYS.has(key))) return false
+  if (!isTelemetryToken(value.runId) || !isTelemetryToken(value.traceId)) return false
+  for (const optKey of ['attemptId', 'spanId', 'parentSpanId', 'operationId'] as const) {
+    if (value[optKey] !== undefined && !isTelemetryToken(value[optKey])) return false
+  }
+  return true
+}
+
 function isWorkspaceAction(value: unknown): value is WorkspaceAction {
   if (!isRecord(value) || typeof value.action !== 'string') return false
   if (value.action === 'focus' || value.action === 'listTabs' || value.action === 'refreshSession' || value.action === 'recheckAccountSwitch' || value.action === 'openLogin' || value.action === 'load' || value.action === 'declineAccountSwitch' || value.action === 'checkDualSystems') {
@@ -1704,8 +1727,9 @@ function isWorkspaceAction(value: unknown): value is WorkspaceAction {
     const modeOk = value.targetMode === undefined || isCustomerMode(value.targetMode)
     const workflowOk = value.workflowId === undefined ||
       (typeof value.workflowId === 'string' && /^[a-z0-9][a-z0-9-]{0,79}$/.test(value.workflowId))
-    return keys.every(key => ['action', 'message', 'targetMode', 'workflowId'].includes(key)) &&
-      modeOk && workflowOk && isWorkspaceForwardRequest(value.message)
+    const telemetryOk = value.telemetryContext === undefined || isForwardTelemetryContext(value.telemetryContext)
+    return keys.every(key => ['action', 'message', 'targetMode', 'workflowId', 'telemetryContext'].includes(key)) &&
+      modeOk && workflowOk && telemetryOk && isWorkspaceForwardRequest(value.message)
   }
   return false
 }
