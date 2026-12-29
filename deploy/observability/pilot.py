@@ -750,6 +750,7 @@ _COVERAGE_KEYS = (
     "trigger_evidence_missing",
     "policy_version_mismatch",
     "receipt_session_mismatch",
+    "receipt_evidence_invalid",
     "server_received_only",
     "queue_backlog_remaining",
     "queue_state_unknown",
@@ -867,9 +868,13 @@ def _classify_device_coverage(
             post_ack_state = str(dev_m.get("postAckQueueState") or dev_m.get("queueState") or "unknown")
             post_ack_pending = dev_m.get("postAckPendingCount")
             post_ack_in_flight = dev_m.get("postAckInFlightCount")
+            post_ack_cohort_target = dev_m.get("postAckCohortTargetCount")
+            post_ack_cohort_acked = dev_m.get("postAckCohortAckedCount")
             post_ack_cohort_drained = dev_m.get("postAckCohortDrained")
             post_ack_perm_rej = int(dev_m.get("postAckPermanentRejections") or 0)
             post_ack_root_trig = str(dev_m.get("postAckRootTrigger") or "").strip().lower()
+            post_ack_result = str(dev_m.get("postAckResult") or "").strip().lower()
+            receipt_reason = str(dev_m.get("receiptVerificationReason") or "").strip().lower()
             batch_cons = bool(dev_m.get("batchConservationConsistent", True))
             if not bool(dev_m.get("consistent", True)) or int(dev_m.get("driftCount") or 0) > 0 or not batch_cons:
                 statuses[inst_id] = "device_drift"
@@ -885,12 +890,31 @@ def _classify_device_coverage(
                 statuses[inst_id] = "retry_origin_unknown"
             elif trig_status in ("trigger_missing", "no_batches", "") or not bool(dev_m.get("hasScheduledSync")):
                 statuses[inst_id] = "trigger_evidence_missing" if in_win else "post_window_backfill"
-            elif dev_m.get("policyVersionMismatch"):
+            elif dev_m.get("policyVersionMismatch") or receipt_reason == "policy_version_mismatch":
                 statuses[inst_id] = "policy_version_mismatch"
-            elif dev_m.get("sessionReceiptMismatch"):
+            elif dev_m.get("sessionReceiptMismatch") or receipt_reason == "receipt_session_mismatch":
                 statuses[inst_id] = "receipt_session_mismatch"
+            elif receipt_reason == "receipt_permanent_rejections":
+                statuses[inst_id] = "critical_rejection"
+            elif receipt_reason == "queue_backlog_remaining":
+                statuses[inst_id] = "queue_backlog_remaining"
+            elif receipt_reason == "receipt_result_failed":
+                statuses[inst_id] = "sync_failed"
+            elif receipt_reason == "post_ack_receipt_missing":
+                statuses[inst_id] = "server_received_only" if dev_m.get("serverReceived") else "queue_state_unknown"
+            elif receipt_reason and receipt_reason != "verified":
+                statuses[inst_id] = "receipt_evidence_invalid"
             elif not post_ack_verified:
                 statuses[inst_id] = "server_received_only" if dev_m.get("serverReceived") else "queue_state_unknown"
+            elif post_ack_result and post_ack_result != "synced":
+                statuses[inst_id] = "sync_failed" if post_ack_result == "failed" else "receipt_evidence_invalid"
+            elif (
+                post_ack_cohort_target is None
+                or post_ack_cohort_acked is None
+                or int(post_ack_cohort_target) < 1
+                or int(post_ack_cohort_acked) != int(post_ack_cohort_target)
+            ):
+                statuses[inst_id] = "receipt_evidence_invalid"
             elif post_ack_root_trig and post_ack_root_trig not in ("scheduled", "alarm", "auto"):
                 if post_ack_root_trig == "manual":
                     statuses[inst_id] = "manual_only"
@@ -992,6 +1016,7 @@ def _evaluate_observe_verdict(state: dict[str, Any]) -> tuple[str, list[str]]:
         "trigger_evidence_missing",
         "policy_version_mismatch",
         "receipt_session_mismatch",
+        "receipt_evidence_invalid",
         "server_received_only",
         "queue_backlog_remaining",
         "queue_state_unknown",
@@ -1252,9 +1277,13 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                             post_ack_state = str(wse.get("postAckQueueState") or "unknown") if post_ack_verified else "unknown"
                             post_ack_pending = wse.get("postAckPendingCount") if post_ack_verified else None
                             post_ack_in_flight = wse.get("postAckInFlightCount") if post_ack_verified else None
+                            post_ack_cohort_target = wse.get("postAckCohortTargetCount")
+                            post_ack_cohort_acked = wse.get("postAckCohortAckedCount")
                             post_ack_cohort_drained = wse.get("postAckCohortDrained") if post_ack_verified else None
-                            post_ack_perm_rej = int(wse.get("postAckPermanentRejections") or 0) if post_ack_verified else 0
+                            post_ack_perm_rej = int(wse.get("postAckPermanentRejections") or 0)
                             post_ack_root_trig = wse.get("postAckRootTrigger") if post_ack_verified else None
+                            post_ack_result = wse.get("postAckResult")
+                            receipt_reason = wse.get("receiptVerificationReason")
                             latest_pol_rev = wse.get("latestPolicyRevision")
                             pol_mismatch = (
                                 active_policy_rev is not None
@@ -1284,9 +1313,14 @@ def cmd_observe_window(args: argparse.Namespace) -> int:
                                 "postAckQueueState": post_ack_state,
                                 "postAckPendingCount": post_ack_pending,
                                 "postAckInFlightCount": post_ack_in_flight,
+                                "postAckCohortTargetCount": post_ack_cohort_target,
+                                "postAckCohortAckedCount": post_ack_cohort_acked,
                                 "postAckCohortDrained": post_ack_cohort_drained,
                                 "postAckPermanentRejections": post_ack_perm_rej,
                                 "postAckRootTrigger": post_ack_root_trig,
+                                "postAckResult": post_ack_result,
+                                "receiptVerificationReason": receipt_reason,
+                                "scheduledBusinessUploadVerified": bool(wse.get("scheduledBusinessUploadVerified")),
                                 "latestPolicyRevision": latest_pol_rev,
                                 "policyVersionMismatch": pol_mismatch,
                                 "serverReceived": int(dev_rec.get("receivedBatchEvents") or 0) > 0,

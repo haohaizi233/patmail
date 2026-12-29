@@ -388,7 +388,36 @@ describe('Phase 12.2 retry origin & post-ACK sync session receipt', () => {
     expect(summary.inFlightCount).toBe(0)
     expect(summary.quarantinedCount).toBe(0)
     expect(summary.deadLetterCount).toBe(0)
+    expect(summary.missingCount).toBe(0)
     expect(summary.cohortDrained).toBe(true)
+
+    // Duplicate targetEventIds must be counted once; missing target MUST NOT claim cohortDrained=true
+    const dupSummary = await store.getCohortSummary({
+      highWaterSeq: cohort.highWaterSeq,
+      targetEventIds: [rTarget.eventId, rTarget.eventId],
+    })
+    expect(dupSummary.targetCount).toBe(1)
+    expect(dupSummary.ackedCount).toBe(1)
+    expect(dupSummary.cohortDrained).toBe(true)
+
+    const missingSummary = await store.getCohortSummary({
+      highWaterSeq: cohort.highWaterSeq,
+      targetEventIds: ['ev-vanished-missing'],
+    })
+    expect(missingSummary.targetCount).toBe(1)
+    expect(missingSummary.ackedCount).toBe(0)
+    expect(missingSummary.missingCount).toBe(1)
+    expect(missingSummary.cohortDrained).toBe(false)
+
+    // Quarantined target in cohort MUST NOT claim cohortDrained=true
+    const quarSummary = await store.getCohortSummary({
+      highWaterSeq: cohort.highWaterSeq,
+      targetEventIds: [rDlq.eventId],
+    })
+    expect(quarSummary.targetCount).toBe(1)
+    expect(quarSummary.ackedCount).toBe(0)
+    expect(quarSummary.quarantinedCount + quarSummary.deadLetterCount).toBe(1)
+    expect(quarSummary.cohortDrained).toBe(false)
     await store.close()
   })
 

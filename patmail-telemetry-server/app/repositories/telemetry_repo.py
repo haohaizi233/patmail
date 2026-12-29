@@ -2572,39 +2572,14 @@ class TelemetryRepository:
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT batch_id, sync_session_id, sync_trigger, root_trigger, queue_remaining, "
-                    "policy_revision, received_at_us, accepted_count, duplicate_count, rejected_count "
+                    "policy_revision, cohort_high_water_seq, effective_window_start, effective_window_end, "
+                    "received_at_us, accepted_count, duplicate_count, rejected_count "
                     "FROM telemetry_batches WHERE " + " AND ".join(batch_clauses) + win_sql + " "
                     "ORDER BY received_at_us DESC, batch_id DESC"
                 ),
                 tuple([*batch_params, *win_params]),
             )
             w_batches = [_row_to_dict(r) for r in cur.fetchall()]
-            b_total = len(w_batches)
-
-            def _effective_trigger(b: dict[str, Any]) -> str:
-                raw_root = str(b.get("root_trigger") or "").strip().lower()
-                raw_trig = str(b.get("sync_trigger") or "").strip().lower()
-                if raw_trig == "retry" and raw_root in {"scheduled", "manual", "catchup", "alarm", "auto"}:
-                    return raw_root
-                return raw_trig or raw_root
-
-            sched_batches = [b for b in w_batches if _effective_trigger(b) in {"scheduled", "alarm", "auto"}]
-            b_sched = len(sched_batches)
-            b_retry_unknown = sum(1 for b in w_batches if _effective_trigger(b) == "retry")
-            b_catchup = sum(1 for b in w_batches if _effective_trigger(b) == "catchup")
-            b_manual = sum(1 for b in w_batches if _effective_trigger(b) == "manual")
-            b_unknown = max(0, b_total - b_sched - b_retry_unknown - b_catchup - b_manual)
-            # Strictly inspect ONLY the latest batch in window; never skip NULL to reuse a stale prior reading.
-            raw_latest_q = w_batches[0].get("queue_remaining") if w_batches else None
-            latest_q: int | None = int(raw_latest_q) if raw_latest_q is not None else None
-
-            # Bind post-ACK sync session receipt strictly to the LATEST target batch (never fall back to older drained sessions).
-            focus_batches = sched_batches if sched_batches else w_batches
-            target_session_ids: list[str] = []
-            for fb in focus_batches:
-                sid = str(fb.get("sync_session_id") or "").strip()
-                if sid and sid not in target_session_ids:
-                    target_session_ids.append(sid)
 
             sess_clauses = ["organization_id = ?"]
             sess_params: list[Any] = [scope.organization_id]
@@ -2620,8 +2595,10 @@ class TelemetryRepository:
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT sync_session_id, policy_revision, trigger, root_trigger, queue_state, "
+                    "window_date, window_start, window_end, window_timezone, "
                     "pending_count, in_flight_count, cohort_high_water_seq, cohort_target_count, "
-                    "cohort_acked_count, cohort_pending_count, permanently_rejected_count, "
+                    "cohort_acked_count, cohort_pending_count, cohort_quarantined_count, "
+                    "dead_letter_count, permanently_rejected_count, "
                     "queue_snapshot_at, queue_snapshot_stage, result, received_at_us "
                     "FROM telemetry_sync_sessions WHERE " + " AND ".join(sess_clauses) + sess_win_sql + " "
                     "ORDER BY received_at_us DESC, sync_session_id DESC"
@@ -2629,139 +2606,15 @@ class TelemetryRepository:
                 tuple([*sess_params, *sess_win_params]),
             )
             window_sessions = [_row_to_dict(r) for r in cur.fetchall()]
-            latest_sess: dict[str, Any] | None = None
-            session_receipt_matched = False
-            session_receipt_mismatch = False
-            latest_focus = focus_batches[0] if focus_batches else None
-            latest_sid = str(latest_focus.get("sync_session_id") or "").strip() if latest_focus else ""
-            latest_focus_us = int(latest_focus.get("received_at_us") or 0) if latest_focus else 0
-            if latest_sid:
-                by_sid = {str(s.get("sync_session_id") or ""): s for s in window_sessions}
-                matched = by_sid.get(latest_sid)
-                if matched is not None:
-                    latest_sess = matched
-                    session_receipt_matched = True
-                elif window_sessions:
-                    # Newer target batch has no matching receipt; never fall back to an older session's receipt.
-                    session_receipt_mismatch = True
-            elif sched_batches:
-                # Legacy scheduled batch without sync_session_id: accept only scheduled after_ack_commit receipts at/after the latest batch.
-                for s in window_sessions:
-                    s_root = str(s.get("root_trigger") or s.get("trigger") or "").strip().lower()
-                    s_us = int(s.get("received_at_us") or 0)
-                    if (
-                        s.get("queue_snapshot_stage") == "after_ack_commit"
-                        and s_root in {"scheduled", "alarm", "auto"}
-                        and s_us >= latest_focus_us
-                    ):
-                        latest_sess = s
-                        session_receipt_matched = True
-                        break
-                if not session_receipt_matched and window_sessions:
-                    session_receipt_mismatch = True
-            elif window_sessions:
-                if int(window_sessions[0].get("received_at_us") or 0) >= latest_focus_us:
-                    latest_sess = window_sessions[0]
-                    session_receipt_matched = True
-                else:
-                    session_receipt_mismatch = True
 
-            post_ack_verified = (
-                latest_sess is not None
-                and session_receipt_matched
-                and latest_sess.get("queue_snapshot_stage") == "after_ack_commit"
-            )
-            post_ack_state = str(latest_sess["queue_state"]) if (latest_sess and post_ack_verified) else "unknown"
-            post_ack_pending = (
-                int(latest_sess["pending_count"])
-                if (latest_sess and post_ack_verified and latest_sess.get("pending_count") is not None)
-                else None
-            )
-            post_ack_in_flight = (
-                int(latest_sess["in_flight_count"])
-                if (latest_sess and post_ack_verified and latest_sess.get("in_flight_count") is not None)
-                else None
-            )
-            post_ack_cohort_target = (
-                int(latest_sess["cohort_target_count"])
-                if (latest_sess and post_ack_verified and latest_sess.get("cohort_target_count") is not None)
-                else None
-            )
-            post_ack_cohort_acked = (
-                int(latest_sess["cohort_acked_count"])
-                if (latest_sess and post_ack_verified and latest_sess.get("cohort_acked_count") is not None)
-                else None
-            )
-            post_ack_cohort_pending = (
-                int(latest_sess["cohort_pending_count"])
-                if (latest_sess and post_ack_verified and latest_sess.get("cohort_pending_count") is not None)
-                else None
-            )
-            post_ack_cohort_drained = (
-                (post_ack_cohort_pending == 0 and (post_ack_in_flight is None or post_ack_in_flight == 0))
-                if post_ack_cohort_pending is not None
-                else None
-            )
-            post_ack_perm_rej = (
-                int(latest_sess.get("permanently_rejected_count") or 0) if (latest_sess and post_ack_verified) else 0
-            )
-            post_ack_root_trigger = (
-                str(latest_sess.get("root_trigger") or latest_sess.get("trigger") or "").strip().lower() or None
-                if (latest_sess and post_ack_verified)
-                else None
-            )
+            from app.domain.receipt_verifier import verify_window_sync_closure
 
-            if b_total == 0:
-                trig_status = "no_batches"
-            elif b_sched > 0:
-                trig_status = "scheduled_verified"
-            elif b_manual > 0:
-                trig_status = "manual_only"
-            elif b_catchup > 0:
-                trig_status = "catchup_only"
-            elif b_retry_unknown > 0:
-                trig_status = "retry_origin_unknown"
-            else:
-                trig_status = "trigger_missing"
+            closure = verify_window_sync_closure(w_batches, window_sessions)
             window_sync_evidence: dict[str, Any] = {
                 "windowScoped": window_scoped,
                 "windowFrom": window_from,
                 "windowTo": window_to,
-                "batchCount": b_total,
-                "scheduledBatchCount": b_sched,
-                "catchupBatchCount": b_catchup,
-                "manualBatchCount": b_manual,
-                "unknownTriggerBatchCount": b_unknown + b_retry_unknown,
-                "hasScheduledSync": b_sched > 0,
-                "manualOnly": b_total > 0 and b_manual > 0 and b_sched == 0,
-                "triggerEvidenceStatus": trig_status,
-                "latestQueueRemaining": latest_q,
-                "preSendQueueRemaining": latest_q,
-                "queueState": "unknown" if latest_q is None else ("drained" if latest_q == 0 else "backlog_remaining"),
-                "targetSessionIds": target_session_ids,
-                "matchedSessionId": str(latest_sess.get("sync_session_id"))
-                if (latest_sess and session_receipt_matched)
-                else None,
-                "sessionReceiptMatched": session_receipt_matched,
-                "sessionReceiptMismatch": session_receipt_mismatch,
-                "postAckReceiptVerified": post_ack_verified,
-                "postAckQueueState": post_ack_state,
-                "postAckPendingCount": post_ack_pending,
-                "postAckInFlightCount": post_ack_in_flight,
-                "postAckCohortTargetCount": post_ack_cohort_target,
-                "postAckCohortAckedCount": post_ack_cohort_acked,
-                "postAckCohortPendingCount": post_ack_cohort_pending,
-                "postAckCohortDrained": post_ack_cohort_drained,
-                "postAckPermanentRejections": post_ack_perm_rej,
-                "postAckRootTrigger": post_ack_root_trigger,
-                "postAckSnapshotAt": latest_sess.get("queue_snapshot_at") if (latest_sess and post_ack_verified) else None,
-                "latestPolicyRevision": int(latest_sess["policy_revision"])
-                if (latest_sess and post_ack_verified and latest_sess.get("policy_revision") is not None)
-                else (
-                    int(focus_batches[0]["policy_revision"])
-                    if (focus_batches and focus_batches[0].get("policy_revision") is not None)
-                    else None
-                ),
+                **closure,
             }
         else:
             recv_batch_events = 0

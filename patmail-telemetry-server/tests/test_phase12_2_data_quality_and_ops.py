@@ -299,7 +299,11 @@ def test_archive_aware_reconciliation_and_all_15_alert_metrics(tmp_path: Path) -
 
 
 def test_ops_alerts_honest_window_coverage_and_ingest_5xx(tmp_path: Path) -> None:
-    """P1-04: manual sync does NOT count as scheduled window coverage; service_available is NOT self-certified."""
+    """P1-04 / Phase 12.2-R: ops coverage shares verify_window_sync_closure and separates empty check vs upload."""
+    from zoneinfo import ZoneInfo
+
+    from app.domain.timestamps import parse_rfc3339_utc
+
     app, client, hdrs = _make_app(tmp_path)
     enr = client.post("/api/v1/enrollment-tokens", json={"departmentId": "dept-1"}, headers=hdrs).json()
     inst = client.post(
@@ -315,36 +319,165 @@ def test_ops_alerts_honest_window_coverage_and_ingest_5xx(tmp_path: Path) -> Non
             (datetime.now(UTC).isoformat().replace("+00:00", "Z"),),
         )
 
-    # First evaluate with NO scheduled post-ACK receipt -> verifiedScheduledWindowCount MUST be 0 (even though active 24h = 1!)
-    ev1 = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs)
-    assert ev1.status_code == 200
-    d1 = ev1.json()["diagnostics"]
-    assert d1["serviceAvailabilityStatus"] == "external_probe_required"
-    assert d1["terminalActive24hCount"] == 1
-    assert d1["verifiedScheduledWindowCount"] == 0
-    assert d1["fixedRosterCount"] == 1
+    ev0 = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs)
+    assert ev0.status_code == 200
+    d0 = ev0.json()["diagnostics"]
+    assert d0["serviceAvailabilityStatus"] == "external_probe_required"
+    assert d0["terminalActive24hCount"] == 1
+    assert d0["verifiedScheduledWindowCount"] == 0
+    assert d0["verifiedScheduledEmptyCheckCount"] == 0
+    assert d0["fixedRosterCount"] == 1
 
-    # Submit a MANUAL post-ACK receipt for the latest completed window date -> STILL 0 scheduled coverage!
-    latest_date = d1["latestCompletedWindowDate"]
-    r_man = client.post(
+    latest_date = d0["latestCompletedWindowDate"]
+    d_obj = datetime.fromisoformat(latest_date).date()
+    win_ts_utc = datetime(d_obj.year, d_obj.month, d_obj.day, 12, 12, tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(UTC)
+    win_iso = win_ts_utc.isoformat().replace("+00:00", "Z")
+    _, _, win_us = parse_rfc3339_utc(win_iso)
+
+    def _set_receipt_ts(sid: str) -> None:
+        with app.state.db.transaction() as conn:
+            conn.cursor().execute(
+                "UPDATE telemetry_sync_sessions SET received_at = ?, received_at_us = ? WHERE sync_session_id = ?",
+                (win_iso, win_us, sid),
+            )
+
+    # 1. Batch-less failed receipt -> 0/1
+    client.post(
         "/api/v1/telemetry/sync-sessions",
         json={
-            "syncSessionId": "sess-man-honest",
+            "syncSessionId": "sess-bad-fail",
             "installationId": "inst-honest-1",
-            "trigger": "manual",
-            "rootTrigger": "manual",
+            "trigger": "scheduled",
+            "rootTrigger": "scheduled",
             "windowDate": latest_date,
+            "cohortTargetCount": 2,
+            "cohortAckedCount": 2,
+            "cohortPendingCount": 0,
+            "pendingCount": 0,
+            "inFlightCount": 0,
+            "queueSnapshotStage": "after_ack_commit",
+            "queueState": "drained",
+            "result": "failed",
+        },
+        headers=inst_hdrs,
+    )
+    _set_receipt_ts("sess-bad-fail")
+    d_fail = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs).json()["diagnostics"]
+    assert d_fail["verifiedScheduledWindowCount"] == 0
+    assert d_fail["verifiedScheduledEmptyCheckCount"] == 0
+
+    # 2. Batch-less incomplete ack receipt (1/2) -> 0/1
+    client.post(
+        "/api/v1/telemetry/sync-sessions",
+        json={
+            "syncSessionId": "sess-bad-inc",
+            "installationId": "inst-honest-1",
+            "trigger": "scheduled",
+            "rootTrigger": "scheduled",
+            "windowDate": latest_date,
+            "cohortTargetCount": 2,
+            "cohortAckedCount": 1,
+            "cohortPendingCount": 0,
+            "pendingCount": 0,
+            "inFlightCount": 0,
             "queueSnapshotStage": "after_ack_commit",
             "queueState": "drained",
             "result": "synced",
         },
         headers=inst_hdrs,
     )
-    assert r_man.status_code == 200
-    ev2 = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs)
-    assert ev2.json()["diagnostics"]["verifiedScheduledWindowCount"] == 0
+    _set_receipt_ts("sess-bad-inc")
+    d_inc = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs).json()["diagnostics"]
+    assert d_inc["verifiedScheduledWindowCount"] == 0
+    assert d_inc["verifiedScheduledEmptyCheckCount"] == 0
 
-    # Submit a SCHEDULED post-ACK drained receipt -> coverage becomes 1/1!
+    # 3. Batch-less synced/drained receipt (no matching batch!) -> 0/1
+    client.post(
+        "/api/v1/telemetry/sync-sessions",
+        json={
+            "syncSessionId": "sess-bad-nobatch",
+            "installationId": "inst-honest-1",
+            "trigger": "scheduled",
+            "rootTrigger": "scheduled",
+            "windowDate": latest_date,
+            "cohortTargetCount": 2,
+            "cohortAckedCount": 2,
+            "cohortPendingCount": 0,
+            "pendingCount": 0,
+            "inFlightCount": 0,
+            "queueSnapshotStage": "after_ack_commit",
+            "queueState": "drained",
+            "result": "synced",
+        },
+        headers=inst_hdrs,
+    )
+    _set_receipt_ts("sess-bad-nobatch")
+    d_nobatch = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs).json()["diagnostics"]
+    assert d_nobatch["verifiedScheduledWindowCount"] == 0
+    assert d_nobatch["verifiedScheduledEmptyCheckCount"] == 0
+
+    # 4. Valid scheduled empty-check receipt -> empty check = 1, business upload = 0
+    client.post(
+        "/api/v1/telemetry/sync-sessions",
+        json={
+            "syncSessionId": "sess-empty-ok",
+            "installationId": "inst-honest-1",
+            "trigger": "scheduled",
+            "rootTrigger": "scheduled",
+            "windowDate": latest_date,
+            "windowStart": "12:00",
+            "windowEnd": "14:00",
+            "cohortTargetCount": 0,
+            "cohortAckedCount": 0,
+            "cohortPendingCount": 0,
+            "pendingCount": 0,
+            "inFlightCount": 0,
+            "queueSnapshotStage": "after_ack_commit",
+            "queueState": "drained",
+            "result": "empty",
+        },
+        headers=inst_hdrs,
+    )
+    _set_receipt_ts("sess-empty-ok")
+    d_empty = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs).json()["diagnostics"]
+    assert d_empty["verifiedScheduledEmptyCheckCount"] == 1
+    assert d_empty["verifiedScheduledBusinessUploadCount"] == 0
+    assert d_empty["verifiedScheduledWindowCount"] == 0
+
+    # 5. Real scheduled batch + matching verified receipt -> business upload = 1, window coverage = 1
+    rb = client.post(
+        "/api/v1/telemetry/events/batch",
+        json={
+            "protocolVersion": 1,
+            "batchId": "b-honest-1",
+            "installationId": "inst-honest-1",
+            "firstSequence": 1,
+            "lastSequence": 1,
+            "syncTrigger": "scheduled",
+            "rootTrigger": "scheduled",
+            "syncSessionId": "sess-sch-honest",
+            "cohortHighWaterSeq": 1,
+            "queueRemaining": 0,
+            "events": [
+                {
+                    "schemaVersion": 1,
+                    "eventId": "ev-honest-1",
+                    "installationId": "inst-honest-1",
+                    "sequence": 1,
+                    "occurredAt": win_iso,
+                    "eventType": "workflow.started",
+                    "severity": "info",
+                    "source": "extension",
+                    "release": {"extensionVersion": "2.2.0"},
+                    "workflow": {"workflowId": "hague", "runId": "run-honest-1"},
+                    "trace": {"traceId": "trc-honest-1"},
+                    "outcome": {"status": "started"},
+                }
+            ],
+        },
+        headers=inst_hdrs,
+    )
+    assert rb.status_code == 200
     r_sch = client.post(
         "/api/v1/telemetry/sync-sessions",
         json={
@@ -353,6 +486,14 @@ def test_ops_alerts_honest_window_coverage_and_ingest_5xx(tmp_path: Path) -> Non
             "trigger": "scheduled",
             "rootTrigger": "scheduled",
             "windowDate": latest_date,
+            "windowStart": "12:00",
+            "windowEnd": "14:00",
+            "cohortHighWaterSeq": 1,
+            "cohortTargetCount": 1,
+            "cohortAckedCount": 1,
+            "cohortPendingCount": 0,
+            "pendingCount": 0,
+            "inFlightCount": 0,
             "queueSnapshotStage": "after_ack_commit",
             "queueState": "drained",
             "result": "synced",
@@ -360,5 +501,16 @@ def test_ops_alerts_honest_window_coverage_and_ingest_5xx(tmp_path: Path) -> Non
         headers=inst_hdrs,
     )
     assert r_sch.status_code == 200
-    ev3 = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs)
-    assert ev3.json()["diagnostics"]["verifiedScheduledWindowCount"] == 1
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE telemetry_batches SET received_at = ?, received_at_us = ? WHERE batch_id = 'b-honest-1'",
+            (win_iso, win_us),
+        )
+        cur.execute(
+            "UPDATE telemetry_sync_sessions SET received_at = ?, received_at_us = ? WHERE sync_session_id = 'sess-sch-honest'",
+            (win_iso, win_us),
+        )
+    d_ok = client.post("/api/v1/ops/alerts/evaluate", headers=hdrs).json()["diagnostics"]
+    assert d_ok["verifiedScheduledBusinessUploadCount"] == 1
+    assert d_ok["verifiedScheduledWindowCount"] == 1

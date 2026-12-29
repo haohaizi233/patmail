@@ -693,8 +693,12 @@ def test_p12_0_pilot_observer_strict_verdicts_and_target_list(tmp_path: Path, mo
             "sessionReceiptMismatch": False,
             "postAckQueueState": "drained",
             "postAckCohortDrained": True,
+            "postAckCohortTargetCount": 2,
+            "postAckCohortAckedCount": 2,
             "postAckPendingCount": 0,
             "postAckPermanentRejections": 0,
+            "postAckResult": "synced",
+            "receiptVerificationReason": "verified",
         },
     }
 
@@ -765,8 +769,12 @@ def test_p12_0_pilot_observer_strict_verdicts_and_target_list(tmp_path: Path, mo
             "sessionReceiptMismatch": False,
             "postAckQueueState": "drained",
             "postAckCohortDrained": True,
+            "postAckCohortTargetCount": 2,
+            "postAckCohortAckedCount": 2,
             "postAckPendingCount": 0,
             "postAckPermanentRejections": 0,
+            "postAckResult": "synced",
+            "receiptVerificationReason": "verified",
         },
     }
     rc_man, st_man = _run_case("manual-only", [inst_man], {"dev-a": rec_man})
@@ -815,6 +823,9 @@ def test_p12_0_real_api_sync_trigger_and_queue_evidence_to_observer(tmp_path: Pa
                 payload["syncTrigger"] = b["syncTrigger"]
             if "queueRemaining" in b:
                 payload["queueRemaining"] = b["queueRemaining"]
+            if b.get("emitReceipt"):
+                payload["syncSessionId"] = b["emitReceipt"]["syncSessionId"]
+                payload["cohortHighWaterSeq"] = b["emitReceipt"].get("cohortHighWaterSeq")
             res = client.post("/api/v1/telemetry/events/batch", json=payload, headers=inst_hdr)
             assert res.status_code == 200, res.text
             if b.get("emitReceipt"):
@@ -1060,13 +1071,13 @@ def test_p12_0_real_api_sync_trigger_and_queue_evidence_to_observer(tmp_path: Pa
     assert rc_post_s == 1 and st_post_s["status"] != "FIELD_OBSERVED_OK"
     assert st_post_s["deviceCoverage"]["byDevice"]["inst-1"] == "manual_only"
 
-    # 9. R2 counterexample: scheduled in window with queueRemaining=None and no post-ACK receipt -> server_received_only (serverReceived=True)
+    # 9. R2 counterexample: scheduled in window with queueRemaining=None and no post-ACK receipt -> blocked (server_received_only or receipt_evidence_invalid)
     rc_qu, st_qu = _run_api_case(
         "api-queue-unknown",
         [{"batchId": "b-qu", "syncTrigger": "scheduled", "events": _run_events("r-qu", 1, "scheduled")}],
     )
     assert rc_qu == 1 and st_qu["status"] != "FIELD_OBSERVED_OK"
-    assert st_qu["deviceCoverage"]["byDevice"]["inst-1"] in ("queue_state_unknown", "server_received_only")
+    assert st_qu["deviceCoverage"]["byDevice"]["inst-1"] in ("queue_state_unknown", "server_received_only", "receipt_evidence_invalid")
     assert st_qu["deviceTimeline"]["inst-1"]["postLatest"]["serverReceived"] is True
 
     # 10. R2 counterexample: stale queue 0 at 12:05 followed by NULL at 12:15 -> MUST NOT reuse stale 0
@@ -1089,7 +1100,7 @@ def test_p12_0_real_api_sync_trigger_and_queue_evidence_to_observer(tmp_path: Pa
         ],
     )
     assert rc_stale_q == 1 and st_stale_q["status"] != "FIELD_OBSERVED_OK"
-    assert st_stale_q["deviceCoverage"]["byDevice"]["inst-1"] in ("queue_state_unknown", "server_received_only")
+    assert st_stale_q["deviceCoverage"]["byDevice"]["inst-1"] in ("queue_state_unknown", "server_received_only", "receipt_evidence_invalid")
 
     # 11. Exact half-open window boundaries [12:00:00, 14:00:00): 11:59:59 excluded, 12:00:00 & 13:59:59 included
     rc_bnd, st_bnd = _run_api_case(

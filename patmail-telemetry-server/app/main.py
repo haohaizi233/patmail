@@ -35,6 +35,7 @@ from app.domain.historical_resolution_service import HistoricalResolutionError, 
 from app.domain.history_inspector import inspect_history
 from app.domain.measurement_catalog import TrustedMeasurementCatalog
 from app.domain.ops_metrics import OpsMetricsCollector
+from app.domain.receipt_verifier import verify_window_sync_closure
 from app.domain.retention import evaluate_retention_dry_run
 from app.domain.sync_window import resolve_effective_window
 from app.domain.timestamps import ReportTimeRangeError, parse_rfc3339_utc
@@ -2092,30 +2093,95 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if not created_raw or created_raw <= latest_win_end_utc:
                     roster_ids.append(iid)
 
-            placeholders = ", ".join(["?"] * len(completed_window_dates))
+            start_h, start_m = (int(x) for x in eff_win.window_start.split(":", 1))
+            window_ranges_by_date: dict[str, tuple[int, int]] = {}
+            for d_str in completed_window_dates:
+                d_obj = datetime.fromisoformat(d_str).date()
+                ws_us = int(
+                    datetime(d_obj.year, d_obj.month, d_obj.day, start_h, start_m, tzinfo=win_tz).astimezone(UTC).timestamp()
+                    * 1_000_000
+                )
+                we_us = int(
+                    datetime(d_obj.year, d_obj.month, d_obj.day, end_h, end_m, tzinfo=win_tz).astimezone(UTC).timestamp()
+                    * 1_000_000
+                )
+                window_ranges_by_date[d_str] = (ws_us, we_us)
+            min_win_us = min(r[0] for r in window_ranges_by_date.values())
+            max_win_us = max(r[1] for r in window_ranges_by_date.values())
+
             cur.execute(
                 db.adapt_sql(
-                    f"SELECT installation_id, window_date FROM telemetry_sync_sessions "
-                    f"WHERE organization_id = ? AND window_date IN ({placeholders}) "
-                    f"AND root_trigger = 'scheduled' AND queue_snapshot_stage = 'after_ack_commit' "
-                    f"AND queue_state IN ('drained', 'cohort_drained') "
-                    f"AND COALESCE(cohort_pending_count, 0) = 0 "
-                    f"AND COALESCE(in_flight_count, 0) = 0 "
-                    f"AND COALESCE(permanently_rejected_count, 0) = 0 "
-                    f"AND (window_start IS NULL OR window_start = ?) "
-                    f"AND (window_end IS NULL OR window_end = ?)"
+                    "SELECT installation_id, batch_id, sync_session_id, sync_trigger, root_trigger, "
+                    "queue_remaining, policy_revision, cohort_high_water_seq, "
+                    "effective_window_start, effective_window_end, received_at_us "
+                    "FROM telemetry_batches WHERE organization_id = ? "
+                    "AND received_at_us >= ? AND received_at_us < ? "
+                    "ORDER BY received_at_us DESC, batch_id DESC"
                 ),
-                tuple([principal.organization_id, *completed_window_dates, eff_win.window_start, eff_win.window_end]),
+                (principal.organization_id, min_win_us, max_win_us),
             )
-            verified_sessions_by_inst: dict[str, set[str]] = {}
-            for sr in cur.fetchall():
-                s_row = dict(sr)
-                verified_sessions_by_inst.setdefault(str(s_row["installation_id"]), set()).add(str(s_row["window_date"]))
+            batches_by_inst_day: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for br in cur.fetchall():
+                b_dict = dict(br)
+                b_us = int(b_dict.get("received_at_us") or 0)
+                iid = str(b_dict.get("installation_id") or "")
+                for d_str, (ws_us, we_us) in window_ranges_by_date.items():
+                    if ws_us <= b_us < we_us:
+                        batches_by_inst_day.setdefault((iid, d_str), []).append(b_dict)
+                        break
 
-            roster_set = set(roster_ids)
-            window_covered_count = sum(
-                1 for iid in roster_set if latest_win_date_str in verified_sessions_by_inst.get(iid, set())
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT installation_id, sync_session_id, policy_revision, trigger, root_trigger, queue_state, "
+                    "window_date, window_start, window_end, window_timezone, "
+                    "pending_count, in_flight_count, cohort_high_water_seq, cohort_target_count, "
+                    "cohort_acked_count, cohort_pending_count, cohort_quarantined_count, "
+                    "dead_letter_count, permanently_rejected_count, "
+                    "queue_snapshot_at, queue_snapshot_stage, result, received_at_us "
+                    "FROM telemetry_sync_sessions WHERE organization_id = ? "
+                    "AND received_at_us >= ? AND received_at_us < ? "
+                    "ORDER BY received_at_us DESC, sync_session_id DESC"
+                ),
+                (principal.organization_id, min_win_us, max_win_us),
             )
+            sessions_by_inst_day: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for sr in cur.fetchall():
+                s_dict = dict(sr)
+                s_us = int(s_dict.get("received_at_us") or 0)
+                iid = str(s_dict.get("installation_id") or "")
+                for d_str, (ws_us, we_us) in window_ranges_by_date.items():
+                    if ws_us <= s_us < we_us:
+                        sessions_by_inst_day.setdefault((iid, d_str), []).append(s_dict)
+                        break
+
+            verified_sessions_by_inst: dict[str, set[str]] = {}
+            verified_upload_count = 0
+            verified_empty_count = 0
+            roster_set = set(roster_ids)
+            for iid in roster_set:
+                for d_str in completed_window_dates:
+                    day_batches = batches_by_inst_day.get((iid, d_str), [])
+                    day_sessions = sessions_by_inst_day.get((iid, d_str), [])
+                    if not day_batches and not day_sessions:
+                        continue
+                    verdict = verify_window_sync_closure(
+                        day_batches,
+                        day_sessions,
+                        expected_window_start=eff_win.window_start,
+                        expected_window_end=eff_win.window_end,
+                        expected_policy_revision=eff_win.policy_revision,
+                    )
+                    if verdict["scheduledBusinessUploadVerified"]:
+                        verified_sessions_by_inst.setdefault(iid, set()).add(d_str)
+                        if d_str == latest_win_date_str:
+                            verified_upload_count += 1
+                    elif verdict["scheduledEmptyVerified"]:
+                        verified_sessions_by_inst.setdefault(iid, set()).add(d_str)
+                        if d_str == latest_win_date_str:
+                            verified_empty_count += 1
+
+            window_covered_count = verified_upload_count
+            window_check_covered_count = verified_upload_count + verified_empty_count
             max_missed_windows = 0
             missed_sample = 0
             for iid in roster_ids:
@@ -2182,7 +2248,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ev_recv,
             ),
             "sync_window_coverage_rate": (
-                round(window_covered_count / len(roster_ids), 4) if roster_ids else None,
+                round(window_check_covered_count / len(roster_ids), 4) if roster_ids else None,
                 len(roster_ids),
             ),
             "backlog_terminal_count": (float(backlog_count), total_active),
@@ -2209,6 +2275,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "windowInterval": f"[{eff_win.window_start}, {eff_win.window_end})",
             "fixedRosterCount": len(roster_ids),
             "verifiedScheduledWindowCount": window_covered_count,
+            "verifiedScheduledBusinessUploadCount": verified_upload_count,
+            "verifiedScheduledEmptyCheckCount": verified_empty_count,
+            "scheduledCheckExecutedCount": window_check_covered_count,
             "terminalActive24hCount": active_24h_count,
             "ingestHttpRequests": ingest_http_reqs,
             "ingestHttp5xxCount": ingest_http_5xx,

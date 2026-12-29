@@ -1217,6 +1217,7 @@ export class TelemetryOutboxStore {
     inFlightCount: number
     quarantinedCount: number
     deadLetterCount: number
+    missingCount: number
     cohortDrained: boolean
   }> {
     const db = await this.open()
@@ -1228,9 +1229,10 @@ export class TelemetryOutboxStore {
     let inFlightCount = 0
     let quarantinedCount = 0
     let deadLetterCount = 0
+    let missingCount = 0
     const highWaterSeq = typeof cohort === 'number' ? cohort : cohort.highWaterSeq
     if (typeof cohort === 'object' && Array.isArray(cohort.targetEventIds)) {
-      const ids: readonly string[] = cohort.targetEventIds
+      const ids: readonly string[] = Array.from(new Set(cohort.targetEventIds))
       const evRecords = await Promise.all(
         ids.map(id => reqPromise(evStore.get(id) as IDBRequest<OutboxRecord | undefined>))
       )
@@ -1245,6 +1247,7 @@ export class TelemetryOutboxStore {
         else if (rec.status === 'pending') pendingCount += 1
         else if (rec.status === 'in_flight') inFlightCount += 1
         else if (rec.status === 'quarantined') quarantinedCount += 1
+        else missingCount += 1
       }
       if (missingIds.length > 0) {
         const dlRecords = await Promise.all(
@@ -1252,9 +1255,19 @@ export class TelemetryOutboxStore {
         )
         for (const dl of dlRecords) {
           if (dl) deadLetterCount += 1
+          else missingCount += 1
         }
       }
       await txDone(tx)
+      const cohortDrained =
+        ids.length === 0
+          ? pendingCount === 0 && inFlightCount === 0
+          : ackedCount === ids.length &&
+            pendingCount === 0 &&
+            inFlightCount === 0 &&
+            quarantinedCount === 0 &&
+            deadLetterCount === 0 &&
+            missingCount === 0
       return {
         highWaterSeq,
         targetCount: ids.length,
@@ -1263,7 +1276,8 @@ export class TelemetryOutboxStore {
         inFlightCount,
         quarantinedCount,
         deadLetterCount,
-        cohortDrained: pendingCount === 0 && inFlightCount === 0,
+        missingCount,
+        cohortDrained,
       }
     }
     // Legacy numeric watermark fallback (kept for backwards compatibility)
@@ -1287,7 +1301,8 @@ export class TelemetryOutboxStore {
       inFlightCount,
       quarantinedCount,
       deadLetterCount: deadAll.length,
-      cohortDrained: pendingCount === 0 && inFlightCount === 0,
+      missingCount: 0,
+      cohortDrained: pendingCount === 0 && inFlightCount === 0 && quarantinedCount === 0 && deadAll.length === 0,
     }
   }
 

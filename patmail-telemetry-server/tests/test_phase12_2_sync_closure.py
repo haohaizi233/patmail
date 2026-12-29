@@ -600,6 +600,184 @@ def test_strict_observe_window_all_counterexamples(tmp_path: Path, monkeypatch: 
     assert rc10 == 1 and st10["deviceCoverage"]["byDevice"]["inst-1"] == "queue_backlog_remaining"
 
 
+def test_p12_2r_contradictory_and_incomplete_receipts_rejected(tmp_path: Path, monkeypatch: Any) -> None:
+    """Phase 12.2-R: reject contradictory, failed, incomplete, watermark-mismatched, and legacy unlinked receipts."""
+    import argparse
+    import json
+    from datetime import UTC, datetime
+
+    from app.domain.timestamps import parse_rfc3339_utc
+
+    pilot = _load_pilot_module()
+    day = "2026-12-28"
+
+    def _run_case(
+        name: str,
+        *,
+        batch_session_id: str | None = "review-A",
+        batch_hw: int | None = 2,
+        receipt_overrides: dict[str, Any] | None = None,
+        drop_receipt_fields: tuple[str, ...] = (),
+    ) -> tuple[int, dict[str, Any]]:
+        app, client, hdrs = _make_app(tmp_path / name)
+        enr = client.post("/api/v1/enrollment-tokens", json={"departmentId": "dept-1"}, headers=hdrs).json()
+        inst = client.post(
+            "/api/v1/installations/enroll",
+            json={"installationId": "device-test-a", "enrollmentToken": enr["enrollmentToken"], "extensionVersion": "2.2.0"},
+        ).json()
+        ih = {"Authorization": f"Bearer {inst['token']}"}
+
+        batch: dict[str, Any] = {
+            "protocolVersion": 1,
+            "batchId": f"b-{name}",
+            "installationId": "device-test-a",
+            "firstSequence": 1,
+            "lastSequence": 2,
+            "syncTrigger": "scheduled",
+            "rootTrigger": "scheduled",
+            "queueRemaining": 0,
+            "events": [
+                {
+                    "schemaVersion": 1,
+                    "eventId": f"ev-{name}-1",
+                    "installationId": "device-test-a",
+                    "sequence": 1,
+                    "occurredAt": f"{day}T00:07:00Z",
+                    "eventType": "workflow.started",
+                    "severity": "info",
+                    "source": "extension",
+                    "release": {"extensionVersion": "2.2.0"},
+                    "workflow": {"workflowId": "hague", "runId": f"run-{name}"},
+                    "trace": {"traceId": f"trc-{name}"},
+                    "outcome": {"status": "started"},
+                },
+                {
+                    "schemaVersion": 1,
+                    "eventId": f"ev-{name}-2",
+                    "installationId": "device-test-a",
+                    "sequence": 2,
+                    "occurredAt": f"{day}T00:08:00Z",
+                    "eventType": "workflow.completed",
+                    "severity": "info",
+                    "source": "extension",
+                    "release": {"extensionVersion": "2.2.0"},
+                    "workflow": {"workflowId": "hague", "runId": f"run-{name}"},
+                    "trace": {"traceId": f"trc-{name}"},
+                    "outcome": {"status": "success", "durationMs": 60000},
+                },
+            ],
+        }
+        if batch_session_id is not None:
+            batch["syncSessionId"] = batch_session_id
+        if batch_hw is not None:
+            batch["cohortHighWaterSeq"] = batch_hw
+        rb = client.post("/api/v1/telemetry/events/batch", json=batch, headers=ih)
+        assert rb.status_code == 200, rb.text
+
+        receipt: dict[str, Any] = {
+            "syncSessionId": "review-A",
+            "installationId": "device-test-a",
+            "trigger": "scheduled",
+            "rootTrigger": "scheduled",
+            "windowDate": day,
+            "cohortHighWaterSeq": 2,
+            "cohortTargetCount": 2,
+            "cohortAckedCount": 2,
+            "cohortPendingCount": 0,
+            "inFlightCount": 0,
+            "pendingCount": 0,
+            "claimedCount": 2,
+            "acceptedCount": 2,
+            "locallyAcknowledgedCount": 2,
+            "queueSnapshotStage": "after_ack_commit",
+            "queueSnapshotAt": f"{day}T04:12:04Z",
+            "queueState": "drained",
+            "result": "synced",
+        }
+        if receipt_overrides:
+            receipt.update(receipt_overrides)
+        for field in drop_receipt_fields:
+            receipt.pop(field, None)
+
+        rs = client.post("/api/v1/telemetry/sync-sessions", json=receipt, headers=ih)
+        assert rs.status_code == 200, rs.text
+
+        recv_iso = f"{day}T04:12:00Z"
+        rcpt_iso = f"{day}T04:12:05Z"
+        _, _, recv_us = parse_rfc3339_utc(recv_iso)
+        _, _, rcpt_us = parse_rfc3339_utc(rcpt_iso)
+        with app.state.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                app.state.db.adapt_sql("UPDATE telemetry_batches SET received_at = ?, received_at_us = ?"),
+                (recv_iso, recv_us),
+            )
+            cur.execute(
+                app.state.db.adapt_sql("UPDATE telemetry_sync_sessions SET received_at = ?, received_at_us = ?"),
+                (rcpt_iso, rcpt_us),
+            )
+            cur.execute(
+                app.state.db.adapt_sql("UPDATE installations SET last_received_at = ?, last_sync_at = ?"),
+                (recv_iso, recv_iso),
+            )
+
+        monkeypatch.setattr(
+            pilot,
+            "_fetch_json",
+            lambda url, token="", timeout=10: client.get(url.replace("https://local.test", ""), headers=hdrs).json(),
+        )
+        monkeypatch.setattr(pilot, "_git_sha", lambda: "5f59064c")
+        out = tmp_path / f"obs-{name}.json"
+        rc = 0
+        for phase, clock in (("pre", "11:55"), ("window", "12:15"), ("window", "13:10"), ("post", "14:05")):
+            dt = datetime.fromisoformat(f"{day}T{clock}:00+08:00").astimezone(UTC)
+            monkeypatch.setattr(pilot, "_now_utc", lambda d=dt: d)
+            rc = pilot.cmd_observe_window(
+                argparse.Namespace(
+                    profile="pilot",
+                    date=day,
+                    phase=phase,
+                    out=str(out),
+                    token="dummy",
+                    server_url="https://local.test",
+                    require_field_ok=(phase == "post"),
+                )
+            )
+        return rc, json.loads(out.read_text(encoding="utf-8"))
+
+    # 1. Valid baseline: acked=2/2, synced, drained -> exit 0
+    rc_ok, st_ok = _run_case("ok")
+    assert rc_ok == 0 and st_ok["status"] == "FIELD_OBSERVED_OK"
+
+    # 2. Incomplete ack accounting: acked=1/2, synced -> exit 1
+    rc_inc, st_inc = _run_case("incomplete", receipt_overrides={"cohortAckedCount": 1, "locallyAcknowledgedCount": 1})
+    assert rc_inc == 1 and st_inc["status"] != "FIELD_OBSERVED_OK"
+    assert st_inc["deviceCoverage"]["byDevice"]["device-test-a"] == "receipt_evidence_invalid"
+
+    # 3. Contradictory failed result: acked=2/2, result=failed -> exit 1
+    rc_fail, st_fail = _run_case("failed", receipt_overrides={"result": "failed"})
+    assert rc_fail == 1 and st_fail["status"] != "FIELD_OBSERVED_OK"
+    assert st_fail["deviceCoverage"]["byDevice"]["device-test-a"] == "sync_failed"
+
+    # 4. Omitted required count fields -> exit 1
+    rc_omit, st_omit = _run_case(
+        "omit-counts",
+        drop_receipt_fields=("cohortTargetCount", "cohortAckedCount", "cohortPendingCount", "pendingCount", "inFlightCount"),
+    )
+    assert rc_omit == 1 and st_omit["status"] != "FIELD_OBSERVED_OK"
+    assert st_omit["deviceCoverage"]["byDevice"]["device-test-a"] == "receipt_evidence_invalid"
+
+    # 5. Cohort watermark mismatch (batch=2 vs receipt=99) -> exit 1
+    rc_hw, st_hw = _run_case("hw-mismatch", batch_hw=2, receipt_overrides={"cohortHighWaterSeq": 99})
+    assert rc_hw == 1 and st_hw["status"] != "FIELD_OBSERVED_OK"
+    assert st_hw["deviceCoverage"]["byDevice"]["device-test-a"] == "receipt_evidence_invalid"
+
+    # 6. Legacy batch missing syncSessionId + receipt with another session -> exit 1
+    rc_leg, st_leg = _run_case("legacy-no-sid", batch_session_id=None, receipt_overrides={"syncSessionId": "other-session"})
+    assert rc_leg == 1 and st_leg["status"] != "FIELD_OBSERVED_OK"
+    assert st_leg["deviceCoverage"]["byDevice"]["device-test-a"] == "receipt_evidence_invalid"
+
+
 def test_custom_window_1300_1500_observer_no_false_gap(tmp_path: Path, monkeypatch: Any) -> None:
     """P1-03: custom 13:00-15:00 Asia/Shanghai window must NOT compute gaps against default 12:00-14:00."""
     import argparse

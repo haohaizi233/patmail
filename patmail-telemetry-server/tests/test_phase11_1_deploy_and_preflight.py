@@ -304,8 +304,12 @@ def test_observe_window_cr2_time_order_gap_device_and_sha_counterexamples(
                         "sessionReceiptMismatch": False,
                         "postAckQueueState": "drained",
                         "postAckCohortDrained": True,
+                        "postAckCohortTargetCount": 2,
+                        "postAckCohortAckedCount": 2,
                         "postAckPendingCount": 0,
                         "postAckPermanentRejections": 0,
+                        "postAckResult": "synced",
+                        "receiptVerificationReason": "verified",
                     },
                 }
             return {"consistent": True, "projectionDriftCount": 0}

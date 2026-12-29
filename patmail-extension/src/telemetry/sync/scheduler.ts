@@ -966,8 +966,8 @@ export class TelemetrySyncScheduler {
           retryAfterMs: lastDeferredRetryMs,
         }
       }
-      const fullyDrained = finalCounts.pendingCount === 0 && finalCounts.inFlightCount === 0 && !lastDeferredError
       // Compute fixed-cohort summary BEFORE pruneAcknowledged() so ackRetentionMs=0 cannot drop freshly ACKed cohort rows.
+      const baseFullyDrained = finalCounts.pendingCount === 0 && finalCounts.inFlightCount === 0 && !lastDeferredError
       const cohortSummary =
         typeof (this.store as { getCohortSummary?: unknown }).getCohortSummary === 'function'
           ? await this.store.getCohortSummary(cohortWatermark)
@@ -979,8 +979,10 @@ export class TelemetrySyncScheduler {
               inFlightCount: finalCounts.inFlightCount,
               quarantinedCount: finalCounts.quarantinedCount,
               deadLetterCount: 0,
-              cohortDrained: fullyDrained,
+              missingCount: 0,
+              cohortDrained: baseFullyDrained,
             }
+      const fullyDrained = baseFullyDrained && cohortSummary.cohortDrained
       await this.store.pruneAcknowledged(this.policy.ackRetentionMs, endMs)
       const needMoreInWindow =
         trigger !== 'manual' && win.inWindow && !cohortSummary.cohortDrained && uploadedBatches > 0 && finalCounts.pendingCount > 0 && !lastDeferredError
