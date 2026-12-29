@@ -253,7 +253,7 @@ export class TelemetrySyncScheduler {
 
   private async sendSyncSessionReceiptOnce(
     receipt: TelemetrySyncSessionReceipt
-  ): Promise<{ ok: boolean; retryable: boolean; error?: string }> {
+  ): Promise<{ ok: boolean; retryable: boolean; conflict?: boolean; error?: string }> {
     const url = deriveSyncSessionEndpointUrl(this.policy.endpointUrl, this.syncSessionEndpointUrl)
     if (!url) return { ok: true, retryable: false }
     const headers: Record<string, string> = {
@@ -275,6 +275,9 @@ export class TelemetrySyncScheduler {
         return { ok: true, retryable: false }
       }
       const status = response?.status ?? 0
+      if (status === 409) {
+        return { ok: false, retryable: false, conflict: true, error: 'RECEIPT_CONTENT_CONFLICT' }
+      }
       const retryable = status === 0 || status === 408 || status === 429 || status >= 500
       return { ok: false, retryable, error: `HTTP_${status}` }
     } catch (err) {
@@ -284,7 +287,12 @@ export class TelemetrySyncScheduler {
     }
   }
 
-  private async enqueuePendingSyncReceipt(receipt: TelemetrySyncSessionReceipt, error: string | undefined, nowMs: number): Promise<void> {
+  private async enqueuePendingSyncReceipt(
+    receipt: TelemetrySyncSessionReceipt,
+    error: string | undefined,
+    nowMs: number,
+    emptyCheckKey?: string
+  ): Promise<void> {
     const state = await this.store.getSyncState()
     const existing = Array.isArray(state.pendingSyncReceipts) ? state.pendingSyncReceipts : []
     const prev = existing.find(p => p.receipt.syncSessionId === receipt.syncSessionId)
@@ -300,6 +308,7 @@ export class TelemetrySyncScheduler {
       attempts,
       nextRetryAtMs: nowMs + delayMs,
       lastError: error ? error.slice(0, 120) : undefined,
+      ...(emptyCheckKey ? { emptyCheckKey } : {}),
     }
     const nextList = [...rest, entry].slice(-10)
     await this.store.updateSyncState({ pendingSyncReceipts: nextList })
@@ -311,13 +320,27 @@ export class TelemetrySyncScheduler {
     const existing = Array.isArray(state.pendingSyncReceipts) ? state.pendingSyncReceipts : []
     if (existing.length === 0) return
     const kept: PendingSyncSessionReceipt[] = []
+    let confirmedEmptyKey: string | undefined
+    let confirmedEmptySid: string | undefined
+    let conflictErrorCode: string | undefined
     for (const item of existing) {
       if (item.nextRetryAtMs > nowMs) {
         kept.push(item)
         continue
       }
       const res = await this.sendSyncSessionReceiptOnce(item.receipt)
-      if (res.ok || !res.retryable || item.attempts + 1 >= 5) {
+      if (res.ok) {
+        if (item.emptyCheckKey) {
+          confirmedEmptyKey = item.emptyCheckKey
+          confirmedEmptySid = item.receipt.syncSessionId
+        }
+        continue
+      }
+      if (res.conflict) {
+        conflictErrorCode = 'RECEIPT_CONTENT_CONFLICT'
+        continue
+      }
+      if (!res.retryable || item.attempts + 1 >= 5) {
         continue
       }
       const nextAttempts = item.attempts + 1
@@ -327,17 +350,42 @@ export class TelemetrySyncScheduler {
         attempts: nextAttempts,
         nextRetryAtMs: nowMs + delayMs,
         lastError: res.error ? res.error.slice(0, 120) : item.lastError,
+        ...(item.emptyCheckKey ? { emptyCheckKey: item.emptyCheckKey } : {}),
       })
     }
-    await this.store.updateSyncState({ pendingSyncReceipts: kept.slice(-10) })
+    await this.store.updateSyncState({
+      pendingSyncReceipts: kept.slice(-10),
+      ...(confirmedEmptyKey ? { lastEmptyCheckKey: confirmedEmptyKey, lastEmptyCheckSessionId: confirmedEmptySid } : {}),
+      ...(conflictErrorCode ? { lastSyncErrorCode: conflictErrorCode, lastSyncError: conflictErrorCode } : {}),
+    })
   }
 
-  private async postSyncSessionReceipt(receipt: TelemetrySyncSessionReceipt): Promise<void> {
+  private async postSyncSessionReceipt(
+    receipt: TelemetrySyncSessionReceipt,
+    emptyCheckKey?: string
+  ): Promise<{ ok: boolean; conflict?: boolean; error?: string }> {
     // Non-fatal: receipt delivery failure MUST NEVER un-ACK committed business events or enter the event outbox.
     const res = await this.sendSyncSessionReceiptOnce(receipt)
-    if (!res.ok && res.retryable) {
-      await this.enqueuePendingSyncReceipt(receipt, res.error, this.now()).catch(() => undefined)
+    if (res.ok) {
+      if (emptyCheckKey) {
+        await this.store.updateSyncState({
+          lastEmptyCheckKey: emptyCheckKey,
+          lastEmptyCheckSessionId: receipt.syncSessionId,
+        }).catch(() => undefined)
+      }
+      return { ok: true }
     }
+    if (res.conflict) {
+      await this.store.updateSyncState({
+        lastSyncErrorCode: 'RECEIPT_CONTENT_CONFLICT',
+        lastSyncError: 'RECEIPT_CONTENT_CONFLICT',
+      }).catch(() => undefined)
+      return { ok: false, conflict: true, error: res.error }
+    }
+    if (res.retryable) {
+      await this.enqueuePendingSyncReceipt(receipt, res.error, this.now(), emptyCheckKey).catch(() => undefined)
+    }
+    return { ok: false, error: res.error }
   }
 
   abortActiveSync(reason = 'permission_revoked'): void {
@@ -446,9 +494,32 @@ export class TelemetrySyncScheduler {
           ? { pendingRetryRootTrigger: resolvedRootTrigger, pendingRetryParentSessionId: syncSessionId }
           : {}
       const hasCohortApi = typeof (this.store as { captureCohortWatermark?: unknown }).captureCohortWatermark === 'function'
-      const cohortWatermark = hasCohortApi
-        ? await this.store.captureCohortWatermark().catch(() => ({ highWaterSeq: 0, targetCount: 0, targetEventIds: [] as string[] }))
-        : { highWaterSeq: 0, targetCount: 0, targetEventIds: [] as string[] }
+      let captureCohortOk = true
+      let cohortWatermark: { highWaterSeq: number; targetCount: number; targetEventIds: string[] } = {
+        highWaterSeq: 0,
+        targetCount: 0,
+        targetEventIds: [],
+      }
+      if (hasCohortApi) {
+        try {
+          const captured = await this.store.captureCohortWatermark()
+          cohortWatermark = {
+            highWaterSeq: captured.highWaterSeq,
+            targetCount: captured.targetCount,
+            targetEventIds: Array.isArray(captured.targetEventIds) ? [...captured.targetEventIds] : [],
+          }
+        } catch {
+          captureCohortOk = false
+          return {
+            status: 'failed',
+            uploadedBatches: 0,
+            acceptedCount: 0,
+            duplicateCount: 0,
+            rejectedCount: 0,
+            error: 'storage_read_failed',
+          }
+        }
+      }
       const startedAtIso = new Date(nowMs).toISOString()
       let claimedTotal = 0
       const maxBatchesPerRun = trigger === 'manual' ? 20 : 10
@@ -940,7 +1011,21 @@ export class TelemetrySyncScheduler {
       }
 
       const endMs = this.now()
-      const finalCounts = await this.store.getCounts()
+      let finalCounts: Awaited<ReturnType<TelemetryOutboxStore['getCounts']>>
+      let countsReadOk = true
+      try {
+        finalCounts = await this.store.getCounts()
+      } catch {
+        countsReadOk = false
+        return {
+          status: 'failed',
+          uploadedBatches,
+          acceptedCount,
+          duplicateCount,
+          rejectedCount,
+          error: 'storage_read_failed',
+        }
+      }
       if (uploadedBatches === 0 && lastDeferredError) {
         await this.store.pruneAcknowledged(this.policy.ackRetentionMs, endMs)
         const failures = syncState.consecutiveFailures + 1
@@ -1001,18 +1086,49 @@ export class TelemetrySyncScheduler {
       })
 
       // Emit lightweight idempotent post-ACK sync session receipt AFTER settleBatch() commits to IndexedDB.
+      // For scheduled empty checks, strictly require in-window, clean storage reads, zero pending/inFlight/quarantined,
+      // rollback switch enabled, and idempotent per-(installation, windowDate, bounds, timezone, policyRevision).
       const queueState: TelemetrySyncSessionReceipt['queueState'] = fullyDrained
         ? 'drained'
         : cohortSummary.cohortDrained
           ? 'cohort_drained'
           : 'backlog_remaining'
-      if (this.enableSessionReceipt && (uploadedBatches > 0 || cohortSummary.targetCount > 0)) {
-        const resolvedInstallationId =
-          sessionInstallationId ??
-          (await this.store.getOrCreateInstallation().catch(() => null))?.installationId ??
-          ''
-        if (resolvedInstallationId) {
-          await this.postSyncSessionReceipt({
+      const latestStateAfterFlush = await this.store.getSyncState().catch(() => syncState)
+      const pendingReceiptsNow = Array.isArray(latestStateAfterFlush.pendingSyncReceipts)
+        ? latestStateAfterFlush.pendingSyncReceipts
+        : []
+      const shouldEmitBusinessReceipt = uploadedBatches > 0 || cohortSummary.targetCount > 0
+      const resolvedInstallationId =
+        sessionInstallationId ??
+        (await this.store.getOrCreateInstallation().catch(() => null))?.installationId ??
+        ''
+      const emptyCheckKey = resolvedInstallationId
+        ? `${resolvedInstallationId}|${win.dateKey}|${sessionPolicySnapshot.windowStart}-${sessionPolicySnapshot.windowEnd}|${sessionPolicySnapshot.timezone}|rev:${sessionPolicySnapshot.policyRevision}`
+        : ''
+      const alreadyRecordedEmptyCheck = Boolean(
+        emptyCheckKey &&
+          (latestStateAfterFlush.lastEmptyCheckKey === emptyCheckKey ||
+            pendingReceiptsNow.some(p => p.emptyCheckKey === emptyCheckKey))
+      )
+      const shouldEmitScheduledEmptyCheck =
+        this.enableSessionReceipt &&
+        this.policy.enableEmptyCheckReceipt !== false &&
+        trigger === 'scheduled' &&
+        win.inWindow &&
+        resolvedRootTrigger === 'scheduled' &&
+        uploadedBatches === 0 &&
+        cohortSummary.targetCount === 0 &&
+        finalCounts.pendingCount === 0 &&
+        finalCounts.inFlightCount === 0 &&
+        finalCounts.quarantinedCount === 0 &&
+        !lastDeferredError &&
+        captureCohortOk &&
+        countsReadOk &&
+        Boolean(emptyCheckKey) &&
+        !alreadyRecordedEmptyCheck
+      if (this.enableSessionReceipt && resolvedInstallationId && (shouldEmitBusinessReceipt || shouldEmitScheduledEmptyCheck)) {
+        await this.postSyncSessionReceipt(
+          {
             syncSessionId,
             installationId: resolvedInstallationId,
             policyId: sessionPolicySnapshot.policyId,
@@ -1047,8 +1163,9 @@ export class TelemetrySyncScheduler {
             queueState,
             result: uploadedBatches > 0 ? 'synced' : 'empty',
             ...(lastDeferredError ? { errorCode: lastDeferredError } : {}),
-          })
-        }
+          },
+          shouldEmitScheduledEmptyCheck ? emptyCheckKey : undefined
+        )
       }
 
       // Bounded in-window continuation: if batches succeeded and pending backlog remains inside the lunch window,

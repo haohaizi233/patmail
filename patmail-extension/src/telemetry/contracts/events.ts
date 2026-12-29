@@ -389,6 +389,7 @@ export interface PendingSyncSessionReceipt {
   attempts: number
   nextRetryAtMs: number
   lastError?: string
+  emptyCheckKey?: string
 }
 
 export interface SyncStateRecord {
@@ -414,6 +415,8 @@ export interface SyncStateRecord {
   pendingRetryParentSessionId?: string
   lastSyncSessionId?: string
   lastAppliedPolicyRevision?: number
+  lastEmptyCheckKey?: string
+  lastEmptyCheckSessionId?: string
   pendingSyncReceipts?: PendingSyncSessionReceipt[]
 }
 
@@ -449,6 +452,8 @@ export interface TelemetrySyncPolicy {
   syncOnManualRequest: boolean
   catchUpMissedWindow: boolean
   enableCompression: boolean
+  /** Rollback switch: set false to suppress scheduled empty-check receipts without touching local outbox. */
+  enableEmptyCheckReceipt?: boolean
   ackRetentionMs: number
   maxEventsSoftLimit: number
 }
