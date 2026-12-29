@@ -451,6 +451,7 @@ export class RemoteSyncCommandPoller {
               claimRequestId,
               protocolVersion: REMOTE_SYNC_PROTOCOL_VERSION,
               supportedCommandTypes: policy.allowedCommandTypes,
+              supportedCapabilities: ['identity_scope_v1'],
               activity: {
                 businessState: snap.businessState,
                 syncState: snap.syncState,

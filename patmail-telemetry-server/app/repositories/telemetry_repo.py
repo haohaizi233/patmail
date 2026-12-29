@@ -544,6 +544,51 @@ class TelemetryRepository:
                         events=events,
                     )
 
+            # Phase 12.5: Prefetch identity bindings and department observations once per batch (zero N+1 SQL).
+            prefetched_bindings: dict[tuple[str, str, int], str] = {}
+            prefetched_dept_obs: dict[str, tuple[str | None, str]] = {}
+            batch_subject_refs: set[str] = set()
+            batch_dept_refs: set[str] = set()
+            for ev, _raw_ev in events:
+                if ev.actor:
+                    if ev.actor.subjectRef:
+                        batch_subject_refs.add(str(ev.actor.subjectRef))
+                    if ev.actor.departmentObservationRef:
+                        batch_dept_refs.add(str(ev.actor.departmentObservationRef))
+            if batch_subject_refs:
+                ph = ", ".join(["?"] * len(batch_subject_refs))
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT source_system_id, subject_ref, binding_version, account_id "
+                        f"FROM account_subject_bindings "
+                        f"WHERE organization_id = ? AND installation_id = ? AND status = 'active' "
+                        f"AND subject_ref IN ({ph})"
+                    ),
+                    tuple([organization_id, installation_id, *batch_subject_refs]),
+                )
+                for brow in cur.fetchall():
+                    bd = _row_to_dict(brow)
+                    prefetched_bindings[(str(bd["source_system_id"]), str(bd["subject_ref"]), int(bd["binding_version"]))] = str(
+                        bd["account_id"]
+                    )
+            if batch_dept_refs:
+                ph_d = ", ".join(["?"] * len(batch_dept_refs))
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT observation_ref, resolved_department_id, resolution_state "
+                        f"FROM department_observations "
+                        f"WHERE organization_id = ? AND installation_id = ? "
+                        f"AND observation_ref IN ({ph_d})"
+                    ),
+                    tuple([organization_id, installation_id, *batch_dept_refs]),
+                )
+                for drow in cur.fetchall():
+                    dd = _row_to_dict(drow)
+                    prefetched_dept_obs[str(dd["observation_ref"])] = (
+                        str(dd["resolved_department_id"]) if dd.get("resolved_department_id") else None,
+                        str(dd.get("resolution_state") or "unassigned"),
+                    )
+
             for ev, raw_ev in events:
                 digest = canonical_event_digest(raw_ev)
 
@@ -704,6 +749,116 @@ class TelemetryRepository:
                     ),
                 )
                 accepted.append(ev.eventId)
+                # Phase 12.5: Persist event attribution & business outcome fact (never fallback to installation dept).
+                ev_occ_us = (
+                    int(elig_info["occurred_at_us"])
+                    if elig_info.get("occurred_at_us") is not None
+                    else (_safe_epoch_us(ev.occurredAt) or now_us)
+                )
+                ev_actor = ev.actor
+                a_src = str(ev_actor.sourceSystemId).strip().lower() if (ev_actor and ev_actor.sourceSystemId) else None
+                a_ref = str(ev_actor.subjectRef).strip() if (ev_actor and ev_actor.subjectRef) else None
+                a_bver = (
+                    int(ev_actor.bindingVersion) if (ev_actor and ev_actor.bindingVersion is not None) else (1 if a_ref else None)
+                )
+                a_dref = (
+                    str(ev_actor.departmentObservationRef).strip() if (ev_actor and ev_actor.departmentObservationRef) else None
+                )
+                a_in_state = str(ev_actor.attributionState) if (ev_actor and ev_actor.attributionState) else None
+
+                resolved_acct_id: str | None = None
+                acct_state = "unknown"
+                if a_in_state in ("conflict", "legacy", "system", "unknown"):
+                    acct_state = a_in_state
+                elif a_ref and a_src and a_bver is not None:
+                    bound = prefetched_bindings.get((a_src, a_ref, a_bver))
+                    if bound:
+                        resolved_acct_id = bound
+                        acct_state = "resolved"
+                    else:
+                        acct_state = "pending_mapping"
+                elif a_in_state == "pending_mapping":
+                    acct_state = "pending_mapping"
+                else:
+                    acct_state = "legacy" if (ev_actor and ev_actor.pseudonymousUserId) else "unknown"
+
+                resolved_bdept_id: str | None = None
+                dept_state = "unassigned"
+                if a_dref and a_dref in prefetched_dept_obs:
+                    resolved_bdept_id, dept_state = prefetched_dept_obs[a_dref]
+
+                cur.execute(
+                    self.db.adapt_sql(
+                        "INSERT INTO event_attributions ("
+                        "organization_id, event_id, installation_id, source_system_id, subject_ref, "
+                        "binding_version, department_observation_ref, account_id, business_department_id, "
+                        "account_state, department_state, evidence_version, revision_source, occurred_at_us, updated_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'ingest', ?, ?) "
+                        "ON CONFLICT (organization_id, event_id) DO NOTHING"
+                    ),
+                    (
+                        organization_id,
+                        ev.eventId,
+                        installation_id,
+                        a_src,
+                        a_ref,
+                        a_bver,
+                        a_dref,
+                        resolved_acct_id,
+                        resolved_bdept_id,
+                        acct_state,
+                        dept_state,
+                        ev_occ_us,
+                        now,
+                    ),
+                )
+                if resolved_acct_id and not ev.eventType.startswith("sync.") and ev.eventType != "workflow.opened":
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "UPDATE telemetry_accounts SET "
+                            "last_business_at = CASE WHEN last_business_at_us IS NULL OR ? > last_business_at_us THEN ? ELSE last_business_at END, "
+                            "last_business_at_us = CASE WHEN last_business_at_us IS NULL OR ? > last_business_at_us THEN ? ELSE last_business_at_us END, "
+                            "updated_at = ? WHERE account_id = ?"
+                        ),
+                        (ev_occ_us, ev.occurredAt, ev_occ_us, ev_occ_us, now, resolved_acct_id),
+                    )
+                if ev.eventType == "business.item.verified" and meas_elig == 1:
+                    raw_okey = ev_attrs.get("outcomeKey")
+                    has_stable_key = 1 if (isinstance(raw_okey, str) and raw_okey.strip()) else 0
+                    okey_val = str(raw_okey).strip()[:200] if has_stable_key else None
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "INSERT INTO business_outcome_facts ("
+                            "outcome_fact_id, organization_id, source_system_id, outcome_key, workflow_id, "
+                            "metric_id, business_unit, measurement_version, operation_semantic, business_period, "
+                            "account_id, business_department_id, installation_id, run_id, event_id, "
+                            "occurred_at, occurred_at_us, has_stable_key, created_at"
+                            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                            "ON CONFLICT (organization_id, event_id) DO NOTHING"
+                        ),
+                        (
+                            f"bof_{ev.eventId}"[:96],
+                            organization_id,
+                            a_src
+                            or (str(ev_attrs.get("sourceSystemId")).strip().lower() if ev_attrs.get("sourceSystemId") else None),
+                            okey_val,
+                            ev.workflow.workflowId if ev.workflow else "unknown",
+                            str(metric_id_col or "default"),
+                            str(b_unit_col or "unknown_unit"),
+                            f"v{mv_col}" if mv_col is not None else "v1",
+                            str(ev_attrs.get("operationSemantic") or "verified"),
+                            str(ev_attrs.get("businessPeriod") or ev.occurredAt[:7]),
+                            resolved_acct_id,
+                            resolved_bdept_id,
+                            installation_id,
+                            ev.workflow.runId if ev.workflow else None,
+                            ev.eventId,
+                            ev.occurredAt,
+                            ev_occ_us,
+                            has_stable_key,
+                            now,
+                        ),
+                    )
                 if ev.workflow and ev.workflow.runId and ev.eventType != "workflow.opened":
                     touched_runs.add((organization_id, installation_id, ev.workflow.runId))
                 if is_biz and meas_elig == 1 and op_id_col is not None and metric_id_col is not None:
@@ -1120,6 +1275,63 @@ class TelemetryRepository:
         completed_us = _safe_epoch_us(completed_at) if completed_at else None
         run_ts_quality = "valid" if started_us is not None else "invalid_legacy"
 
+        # Phase 12.5: Resolve run attribution from event_attributions (detect multi-account conflicts, prefer start fact).
+        ev_ids_for_run = [str(r["event_id"]) for r in rows if r.get("event_id")]
+        run_acct_id: str | None = None
+        run_bdept_id: str | None = None
+        run_acct_state = "unknown"
+        run_dept_state = "unassigned"
+        run_src_sys: str | None = None
+        run_subj_ref: str | None = None
+        if ev_ids_for_run:
+            ph_r = ", ".join(["?"] * len(ev_ids_for_run))
+            cur.execute(
+                self.db.adapt_sql(
+                    f"SELECT event_id, account_id, business_department_id, account_state, department_state, "
+                    f"source_system_id, subject_ref FROM event_attributions "
+                    f"WHERE organization_id = ? AND event_id IN ({ph_r})"
+                ),
+                tuple([organization_id, *ev_ids_for_run]),
+            )
+            attr_by_ev = {str(_row_to_dict(ar)["event_id"]): _row_to_dict(ar) for ar in cur.fetchall()}
+            distinct_accts = {
+                str(a["account_id"])
+                for a in attr_by_ev.values()
+                if a.get("account_id") and str(a.get("account_state")) == "resolved"
+            }
+            has_explicit_conflict = any(str(a.get("account_state")) == "conflict" for a in attr_by_ev.values())
+            if has_explicit_conflict or len(distinct_accts) > 1:
+                run_acct_id = None
+                run_bdept_id = None
+                run_acct_state = "conflict"
+                run_dept_state = "conflict"
+            else:
+                # Prefer workflow.started row's attribution if present
+                ordered_attrs: list[dict[str, Any]] = []
+                for rr in rows:
+                    if str(rr.get("event_type")) == "workflow.started" and str(rr["event_id"]) in attr_by_ev:
+                        ordered_attrs.append(attr_by_ev[str(rr["event_id"])])
+                for rr in rows:
+                    if str(rr.get("event_type")) != "workflow.started" and str(rr["event_id"]) in attr_by_ev:
+                        ordered_attrs.append(attr_by_ev[str(rr["event_id"])])
+                if ordered_attrs:
+                    picked = next(
+                        (a for a in ordered_attrs if a.get("account_id") and str(a.get("account_state")) == "resolved"),
+                        ordered_attrs[0],
+                    )
+                    run_acct_id = str(picked["account_id"]) if picked.get("account_id") else None
+                    run_acct_state = str(picked.get("account_state") or "unknown")
+                    run_src_sys = str(picked["source_system_id"]) if picked.get("source_system_id") else None
+                    run_subj_ref = str(picked["subject_ref"]) if picked.get("subject_ref") else None
+                    dept_picked = next(
+                        (a for a in ordered_attrs if a.get("business_department_id")),
+                        picked,
+                    )
+                    run_bdept_id = (
+                        str(dept_picked["business_department_id"]) if dept_picked.get("business_department_id") else None
+                    )
+                    run_dept_state = str(dept_picked.get("department_state") or "unassigned")
+
         cur.execute(
             self.db.adapt_sql(
                 "INSERT INTO workflow_runs_v2 ("
@@ -1127,8 +1339,9 @@ class TelemetryRepository:
                 "extension_version, pseudonymous_user_id, status, started_at, completed_at, "
                 "started_at_us, completed_at_us, timestamp_quality, duration_ms, "
                 "item_detected, item_processed, item_verified, item_failed, item_skipped, item_unknown, "
-                "error_count, has_wal_pending, data_complete, completeness_status, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "error_count, has_wal_pending, data_complete, completeness_status, updated_at, "
+                "account_id, business_department_id, account_state, department_state, source_system_id, subject_ref"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT (organization_id, installation_id, run_id) DO UPDATE SET "
                 "department_id=excluded.department_id, workflow_id=excluded.workflow_id, category_id=excluded.category_id, "
                 "status=excluded.status, started_at=excluded.started_at, completed_at=excluded.completed_at, "
@@ -1139,7 +1352,10 @@ class TelemetryRepository:
                 "item_failed=excluded.item_failed, item_skipped=excluded.item_skipped, "
                 "item_unknown=excluded.item_unknown, error_count=excluded.error_count, "
                 "has_wal_pending=excluded.has_wal_pending, data_complete=excluded.data_complete, "
-                "completeness_status=excluded.completeness_status, updated_at=excluded.updated_at"
+                "completeness_status=excluded.completeness_status, updated_at=excluded.updated_at, "
+                "account_id=excluded.account_id, business_department_id=excluded.business_department_id, "
+                "account_state=excluded.account_state, department_state=excluded.department_state, "
+                "source_system_id=excluded.source_system_id, subject_ref=excluded.subject_ref"
             ),
             (
                 organization_id,
@@ -1169,6 +1385,12 @@ class TelemetryRepository:
                 data_complete,
                 completeness_status,
                 now,
+                run_acct_id,
+                run_bdept_id,
+                run_acct_state,
+                run_dept_state,
+                run_src_sys,
+                run_subj_ref,
             ),
         )
 

@@ -2,10 +2,38 @@ import { workflowLifecycleBus } from './lifecycle-bus'
 import type {
   WorkflowBusinessResult,
   WorkflowExecutionContext,
+  WorkflowIdentitySnapshot,
   WorkflowSpanHandle,
   WorkflowTerminalStatus,
   WorkflowTrigger,
 } from './lifecycle-events'
+
+export type IdentitySnapshotProvider = () => WorkflowIdentitySnapshot | undefined
+
+let identitySnapshotProvider: IdentitySnapshotProvider | null = null
+
+/**
+ * Registers a business-neutral identity snapshot provider (e.g. from telemetry identity manager).
+ * Business workflows never import telemetry or call this directly.
+ */
+export function registerIdentitySnapshotProvider(provider: IdentitySnapshotProvider | null): void {
+  identitySnapshotProvider = provider
+}
+
+function captureIdentitySnapshot(
+  explicit?: WorkflowIdentitySnapshot,
+  parent?: Pick<WorkflowExecutionContext, 'identitySnapshot'>,
+): WorkflowIdentitySnapshot | undefined {
+  if (explicit) return Object.freeze({ ...explicit })
+  if (parent?.identitySnapshot) return Object.freeze({ ...parent.identitySnapshot })
+  if (!identitySnapshotProvider) return undefined
+  try {
+    const snap = identitySnapshotProvider()
+    return snap ? Object.freeze({ ...snap }) : undefined
+  } catch {
+    return undefined
+  }
+}
 
 function generateRuntimeId(prefix: string): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
@@ -42,7 +70,8 @@ export interface ExecuteWorkflowActionOptions<T> {
   categoryId?: string
   trigger?: WorkflowTrigger
   completionMode?: CompletionMode
-  parentContext?: Pick<WorkflowExecutionContext, 'runId' | 'traceId' | 'rootRunId'>
+  parentContext?: Pick<WorkflowExecutionContext, 'runId' | 'traceId' | 'rootRunId' | 'identitySnapshot'>
+  identitySnapshot?: WorkflowIdentitySnapshot
   runId?: string
   traceId?: string
   attemptId?: string
@@ -116,6 +145,7 @@ export async function executeWorkflowAction<T>(options: ExecuteWorkflowActionOpt
   const runId = options.runId || generateRuntimeId('run')
   const traceId = options.traceId || options.parentContext?.traceId || generateRuntimeId('trc')
   const rootRunId = options.parentContext?.rootRunId || options.parentContext?.runId || runId
+  const identitySnapshot = captureIdentitySnapshot(options.identitySnapshot, options.parentContext)
   const context: WorkflowExecutionContext = Object.freeze({
     workflowId: options.workflowId,
     ...(options.categoryId ? { categoryId: options.categoryId } : {}),
@@ -130,6 +160,7 @@ export async function executeWorkflowAction<T>(options: ExecuteWorkflowActionOpt
     startedAt: new Date(startedAtMs).toISOString(),
     ...(options.registryRevision !== undefined ? { registryRevision: options.registryRevision } : {}),
     trigger: options.trigger ?? 'manual',
+    ...(identitySnapshot ? { identitySnapshot } : {}),
   })
 
   let finished = false

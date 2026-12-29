@@ -6,7 +6,7 @@
 export const TELEMETRY_SCHEMA_VERSION = 1 as const
 export const TELEMETRY_PROTOCOL_VERSION = 1 as const
 export const TELEMETRY_DB_NAME = 'patmail-telemetry'
-export const TELEMETRY_DB_VERSION = 2
+export const TELEMETRY_DB_VERSION = 3
 
 export const TELEMETRY_MAX_STRING_LEN = 256
 export const TELEMETRY_MAX_ATTRIBUTES = 32
@@ -136,10 +136,24 @@ export interface TelemetryReleaseInfo {
   compatibilityTarget?: string
 }
 
+export type TelemetryAttributionState =
+  | 'confirmed_local'
+  | 'pending_mapping'
+  | 'resolved'
+  | 'unknown'
+  | 'conflict'
+  | 'legacy'
+  | 'system'
+
 export interface TelemetryActorInfo {
   pseudonymousUserId?: string
   departmentId?: string
   roleId?: string
+  sourceSystemId?: string
+  subjectRef?: string
+  bindingVersion?: number
+  departmentObservationRef?: string
+  attributionState?: TelemetryAttributionState
 }
 
 export interface TelemetryWorkflowInfo {

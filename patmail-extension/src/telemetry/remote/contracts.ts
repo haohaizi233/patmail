@@ -5,11 +5,26 @@
 
 export type RemoteCommandType = 'FLUSH_PENDING' | 'RECONCILE_RETAINED'
 
+export interface RemoteCommandIdentityScopeClause {
+  subjectRef: string
+  bindingVersion: number
+  departmentObservationRefs?: string[]
+  fromInclusive?: string
+  toExclusive?: string
+}
+
+export interface RemoteCommandIdentityScope {
+  scopeVersion: number
+  match: 'any_clause'
+  clauses: RemoteCommandIdentityScopeClause[]
+}
+
 export interface RemoteCommandEventFilter {
   occurredFrom?: string | null
   occurredTo?: string | null
   timezone?: string
   workflowIds: string[]
+  identityScope?: RemoteCommandIdentityScope | null
 }
 
 export interface ClaimedRemoteCommand {

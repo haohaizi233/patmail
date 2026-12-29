@@ -29,6 +29,24 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '部门分析', subtitle: '跨部门自动化覆盖率与分单位业务产量聚合分析', permission: 'metrics:read' },
   },
   {
+    path: '/accounts',
+    name: 'accounts',
+    component: () => import('../pages/management/AccountsAnalyticsPage.vue'),
+    meta: { title: '账号分析', subtitle: '知易通账号跨设备去重、业务部门历史与成果统计', permission: 'accounts:read' },
+  },
+  {
+    path: '/accounts/:accountId',
+    name: 'account-detail',
+    component: () => import('../pages/management/AccountDetailPage.vue'),
+    meta: { title: '账号详情', subtitle: '授权范围内的运行分布、部门变更与关联终端', permission: 'accounts:read' },
+  },
+  {
+    path: '/identity-governance',
+    name: 'identity-governance',
+    component: () => import('../pages/administration/IdentityGovernancePage.vue'),
+    meta: { title: '身份归属质量', subtitle: '待核验身份、同时间部门冲突与修订审计', permission: 'identity:issues:read' },
+  },
+  {
     path: '/baselines',
     name: 'baselines',
     component: () => import('../pages/management/EfficiencyBaselinePage.vue'),

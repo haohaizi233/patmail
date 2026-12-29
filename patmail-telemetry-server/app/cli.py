@@ -253,6 +253,63 @@ def cmd_plan_repair(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_identity_audit(args: argparse.Namespace) -> int:
+    import json
+
+    repo = _init_repo()
+    org_id = str(args.org_id)
+    with repo.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            repo.db.adapt_sql("SELECT COUNT(*) FROM telemetry_accounts WHERE organization_id = ?"),
+            (org_id,),
+        )
+        accounts = int(cur.fetchone()[0])
+        cur.execute(
+            repo.db.adapt_sql("SELECT COUNT(*) FROM account_installations WHERE organization_id = ?"),
+            (org_id,),
+        )
+        account_installs = int(cur.fetchone()[0])
+        cur.execute(
+            repo.db.adapt_sql(
+                "SELECT account_state, COUNT(*) AS cnt FROM event_attributions WHERE organization_id = ? GROUP BY account_state"
+            ),
+            (org_id,),
+        )
+        by_state = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+        cur.execute(
+            repo.db.adapt_sql(
+                "SELECT COUNT(*), SUM(CASE WHEN has_stable_key = 1 THEN 1 ELSE 0 END) "
+                "FROM business_outcome_facts WHERE organization_id = ?"
+            ),
+            (org_id,),
+        )
+        bof_row = cur.fetchone()
+        cur.execute(
+            repo.db.adapt_sql(
+                "SELECT COUNT(*) FROM account_department_history WHERE organization_id = ? AND status = 'conflict'"
+            ),
+            (org_id,),
+        )
+        dept_conflicts = int(cur.fetchone()[0])
+    print(
+        json.dumps(
+            {
+                "organizationId": org_id,
+                "telemetryAccounts": accounts,
+                "accountInstallations": account_installs,
+                "eventAttributionsByState": by_state,
+                "businessOutcomeFacts": int(bof_row[0] or 0),
+                "keyedOutcomeFacts": int(bof_row[1] or 0),
+                "departmentConflicts": dept_conflicts,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
 def cmd_retention_dry_run(args: argparse.Namespace) -> int:
     import json
 
@@ -352,6 +409,10 @@ def main(argv: list[str] | None = None) -> int:
     p_rt.add_argument("--raw-events-days", type=int, default=90)
     p_rt.add_argument("--workflow-runs-days", type=int, default=365)
     p_rt.set_defaults(func=cmd_retention_dry_run)
+
+    p_ia = sub.add_parser("identity-audit", help="Read-only Phase 12.5 account identity & attribution audit")
+    p_ia.add_argument("--org-id", required=True)
+    p_ia.set_defaults(func=cmd_identity_audit)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

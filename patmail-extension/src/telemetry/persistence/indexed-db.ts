@@ -121,6 +121,53 @@ const STORE_DEAD_LETTER = 'dead_letter_events'
 const STORE_STORAGE_HEALTH = 'storage_health'
 const STORE_REMOTE_COHORTS = 'remote_command_cohorts'
 const STORE_REMOTE_STATE = 'remote_command_state'
+const STORE_IDENTITY_BINDINGS = 'identity_bindings'
+const STORE_DEPT_OBSERVATIONS = 'department_observations'
+const STORE_IDENTITY_OUTBOX = 'identity_outbox'
+
+function matchesIdentityScope(
+  rec: OutboxRecord,
+  scope?: {
+    scopeVersion?: number
+    match?: string
+    clauses?: Array<{
+      subjectRef?: string
+      bindingVersion?: number
+      departmentObservationRefs?: string[]
+      fromInclusive?: string
+      toExclusive?: string
+    }>
+  } | null,
+): boolean {
+  if (!scope) return true
+  const clauses = Array.isArray(scope.clauses) ? scope.clauses : []
+  // Empty authorized clauses means NO event is allowed (never widen to all events!)
+  if (clauses.length === 0) return false
+  const actor = rec.event.actor
+  if (!actor || !actor.subjectRef) return false
+  if (actor.attributionState === 'unknown' || actor.attributionState === 'conflict' || actor.attributionState === 'legacy') {
+    return false
+  }
+  const actorBver = actor.bindingVersion
+  const actorDeptRef = actor.departmentObservationRef
+  const occMs = Date.parse(rec.event.occurredAt)
+  return clauses.some(clause => {
+    if (!clause.subjectRef || actor.subjectRef !== clause.subjectRef) return false
+    if (clause.bindingVersion !== undefined && actorBver !== clause.bindingVersion) return false
+    if (Array.isArray(clause.departmentObservationRefs) && clause.departmentObservationRefs.length > 0) {
+      if (!actorDeptRef || !clause.departmentObservationRefs.includes(actorDeptRef)) return false
+    }
+    if (clause.fromInclusive) {
+      const fromMs = Date.parse(clause.fromInclusive)
+      if (!Number.isFinite(occMs) || !Number.isFinite(fromMs) || occMs < fromMs) return false
+    }
+    if (clause.toExclusive) {
+      const toMs = Date.parse(clause.toExclusive)
+      if (!Number.isFinite(occMs) || !Number.isFinite(toMs) || occMs >= toMs) return false
+    }
+    return true
+  })
+}
 
 function matchesRemoteEventFilter(rec: OutboxRecord, filter?: RemoteCommandEventFilter | null): boolean {
   if (!filter) return true
@@ -136,6 +183,12 @@ function matchesRemoteEventFilter(rec: OutboxRecord, filter?: RemoteCommandEvent
   if (filter.occurredTo) {
     const toMs = Date.parse(filter.occurredTo)
     if (!Number.isFinite(occMs) || !Number.isFinite(toMs) || occMs >= toMs) return false
+  }
+  const extFilter = filter as RemoteCommandEventFilter & {
+    identityScope?: Parameters<typeof matchesIdentityScope>[1]
+  }
+  if (extFilter.identityScope !== undefined) {
+    if (!matchesIdentityScope(rec, extFilter.identityScope)) return false
   }
   return true
 }
@@ -246,6 +299,12 @@ export class TelemetryOutboxStore {
             events.createIndex('by_sequence', 'sequence', { unique: true })
             events.createIndex('by_status_sequence', ['status', 'sequence'], { unique: false })
             events.createIndex('by_acknowledged_at', 'acknowledgedAtMs', { unique: false })
+            events.createIndex('by_subject_status_seq', ['event.actor.subjectRef', 'status', 'sequence'], { unique: false })
+          } else if (request.transaction) {
+            const events = request.transaction.objectStore(STORE_EVENTS)
+            if (!events.indexNames.contains('by_subject_status_seq')) {
+              events.createIndex('by_subject_status_seq', ['event.actor.subjectRef', 'status', 'sequence'], { unique: false })
+            }
           }
           if (!db.objectStoreNames.contains(STORE_BATCHES)) {
             db.createObjectStore(STORE_BATCHES, { keyPath: 'batchId' })
@@ -272,6 +331,15 @@ export class TelemetryOutboxStore {
           }
           if (!db.objectStoreNames.contains(STORE_REMOTE_STATE)) {
             db.createObjectStore(STORE_REMOTE_STATE, { keyPath: 'id' })
+          }
+          if (!db.objectStoreNames.contains(STORE_IDENTITY_BINDINGS)) {
+            db.createObjectStore(STORE_IDENTITY_BINDINGS, { keyPath: 'key' })
+          }
+          if (!db.objectStoreNames.contains(STORE_DEPT_OBSERVATIONS)) {
+            db.createObjectStore(STORE_DEPT_OBSERVATIONS, { keyPath: 'ref' })
+          }
+          if (!db.objectStoreNames.contains(STORE_IDENTITY_OUTBOX)) {
+            db.createObjectStore(STORE_IDENTITY_OUTBOX, { keyPath: 'observationId' })
           }
         }
         request.onsuccess = () => {
@@ -1920,5 +1988,75 @@ export class TelemetryOutboxStore {
       events: chosen.map(r => r.event),
       records: chosen,
     }
+  }
+
+  // Phase 12.5: Identity binding, observation outbox, and cross-org quarantine helpers.
+  async getIdentityBinding<T = Record<string, unknown>>(key: string): Promise<T | null> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_IDENTITY_BINDINGS], 'readonly')
+    const store = tx.objectStore(STORE_IDENTITY_BINDINGS)
+    const row = await reqPromise(store.get(key) as IDBRequest<T | undefined>)
+    await txDone(tx)
+    return row ?? null
+  }
+
+  async saveIdentityBinding<T extends { key: string }>(record: T): Promise<void> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_IDENTITY_BINDINGS], 'readwrite')
+    tx.objectStore(STORE_IDENTITY_BINDINGS).put(record)
+    await txDone(tx)
+  }
+
+  async enqueueIdentityObservation<T extends { observationId: string }>(payload: T): Promise<void> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_IDENTITY_OUTBOX], 'readwrite')
+    tx.objectStore(STORE_IDENTITY_OUTBOX).put(payload)
+    await txDone(tx)
+  }
+
+  async claimPendingIdentityObservations<T = Record<string, unknown>>(limit = 50): Promise<T[]> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_IDENTITY_OUTBOX], 'readonly')
+    const all = await reqPromise(tx.objectStore(STORE_IDENTITY_OUTBOX).getAll() as IDBRequest<T[]>)
+    await txDone(tx)
+    return (all ?? []).slice(0, Math.max(1, limit))
+  }
+
+  async ackIdentityObservations(observationIds: string[]): Promise<void> {
+    if (!observationIds.length) return
+    const db = await this.open()
+    const tx = db.transaction([STORE_IDENTITY_OUTBOX], 'readwrite')
+    const store = tx.objectStore(STORE_IDENTITY_OUTBOX)
+    for (const id of observationIds) {
+      store.delete(id)
+    }
+    await txDone(tx)
+  }
+
+  async quarantineForOrgChange(newOrganizationId: string): Promise<{ quarantinedEvents: number; clearedBindings: number }> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS, STORE_IDENTITY_BINDINGS, STORE_IDENTITY_OUTBOX, STORE_DEPT_OBSERVATIONS], 'readwrite')
+    const evStore = tx.objectStore(STORE_EVENTS)
+    const statusIdx = evStore.index('by_status')
+    const pending = await reqPromise(statusIdx.getAll('pending') as IDBRequest<OutboxRecord[]>)
+    const nowMs = this.now()
+    let quarantinedEvents = 0
+    for (const rec of pending ?? []) {
+      const updated: OutboxRecord = {
+        ...rec,
+        status: 'quarantined',
+        lastErrorCode: `org_changed:${newOrganizationId}`,
+        updatedAtMs: nowMs,
+      }
+      evStore.put(updated)
+      quarantinedEvents += 1
+    }
+    const bStore = tx.objectStore(STORE_IDENTITY_BINDINGS)
+    const bindings = await reqPromise(bStore.getAllKeys())
+    bStore.clear()
+    tx.objectStore(STORE_IDENTITY_OUTBOX).clear()
+    tx.objectStore(STORE_DEPT_OBSERVATIONS).clear()
+    await txDone(tx)
+    return { quarantinedEvents, clearedBindings: bindings.length }
   }
 }

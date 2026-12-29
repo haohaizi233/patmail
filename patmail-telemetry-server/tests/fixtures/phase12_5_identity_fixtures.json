@@ -1,0 +1,662 @@
+{
+  "schemaVersion": 1,
+  "synthetic": true,
+  "phase": "12.5",
+  "kind": "normalized_test_vectors_not_wire_payloads",
+  "timeZone": "Asia/Shanghai",
+  "notes": [
+    "各 case 在空库独立运行。组内每次运行均为有效启动后完成。表中数字均为预期值，不是实测。",
+    "sourceAlias 仅为测试别名。subject 仅为合成 GUID 的代称，生产日志不得上传原始身份。",
+    "items 为闭区间。按顺序轮转分配给组内各 run，无 items 即无核验记录。每件均有可靠成果键。",
+    "同一 case 内成果键含组织、来源系统、单位、计量版本、操作语义、业务周期及 item 编号，不含设备、账号、运行。",
+    "orgFilter 在运算前生效。时间列为组织本地时间，startsAt 加组内零起点序号秒数，完成于启动后 500 毫秒。",
+    "设备注册部门统一为 OPS。P、Q 为同属 ROOT 的两个业务部门。状态未确认时 subject 和 department 均为 null。",
+    "expected 数值只指新统计维度。未识别运行保留在企业执行数。未提供成果键的生产数据不得推算唯一成果数。"
+  ],
+  "sourceAliases": {
+    "large_ip": "large",
+    "large_domain": "large",
+    "sme": "sme",
+    "pcl": "pcl"
+  },
+  "syntheticSubjects": {
+    "A": "11111111-1111-4111-8111-111111111111",
+    "B": "22222222-2222-4222-8222-222222222222",
+    "C": "33333333-3333-4333-8333-333333333333"
+  },
+  "business": {
+    "workflow": "publicationIntake",
+    "unit": "publication_notice",
+    "measurementVersion": "v1",
+    "operation": "verified_recognition",
+    "period": "2026-12"
+  },
+  "cases": [
+    {
+      "id": "F01",
+      "name": "同号三端、两种访问地址、二十件重复成果",
+      "orgFilter": "O1",
+      "groups": [
+        {
+          "groupId": "F01-G1",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D1",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 30,
+          "items": [
+            1,
+            150
+          ]
+        },
+        {
+          "groupId": "F01-G2",
+          "org": "O1",
+          "sourceAlias": "large_domain",
+          "device": "D2",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 20,
+          "items": [
+            151,
+            250
+          ]
+        },
+        {
+          "groupId": "F01-G3",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D3",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 10,
+          "items": [
+            231,
+            280
+          ]
+        }
+      ],
+      "expected": {
+        "activeAccounts": 1,
+        "activeInstallations": 3,
+        "executions": 60,
+        "identifiedRuns": 60,
+        "departmentResolvedRuns": 60,
+        "verifiedRecords": 300,
+        "uniqueOutcomes": 280,
+        "repeatedVerifications": 20
+      }
+    },
+    {
+      "id": "F02",
+      "name": "同机切号，切换后统一上传",
+      "orgFilter": "O1",
+      "groups": [
+        {
+          "groupId": "F02-G1",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D1",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 10,
+          "items": [
+            1,
+            100
+          ]
+        },
+        {
+          "groupId": "F02-G2",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D1",
+          "subject": "B",
+          "department": "Q",
+          "state": "resolved",
+          "startsAt": "2026-12-28T14:00:00",
+          "runCount": 5,
+          "items": [
+            101,
+            150
+          ]
+        }
+      ],
+      "delivery": {
+        "currentSubject": "B",
+        "uploadedAt": "2026-12-29T12:30:00",
+        "testModes": [
+          "natural_mixed",
+          "remote_A_only_on_fresh_queue"
+        ]
+      },
+      "expected": {
+        "activeAccounts": 2,
+        "activeInstallations": 1,
+        "executions": 15,
+        "identifiedRuns": 15,
+        "departmentResolvedRuns": 15,
+        "verifiedRecords": 150,
+        "uniqueOutcomes": 150,
+        "accountVerified": {
+          "A": 100,
+          "B": 50
+        },
+        "targetA": {
+          "devices": [
+            "D1"
+          ],
+          "executions": 10,
+          "verifiedRecords": 100,
+          "otherSubjectEvents": 0,
+          "otherSubjectAcknowledged": 0
+        }
+      }
+    },
+    {
+      "id": "F03",
+      "name": "调岗后旧数据迟到",
+      "orgFilter": "O1",
+      "groups": [
+        {
+          "groupId": "F03-G1",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D1",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 4,
+          "items": [
+            1,
+            4
+          ]
+        },
+        {
+          "groupId": "F03-G2",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D2",
+          "subject": "A",
+          "department": "Q",
+          "state": "resolved",
+          "startsAt": "2026-12-29T09:00:00",
+          "runCount": 6,
+          "items": [
+            5,
+            10
+          ]
+        }
+      ],
+      "delivery": {
+        "order": [
+          "F03-G2",
+          "F03-G1"
+        ],
+        "effectiveTransferAt": "2026-12-29T00:00:00"
+      },
+      "expected": {
+        "activeAccounts": 1,
+        "activeInstallations": 2,
+        "executions": 10,
+        "identifiedRuns": 10,
+        "departmentResolvedRuns": 10,
+        "verifiedRecords": 10,
+        "uniqueOutcomes": 10,
+        "departmentAccounts": {
+          "P": 1,
+          "Q": 1,
+          "ROOT": 1
+        },
+        "departmentExecutions": {
+          "P": 4,
+          "Q": 6,
+          "ROOT": 10
+        },
+        "currentDepartment": "Q"
+      }
+    },
+    {
+      "id": "F04",
+      "name": "相同 GUID，不同来源或组织",
+      "orgFilter": "O1",
+      "groups": [
+        {
+          "groupId": "F04-G1",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D1",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1,
+          "items": [
+            1,
+            1
+          ]
+        },
+        {
+          "groupId": "F04-G2",
+          "org": "O1",
+          "sourceAlias": "large_domain",
+          "device": "D2",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1,
+          "items": [
+            1,
+            1
+          ]
+        },
+        {
+          "groupId": "F04-G3",
+          "org": "O1",
+          "sourceAlias": "sme",
+          "device": "D3",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1,
+          "items": [
+            1,
+            1
+          ]
+        },
+        {
+          "groupId": "F04-G4",
+          "org": "O2",
+          "sourceAlias": "large_ip",
+          "device": "D4",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1,
+          "items": [
+            1,
+            1
+          ]
+        }
+      ],
+      "expected": {
+        "activeAccounts": 2,
+        "activeInstallations": 3,
+        "executions": 3,
+        "identifiedRuns": 3,
+        "departmentResolvedRuns": 3,
+        "verifiedRecords": 3,
+        "uniqueOutcomes": 2,
+        "separateQueryO2": {
+          "activeAccounts": 1,
+          "executions": 1,
+          "uniqueOutcomes": 1
+        },
+        "O1LargeAccounts": 1,
+        "O1SmeAccounts": 1
+      }
+    },
+    {
+      "id": "F05",
+      "name": "无身份、部门未知、冲突、旧数据和待映射",
+      "orgFilter": "O1",
+      "groups": [
+        {
+          "groupId": "F05-G1",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D1",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 3
+        },
+        {
+          "groupId": "F05-G2",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D1",
+          "subject": "B",
+          "department": null,
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 2
+        },
+        {
+          "groupId": "F05-G3",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D2",
+          "subject": null,
+          "department": null,
+          "state": "unknown",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 2
+        },
+        {
+          "groupId": "F05-G4",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D3",
+          "subject": null,
+          "department": null,
+          "state": "conflict",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1
+        },
+        {
+          "groupId": "F05-G5",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D4",
+          "subject": null,
+          "department": null,
+          "state": "legacy",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1
+        },
+        {
+          "groupId": "F05-G6",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D5",
+          "subject": null,
+          "department": null,
+          "state": "pending_mapping",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1
+        }
+      ],
+      "expected": {
+        "activeAccounts": 2,
+        "activeInstallations": 5,
+        "executions": 10,
+        "identifiedRuns": 5,
+        "departmentResolvedRuns": 3,
+        "verifiedRecords": 0,
+        "uniqueOutcomes": 0,
+        "identityCoverage": 0.5,
+        "departmentCoverage": 0.3,
+        "unresolvedByState": {
+          "unknown": 2,
+          "conflict": 1,
+          "legacy": 1,
+          "pending_mapping": 1
+        },
+        "assignedToOPS": 0
+      }
+    },
+    {
+      "id": "F06",
+      "name": "不同账号共同触及同一成果，早核验晚到",
+      "orgFilter": "O1",
+      "groups": [
+        {
+          "groupId": "F06-G1",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D1",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1,
+          "items": [
+            1,
+            10
+          ]
+        },
+        {
+          "groupId": "F06-G2",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D2",
+          "subject": "B",
+          "department": "Q",
+          "state": "resolved",
+          "startsAt": "2026-12-28T10:00:00",
+          "runCount": 1,
+          "items": [
+            6,
+            15
+          ]
+        }
+      ],
+      "delivery": {
+        "order": [
+          "F06-G2",
+          "F06-G1"
+        ]
+      },
+      "expected": {
+        "activeAccounts": 2,
+        "activeInstallations": 2,
+        "executions": 2,
+        "identifiedRuns": 2,
+        "departmentResolvedRuns": 2,
+        "verifiedRecords": 20,
+        "uniqueOutcomes": 15,
+        "accountDistinctParticipation": {
+          "A": 10,
+          "B": 10
+        },
+        "departmentFirstCredit": {
+          "P": 10,
+          "Q": 5
+        },
+        "sharedOutcomes": 5
+      }
+    },
+    {
+      "id": "F07",
+      "name": "目标为多个账号，部分终端共享",
+      "orgFilter": "O1",
+      "groups": [
+        {
+          "groupId": "F07-G1",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D1",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1,
+          "items": [
+            1,
+            1
+          ]
+        },
+        {
+          "groupId": "F07-G2",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D2",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1,
+          "items": [
+            2,
+            2
+          ]
+        },
+        {
+          "groupId": "F07-G3",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D2",
+          "subject": "B",
+          "department": "Q",
+          "state": "resolved",
+          "startsAt": "2026-12-28T10:00:00",
+          "runCount": 1,
+          "items": [
+            3,
+            3
+          ]
+        },
+        {
+          "groupId": "F07-G4",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D3",
+          "subject": "B",
+          "department": "Q",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1,
+          "items": [
+            4,
+            4
+          ]
+        }
+      ],
+      "delivery": {
+        "precondition": "所有主体绑定已登记，目标设备均在线、已授权且支持精确范围。每种命令分别使用重置的待传队列。"
+      },
+      "expected": {
+        "activeAccounts": 2,
+        "activeInstallations": 3,
+        "executions": 4,
+        "identifiedRuns": 4,
+        "departmentResolvedRuns": 4,
+        "verifiedRecords": 4,
+        "uniqueOutcomes": 4,
+        "targetA": {
+          "D1": [
+            "A"
+          ],
+          "D2": [
+            "A"
+          ]
+        },
+        "targetAB": {
+          "D1": [
+            "A"
+          ],
+          "D2": [
+            "A",
+            "B"
+          ],
+          "D3": [
+            "B"
+          ]
+        },
+        "targetDeptQ": {
+          "D2": [
+            "B"
+          ],
+          "D3": [
+            "B"
+          ]
+        }
+      }
+    },
+    {
+      "id": "F08",
+      "name": "两设备运行编号碰撞，原事件整批重复提交",
+      "orgFilter": "O1",
+      "groups": [
+        {
+          "groupId": "F08-G1",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D1",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1,
+          "items": [
+            1,
+            2
+          ],
+          "fixedRunId": "synthetic_same_run"
+        },
+        {
+          "groupId": "F08-G2",
+          "org": "O1",
+          "sourceAlias": "large_ip",
+          "device": "D2",
+          "subject": "A",
+          "department": "P",
+          "state": "resolved",
+          "startsAt": "2026-12-28T09:00:00",
+          "runCount": 1,
+          "items": [
+            3,
+            4
+          ],
+          "fixedRunId": "synthetic_same_run"
+        }
+      ],
+      "delivery": {
+        "repeatIdenticalBatches": 2,
+        "retainOriginalEventIds": true
+      },
+      "expected": {
+        "activeAccounts": 1,
+        "activeInstallations": 2,
+        "executions": 2,
+        "identifiedRuns": 2,
+        "departmentResolvedRuns": 2,
+        "verifiedRecords": 4,
+        "uniqueOutcomes": 4,
+        "duplicateExecutionIncrement": 0,
+        "duplicateVerificationIncrement": 0
+      }
+    },
+    {
+      "id": "F09",
+      "name": "只有心跳、页面访问与空检查",
+      "orgFilter": "O1",
+      "groups": [],
+      "nonRunInputs": [
+        {
+          "org": "O1",
+          "device": "D1",
+          "kind": "policy_heartbeat"
+        },
+        {
+          "org": "O1",
+          "device": "D1",
+          "kind": "workflow_visit",
+          "subject": "A"
+        },
+        {
+          "org": "O1",
+          "device": "D1",
+          "kind": "legal_empty_check_after_visit_ack"
+        }
+      ],
+      "expected": {
+        "activeAccounts": 0,
+        "activeInstallations": 0,
+        "executions": 0,
+        "identifiedRuns": 0,
+        "departmentResolvedRuns": 0,
+        "verifiedRecords": 0,
+        "uniqueOutcomes": 0,
+        "identityCoverage": null,
+        "departmentCoverage": null,
+        "pageVisits": 1,
+        "scheduledCheckedInstallations": 1
+      }
+    }
+  ]
+}

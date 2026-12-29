@@ -158,6 +158,133 @@ class RemoteSyncRepository:
             params.append(ver)
         elif kind == "all_authorized":
             pass
+        elif kind in ("account", "accounts", "business_department"):
+            # Phase 12.5: resolve target installations and build per-device frozen identityScope clauses.
+            scope_by_inst: dict[str, list[dict[str, Any]]] = {}
+            target_account_ids: set[str] = set()
+            allowed_bdept_ids: set[str] = set()
+            if kind in ("account", "accounts"):
+                raw_accts = [str(x).strip() for x in (target.get("accountIds") or []) if str(x).strip()]
+                if not raw_accts:
+                    raise RemoteSyncError(400, "INVALID_TARGET", f"{kind} 模式必须指定至少一个 accountId")
+                if kind == "account" and len(raw_accts) != 1:
+                    raise RemoteSyncError(400, "INVALID_TARGET", "account 模式只能指定一个 accountId")
+                target_account_ids = set(raw_accts)
+                ph_a = ", ".join(["?"] * len(target_account_ids))
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT installation_id, subject_ref, binding_version FROM account_subject_bindings "
+                        f"WHERE organization_id = ? AND status = 'active' AND account_id IN ({ph_a}) "
+                        f"ORDER BY installation_id ASC, subject_ref ASC"
+                    ),
+                    tuple([principal.organization_id, *sorted(target_account_ids)]),
+                )
+                for br in cur.fetchall():
+                    bd = _row_dict(br)
+                    iid = str(bd["installation_id"])
+                    scope_by_inst.setdefault(iid, []).append(
+                        {
+                            "subjectRef": str(bd["subject_ref"]),
+                            "bindingVersion": int(bd["binding_version"]),
+                        }
+                    )
+            else:
+                bdept = str(target.get("businessDepartmentId") or "").strip()
+                if not bdept:
+                    raise RemoteSyncError(400, "INVALID_TARGET", "business_department 模式必须指定 businessDepartmentId")
+                include_desc = bool(target.get("includeDescendants", True))
+                if include_desc:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT department_id, parent_department_id FROM departments WHERE organization_id = ?"
+                        ),
+                        (principal.organization_id,),
+                    )
+                    children: dict[str, list[str]] = {}
+                    for dr in cur.fetchall():
+                        dd = _row_dict(dr)
+                        pid = dd.get("parent_department_id")
+                        if pid:
+                            children.setdefault(str(pid), []).append(str(dd["department_id"]))
+                    stack = [bdept]
+                    while stack:
+                        cur_d = stack.pop()
+                        if cur_d in allowed_bdept_ids:
+                            continue
+                        allowed_bdept_ids.add(cur_d)
+                        stack.extend(children.get(cur_d, ()))
+                else:
+                    allowed_bdept_ids = {bdept}
+
+                ph_d = ", ".join(["?"] * len(allowed_bdept_ids))
+                # Resolve ONLY verified historical event/department observation clauses per (installation, subjectRef, bindingVersion)
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT DISTINCT installation_id, subject_ref, binding_version, department_observation_ref "
+                        f"FROM event_attributions "
+                        f"WHERE organization_id = ? AND account_state = 'resolved' "
+                        f"AND subject_ref IS NOT NULL AND business_department_id IN ({ph_d})"
+                    ),
+                    tuple([principal.organization_id, *sorted(allowed_bdept_ids)]),
+                )
+                grouped_refs: dict[tuple[str, str, int], set[str]] = {}
+                for ar in cur.fetchall():
+                    ad = _row_dict(ar)
+                    iid = str(ad["installation_id"])
+                    sref = str(ad["subject_ref"])
+                    bver = int(ad.get("binding_version") or 1)
+                    dref = ad.get("department_observation_ref")
+                    gkey = (iid, sref, bver)
+                    grouped_refs.setdefault(gkey, set())
+                    if dref:
+                        grouped_refs[gkey].add(str(dref))
+                for (iid, sref, bver), drefs in sorted(grouped_refs.items()):
+                    clause: dict[str, Any] = {"subjectRef": sref, "bindingVersion": bver}
+                    if drefs:
+                        clause["departmentObservationRefs"] = sorted(drefs)
+                    scope_by_inst.setdefault(iid, []).append(clause)
+
+            if not scope_by_inst:
+                return [], [], 0, None
+            ph_i = ", ".join(["?"] * len(scope_by_inst))
+            clauses.append(f"installation_id IN ({ph_i})")
+            params.extend(sorted(scope_by_inst.keys()))
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT installation_id, department_id, extension_version, credential_revoked, "
+                    "remote_sync_protocol_version, last_pending_count "
+                    "FROM installations WHERE " + " AND ".join(clauses) + " ORDER BY installation_id ASC"
+                ),
+                tuple(params),
+            )
+            rows = [_row_dict(r) for r in cur.fetchall()]
+            eligible_s: list[dict[str, Any]] = []
+            excluded_s: list[dict[str, str]] = []
+            unknown_cap_s = 0
+            est_vals_s: list[int] = []
+            for r in rows:
+                iid = str(r["installation_id"])
+                if int(r.get("credential_revoked") or 0) == 1:
+                    excluded_s.append({"installationId": iid, "maskedInstallationId": mask_device_id(iid), "reason": "revoked"})
+                    continue
+                r["_identity_scope"] = {
+                    "scopeVersion": 1,
+                    "match": "any_clause",
+                    "clauses": scope_by_inst.get(iid, []),
+                }
+                proto = r.get("remote_sync_protocol_version")
+                if proto is None:
+                    unknown_cap_s += 1
+                elif int(proto) < 1:
+                    excluded_s.append(
+                        {"installationId": iid, "maskedInstallationId": mask_device_id(iid), "reason": "unsupported"}
+                    )
+                    continue
+                eligible_s.append(r)
+                if r.get("last_pending_count") is not None:
+                    est_vals_s.append(int(r["last_pending_count"]))
+            est_s = sum(est_vals_s) if (eligible_s and len(est_vals_s) == len(eligible_s)) else None
+            return eligible_s, excluded_s, unknown_cap_s, est_s
         else:
             raise RemoteSyncError(400, "INVALID_TARGET_KIND", f"不支持的目标类型: {kind}")
 
@@ -452,12 +579,15 @@ class RemoteSyncRepository:
                 iid = str(inst["installation_id"])
                 proto = inst.get("remote_sync_protocol_version")
                 init_status = "queued" if (proto is None or int(proto) >= 1) else "unsupported"
+                id_scope_json = (
+                    json.dumps(inst["_identity_scope"], ensure_ascii=False) if inst.get("_identity_scope") is not None else None
+                )
                 cur.execute(
                     self.db.adapt_sql(
                         "INSERT INTO sync_command_targets ("
                         "organization_id, command_id, installation_id, department_id, extension_version, "
-                        "protocol_version, status, updated_at, updated_at_us"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        "protocol_version, status, identity_scope_json, updated_at, updated_at_us"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     ),
                     (
                         principal.organization_id,
@@ -467,6 +597,7 @@ class RemoteSyncRepository:
                         inst.get("extension_version"),
                         int(proto) if proto is not None else None,
                         init_status,
+                        id_scope_json,
                         now_iso,
                         now_us,
                     ),
@@ -666,10 +797,12 @@ class RemoteSyncRepository:
             # Pick oldest highest-priority claimable command
             allowed_by_policy = set(policy.get("allowedCommandTypes") or ["FLUSH_PENDING"])
 
-            # Mark queued targets explicitly unsupported when client lacks command type or protocol version
+            # Mark queued targets explicitly unsupported when client lacks command type, protocol version,
+            # or identity_scope_v1 capability for account/business_department scoped commands (T39).
+            client_caps = {str(c).strip() for c in (payload.get("supportedCapabilities") or []) if str(c).strip()}
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT t.command_id, t.status, c.command_type, c.protocol_version AS cmd_proto "
+                    "SELECT t.command_id, t.status, t.identity_scope_json, c.command_type, c.protocol_version AS cmd_proto "
                     "FROM sync_command_targets t "
                     "JOIN sync_commands c ON c.command_id = t.command_id AND c.organization_id = t.organization_id "
                     "WHERE t.organization_id = ? AND t.installation_id = ? "
@@ -681,16 +814,19 @@ class RemoteSyncRepository:
                 q_row = _row_dict(raw_q)
                 q_type = str(q_row.get("command_type") or "")
                 q_proto = int(q_row.get("cmd_proto") or 1)
-                if q_type in allowed_by_policy and (q_type not in supported_types or q_proto > proto_ver):
+                needs_id_scope = bool(q_row.get("identity_scope_json"))
+                lacks_cap = needs_id_scope and ("identity_scope_v1" not in client_caps)
+                if q_type in allowed_by_policy and (q_type not in supported_types or q_proto > proto_ver or lacks_cap):
+                    reason_c = "client_missing_identity_scope_v1" if lacks_cap else "client_unsupported_command_or_protocol"
                     cur.execute(
                         self.db.adapt_sql(
                             "UPDATE sync_command_targets SET status = 'unsupported', "
-                            "wait_reason = 'client_unsupported_command_or_protocol', "
+                            "wait_reason = ?, "
                             "last_contact_at = ?, last_contact_at_us = ?, "
                             "updated_at = ?, updated_at_us = ?, terminal_at = ? "
                             "WHERE organization_id = ? AND command_id = ? AND installation_id = ? AND status = 'queued'"
                         ),
-                        (now_iso, now_us, now_iso, now_us, now_iso, org_id, q_row["command_id"], inst_id),
+                        (reason_c, now_iso, now_us, now_iso, now_us, now_iso, org_id, q_row["command_id"], inst_id),
                     )
                     if cur.rowcount > 0:
                         self._audit(
@@ -703,8 +839,13 @@ class RemoteSyncRepository:
                             actor_id=inst_id,
                             from_status="queued",
                             to_status="unsupported",
-                            reason_code="client_unsupported_command_or_protocol",
-                            detail={"commandType": q_type, "requiredProtocol": q_proto, "clientProtocol": proto_ver},
+                            reason_code=reason_c,
+                            detail={
+                                "commandType": q_type,
+                                "requiredProtocol": q_proto,
+                                "clientProtocol": proto_ver,
+                                "needsIdentityScope": needs_id_scope,
+                            },
                         )
 
             effective_types = [t for t in supported_types if t in allowed_by_policy]
@@ -794,11 +935,15 @@ class RemoteSyncRepository:
             return self._build_claim_response(cand, pol_rev)
 
     def _build_claim_response(self, row: dict[str, Any], policy_rev: int) -> dict[str, Any]:
+        flt = json.loads(str(row.get("filter_snapshot_json") or "{}"))
+        id_scope_raw = row.get("identity_scope_json")
+        if id_scope_raw:
+            flt["identityScope"] = json.loads(str(id_scope_raw))
         return {
             "commandId": str(row["command_id"]),
             "type": str(row["command_type"]),
             "protocolVersion": int(row.get("cmd_proto") or 1),
-            "filter": json.loads(str(row.get("filter_snapshot_json") or "{}")),
+            "filter": flt,
             "issuedAt": str(row["issued_at"]),
             "expiresAt": str(row["expires_at"]),
             "leaseGeneration": int(row["lease_generation"]),
@@ -944,6 +1089,40 @@ class RemoteSyncRepository:
             raise RemoteSyncError(400, "COMMAND_TYPE_MISMATCH", "仅 RECONCILE_RETAINED 命令支持对账接口")
 
         flt = json.loads(str(cmd.get("filter_snapshot_json") or "{}"))
+        id_scope_raw = target.get("identity_scope_json")
+        id_scope: dict[str, Any] | None = json.loads(str(id_scope_raw)) if id_scope_raw else None
+        if id_scope is not None:
+            flt["identityScope"] = id_scope
+
+        def _matches_identity_clauses(
+            subj_ref: str | None,
+            bver: int | None,
+            dept_obs_ref: str | None,
+            attr_state: str | None,
+            ev_us: int,
+        ) -> bool:
+            if id_scope is None:
+                return True
+            clauses_list = id_scope.get("clauses") or []
+            if not clauses_list or not subj_ref:
+                return False
+            if attr_state in ("unknown", "conflict", "legacy"):
+                return False
+            for cl in clauses_list:
+                if str(cl.get("subjectRef") or "") != subj_ref:
+                    continue
+                if cl.get("bindingVersion") is not None and int(cl["bindingVersion"]) != int(bver or -1):
+                    continue
+                drefs = cl.get("departmentObservationRefs")
+                if drefs and (not dept_obs_ref or dept_obs_ref not in drefs):
+                    continue
+                if cl.get("fromInclusive") and ev_us < parse_rfc3339_utc(str(cl["fromInclusive"]))[2]:
+                    continue
+                if cl.get("toExclusive") and ev_us >= parse_rfc3339_utc(str(cl["toExclusive"]))[2]:
+                    continue
+                return True
+            return False
+
         if operation == "ingest_batch" and events:
             f_from_us = parse_rfc3339_utc(str(flt["occurredFrom"]))[2] if flt.get("occurredFrom") else None
             f_to_us = parse_rfc3339_utc(str(flt["occurredTo"]))[2] if flt.get("occurredTo") else None
@@ -962,6 +1141,20 @@ class RemoteSyncRepository:
                     raise RemoteSyncError(
                         400, "COMMAND_FILTER_SCOPE_VIOLATION", f"事件 {ev_obj.eventId} 工作流超出命令冻结过滤范围"
                     )
+                if id_scope is not None:
+                    act = ev_obj.actor
+                    if not _matches_identity_clauses(
+                        act.subjectRef if act else None,
+                        act.bindingVersion if act else None,
+                        act.departmentObservationRef if act else None,
+                        act.attributionState if act else None,
+                        ev_us,
+                    ):
+                        raise RemoteSyncError(
+                            400,
+                            "COMMAND_IDENTITY_SCOPE_VIOLATION",
+                            "批次包含超出命令授权账号或部门范围的事件",
+                        )
 
         return {
             "command": cmd,
@@ -1207,22 +1400,30 @@ class RemoteSyncRepository:
                     elif unresolved > 0:
                         result_status = "partial"
                         error_code = error_code or "INCOMPLETE_TARGETS_REMAINING"
+                    elif verified_unique > confirmed:
+                        result_status = "partial"
+                        error_code = error_code or "SERVER_PROVED_EXCEEDS_CLIENT_CLAIMED"
                     elif confirmed != target_count:
                         result_status = "partial"
                         error_code = error_code or "COUNT_CONSERVATION_MISMATCH"
                     elif confirmed > verified_unique:
                         result_status = "failed"
                         error_code = error_code or "UNVERIFIED_COMPLETION_COUNT"
-                elif result_status == "empty" and (
-                    target_count > 0
-                    or confirmed > 0
-                    or pending_count > 0
-                    or in_flight_count > 0
-                    or dead_letter_count > 0
-                    or missing_count > 0
-                ):
-                    result_status = "partial"
-                    error_code = error_code or "NON_EMPTY_DECLARED_EMPTY"
+                elif result_status == "empty":
+                    if quarantined_count > 0:
+                        result_status = "partial"
+                        error_code = error_code or "QUARANTINED_TARGET_DECLARED_EMPTY"
+                    elif (
+                        target_count > 0
+                        or verified_unique > 0
+                        or confirmed > 0
+                        or pending_count > 0
+                        or in_flight_count > 0
+                        or dead_letter_count > 0
+                        or missing_count > 0
+                    ):
+                        result_status = "partial"
+                        error_code = error_code or "NON_EMPTY_DECLARED_EMPTY"
 
             elif cmd_type == "RECONCILE_RETAINED":
                 cur.execute(
@@ -1411,6 +1612,41 @@ class RemoteSyncRepository:
             f_from_us = parse_rfc3339_utc(str(flt["occurredFrom"]))[2] if flt.get("occurredFrom") else None
             f_to_us = parse_rfc3339_utc(str(flt["occurredTo"]))[2] if flt.get("occurredTo") else None
             allowed_wfs = set(flt.get("workflowIds") or [])
+            rec_id_scope = flt.get("identityScope")
+            if isinstance(rec_id_scope, dict):
+                rec_clauses = rec_id_scope.get("clauses") or []
+                for ref_item in refs:
+                    r_sref = ref_item.get("subjectRef")
+                    r_bver = ref_item.get("bindingVersion")
+                    r_dref = ref_item.get("departmentObservationRef")
+                    try:
+                        _rd, _rc, r_us = parse_rfc3339_utc(str(ref_item.get("occurredAt") or ""))
+                    except ValueError as exc:
+                        raise RemoteSyncError(
+                            400, "COMMAND_IDENTITY_SCOPE_VIOLATION", "对账引用缺少有效时间，超出授权范围"
+                        ) from exc
+                    matched_clause = False
+                    if r_sref and rec_clauses:
+                        for cl in rec_clauses:
+                            if str(cl.get("subjectRef") or "") != str(r_sref):
+                                continue
+                            if cl.get("bindingVersion") is not None and int(cl["bindingVersion"]) != int(r_bver or -1):
+                                continue
+                            drefs = cl.get("departmentObservationRefs")
+                            if drefs and (not r_dref or str(r_dref) not in drefs):
+                                continue
+                            if cl.get("fromInclusive") and r_us < parse_rfc3339_utc(str(cl["fromInclusive"]))[2]:
+                                continue
+                            if cl.get("toExclusive") and r_us >= parse_rfc3339_utc(str(cl["toExclusive"]))[2]:
+                                continue
+                            matched_clause = True
+                            break
+                    if not matched_clause:
+                        raise RemoteSyncError(
+                            400,
+                            "COMMAND_IDENTITY_SCOPE_VIOLATION",
+                            "对账引用包含超出命令授权账号或部门范围的记录",
+                        )
 
             # Load active archive manifests to avoid resurrecting archived/purged data
             cur.execute(

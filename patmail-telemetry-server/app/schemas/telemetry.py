@@ -42,6 +42,13 @@ class ActorInfo(BaseModel):
     pseudonymousUserId: str | None = Field(default=None, max_length=96)
     departmentId: str | None = Field(default=None, max_length=64)
     roleId: str | None = Field(default=None, max_length=64)
+    sourceSystemId: str | None = Field(default=None, max_length=64)
+    subjectRef: str | None = Field(default=None, max_length=96)
+    bindingVersion: int | None = Field(default=None, ge=1)
+    departmentObservationRef: str | None = Field(default=None, max_length=96)
+    attributionState: (
+        Literal["confirmed_local", "pending_mapping", "resolved", "unknown", "conflict", "legacy", "system"] | None
+    ) = None
 
 
 class WorkflowInfo(BaseModel):

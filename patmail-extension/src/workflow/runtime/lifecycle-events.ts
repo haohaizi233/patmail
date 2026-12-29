@@ -54,6 +54,26 @@ export interface WorkflowExecutionResult<T> {
   readonly reasonCode?: string
 }
 
+export type WorkflowAttributionState =
+  | 'confirmed_local'
+  | 'pending_mapping'
+  | 'resolved'
+  | 'unknown'
+  | 'conflict'
+  | 'legacy'
+  | 'system'
+
+export interface WorkflowIdentitySnapshot {
+  readonly version: 1
+  readonly sourceSystemId?: string
+  readonly subjectRef?: string
+  readonly bindingVersion?: number
+  readonly departmentObservationRef?: string
+  readonly state: WorkflowAttributionState
+  readonly capturedAt: string
+  readonly evidenceSource: 'easy_session' | 'approved_mapping' | 'none'
+}
+
 export interface WorkflowExecutionContext {
   readonly workflowId: string
   readonly categoryId?: string
@@ -70,6 +90,7 @@ export interface WorkflowExecutionContext {
   readonly policyRevision?: number
   readonly measurementVersion?: number
   readonly trigger: WorkflowTrigger
+  readonly identitySnapshot?: WorkflowIdentitySnapshot
 }
 
 export interface WorkflowSpanHandle {

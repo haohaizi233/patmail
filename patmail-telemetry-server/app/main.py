@@ -40,10 +40,13 @@ from app.domain.remote_sync import RemoteSyncError
 from app.domain.retention import evaluate_retention_dry_run
 from app.domain.sync_window import resolve_effective_window
 from app.domain.timestamps import ReportTimeRangeError, parse_rfc3339_utc
+from app.repositories.account_analytics_repo import AccountAnalyticsRepository
 from app.repositories.analytics_repo import AnalyticsRepository
+from app.repositories.identity_repo import IdentityError, IdentityRepository
 from app.repositories.phase10_repo import Phase10Repository
 from app.repositories.remote_sync_repo import RemoteSyncRepository
 from app.repositories.telemetry_repo import TelemetryRepository
+from app.schemas.identity import IdentityObservationBatchRequest, IdentityResolutionRequest
 from app.schemas.remote_sync import (
     DeviceClaimRequest,
     DeviceFinishRequest,
@@ -144,6 +147,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db.ensure_phase12_2_schema()
         db.ensure_phase12_4_schema()
     repo = TelemetryRepository(db, report_timezone=cfg.report_timezone)
+    identity_repo = IdentityRepository(db)
+    account_analytics_repo = AccountAnalyticsRepository(db)
     p10 = Phase10Repository(db)
     remote_sync_repo = RemoteSyncRepository(db)
     analytics_repo = AnalyticsRepository(db, p10, report_timezone=cfg.report_timezone)
@@ -2628,6 +2633,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if target_kind == "all_authorized":
             if not principal.has_permission("remote_sync:create_org_all"):
                 raise HTTPException(status_code=403, detail="missing_permission:remote_sync:create_org_all")
+        elif target_kind in ("account", "accounts"):
+            if not principal.has_permission("remote_sync:create_account"):
+                raise HTTPException(status_code=403, detail="missing_permission:remote_sync:create_account")
+        elif target_kind == "business_department":
+            if not principal.has_permission("remote_sync:create_business_dept"):
+                raise HTTPException(status_code=403, detail="missing_permission:remote_sync:create_business_dept")
         elif target_kind in ("selected", "department", "extension_version"):
             if not principal.has_permission("remote_sync:create_batch"):
                 raise HTTPException(status_code=403, detail="missing_permission:remote_sync:create_batch")
@@ -2824,6 +2835,153 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return remote_sync_repo.reconcile_retained_page(inst, command_id, payload.model_dump())
         except RemoteSyncError as exc:
             raise _handle_remote_sync_error(exc) from exc
+
+    # --- Phase 12.5: Identity mapping, account analytics, department tree & governance ---
+    def _handle_identity_error(exc: IdentityError) -> HTTPException:
+        return HTTPException(
+            status_code=exc.status_code,
+            detail={"errorCode": exc.error_code, "message": exc.message, **exc.extra},
+        )
+
+    @app.post("/api/v1/telemetry/identity/observations")
+    def telemetry_identity_observations(
+        payload: IdentityObservationBatchRequest,
+        inst: dict[str, Any] = Depends(resolve_installation),
+    ) -> dict[str, Any]:
+        try:
+            return identity_repo.record_identity_observations(inst, [item.model_dump() for item in payload.observations])
+        except IdentityError as exc:
+            raise _handle_identity_error(exc) from exc
+
+    @app.get("/api/v1/analytics/account-coverage")
+    def analytics_account_coverage(
+        from_date: str | None = Query(default=None, alias="from"),
+        to_date: str | None = Query(default=None, alias="to"),
+        timezone: str = Query(default=cfg.report_timezone),
+        source_system_id: str | None = Query(default=None, alias="sourceSystemId"),
+        workflow_id: str | None = Query(default=None, alias="workflowId"),
+        business_department_id: str | None = Query(default=None, alias="businessDepartmentId"),
+        principal: AuthPrincipal = Depends(resolve_principal),
+    ) -> dict[str, Any]:
+        if not principal.has_permission("accounts:read") and not principal.has_permission("metrics:read"):
+            raise HTTPException(status_code=403, detail="forbidden")
+        scope = principal.tenant_scope(business_department_id)
+        try:
+            return account_analytics_repo.get_account_coverage(
+                scope,
+                from_date=from_date,
+                to_date=to_date,
+                timezone=timezone,
+                source_system_id=source_system_id,
+                workflow_id=workflow_id,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/analytics/accounts")
+    def analytics_accounts_list(
+        from_date: str | None = Query(default=None, alias="from"),
+        to_date: str | None = Query(default=None, alias="to"),
+        timezone: str = Query(default=cfg.report_timezone),
+        source_system_id: str | None = Query(default=None, alias="sourceSystemId"),
+        business_department_id: str | None = Query(default=None, alias="businessDepartmentId"),
+        include_descendants: bool = Query(default=True, alias="includeDescendants"),
+        workflow_id: str | None = Query(default=None, alias="workflowId"),
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=20, ge=1, le=200, alias="pageSize"),
+        principal: AuthPrincipal = Depends(resolve_principal),
+    ) -> dict[str, Any]:
+        if not principal.has_permission("accounts:read"):
+            raise HTTPException(status_code=403, detail="forbidden")
+        scope = principal.tenant_scope(None)
+        try:
+            return account_analytics_repo.list_accounts(
+                scope,
+                from_date=from_date,
+                to_date=to_date,
+                timezone=timezone,
+                source_system_id=source_system_id,
+                business_department_id=business_department_id,
+                include_descendants=include_descendants,
+                workflow_id=workflow_id,
+                include_aliases=principal.has_permission("accounts:alias:read"),
+                page=page,
+                page_size=page_size,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/analytics/accounts/{account_id}")
+    def analytics_account_detail(
+        account_id: str,
+        from_date: str | None = Query(default=None, alias="from"),
+        to_date: str | None = Query(default=None, alias="to"),
+        timezone: str = Query(default=cfg.report_timezone),
+        principal: AuthPrincipal = Depends(resolve_principal),
+    ) -> dict[str, Any]:
+        if not principal.has_permission("accounts:read"):
+            raise HTTPException(status_code=403, detail="forbidden")
+        scope = principal.tenant_scope(None)
+        try:
+            detail = account_analytics_repo.get_account_detail(
+                scope,
+                account_id,
+                from_date=from_date,
+                to_date=to_date,
+                timezone=timezone,
+                include_aliases=principal.has_permission("accounts:alias:read"),
+                include_devices=principal.has_permission("installations:read"),
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if detail is None:
+            raise HTTPException(status_code=404, detail="account_not_found")
+        return detail
+
+    @app.get("/api/v1/analytics/department-tree")
+    def analytics_department_tree(
+        from_date: str | None = Query(default=None, alias="from"),
+        to_date: str | None = Query(default=None, alias="to"),
+        timezone: str = Query(default=cfg.report_timezone),
+        source_system_id: str | None = Query(default=None, alias="sourceSystemId"),
+        include_descendants: bool = Query(default=True, alias="includeDescendants"),
+        principal: AuthPrincipal = Depends(resolve_principal),
+    ) -> dict[str, Any]:
+        if not principal.has_permission("accounts:read") and not principal.has_permission("metrics:read"):
+            raise HTTPException(status_code=403, detail="forbidden")
+        scope = principal.tenant_scope(None)
+        try:
+            return account_analytics_repo.get_department_tree(
+                scope,
+                from_date=from_date,
+                to_date=to_date,
+                timezone=timezone,
+                source_system_id=source_system_id,
+                include_descendants=include_descendants,
+            )
+        except ReportTimeRangeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/admin/identity/issues")
+    def admin_identity_issues(
+        limit: int = Query(default=100, ge=1, le=500),
+        principal: AuthPrincipal = Depends(resolve_principal),
+    ) -> dict[str, Any]:
+        if not principal.has_permission("identity:issues:read"):
+            raise HTTPException(status_code=403, detail="forbidden")
+        return identity_repo.list_issues(principal.organization_id, limit=limit)
+
+    @app.post("/api/v1/admin/identity/resolutions")
+    def admin_identity_resolutions(
+        payload: IdentityResolutionRequest,
+        principal: AuthPrincipal = Depends(resolve_principal),
+    ) -> dict[str, Any]:
+        if not principal.has_permission("identity:resolutions:write"):
+            raise HTTPException(status_code=403, detail="forbidden")
+        try:
+            return identity_repo.apply_resolution(principal.organization_id, principal.actor_id, payload.model_dump())
+        except IdentityError as exc:
+            raise _handle_identity_error(exc) from exc
 
     # --- Static observability console bundle ---
     static_dir = Path(os.getenv("TELEMETRY_STATIC_DIR", str(Path(__file__).resolve().parent.parent / "static")))

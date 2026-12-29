@@ -1,9 +1,21 @@
 import { getDiscoverySnapshot } from '../discovery/plan-builder'
 import { classifyTelemetryError } from '../core/sdk'
-import type { TelemetryErrorCategory, TelemetryEventInput } from '../contracts/events'
+import type { TelemetryActorInfo, TelemetryErrorCategory, TelemetryEventInput } from '../contracts/events'
 import { MeasurementSnapshotStore, resolveMeasurementForResult } from '../measurement/contract-resolver'
 import { getMeasurementProfile } from '../profiles/registry'
-import type { WorkflowDomainEvent, WorkflowObserver } from '../../workflow/runtime/lifecycle-events'
+import type { WorkflowDomainEvent, WorkflowExecutionContext, WorkflowObserver } from '../../workflow/runtime/lifecycle-events'
+
+function actorFromContext(ctx: WorkflowExecutionContext): TelemetryActorInfo | undefined {
+  const snap = ctx.identitySnapshot
+  if (!snap) return undefined
+  return {
+    ...(snap.sourceSystemId ? { sourceSystemId: snap.sourceSystemId } : {}),
+    ...(snap.subjectRef ? { subjectRef: snap.subjectRef } : {}),
+    ...(snap.bindingVersion !== undefined ? { bindingVersion: snap.bindingVersion } : {}),
+    ...(snap.departmentObservationRef ? { departmentObservationRef: snap.departmentObservationRef } : {}),
+    attributionState: snap.state,
+  }
+}
 import { buildErrorFingerprint } from '../redaction/sanitizer'
 
 /**
@@ -85,11 +97,13 @@ export function createTelemetryWorkflowObserver(options: {
             plan,
           })
         }
+        const actor = actorFromContext(ctx)
         emitTelemetryEvent({
           eventType: 'workflow.started',
           eventClass: 'audit',
           severity: 'info',
           source: 'extension',
+          ...(actor ? { actor } : {}),
           workflow: {
             workflowId: ctx.workflowId,
             categoryId: ctx.categoryId ?? plan?.categoryId,
@@ -140,11 +154,13 @@ export function createTelemetryWorkflowObserver(options: {
             : status === 'partial_success' || status === 'blocked'
               ? 'warning'
               : 'info'
+        const actor = actorFromContext(ctx)
         emitTelemetryEvent({
           eventType: event.type,
           eventClass: 'audit',
           severity,
           source: 'extension',
+          ...(actor ? { actor } : {}),
           workflow: {
             workflowId: ctx.workflowId,
             categoryId: ctx.categoryId ?? plan?.categoryId,
@@ -303,11 +319,13 @@ export function createTelemetryWorkflowObserver(options: {
         )
         for (const fact of facts) {
           const isPending = resolved.isPending
+          const actor = actorFromContext(ctx)
           emitTelemetryEvent({
             eventType: isPending ? 'business.item.pending' : `business.item.${fact.outcome}`,
             eventClass: 'audit',
             severity: fact.outcome === 'failed' ? 'warning' : 'info',
             source: 'extension',
+            ...(actor ? { actor } : {}),
             workflow: {
               workflowId: ctx.workflowId,
               categoryId: ctx.categoryId ?? plan?.categoryId,

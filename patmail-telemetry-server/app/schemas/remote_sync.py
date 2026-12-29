@@ -7,7 +7,16 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 CommandType = Literal["FLUSH_PENDING", "RECONCILE_RETAINED"]
-TargetKind = Literal["single", "selected", "department", "extension_version", "all_authorized"]
+TargetKind = Literal[
+    "single",
+    "selected",
+    "department",
+    "extension_version",
+    "all_authorized",
+    "account",
+    "accounts",
+    "business_department",
+]
 TargetStatus = Literal[
     "queued",
     "leased",
@@ -31,6 +40,9 @@ class SyncCommandTargetSelector(BaseModel):
     installationIds: list[str] | None = Field(default=None, max_length=1000)
     departmentId: str | None = Field(default=None, max_length=64)
     extensionVersion: str | None = Field(default=None, max_length=32)
+    accountIds: list[str] | None = Field(default=None, max_length=200)
+    businessDepartmentId: str | None = Field(default=None, max_length=64)
+    includeDescendants: bool = True
 
 
 class SyncCommandEventFilter(BaseModel):
@@ -97,6 +109,7 @@ class DeviceClaimRequest(BaseModel):
     claimRequestId: str = Field(min_length=4, max_length=96)
     protocolVersion: int = Field(default=1, ge=1, le=10)
     supportedCommandTypes: list[CommandType] = Field(default_factory=_default_supported_command_types, max_length=10)
+    supportedCapabilities: list[str] = Field(default_factory=list, max_length=20)
     activity: DeviceActivitySnapshotPayload | None = None
 
     @field_validator("supportedCommandTypes")
@@ -162,6 +175,9 @@ class RetainedEventRefItem(BaseModel):
     sequence: int | None = Field(default=None, ge=0)
     schemaVersion: int | None = Field(default=None, ge=1)
     payloadDigest: str | None = Field(default=None, max_length=128)
+    subjectRef: str | None = Field(default=None, max_length=96)
+    bindingVersion: int | None = Field(default=None, ge=1)
+    departmentObservationRef: str | None = Field(default=None, max_length=96)
 
 
 class DeviceReconcileRequest(BaseModel):

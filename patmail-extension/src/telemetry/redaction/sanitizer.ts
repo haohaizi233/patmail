@@ -184,11 +184,33 @@ export function sanitizeTelemetryEvent(event: TelemetryEventV1): TelemetryEventV
     const pseudonymousUserId = sanitizeId(event.actor.pseudonymousUserId, 96)
     const departmentId = sanitizeId(event.actor.departmentId, 64)
     const roleId = sanitizeId(event.actor.roleId, 64)
-    if (pseudonymousUserId || departmentId || roleId) {
+    const sourceSystemId = sanitizeId(event.actor.sourceSystemId, 64)
+    const subjectRef = sanitizeId(event.actor.subjectRef, 96)
+    const departmentObservationRef = sanitizeId(event.actor.departmentObservationRef, 96)
+    const bindingVersion =
+      typeof event.actor.bindingVersion === 'number' && Number.isInteger(event.actor.bindingVersion) && event.actor.bindingVersion >= 1
+        ? event.actor.bindingVersion
+        : undefined
+    const attributionState = event.actor.attributionState
+    if (
+      pseudonymousUserId ||
+      departmentId ||
+      roleId ||
+      sourceSystemId ||
+      subjectRef ||
+      departmentObservationRef ||
+      bindingVersion !== undefined ||
+      attributionState
+    ) {
       sanitized.actor = {
         ...(pseudonymousUserId ? { pseudonymousUserId } : {}),
         ...(departmentId ? { departmentId } : {}),
         ...(roleId ? { roleId } : {}),
+        ...(sourceSystemId ? { sourceSystemId } : {}),
+        ...(subjectRef ? { subjectRef } : {}),
+        ...(bindingVersion !== undefined ? { bindingVersion } : {}),
+        ...(departmentObservationRef ? { departmentObservationRef } : {}),
+        ...(attributionState ? { attributionState } : {}),
       }
     }
   }

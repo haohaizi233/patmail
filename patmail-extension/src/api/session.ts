@@ -4,13 +4,24 @@ import type { EasyTransport } from './transport'
 
 const USER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+export interface SessionIdentity {
+  displayName?: string
+  userId?: string
+  loginName?: string
+  deptId?: string
+  deptName?: string
+  deptFullName?: string
+  roleNames?: string[]
+}
+
 /** 只提取已在现场响应中确认的展示字段，不保留 SessionId、菜单或完整用户模型。 */
-function sessionIdentity(data: Record<string, unknown>): Pick<SessionSummary, 'displayName' | 'userId' | 'loginName' | 'deptName' | 'deptFullName' | 'roleNames'> {
+function sessionIdentity(data: Record<string, unknown>): SessionIdentity {
   if (!isRecord(data.UserModel)) return {}
   const model = data.UserModel
   const name = typeof model.Name === 'string' ? model.Name.trim() : ''
   const account = typeof model.user_name === 'string' ? model.user_name.trim() : ''
   const userId = typeof model.user_id === 'string' && USER_ID.test(model.user_id.trim()) ? model.user_id.trim() : ''
+  const deptId = typeof model.dept_id === 'string' && USER_ID.test(model.dept_id.trim()) ? model.dept_id.trim() : ''
   const deptName = typeof model.dept_name === 'string' ? model.dept_name.trim().slice(0, 120) : ''
   const deptFullName = typeof model.dept_full_name === 'string' ? model.dept_full_name.trim().slice(0, 240) : ''
   const roleNames = Array.isArray(model.UserRole)
@@ -24,6 +35,7 @@ function sessionIdentity(data: Record<string, unknown>): Pick<SessionSummary, 'd
     ...(name || account ? { displayName: (name || account).slice(0, 80) } : {}),
     ...(account && account.length <= 80 ? { loginName: account } : {}),
     ...(userId ? { userId } : {}),
+    ...(deptId ? { deptId } : {}),
     ...(deptName ? { deptName } : {}),
     ...(deptFullName ? { deptFullName } : {}),
     ...(roleNames.length ? { roleNames } : {})
@@ -38,6 +50,7 @@ export interface SessionSummary {
   displayName?: string
   userId?: string
   loginName?: string
+  deptId?: string
   deptName?: string
   deptFullName?: string
   roleNames?: string[]

@@ -55,6 +55,14 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         requiredPermission: 'metrics:read',
       },
       {
+        id: 'accounts',
+        path: '/accounts',
+        label: '账号分析',
+        subtitle: '知易通账号跨设备去重、业务部门历史与成果统计',
+        icon: 'departments',
+        requiredPermission: 'accounts:read',
+      },
+      {
         id: 'baselines',
         path: '/baselines',
         label: '效能基线',
@@ -129,6 +137,14 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         subtitle: '独立校验事件守恒、运行投影与业务事实一致性',
         icon: 'reconciliation',
         requiredPermission: 'reconciliation:read',
+      },
+      {
+        id: 'identity-governance',
+        path: '/identity-governance',
+        label: '身份归属质量',
+        subtitle: '待核验身份、同时间部门冲突与修订审计',
+        icon: 'reconciliation',
+        requiredPermission: 'identity:issues:read',
       },
       {
         id: 'policies',

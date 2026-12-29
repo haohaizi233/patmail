@@ -215,9 +215,14 @@ export class TelemetryClient {
 
   emit(input: TelemetryEventInput): void {
     if (this.internalErrorGuard) return
-    // E03: Freeze stable eventId & occurredAt upon enqueue so batch->single fallback retries stay idempotent.
+    // E03 + Phase 12.5: Freeze stable eventId, occurredAt, and actor snapshot upon enqueue
+    // so account switch or batch->single fallback before drainQueue() never mutates queued events.
     let eventToQueue: TelemetryEventInput = {
       ...input,
+      ...(input.actor ? { actor: { ...input.actor } } : {}),
+      ...(input.workflow ? { workflow: { ...input.workflow } } : {}),
+      ...(input.attributes ? { attributes: { ...input.attributes } } : {}),
+      ...(input.metrics ? { metrics: { ...input.metrics } } : {}),
       eventId: input.eventId || genId('ev'),
       occurredAt: input.occurredAt || new Date(this.now()).toISOString(),
     }
