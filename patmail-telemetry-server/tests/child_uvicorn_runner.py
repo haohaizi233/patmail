@@ -129,9 +129,9 @@ def main() -> int:
             return getattr(self._inner, name)
 
     @contextmanager
-    def _tracked_tx(self: Database) -> Iterator[Any]:
+    def _tracked_tx(self: Database, *, immediate: bool = False) -> Iterator[Any]:
         tx_flag = [False]
-        with orig_tx(self) as conn:
+        with orig_tx(self, immediate=immediate) as conn:
             try:
                 yield _ChildConn(conn, self.is_postgres, tx_flag)
             finally:
