@@ -13,13 +13,21 @@ export interface RetainedReconcileSummary {
   verifiableRange: { oldestRetainedAt: string | null; ackRetentionMs: number }
   scannedCount: number
   existingCount: number
+  /** Initial missing recoverable count found by server classification (kept for backwards compatibility). */
   missingRecoverableCount: number
+  initialMissingCount: number
+  recoveredCount: number
+  remainingMissingCount: number
+  unrecoverableCount: number
   backfilledAcceptedCount: number
   backfilledDuplicateCount: number
   contentConflictCount: number
   archivedCount: number
   prunedByPolicyCount: number
+  previouslyRejectedCount: number
+  incompatibleVersionCount: number
   evidenceInsufficientCount: number
+  outOfFilterCount: number
   limitedRetentionNotice: boolean
   status: 'succeeded' | 'empty' | 'partial' | 'cancelled' | 'paused_busy' | 'failed'
   errorCode?: string
@@ -37,6 +45,23 @@ export interface ReconcileRetainedOptions {
   pageSize?: number
 }
 
+const CANCEL_STOP_CODES = new Set(['COMMAND_CANCELLED', 'COMMAND_EXPIRED', 'REMOTE_SYNC_POLICY_DISABLED'])
+
+async function parseErrorCode(resp: Response): Promise<string> {
+  try {
+    const body = (await resp.json()) as { detail?: { errorCode?: string } | string; errorCode?: string }
+    if (body && typeof body.detail === 'object' && body.detail?.errorCode) {
+      return String(body.detail.errorCode)
+    }
+    if (typeof body?.errorCode === 'string' && body.errorCode) {
+      return body.errorCode
+    }
+  } catch {
+    // fallback to HTTP status
+  }
+  return `HTTP_${resp.status}`
+}
+
 export async function runRetainedReconciliation(options: ReconcileRetainedOptions): Promise<RetainedReconcileSummary> {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
   const pageSize = Math.max(1, Math.min(options.pageSize ?? 200, 500))
@@ -48,13 +73,16 @@ export async function runRetainedReconciliation(options: ReconcileRetainedOption
   let oldestRetainedAtMs: number | undefined
   let scannedCount = 0
   let existingCount = 0
-  let missingRecoverableCount = 0
+  let initialMissingCount = 0
   let backfilledAcceptedCount = 0
   let backfilledDuplicateCount = 0
   let contentConflictCount = 0
   let archivedCount = 0
   let prunedByPolicyCount = 0
+  let previouslyRejectedCount = 0
+  let incompatibleVersionCount = 0
   let evidenceInsufficientCount = 0
+  let outOfFilterCount = 0
   let stopStatus: RetainedReconcileSummary['status'] | null = null
   let errorCode: string | undefined
 
@@ -92,8 +120,9 @@ export async function runRetainedReconciliation(options: ReconcileRetainedOption
       }),
     })
     if (!resp.ok) {
-      stopStatus = 'failed'
-      errorCode = `HTTP_${resp.status}`
+      const code = await parseErrorCode(resp)
+      stopStatus = resp.status === 409 && CANCEL_STOP_CODES.has(code) ? 'cancelled' : 'failed'
+      errorCode = code
       break
     }
     const body = (await resp.json()) as {
@@ -104,14 +133,29 @@ export async function runRetainedReconciliation(options: ReconcileRetainedOption
     }
     const c = body.counts ?? {}
     existingCount += Number(c.existing ?? 0)
-    missingRecoverableCount += Number(c.missingRecoverable ?? 0)
+    initialMissingCount += Number(c.missingRecoverable ?? 0)
     contentConflictCount += Number(c.contentConflict ?? 0)
     archivedCount += Number(c.archived ?? 0)
     prunedByPolicyCount += Number(c.prunedByPolicy ?? 0)
+    previouslyRejectedCount += Number(c.previouslyRejected ?? 0)
+    incompatibleVersionCount += Number(c.incompatibleVersion ?? 0)
     evidenceInsufficientCount += Number(c.evidenceInsufficient ?? 0)
+    outOfFilterCount += Number(c.outOfFilter ?? 0)
+
+    // Check cancel/expiration BEFORE dispatching any repair batch!
+    if (body.cancelRequested || body.expired) {
+      stopStatus = 'cancelled'
+      errorCode = body.expired ? 'command_expired' : 'admin_cancelled'
+      break
+    }
 
     const recoverableIds = Array.isArray(body.recoverableMissingEventIds) ? body.recoverableMissingEventIds : []
     if (recoverableIds.length > 0) {
+      const stillAllowed = await Promise.resolve(options.shouldContinue()).catch(() => false)
+      if (!stillAllowed) {
+        stopStatus = 'paused_busy'
+        break
+      }
       const repairRes = await options.scheduler.sendExplicitRepairBatch({
         commandId: options.command.commandId,
         leaseGeneration: options.command.leaseGeneration,
@@ -121,21 +165,19 @@ export async function runRetainedReconciliation(options: ReconcileRetainedOption
       backfilledAcceptedCount += repairRes.accepted
       backfilledDuplicateCount += repairRes.duplicate
       if (!repairRes.ok) {
-        stopStatus = 'partial'
+        stopStatus = repairRes.errorCode && CANCEL_STOP_CODES.has(repairRes.errorCode) ? 'cancelled' : 'partial'
         errorCode = repairRes.errorCode
         break
       }
     }
 
-    if (body.cancelRequested || body.expired) {
-      stopStatus = 'cancelled'
-      errorCode = body.expired ? 'command_expired' : 'admin_cancelled'
-      break
-    }
     pageIndex += 1
     if (page.done) break
   }
 
+  const recoveredCount = backfilledAcceptedCount + backfilledDuplicateCount
+  const remainingMissingCount = Math.max(0, initialMissingCount - recoveredCount)
+  const unrecoverableCount = contentConflictCount + evidenceInsufficientCount + incompatibleVersionCount
   const limitedRetentionNotice = options.ackRetentionMs <= 0
   let status: RetainedReconcileSummary['status']
   if (stopStatus) {
@@ -143,8 +185,9 @@ export async function runRetainedReconciliation(options: ReconcileRetainedOption
   } else if (scannedCount === 0) {
     status = limitedRetentionNotice ? 'partial' : 'empty'
     if (limitedRetentionNotice) errorCode = 'ack_retention_zero_limited_scope'
-  } else if (contentConflictCount > 0 || evidenceInsufficientCount > 0) {
+  } else if (remainingMissingCount > 0 || unrecoverableCount > 0) {
     status = 'partial'
+    errorCode = errorCode ?? (remainingMissingCount > 0 ? 'RECONCILE_MISSING_REMAINING' : 'RECONCILE_UNRECOVERABLE_ITEMS')
   } else {
     status = 'succeeded'
   }
@@ -161,13 +204,20 @@ export async function runRetainedReconciliation(options: ReconcileRetainedOption
     },
     scannedCount,
     existingCount,
-    missingRecoverableCount,
+    missingRecoverableCount: initialMissingCount,
+    initialMissingCount,
+    recoveredCount,
+    remainingMissingCount,
+    unrecoverableCount,
     backfilledAcceptedCount,
     backfilledDuplicateCount,
     contentConflictCount,
     archivedCount,
     prunedByPolicyCount,
+    previouslyRejectedCount,
+    incompatibleVersionCount,
     evidenceInsufficientCount,
+    outOfFilterCount,
     limitedRetentionNotice,
     status,
     ...(errorCode ? { errorCode } : {}),

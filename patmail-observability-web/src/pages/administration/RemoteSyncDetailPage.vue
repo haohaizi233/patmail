@@ -258,7 +258,7 @@ onMounted(() => void load())
         <div><span class="muted">最近错误码：</span>{{ selectedTarget.lastErrorCode || '—' }}</div>
         <div><span class="muted">最近联系时间：</span>{{ formatDateTimeInTz(selectedTarget.lastContactAt, reportTimezone, '等待终端联系') }}</div>
         <div v-if="selectedTarget.reconcileSummary" class="alert-banner info">
-          对账摘要：扫描 {{ selectedTarget.reconcileSummary.scannedCount ?? 0 }} / 已存在 {{ selectedTarget.reconcileSummary.existingCount ?? 0 }} / 缺失可补 {{ selectedTarget.reconcileSummary.missingRecoverableCount ?? 0 }} / 已补 {{ selectedTarget.reconcileSummary.backfilledAcceptedCount ?? 0 }}
+          对账摘要：扫描 {{ selectedTarget.reconcileSummary.scannedCount ?? 0 }} / 已存在 {{ selectedTarget.reconcileSummary.existingCount ?? 0 }} / 初始缺口 {{ selectedTarget.reconcileSummary.initialMissingCount ?? selectedTarget.reconcileSummary.missingRecoverableCount ?? 0 }} / 已补回 {{ selectedTarget.reconcileSummary.recoveredCount ?? (Number(selectedTarget.reconcileSummary.backfilledAcceptedCount ?? 0) + Number(selectedTarget.reconcileSummary.backfilledDuplicateCount ?? 0)) }} / 剩余缺口 {{ selectedTarget.reconcileSummary.remainingMissingCount ?? selectedTarget.missingCount ?? 0 }}
         </div>
         <div class="drawer-actions">
           <button type="button" class="btn sm ghost" @click="router.push({ path: '/runs', query: { installationId: selectedTarget.installationId } })">

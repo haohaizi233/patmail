@@ -81,6 +81,16 @@ export interface RemoteCommandStateRecord {
     duplicateCount: number
     remainingCount: number
     completedAtMs: number
+    errorCode?: string
+    localExpectedStatus?: string
+    reconcileSummary?: {
+      scannedCount: number
+      existingCount: number
+      initialMissingCount: number
+      recoveredCount: number
+      remainingMissingCount: number
+      unrecoverableCount: number
+    }
   } | null
 }
 

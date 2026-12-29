@@ -54,6 +54,67 @@ export interface PollTickResult {
   errorCode?: string
 }
 
+const VALID_FINISH_STATUSES = new Set([
+  'succeeded',
+  'empty',
+  'partial',
+  'failed',
+  'paused_busy',
+  'cancelled',
+  'expired',
+  'unsupported',
+  'revoked',
+])
+
+const TERMINAL_FINISH_ERROR_CODES = new Set([
+  'FINISH_CONTENT_CONFLICT',
+  'STALE_LEASE_GENERATION',
+  'TARGET_ALREADY_TERMINAL',
+  'COMMAND_CANCELLED',
+  'COMMAND_EXPIRED',
+  'LEASE_EXPIRED',
+])
+
+type SendFinishOutcome =
+  | { kind: 'confirmed'; commandId: string; status: string; errorCode?: string; duplicate: boolean }
+  | { kind: 'terminal_error'; errorCode: string }
+  | { kind: 'retry'; errorCode?: string }
+
+function buildCompletedSummary(
+  pending: RemoteCommandPendingFinish,
+  commandType: ClaimedRemoteCommand['type'],
+  authoritativeStatus: string,
+  authoritativeErrorCode: string | undefined,
+  completedAtMs: number,
+) {
+  const recRaw = pending.reconcileSummary
+  const reconcileSummary =
+    commandType === 'RECONCILE_RETAINED' && recRaw
+      ? {
+          scannedCount: Number(recRaw.scannedCount ?? pending.targetCount ?? 0),
+          existingCount: Number(recRaw.existingCount ?? 0),
+          initialMissingCount: Number(recRaw.initialMissingCount ?? recRaw.missingRecoverableCount ?? 0),
+          recoveredCount: Number(
+            recRaw.recoveredCount ?? Number(recRaw.backfilledAcceptedCount ?? 0) + Number(recRaw.backfilledDuplicateCount ?? 0),
+          ),
+          remainingMissingCount: Number(recRaw.remainingMissingCount ?? pending.missingCount ?? 0),
+          unrecoverableCount: Number(recRaw.unrecoverableCount ?? 0),
+        }
+      : undefined
+  return {
+    commandId: pending.commandId,
+    type: commandType,
+    status: authoritativeStatus,
+    acceptedCount: pending.acceptedCount,
+    duplicateCount: pending.duplicateCount,
+    remainingCount: commandType === 'RECONCILE_RETAINED' ? pending.missingCount : pending.pendingCount,
+    completedAtMs,
+    ...(authoritativeErrorCode ? { errorCode: authoritativeErrorCode } : {}),
+    ...(authoritativeStatus !== pending.resultStatus ? { localExpectedStatus: pending.resultStatus } : {}),
+    ...(reconcileSummary ? { reconcileSummary } : {}),
+  }
+}
+
 export class RemoteSyncCommandPoller {
   private readonly store: TelemetryOutboxStore
   private readonly scheduler: TelemetrySyncScheduler
@@ -106,7 +167,7 @@ export class RemoteSyncCommandPoller {
     this.scheduleAlarm(REMOTE_SYNC_RECHECK_ALARM, nowMs + Math.max(5_000, delayMs))
   }
 
-  private async sendFinish(baseUrl: string, pending: RemoteCommandPendingFinish): Promise<'ok' | 'terminal_error' | 'retry'> {
+  private async sendFinish(baseUrl: string, pending: RemoteCommandPendingFinish): Promise<SendFinishOutcome> {
     const token = await this.getAuthToken().catch(() => null)
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     if (token) headers.Authorization = `Bearer ${token}`
@@ -135,23 +196,43 @@ export class RemoteSyncCommandPoller {
         }),
       },
     )
-    if (resp.ok) return 'ok'
+    if (resp.ok) {
+      let body: Record<string, unknown>
+      try {
+        const parsed: unknown = await resp.json()
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return { kind: 'retry', errorCode: 'invalid_finish_response' }
+        }
+        body = parsed as Record<string, unknown>
+      } catch {
+        return { kind: 'retry', errorCode: 'invalid_finish_response' }
+      }
+      const status = typeof body.status === 'string' ? body.status : ''
+      const cmdId = typeof body.commandId === 'string' ? body.commandId : ''
+      const errCode = body.errorCode === null || body.errorCode === undefined ? undefined : typeof body.errorCode === 'string' ? body.errorCode : null
+      if (body.ok !== true || cmdId !== pending.commandId || !VALID_FINISH_STATUSES.has(status) || errCode === null) {
+        return { kind: 'retry', errorCode: 'invalid_finish_response' }
+      }
+      return {
+        kind: 'confirmed',
+        commandId: cmdId,
+        status,
+        ...(errCode ? { errorCode: errCode } : {}),
+        duplicate: body.duplicate === true,
+      }
+    }
     if (resp.status === 409) {
       try {
         const body = (await resp.json()) as { detail?: { errorCode?: string } }
         const code = String(body?.detail?.errorCode ?? '')
-        if (
-          code === 'FINISH_CONTENT_CONFLICT' ||
-          code === 'STALE_LEASE_GENERATION' ||
-          code === 'TARGET_ALREADY_TERMINAL'
-        ) {
-          return 'terminal_error'
+        if (TERMINAL_FINISH_ERROR_CODES.has(code)) {
+          return { kind: 'terminal_error', errorCode: code }
         }
       } catch {
         // fall through to retry
       }
     }
-    return 'retry'
+    return { kind: 'retry', errorCode: `HTTP_${resp.status}` }
   }
 
   /**
@@ -238,7 +319,20 @@ export class RemoteSyncCommandPoller {
         }),
       },
     )
-    if (!resp.ok) return {}
+    if (!resp.ok) {
+      if (resp.status === 409) {
+        try {
+          const errBody = (await resp.json()) as { detail?: { errorCode?: string } }
+          const code = String(errBody?.detail?.errorCode ?? '')
+          if (TERMINAL_FINISH_ERROR_CODES.has(code)) {
+            return { cancelRequested: true, expired: code === 'COMMAND_EXPIRED' || code === 'LEASE_EXPIRED' }
+          }
+        } catch {
+          // ignore parse error
+        }
+      }
+      return {}
+    }
     return (await resp.json()) as { cancelRequested?: boolean; policyDisabled?: boolean; expired?: boolean; leaseUntil?: string }
   }
 
@@ -292,25 +386,33 @@ export class RemoteSyncCommandPoller {
       if (state.pendingFinish) {
         try {
           const finishRes = await this.sendFinish(baseUrl, state.pendingFinish)
-          if (finishRes === 'ok') {
+          if (finishRes.kind === 'confirmed') {
+            const cmdType = state.activeCommand?.type ?? (state.pendingFinish.reconcileSummary ? 'RECONCILE_RETAINED' : 'FLUSH_PENDING')
             await this.store.updateRemoteCommandState({
               pendingFinish: null,
               activeCommand: null,
-              lastCompletedSummary: {
-                commandId: state.pendingFinish.commandId,
-                type: state.activeCommand?.type ?? 'FLUSH_PENDING',
-                status: state.pendingFinish.resultStatus,
-                acceptedCount: state.pendingFinish.acceptedCount,
-                duplicateCount: state.pendingFinish.duplicateCount,
-                remainingCount: state.pendingFinish.pendingCount,
-                completedAtMs: nowMs,
-              },
+              lastErrorCode: finishRes.errorCode,
+              lastCompletedSummary: buildCompletedSummary(
+                state.pendingFinish,
+                cmdType,
+                finishRes.status,
+                finishRes.errorCode,
+                nowMs,
+              ),
             })
-          } else if (finishRes === 'terminal_error') {
+          } else if (finishRes.kind === 'terminal_error') {
+            const isConflictCode =
+              finishRes.errorCode === 'FINISH_CONTENT_CONFLICT' ||
+              finishRes.errorCode === 'STALE_LEASE_GENERATION' ||
+              finishRes.errorCode === 'TARGET_ALREADY_TERMINAL'
             await this.store.updateRemoteCommandState({
               pendingFinish: null,
               activeCommand: null,
-              lastErrorCode: 'finish_conflict_or_stale_lease',
+              lastErrorCode: isConflictCode ? 'finish_conflict_or_stale_lease' : finishRes.errorCode,
+            })
+          } else {
+            await this.store.updateRemoteCommandState({
+              lastErrorCode: finishRes.errorCode ?? 'finish_pending_confirmation',
             })
           }
         } catch {
@@ -462,7 +564,7 @@ export class RemoteSyncCommandPoller {
             inFlightCount: 0,
             quarantinedCount: 0,
             deadLetterCount: 0,
-            missingCount: recSummary.missingRecoverableCount,
+            missingCount: recSummary.remainingMissingCount,
             syncSessionId,
             ...(recSummary.errorCode ? { errorCode: recSummary.errorCode } : {}),
             reconcileSummary: recSummary as unknown as Record<string, unknown>,
@@ -546,29 +648,59 @@ export class RemoteSyncCommandPoller {
 
         // Persist pendingFinish BEFORE network send so lost finish responses always replay (T20)
         await this.store.updateRemoteCommandState({ pendingFinish })
-        const finishRes = await this.sendFinish(baseUrl, pendingFinish).catch(() => 'retry' as const)
-        if (finishRes === 'ok') {
+        const finishRes = await this.sendFinish(baseUrl, pendingFinish).catch(
+          (): SendFinishOutcome => ({ kind: 'retry', errorCode: 'finish_network_error' }),
+        )
+        if (finishRes.kind === 'confirmed') {
           await this.store.updateRemoteCommandState({
             pendingFinish: null,
             activeCommand: null,
-            lastCompletedSummary: {
-              commandId: activeCmd.commandId,
-              type: activeCmd.type,
-              status: pendingFinish.resultStatus,
-              acceptedCount: pendingFinish.acceptedCount,
-              duplicateCount: pendingFinish.duplicateCount,
-              remainingCount: pendingFinish.pendingCount,
-              completedAtMs: this.now(),
-            },
+            lastErrorCode: finishRes.errorCode,
+            lastCompletedSummary: buildCompletedSummary(
+              pendingFinish,
+              activeCmd.type,
+              finishRes.status,
+              finishRes.errorCode,
+              this.now(),
+            ),
           })
-        } else if (finishRes === 'terminal_error') {
-          await this.store.updateRemoteCommandState({
-            pendingFinish: null,
-            activeCommand: null,
-            lastErrorCode: 'finish_conflict_or_stale_lease',
-          })
+          return {
+            action: 'executed',
+            httpClaimRequests,
+            commandId: activeCmd.commandId,
+            status: finishRes.status,
+            ...(finishRes.errorCode ? { errorCode: finishRes.errorCode } : {}),
+          }
         }
-        return { action: 'executed', httpClaimRequests, commandId: activeCmd.commandId, status: pendingFinish.resultStatus }
+        if (finishRes.kind === 'terminal_error') {
+          const isConflictCode =
+            finishRes.errorCode === 'FINISH_CONTENT_CONFLICT' ||
+            finishRes.errorCode === 'STALE_LEASE_GENERATION' ||
+            finishRes.errorCode === 'TARGET_ALREADY_TERMINAL'
+          await this.store.updateRemoteCommandState({
+            pendingFinish: null,
+            activeCommand: null,
+            lastErrorCode: isConflictCode ? 'finish_conflict_or_stale_lease' : finishRes.errorCode,
+          })
+          return {
+            action: 'error',
+            httpClaimRequests,
+            commandId: activeCmd.commandId,
+            status: 'failed',
+            errorCode: finishRes.errorCode,
+          }
+        }
+        // Retryable or invalid/corrupted finish response: keep pendingFinish for re-confirmation!
+        await this.store.updateRemoteCommandState({
+          lastErrorCode: finishRes.errorCode ?? 'finish_pending_confirmation',
+        })
+        return {
+          action: 'executed',
+          httpClaimRequests,
+          commandId: activeCmd.commandId,
+          status: 'pending_confirmation',
+          errorCode: finishRes.errorCode ?? 'finish_pending_confirmation',
+        }
       } finally {
         if (this.activity.getSnapshot().syncState === 'SYNCING') {
           this.activity.setSyncState('IDLE')

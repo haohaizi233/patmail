@@ -242,4 +242,138 @@ describe('W5 Retained reconciliation & targeted backfill (T27, T28, T29, T30)', 
     expect(httpCalls).toBe(0)
     expect((await store.getCounts()).pendingCount).toBe(1)
   })
+
+  it('R04: separates existing, initialMissing, recovered, remainingMissing, unrecoverable, and cancel before repair', async () => {
+    const store = new TelemetryOutboxStore({ dbName: `rs-r04-${Math.random()}` })
+    stores.push(store)
+    await store.appendEvent({
+      eventId: 'ev-r04-1',
+      eventType: 'workflow.started',
+      severity: 'info',
+      source: 'extension',
+      occurredAt: '2026-12-29T02:00:00Z',
+      workflow: { workflowId: 'hague', runId: 'r-1' },
+      trace: { traceId: 't-1' },
+      outcome: { status: 'started' },
+    })
+    await store.appendEvent({
+      eventId: 'ev-r04-2',
+      eventType: 'workflow.completed',
+      severity: 'info',
+      source: 'extension',
+      occurredAt: '2026-12-29T02:01:00Z',
+      workflow: { workflowId: 'hague', runId: 'r-1' },
+      trace: { traceId: 't-1' },
+      outcome: { status: 'success' },
+    })
+    const c = await store.claimPendingBatch({ maxEvents: 10, maxBytes: 100_000 })
+    await store.settleBatch(c!.batch.batchId, {
+      acceptedEventIds: ['ev-r04-1', 'ev-r04-2'],
+      duplicateEventIds: [],
+      rejectedEvents: [],
+    })
+    const mkCmd = (id: string) => ({
+      commandId: id,
+      type: 'RECONCILE_RETAINED' as const,
+      protocolVersion: 1,
+      filter: { workflowIds: ['hague'] },
+      issuedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      leaseGeneration: 1,
+      leaseUntil: new Date(Date.now() + 300_000).toISOString(),
+      attempt: 1,
+      policyRevision: 1,
+    })
+
+    // 1. All existing (0 missing, 0 backfill) -> succeeded
+    let repaired = 0
+    const sAll = await runRetainedReconciliation({
+      command: mkCmd('cmd-r04-all'),
+      store,
+      scheduler: new TelemetrySyncScheduler({ store, policy: { enabled: true, endpointUrl: 'https://t.example/api/v1/telemetry/events/batch' } }),
+      serverBaseUrl: 'https://t.example',
+      getAuthToken: async () => 'tok',
+      ackRetentionMs: 7 * 24 * 3600_000,
+      shouldContinue: () => true,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ pageIndex: 0, counts: { existing: 2, missingRecoverable: 0 }, recoverableMissingEventIds: [] }), { status: 200 }),
+    })
+    expect(sAll.status).toBe('succeeded')
+    expect(sAll.existingCount).toBe(2)
+    expect(sAll.initialMissingCount).toBe(0)
+    expect(sAll.recoveredCount).toBe(0)
+    expect(sAll.remainingMissingCount).toBe(0)
+
+    // 2. Partial missing -> fully recovered -> remainingMissingCount MUST be 0 (no double count)
+    const schedulerRec = new TelemetrySyncScheduler({
+      store,
+      policy: { enabled: true, endpointUrl: 'https://t.example/api/v1/telemetry/events/batch' },
+      fetchImpl: async (_u, init) => {
+        repaired += 1
+        const b = JSON.parse(bodyText(init?.body)) as { batchId: string; events: Array<{ eventId: string }> }
+        return new Response(
+          JSON.stringify({ protocolVersion: 1, batchId: b.batchId, acceptedEventIds: b.events.map(e => e.eventId), duplicateEventIds: [], rejectedEvents: [], serverTime: new Date().toISOString() }),
+          { status: 200 },
+        )
+      },
+    })
+    const sPart = await runRetainedReconciliation({
+      command: mkCmd('cmd-r04-part'),
+      store,
+      scheduler: schedulerRec,
+      serverBaseUrl: 'https://t.example',
+      getAuthToken: async () => 'tok',
+      ackRetentionMs: 7 * 24 * 3600_000,
+      shouldContinue: () => true,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ pageIndex: 0, counts: { existing: 1, missingRecoverable: 1 }, recoverableMissingEventIds: ['ev-r04-2'] }), { status: 200 }),
+    })
+    expect(repaired).toBe(1)
+    expect(sPart.status).toBe('succeeded')
+    expect(sPart.initialMissingCount).toBe(1)
+    expect(sPart.recoveredCount).toBe(1)
+    expect(sPart.remainingMissingCount).toBe(0)
+
+    // 3. Unrecoverable contentConflict -> partial
+    const sConf = await runRetainedReconciliation({
+      command: mkCmd('cmd-r04-conf'),
+      store,
+      scheduler: new TelemetrySyncScheduler({ store, policy: { enabled: true, endpointUrl: 'https://t.example/api/v1/telemetry/events/batch' } }),
+      serverBaseUrl: 'https://t.example',
+      getAuthToken: async () => 'tok',
+      ackRetentionMs: 7 * 24 * 3600_000,
+      shouldContinue: () => true,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ pageIndex: 0, counts: { existing: 1, contentConflict: 1 }, recoverableMissingEventIds: [] }), { status: 200 }),
+    })
+    expect(sConf.status).toBe('partial')
+    expect(sConf.unrecoverableCount).toBe(1)
+
+    // 4. Cancel requested BEFORE repair batch -> repair batch MUST NOT be sent
+    let repairOnCancel = 0
+    const sCancel = await runRetainedReconciliation({
+      command: mkCmd('cmd-r04-cancel'),
+      store,
+      scheduler: new TelemetrySyncScheduler({
+        store,
+        policy: { enabled: true, endpointUrl: 'https://t.example/api/v1/telemetry/events/batch' },
+        fetchImpl: async () => {
+          repairOnCancel += 1
+          return new Response('{}', { status: 200 })
+        },
+      }),
+      serverBaseUrl: 'https://t.example',
+      getAuthToken: async () => 'tok',
+      ackRetentionMs: 7 * 24 * 3600_000,
+      shouldContinue: () => true,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ pageIndex: 0, counts: { existing: 1, missingRecoverable: 1 }, recoverableMissingEventIds: ['ev-r04-2'], cancelRequested: true }),
+          { status: 200 },
+        ),
+    })
+    expect(repairOnCancel).toBe(0)
+    expect(sCancel.status).toBe('cancelled')
+    expect(sCancel.remainingMissingCount).toBe(1)
+  })
 })

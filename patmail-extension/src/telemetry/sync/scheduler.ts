@@ -667,7 +667,11 @@ export class TelemetrySyncScheduler {
             }
           }
           await this.store.releaseBatchToPending(claimed.batch.batchId, errCode, this.now())
-          stopReason = 'failed'
+          stopReason =
+            response.status === 409 &&
+            (errCode === 'COMMAND_CANCELLED' || errCode === 'COMMAND_EXPIRED' || errCode === 'REMOTE_SYNC_POLICY_DISABLED')
+              ? 'cancelled'
+              : 'failed'
           lastErrCode = errCode
           break
         }
@@ -818,7 +822,20 @@ export class TelemetrySyncScheduler {
       body: JSON.stringify(payload),
     })
     if (!resp.ok) {
-      return { accepted: 0, duplicate: 0, rejected: 0, ok: false, errorCode: `HTTP_${resp.status}` }
+      let errorCode = `HTTP_${resp.status}`
+      if (resp.status === 409) {
+        try {
+          const errBody = (await resp.json()) as { detail?: { errorCode?: string } | string }
+          if (errBody && typeof errBody.detail === 'object' && errBody.detail?.errorCode) {
+            errorCode = String(errBody.detail.errorCode)
+          } else if (typeof errBody?.detail === 'string') {
+            errorCode = errBody.detail.slice(0, 80)
+          }
+        } catch {
+          // keep HTTP_409
+        }
+      }
+      return { accepted: 0, duplicate: 0, rejected: 0, ok: false, errorCode }
     }
     const raw: unknown = await resp.json()
     const validated = validateBatchResponse(claimed.batch.batchId, claimed.batch.eventIds, raw)

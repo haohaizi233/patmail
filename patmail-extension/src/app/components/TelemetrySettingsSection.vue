@@ -33,6 +33,7 @@ const remoteSyncSummary = ref<{
     acceptedCount: number
     duplicateCount: number
     remainingCount: number
+    errorCode?: string
   } | null
 } | null>(null)
 const serverUrlInput = ref(DEFAULT_TELEMETRY_SERVER_URL)
@@ -367,7 +368,7 @@ onMounted(() => {
       <span v-if="remoteSyncSummary" class="tel-chip">
         远程同步：{{ !remoteSyncSummary.enabled ? '未启用' : remoteSyncSummary.hasActiveCommand ? '执行中' : '空闲待命' }}
         <template v-if="remoteSyncSummary.lastCompletedSummary">
-          （上次 {{ remoteSyncSummary.lastCompletedSummary.status }} · 剩余 {{ remoteSyncSummary.lastCompletedSummary.remainingCount }}）
+          （上次 {{ remoteSyncSummary.lastCompletedSummary.status }} · 剩余 {{ remoteSyncSummary.lastCompletedSummary.remainingCount }}<template v-if="remoteSyncSummary.lastCompletedSummary.errorCode"> · {{ remoteSyncSummary.lastCompletedSummary.errorCode }}</template>）
         </template>
       </span>
       <span class="tel-chip">{{ health.desktopMirrorAvailable ? `桌面副本已连接（${health.desktopMirroredCount} 条）` : '纯 IndexedDB 离线模式' }}</span>

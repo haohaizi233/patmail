@@ -560,4 +560,106 @@ describe('W3/W4 RemoteSyncCommandPoller & FLUSH_PENDING (T07-T09, T12-T13, T19-T
     expect(batchSizes.slice(1)).toEqual([1, 1])
     expect(res413.status).toBe('succeeded')
   })
+
+  it('R05: syncs server-downgraded finish status/errorCode on both initial submit and replay', async () => {
+    let nowMs = Date.parse('2026-12-29T07:00:00Z')
+    const store = new TelemetryOutboxStore({ dbName: `rs-r05-${Math.random()}` })
+    stores.push(store)
+    await store.appendEvent(makeEvent(1))
+    const coord = new PluginActivityCoordinator({
+      storage: new MemoryActivityStorageAdapter(),
+      now: () => nowMs,
+      isOnline: () => true,
+      isPolicyEligible: () => true,
+    })
+    await coord.hydrateAndRecover()
+    nowMs += 125_000
+
+    let finishAttempt = 0
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = reqUrl(input)
+      if (url.endsWith('/claim')) {
+        return new Response(
+          JSON.stringify({
+            commandId: 'cmd-r05',
+            type: 'FLUSH_PENDING',
+            protocolVersion: 1,
+            filter: { workflowIds: [] },
+            issuedAt: new Date(nowMs).toISOString(),
+            expiresAt: new Date(nowMs + 3600_000).toISOString(),
+            leaseGeneration: 1,
+            leaseUntil: new Date(nowMs + 300_000).toISOString(),
+            attempt: 1,
+            policyRevision: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/events/batch')) {
+        const body = JSON.parse(bodyText(init?.body)) as { batchId: string; events: Array<{ eventId: string }> }
+        return new Response(
+          JSON.stringify({
+            protocolVersion: 1,
+            batchId: body.batchId,
+            acceptedEventIds: body.events.map(e => e.eventId),
+            duplicateEventIds: [],
+            rejectedEvents: [],
+            serverTime: new Date(nowMs).toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/finish')) {
+        finishAttempt += 1
+        if (finishAttempt === 1) {
+          // Corrupted/truncated response -> MUST retain pendingFinish
+          return new Response('{"ok":true,"status":', { status: 200, headers: { 'Content-Type': 'application/json' } })
+        }
+        // Valid response downgrading succeeded -> partial / COUNT_CONSERVATION_MISMATCH
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            duplicate: false,
+            commandId: 'cmd-r05',
+            status: 'partial',
+            errorCode: 'COUNT_CONSERVATION_MISMATCH',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response('{}', { status: 200 })
+    }
+    const scheduler = new TelemetrySyncScheduler({
+      store,
+      policy: { enabled: true, endpointUrl: 'https://telemetry.example/api/v1/telemetry/events/batch', maxBatchEvents: 10 },
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+    })
+    const poller = new RemoteSyncCommandPoller({
+      store,
+      scheduler,
+      activityCoordinator: coord,
+      getRemotePolicy: () => ({ ...DEFAULT_REMOTE_SYNC_POLICY, enabled: true, pollIntervalMinutes: 30, idleGraceSeconds: 120 }),
+      getServerBaseUrl: async () => 'https://telemetry.example',
+      getAuthToken: async () => 'tok-1',
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+      scheduleAlarm: () => undefined,
+    })
+
+    const r1 = await poller.tick()
+    expect(r1.status).toBe('pending_confirmation')
+    expect(r1.errorCode).toBe('invalid_finish_response')
+    const afterCorrupt = await store.getRemoteCommandState()
+    expect(afterCorrupt.pendingFinish).not.toBeNull()
+    expect(afterCorrupt.lastCompletedSummary).toBeNull()
+
+    // Second tick replays pendingFinish and records server's authoritative partial status & errorCode
+    await poller.tick()
+    const afterReplay = await store.getRemoteCommandState()
+    expect(afterReplay.pendingFinish).toBeNull()
+    expect(afterReplay.lastCompletedSummary?.status).toBe('partial')
+    expect(afterReplay.lastCompletedSummary?.errorCode).toBe('COUNT_CONSERVATION_MISMATCH')
+    expect(afterReplay.lastCompletedSummary?.localExpectedStatus).toBe('succeeded')
+  })
 })
