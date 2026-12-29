@@ -480,6 +480,7 @@ jobs:
           xvfb-run -a node tests/e2e/observability-phase12-0-web-ui.e2e.mjs
           xvfb-run -a node tests/e2e/observability-phase12-1-dashboard.e2e.mjs
           xvfb-run -a node tests/e2e/observability-phase12-2-ops.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-phase12-3-closure.e2e.mjs
       - name: Upload browser E2E evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
