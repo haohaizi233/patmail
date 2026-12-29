@@ -2486,6 +2486,11 @@ class TelemetryRepository:
         business_unit: str | None = None,
         window_from: str | None = None,
         window_to: str | None = None,
+        expected_window_date: str | None = None,
+        expected_window_start: str | None = None,
+        expected_window_end: str | None = None,
+        expected_timezone: str | None = None,
+        expected_policy_revision: int | None = None,
     ) -> dict[str, Any]:
         dept_sql, dept_params = _dept_clause(scope)
         tr = self._resolve_report_range(date_from, date_to)
@@ -2594,11 +2599,12 @@ class TelemetryRepository:
                 sess_win_params = []
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT sync_session_id, policy_revision, trigger, root_trigger, queue_state, "
+                    "SELECT sync_session_id, policy_revision, trigger, root_trigger, "
+                    "parent_sync_session_id, retry_of_session_id, queue_state, "
                     "window_date, window_start, window_end, window_timezone, "
                     "pending_count, in_flight_count, cohort_high_water_seq, cohort_target_count, "
                     "cohort_acked_count, cohort_pending_count, cohort_quarantined_count, "
-                    "dead_letter_count, permanently_rejected_count, "
+                    "dead_letter_count, permanently_rejected_count, conflict_count, "
                     "queue_snapshot_at, queue_snapshot_stage, result, received_at_us "
                     "FROM telemetry_sync_sessions WHERE " + " AND ".join(sess_clauses) + sess_win_sql + " "
                     "ORDER BY received_at_us DESC, sync_session_id DESC"
@@ -2609,7 +2615,15 @@ class TelemetryRepository:
 
             from app.domain.receipt_verifier import verify_window_sync_closure
 
-            closure = verify_window_sync_closure(w_batches, window_sessions)
+            closure = verify_window_sync_closure(
+                w_batches,
+                window_sessions,
+                expected_window_date=expected_window_date,
+                expected_window_start=expected_window_start,
+                expected_window_end=expected_window_end,
+                expected_timezone=expected_timezone,
+                expected_policy_revision=expected_policy_revision,
+            )
             window_sync_evidence: dict[str, Any] = {
                 "windowScoped": window_scoped,
                 "windowFrom": window_from,
@@ -2915,6 +2929,11 @@ class TelemetryRepository:
         business_unit: str | None = None,
         window_from: str | None = None,
         window_to: str | None = None,
+        expected_window_date: str | None = None,
+        expected_window_start: str | None = None,
+        expected_window_end: str | None = None,
+        expected_timezone: str | None = None,
+        expected_policy_revision: int | None = None,
     ) -> dict[str, Any]:
         """Strictly read-only tenant-scoped independent raw-event vs projection reconciliation report."""
         with self.db.transaction() as conn:
@@ -2933,6 +2952,11 @@ class TelemetryRepository:
                 business_unit=business_unit,
                 window_from=window_from,
                 window_to=window_to,
+                expected_window_date=expected_window_date,
+                expected_window_start=expected_window_start,
+                expected_window_end=expected_window_end,
+                expected_timezone=expected_timezone,
+                expected_policy_revision=expected_policy_revision,
             )
 
     def list_errors(self, scope: TenantScope, status: str | None = None) -> list[dict[str, Any]]:
@@ -3114,7 +3138,66 @@ class TelemetryRepository:
                 ),
             )
             inserted = cur.rowcount > 0
-        return {"ok": True, "syncSessionId": sync_session_id, "duplicate": not inserted, "receivedAt": now_iso}
+            conflict = False
+            conflict_fields: list[str] = []
+            if not inserted:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT trigger, root_trigger, result, queue_state, queue_snapshot_stage, "
+                        "cohort_target_count, cohort_acked_count, cohort_pending_count, "
+                        "pending_count, in_flight_count, cohort_high_water_seq, policy_revision, window_date "
+                        "FROM telemetry_sync_sessions "
+                        "WHERE organization_id = ? AND installation_id = ? AND sync_session_id = ?"
+                    ),
+                    (organization_id, installation_id, sync_session_id),
+                )
+                existing_row = cur.fetchone()
+                if existing_row is not None:
+                    ex = _row_to_dict(existing_row)
+                    comparisons = (
+                        ("trigger", ex.get("trigger"), str(payload.get("trigger") or "unknown")),
+                        ("rootTrigger", ex.get("root_trigger"), payload.get("rootTrigger")),
+                        ("result", ex.get("result"), str(payload.get("result") or "unknown")),
+                        ("queueState", ex.get("queue_state"), str(payload.get("queueState") or "unknown")),
+                        (
+                            "queueSnapshotStage",
+                            ex.get("queue_snapshot_stage"),
+                            str(payload.get("queueSnapshotStage") or "after_ack_commit"),
+                        ),
+                        ("cohortTargetCount", ex.get("cohort_target_count"), payload.get("cohortTargetCount")),
+                        ("cohortAckedCount", ex.get("cohort_acked_count"), payload.get("cohortAckedCount")),
+                        ("cohortPendingCount", ex.get("cohort_pending_count"), payload.get("cohortPendingCount")),
+                        ("pendingCount", ex.get("pending_count"), payload.get("pendingCount")),
+                        ("inFlightCount", ex.get("in_flight_count"), payload.get("inFlightCount")),
+                        ("cohortHighWaterSeq", ex.get("cohort_high_water_seq"), payload.get("cohortHighWaterSeq")),
+                        ("policyRevision", ex.get("policy_revision"), payload.get("policyRevision")),
+                        ("windowDate", ex.get("window_date"), payload.get("windowDate")),
+                    )
+                    for fname, old_val, new_val in comparisons:
+                        if old_val != new_val:
+                            conflict_fields.append(fname)
+                    if conflict_fields:
+                        conflict = True
+                        detail = json.dumps(
+                            {"conflictingFields": conflict_fields, "detectedAt": now_iso},
+                            ensure_ascii=False,
+                        )
+                        cur.execute(
+                            self.db.adapt_sql(
+                                "UPDATE telemetry_sync_sessions "
+                                "SET conflict_count = COALESCE(conflict_count, 0) + 1, last_conflict_detail = ? "
+                                "WHERE organization_id = ? AND installation_id = ? AND sync_session_id = ?"
+                            ),
+                            (detail, organization_id, installation_id, sync_session_id),
+                        )
+        return {
+            "ok": not conflict,
+            "syncSessionId": sync_session_id,
+            "duplicate": not inserted,
+            "conflict": conflict,
+            "conflictingFields": conflict_fields,
+            "receivedAt": now_iso,
+        }
 
     def list_sync_sessions(
         self,

@@ -1074,10 +1074,25 @@ class Database:
                 "queue_state TEXT NOT NULL DEFAULT 'unknown', "
                 "result TEXT NOT NULL DEFAULT 'unknown', "
                 "error_code TEXT, "
+                "conflict_count INTEGER NOT NULL DEFAULT 0, "
+                "last_conflict_detail TEXT, "
                 "received_at TEXT NOT NULL, "
                 "received_at_us BIGINT NOT NULL, "
                 "PRIMARY KEY (organization_id, installation_id, sync_session_id))"
             )
+            sync_conflict_cols = [
+                ("conflict_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_conflict_detail", "TEXT"),
+            ]
+            if self.is_postgres:
+                for name, col_type in sync_conflict_cols:
+                    cur.execute(f"ALTER TABLE telemetry_sync_sessions ADD COLUMN IF NOT EXISTS {name} {col_type}")
+            else:
+                cur.execute("PRAGMA table_info(telemetry_sync_sessions)")
+                existing_sess_cols = {str(r["name"] if hasattr(r, "keys") else r[1]) for r in cur.fetchall()}
+                for name, col_type in sync_conflict_cols:
+                    if name not in existing_sess_cols:
+                        cur.execute(f"ALTER TABLE telemetry_sync_sessions ADD COLUMN {name} {col_type}")
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sync_sessions_org_inst_received "
                 "ON telemetry_sync_sessions (organization_id, installation_id, received_at_us DESC)"

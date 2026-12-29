@@ -387,8 +387,370 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         analytics_cache.bump_org(principal.organization_id)
         return {"ok": True, "installationId": installation_id}
 
+    def _resolve_org_effective_window(organization_id: str) -> Any:
+        published_policy: dict[str, Any] | None = None
+        try:
+            policies_res = p10.list_policies(organization_id)
+            if isinstance(policies_res, dict):
+                versions = policies_res.get("versions") or []
+                if isinstance(versions, list):
+                    for ver in versions:
+                        if isinstance(ver, dict) and ver.get("status") == "published":
+                            doc = ver.get("policy")
+                            if isinstance(doc, dict):
+                                published_policy = {
+                                    **doc,
+                                    "policyId": ver.get("policy_id") or doc.get("policyId"),
+                                    "revision": ver.get("revision") if ver.get("revision") is not None else doc.get("revision"),
+                                    "publishedAt": ver.get("published_at") or doc.get("publishedAt"),
+                                }
+                                break
+                if published_policy is None:
+                    pol_items = policies_res.get("items")
+                    if isinstance(pol_items, list):
+                        published_policy = next(
+                            (p for p in pol_items if isinstance(p, dict) and p.get("status") == "published"),
+                            None,
+                        )
+        except Exception:
+            published_policy = None
+        return resolve_effective_window(
+            published_policy,
+            default_timezone=cfg.report_timezone,
+            default_batch_limit=cfg.max_batch_events,
+            default_max_batch_bytes=cfg.max_batch_bytes,
+        )
+
+    def _compute_window_coverage_snapshot(
+        scope: TenantScope,
+        *,
+        target_date: str | None = None,
+        window_days: int = 1,
+        expected_devices: list[str] | None = None,
+        excluded_devices: dict[str, str] | None = None,
+        include_technical_details: bool = True,
+    ) -> dict[str, Any]:
+        eff_win = _resolve_org_effective_window(scope.organization_id)
+        win_tz = ZoneInfo(eff_win.timezone)
+        now_dt = datetime.now(UTC)
+        local_now = now_dt.astimezone(win_tz)
+        today_local = local_now.date()
+        start_h, start_m = (int(x) for x in eff_win.window_start.split(":", 1))
+        end_h, end_m = (int(x) for x in eff_win.window_end.split(":", 1))
+        today_win_start_local = datetime(today_local.year, today_local.month, today_local.day, start_h, start_m, tzinfo=win_tz)
+        today_win_end_local = datetime(today_local.year, today_local.month, today_local.day, end_h, end_m, tzinfo=win_tz)
+
+        if target_date:
+            sel_date = datetime.fromisoformat(target_date).date()
+            sel_win_start = datetime(sel_date.year, sel_date.month, sel_date.day, start_h, start_m, tzinfo=win_tz)
+            sel_win_end = datetime(sel_date.year, sel_date.month, sel_date.day, end_h, end_m, tzinfo=win_tz)
+            in_progress = sel_win_start <= local_now < sel_win_end
+        else:
+            sel_date = today_local if local_now >= today_win_end_local else (today_local - timedelta(days=1))
+            in_progress = today_win_start_local <= local_now < today_win_end_local
+
+        safe_days = max(1, min(window_days, 30))
+        window_dates = [(sel_date - timedelta(days=d)).isoformat() for d in range(safe_days)]
+        latest_win_date_str = window_dates[0]
+        window_ranges_by_date: dict[str, tuple[int, int, str, str]] = {}
+        for d_str in window_dates:
+            d_obj = datetime.fromisoformat(d_str).date()
+            ws_dt = datetime(d_obj.year, d_obj.month, d_obj.day, start_h, start_m, tzinfo=win_tz).astimezone(UTC)
+            we_dt = datetime(d_obj.year, d_obj.month, d_obj.day, end_h, end_m, tzinfo=win_tz).astimezone(UTC)
+            window_ranges_by_date[d_str] = (
+                int(ws_dt.timestamp() * 1_000_000),
+                int(we_dt.timestamp() * 1_000_000),
+                ws_dt.isoformat().replace("+00:00", "Z"),
+                we_dt.isoformat().replace("+00:00", "Z"),
+            )
+        min_win_us = min(r[0] for r in window_ranges_by_date.values())
+        max_win_us = max(r[1] for r in window_ranges_by_date.values())
+        latest_ws_us, latest_we_us, latest_ws_iso, latest_we_iso = window_ranges_by_date[latest_win_date_str]
+
+        excluded = excluded_devices or {}
+        with db.transaction() as conn:
+            cur = conn.cursor()
+            inst_clauses = ["organization_id = ?", "credential_revoked = 0"]
+            inst_params: list[Any] = [scope.organization_id]
+            if scope.restrict_departments:
+                if not scope.department_ids:
+                    active_insts: list[dict[str, Any]] = []
+                else:
+                    dp = ", ".join(["?"] * len(scope.department_ids))
+                    inst_clauses.append(f"department_id IN ({dp})")
+                    inst_params.extend(scope.department_ids)
+                    cur.execute(
+                        db.adapt_sql(
+                            "SELECT installation_id, department_id, created_at, last_sync_at, last_received_at, "
+                            "estimated_queue_size, extension_version FROM installations WHERE " + " AND ".join(inst_clauses)
+                        ),
+                        tuple(inst_params),
+                    )
+                    active_insts = [dict(r) for r in cur.fetchall()]
+            else:
+                if scope.department_ids:
+                    dp = ", ".join(["?"] * len(scope.department_ids))
+                    inst_clauses.append(f"department_id IN ({dp})")
+                    inst_params.extend(scope.department_ids)
+                cur.execute(
+                    db.adapt_sql(
+                        "SELECT installation_id, department_id, created_at, last_sync_at, last_received_at, "
+                        "estimated_queue_size, extension_version FROM installations WHERE " + " AND ".join(inst_clauses)
+                    ),
+                    tuple(inst_params),
+                )
+                active_insts = [dict(r) for r in cur.fetchall()]
+
+            inst_by_id = {str(r.get("installation_id") or ""): r for r in active_insts if r.get("installation_id")}
+            inst_created_dates: dict[str, str] = {}
+            roster_ids: list[str] = []
+            expected_set = {x.strip() for x in (expected_devices or []) if x.strip()}
+            for iid, inst in inst_by_id.items():
+                if iid in excluded:
+                    continue
+                created_raw = str(inst.get("created_at") or "")
+                if created_raw:
+                    try:
+                        c_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00")).astimezone(win_tz)
+                        inst_created_dates[iid] = c_dt.date().isoformat()
+                    except ValueError:
+                        inst_created_dates[iid] = ""
+                else:
+                    inst_created_dates[iid] = ""
+                if expected_set:
+                    if iid in expected_set:
+                        roster_ids.append(iid)
+                elif not created_raw or created_raw <= latest_we_iso:
+                    roster_ids.append(iid)
+
+            if expected_set:
+                for missing_id in sorted(expected_set - set(roster_ids) - set(excluded.keys())):
+                    roster_ids.append(missing_id)
+            roster_ids = sorted(set(roster_ids))
+
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT installation_id, batch_id, sync_session_id, sync_trigger, root_trigger, "
+                    "queue_remaining, policy_revision, cohort_high_water_seq, "
+                    "effective_window_start, effective_window_end, received_at, received_at_us, "
+                    "accepted_count, duplicate_count, rejected_count "
+                    "FROM telemetry_batches WHERE organization_id = ? "
+                    "AND received_at_us >= ? AND received_at_us < ? "
+                    "ORDER BY received_at_us DESC, batch_id DESC"
+                ),
+                (scope.organization_id, min_win_us, max_win_us),
+            )
+            batches_by_inst_day: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for br in cur.fetchall():
+                b_dict = dict(br)
+                b_us = int(b_dict.get("received_at_us") or 0)
+                iid = str(b_dict.get("installation_id") or "")
+                for d_str, (ws_us, we_us, _ws_iso, _we_iso) in window_ranges_by_date.items():
+                    if ws_us <= b_us < we_us:
+                        batches_by_inst_day.setdefault((iid, d_str), []).append(b_dict)
+                        break
+
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT installation_id, sync_session_id, policy_revision, trigger, root_trigger, "
+                    "parent_sync_session_id, retry_of_session_id, queue_state, "
+                    "window_date, window_start, window_end, window_timezone, "
+                    "pending_count, in_flight_count, cohort_high_water_seq, cohort_target_count, "
+                    "cohort_acked_count, cohort_pending_count, cohort_quarantined_count, "
+                    "dead_letter_count, permanently_rejected_count, conflict_count, "
+                    "queue_snapshot_at, queue_snapshot_stage, result, received_at, received_at_us "
+                    "FROM telemetry_sync_sessions WHERE organization_id = ? "
+                    "AND received_at_us >= ? AND received_at_us < ? "
+                    "ORDER BY received_at_us DESC, sync_session_id DESC"
+                ),
+                (scope.organization_id, min_win_us, max_win_us),
+            )
+            sessions_by_inst_day: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for sr in cur.fetchall():
+                s_dict = dict(sr)
+                s_us = int(s_dict.get("received_at_us") or 0)
+                iid = str(s_dict.get("installation_id") or "")
+                for d_str, (ws_us, we_us, _ws_iso, _we_iso) in window_ranges_by_date.items():
+                    if ws_us <= s_us < we_us:
+                        sessions_by_inst_day.setdefault((iid, d_str), []).append(s_dict)
+                        break
+
+            cur.execute(
+                db.adapt_sql(
+                    "SELECT installation_id, COUNT(*) AS cnt FROM workflow_runs_v2 "
+                    "WHERE organization_id = ? AND started_at_us >= ? AND started_at_us < ? "
+                    "GROUP BY installation_id"
+                ),
+                (scope.organization_id, latest_ws_us - 86_400_000_000, latest_we_us),
+            )
+            run_counts = {str(r["installation_id"]): int(r["cnt"] or 0) for r in cur.fetchall()}
+
+        verified_upload_count = 0
+        verified_empty_count = 0
+        unverified_count = 0
+        unverified_by_reason: dict[str, int] = {}
+        verified_dates_by_inst: dict[str, set[str]] = {}
+        devices: list[dict[str, Any]] = []
+
+        for iid in roster_ids:
+            for d_str in window_dates:
+                day_b = batches_by_inst_day.get((iid, d_str), [])
+                day_s = sessions_by_inst_day.get((iid, d_str), [])
+                if not day_b and not day_s:
+                    continue
+                dv = verify_window_sync_closure(
+                    day_b,
+                    day_s,
+                    expected_window_date=d_str,
+                    expected_window_start=eff_win.window_start,
+                    expected_window_end=eff_win.window_end,
+                    expected_timezone=eff_win.timezone,
+                    expected_policy_revision=eff_win.policy_revision,
+                )
+                if dv["scheduledBusinessUploadVerified"] or dv["scheduledEmptyVerified"]:
+                    verified_dates_by_inst.setdefault(iid, set()).add(d_str)
+
+            latest_b = batches_by_inst_day.get((iid, latest_win_date_str), [])
+            latest_s = sessions_by_inst_day.get((iid, latest_win_date_str), [])
+            inst_row = inst_by_id.get(iid)
+            if inst_row is None:
+                category = "unverified"
+                reason_code = "device_not_found_or_revoked"
+                reason_zh = "终端不存在或已撤销"
+                v_out = verify_window_sync_closure([], [])
+            elif not latest_b and not latest_s:
+                category = "unverified"
+                reason_code = "no_batches"
+                reason_zh = "窗口内无上传批次"
+                v_out = verify_window_sync_closure([], [])
+            else:
+                v_out = verify_window_sync_closure(
+                    latest_b,
+                    latest_s,
+                    expected_window_date=latest_win_date_str,
+                    expected_window_start=eff_win.window_start,
+                    expected_window_end=eff_win.window_end,
+                    expected_timezone=eff_win.timezone,
+                    expected_policy_revision=eff_win.policy_revision,
+                )
+                reason_code = str(v_out["receiptVerificationReason"])
+                reason_zh = str(v_out["receiptVerificationLabelZh"])
+                if v_out["scheduledBusinessUploadVerified"]:
+                    category = "business_upload_verified"
+                elif v_out["scheduledEmptyVerified"]:
+                    category = "empty_check_verified"
+                else:
+                    category = "unverified"
+
+            if category == "business_upload_verified":
+                verified_upload_count += 1
+            elif category == "empty_check_verified":
+                verified_empty_count += 1
+            else:
+                unverified_count += 1
+                unverified_by_reason[reason_code] = unverified_by_reason.get(reason_code, 0) + 1
+
+            masked_id = f"{iid[:4]}***{iid[-4:]}" if len(iid) > 8 else f"{iid[:2]}***"
+            entry: dict[str, Any] = {
+                "installationId": iid if include_technical_details else masked_id,
+                "maskedInstallationId": masked_id,
+                "departmentId": (inst_row or {}).get("department_id") or "unassigned",
+                "extensionVersion": (inst_row or {}).get("extension_version"),
+                "category": category,
+                "reasonCode": reason_code,
+                "reasonLabelZh": reason_zh,
+                "closureKind": v_out["closureKind"],
+                "scheduledBusinessUploadVerified": v_out["scheduledBusinessUploadVerified"],
+                "scheduledEmptyVerified": v_out["scheduledEmptyVerified"],
+                "scheduledCheckVerified": v_out["scheduledCheckVerified"],
+                "runCount": run_counts.get(iid, 0),
+                "lastSyncAt": (inst_row or {}).get("last_sync_at"),
+                "lastReceivedAt": (inst_row or {}).get("last_received_at"),
+            }
+            if include_technical_details:
+                entry.update(
+                    {
+                        "matchedSessionId": v_out["matchedSessionId"],
+                        "batchCount": v_out["batchCount"],
+                        "scheduledBatchCount": v_out["scheduledBatchCount"],
+                        "sessionBatchCount": v_out["sessionBatchCount"],
+                        "provableBatchEventBound": v_out["provableBatchEventBound"],
+                        "latestBatchReceivedAt": latest_b[0].get("received_at") if latest_b else None,
+                        "receiptReceivedAt": latest_s[0].get("received_at") if latest_s else None,
+                        "policyRevision": v_out["latestPolicyRevision"],
+                        "cohortTargetCount": v_out["postAckCohortTargetCount"],
+                        "cohortAckedCount": v_out["postAckCohortAckedCount"],
+                        "cohortPendingCount": v_out["postAckCohortPendingCount"],
+                        "pendingCount": v_out["postAckPendingCount"],
+                        "inFlightCount": v_out["postAckInFlightCount"],
+                        "postAckQueueState": v_out["postAckQueueState"],
+                        "postAckResult": v_out["postAckResult"],
+                    }
+                )
+            devices.append(entry)
+
+        roster_n = len(roster_ids)
+        check_exec = verified_upload_count + verified_empty_count
+        max_missed_windows = 0
+        missed_sample = 0
+        for iid in roster_ids:
+            c_date = inst_created_dates.get(iid, "")
+            eligible_dates = [d for d in window_dates if (not c_date or d >= c_date)]
+            if not eligible_dates:
+                continue
+            missed_sample += 1
+            seen = verified_dates_by_inst.get(iid, set())
+            streak = 0
+            for d in eligible_dates:
+                if d in seen:
+                    break
+                streak += 1
+            if streak > max_missed_windows:
+                max_missed_windows = streak
+
+        return {
+            "organizationId": scope.organization_id,
+            "windowDate": latest_win_date_str,
+            "windowStart": eff_win.window_start,
+            "windowEnd": eff_win.window_end,
+            "windowFromUtc": latest_ws_iso,
+            "windowToUtc": latest_we_iso,
+            "timezone": eff_win.timezone,
+            "policyId": eff_win.policy_id,
+            "policyRevision": eff_win.policy_revision,
+            "inProgress": in_progress,
+            "rosterCount": roster_n,
+            "businessUploadVerifiedCount": verified_upload_count,
+            "emptyCheckVerifiedCount": verified_empty_count,
+            "unverifiedCount": unverified_count,
+            "checkExecutedCount": check_exec,
+            "checkCoverageRate": round(check_exec / roster_n, 4) if roster_n > 0 else None,
+            "businessUploadShare": round(verified_upload_count / roster_n, 4) if roster_n > 0 else None,
+            "unverifiedByReason": unverified_by_reason,
+            "maxConsecutiveMissedWindows": max_missed_windows if missed_sample > 0 else None,
+            "missedWindowSampleSize": missed_sample,
+            "windowDaysEvaluated": safe_days,
+            "activeTerminalsCount": len(active_insts),
+            "devices": devices,
+            "_internal": {
+                "latestWinDate": latest_win_date_str,
+                "activeInsts": active_insts,
+                "rosterCount": roster_n,
+                "verifiedUploadCount": verified_upload_count,
+                "verifiedEmptyCount": verified_empty_count,
+                "checkExecutedCount": check_exec,
+                "maxMissedWindows": max_missed_windows,
+                "missedSample": missed_sample,
+                "effWin": eff_win,
+            },
+        }
+
     @app.get("/api/v1/telemetry/config")
-    def telemetry_config() -> dict[str, Any]:
+    def telemetry_config(
+        authorization: str | None = Header(default=None),
+        x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+        x_org_id: str | None = Header(default=None, alias="X-Org-Id"),
+    ) -> dict[str, Any]:
         try:
             snapshot = catalog_service.acquire_active_snapshot()
         except CatalogUnavailableError as exc:
@@ -397,25 +759,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail={"errorCode": "CATALOG_UNAVAILABLE", "message": "Measurement catalog temporarily unavailable"},
             ) from exc
         cat_summary = snapshot.summary()
-        published_policy: dict[str, Any] | None = None
-        try:
-            policies_res = p10.list_policies(cfg.default_org_id)
-            pol_items = policies_res.get("items") if isinstance(policies_res, dict) else policies_res
-            if isinstance(pol_items, list):
-                published_policy = next(
-                    (p for p in pol_items if isinstance(p, dict) and p.get("status") == "published"),
-                    None,
-                )
-        except Exception:
-            published_policy = None
-        eff_win = resolve_effective_window(
-            published_policy,
-            default_timezone=cfg.report_timezone,
-            default_batch_limit=cfg.max_batch_events,
-            default_max_batch_bytes=cfg.max_batch_bytes,
-        )
+        target_org = cfg.default_org_id
+        if authorization and authorization.lower().startswith("bearer "):
+            raw_tok = authorization.split(" ", 1)[1].strip()
+            principal_sess = repo.resolve_session_principal(raw_tok)
+            if principal_sess and principal_sess.organization_id:
+                target_org = str(principal_sess.organization_id)
+            else:
+                with db.transaction() as conn:
+                    cur = conn.cursor()
+                    cur.execute(
+                        db.adapt_sql("SELECT organization_id, credential_hash FROM installations WHERE credential_revoked = 0")
+                    )
+                    for row in cur.fetchall():
+                        rd = dict(row)
+                        if verify_credential(raw_tok, str(rd["credential_hash"])):
+                            target_org = str(rd["organization_id"])
+                            break
+        elif cfg.allow_dev_header_auth and x_admin_key and x_org_id and x_admin_key == cfg.admin_api_key:
+            target_org = x_org_id
+        eff_win = _resolve_org_effective_window(target_org)
         return {
             "protocolVersion": 1,
+            "organizationId": target_org,
             "timezone": eff_win.timezone,
             "reportTimezone": cfg.report_timezone,
             "windowStart": eff_win.window_start,
@@ -434,6 +800,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "legacyWorkflowCount": cat_summary.get("legacyWorkflowCount", 0),
             "supportsCatalogQuarantine": True,
             "supportsSyncSessionReceipts": True,
+            "supportsScheduledEmptyChecks": True,
         }
 
     # --- Streaming bounded idempotent ingestion (P0-08 + P1-05) ---
@@ -1007,6 +1374,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     status_code=400,
                     detail={"errorCode": "INVALID_TIME_RANGE", "message": "windowFrom must be strictly earlier than windowTo"},
                 )
+        eff_win = _resolve_org_effective_window(principal.organization_id)
+        exp_win_date = date_from if (date_from and date_from == date_to) else None
+        # When querying an explicit custom window [windowFrom, windowTo), honor its local bounds instead of default org policy.
+        exp_win_start = eff_win.window_start
+        exp_win_end = eff_win.window_end
+        if window_from and window_to:
+            try:
+                _wf_dt, _, _ = parse_rfc3339_utc(window_from)
+                _wt_dt, _, _ = parse_rfc3339_utc(window_to)
+                w_tz = ZoneInfo(eff_win.timezone)
+                exp_win_start = _wf_dt.astimezone(w_tz).strftime("%H:%M")
+                exp_win_end = _wt_dt.astimezone(w_tz).strftime("%H:%M")
+            except (ValueError, Exception):
+                pass
         try:
             report = repo.get_reconciliation_report(
                 principal.tenant_scope(),
@@ -1019,6 +1400,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 business_unit=business_unit,
                 window_from=window_from,
                 window_to=window_to,
+                expected_window_date=exp_win_date,
+                expected_window_start=exp_win_start,
+                expected_window_end=exp_win_end,
+                expected_timezone=eff_win.timezone,
+                expected_policy_revision=eff_win.policy_revision,
             )
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
@@ -1944,8 +2330,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             payload.installationId,
             payload.model_dump(),
         )
+        if res.get("conflict"):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "errorCode": "RECEIPT_CONTENT_CONFLICT",
+                    "syncSessionId": payload.syncSessionId,
+                    "conflictingFields": res.get("conflictingFields") or [],
+                    "message": "Receipt conflicts with previously accepted facts for this syncSessionId",
+                },
+            )
         analytics_cache.bump_org(str(inst["organization_id"]))
         return res
+
+    @app.get("/api/v1/analytics/window-coverage")
+    def analytics_window_coverage(
+        principal: AuthPrincipal = Depends(require_permission("metrics:read")),
+        target_date: str | None = Query(default=None, alias="date"),
+        department_id: str | None = Query(default=None, alias="departmentId"),
+        days: int = Query(default=1, ge=1, le=30),
+    ) -> dict[str, Any]:
+        """Read-only unified window coverage & diagnostic endpoint (zero write side effects)."""
+        scope = principal.tenant_scope(department_id)
+        is_tech = any(r in {"developer", "system_admin", "ops_admin", "auditor"} for r in principal.roles)
+        snap = _compute_window_coverage_snapshot(
+            scope,
+            target_date=target_date,
+            window_days=days,
+            include_technical_details=is_tech,
+        )
+        snap.pop("_internal", None)
+        return snap
 
     @app.get("/api/v1/analytics/data-quality")
     def analytics_data_quality(
@@ -2020,185 +2435,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         now_dt = datetime.now(UTC)
         cutoff_24h = (now_dt - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
 
-        published_policy: dict[str, Any] | None = None
-        try:
-            policies_res = p10.list_policies(principal.organization_id)
-            pol_items = policies_res.get("items") if isinstance(policies_res, dict) else policies_res
-            if isinstance(pol_items, list):
-                published_policy = next(
-                    (p for p in pol_items if isinstance(p, dict) and p.get("status") == "published"),
-                    None,
-                )
-        except Exception:
-            published_policy = None
-        eff_win = resolve_effective_window(
-            published_policy,
-            default_timezone=cfg.report_timezone,
-            default_batch_limit=cfg.max_batch_events,
-            default_max_batch_bytes=cfg.max_batch_bytes,
-        )
-        win_tz = ZoneInfo(eff_win.timezone)
-        local_now = now_dt.astimezone(win_tz)
-        today_local = local_now.date()
-        end_h, end_m = (int(x) for x in eff_win.window_end.split(":", 1))
-        today_win_end_local = datetime(today_local.year, today_local.month, today_local.day, end_h, end_m, tzinfo=win_tz)
-        latest_completed_date = today_local if local_now >= today_win_end_local else (today_local - timedelta(days=1))
-        completed_window_dates = [(latest_completed_date - timedelta(days=d)).isoformat() for d in range(7)]
-        latest_win_date_str = completed_window_dates[0]
-        latest_win_end_utc = (
-            datetime(
-                latest_completed_date.year,
-                latest_completed_date.month,
-                latest_completed_date.day,
-                end_h,
-                end_m,
-                tzinfo=win_tz,
-            )
-            .astimezone(UTC)
-            .isoformat()
-            .replace("+00:00", "Z")
-        )
+        cov_snap = _compute_window_coverage_snapshot(scope, window_days=7, include_technical_details=False)
+        cov_int = cov_snap.pop("_internal")
+        eff_win = cov_int["effWin"]
+        latest_win_date_str = cov_int["latestWinDate"]
+        active_insts = cov_int["activeInsts"]
+        total_active = len(active_insts)
+        active_24h_count = sum(1 for inst in active_insts if str(inst.get("last_sync_at") or "") >= cutoff_24h)
+        backlog_count = sum(1 for inst in active_insts if int(inst.get("estimated_queue_size") or 0) > 0)
+        roster_n = int(cov_int["rosterCount"])
+        verified_upload_count = int(cov_int["verifiedUploadCount"])
+        verified_empty_count = int(cov_int["verifiedEmptyCount"])
+        window_covered_count = verified_upload_count
+        window_check_covered_count = int(cov_int["checkExecutedCount"])
+        max_missed_windows = int(cov_int["maxMissedWindows"])
+        missed_sample = int(cov_int["missedSample"])
 
         with db.transaction() as conn:
             cur = conn.cursor()
-            cur.execute(
-                db.adapt_sql(
-                    "SELECT installation_id, created_at, last_sync_at, estimated_queue_size "
-                    "FROM installations WHERE organization_id = ? AND credential_revoked = 0"
-                ),
-                (principal.organization_id,),
-            )
-            active_insts = [dict(r) for r in cur.fetchall()]
-            total_active = len(active_insts)
-            active_24h_count = 0
-            backlog_count = 0
-            roster_ids: list[str] = []
-            inst_created_dates: dict[str, str] = {}
-            for inst in active_insts:
-                iid = str(inst.get("installation_id") or "")
-                last_sync = str(inst.get("last_sync_at") or "")
-                if last_sync and last_sync >= cutoff_24h:
-                    active_24h_count += 1
-                if int(inst.get("estimated_queue_size") or 0) > 0:
-                    backlog_count += 1
-                created_raw = str(inst.get("created_at") or "")
-                if created_raw:
-                    try:
-                        c_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00")).astimezone(win_tz)
-                        inst_created_dates[iid] = c_dt.date().isoformat()
-                    except ValueError:
-                        inst_created_dates[iid] = ""
-                else:
-                    inst_created_dates[iid] = ""
-                if not created_raw or created_raw <= latest_win_end_utc:
-                    roster_ids.append(iid)
-
-            start_h, start_m = (int(x) for x in eff_win.window_start.split(":", 1))
-            window_ranges_by_date: dict[str, tuple[int, int]] = {}
-            for d_str in completed_window_dates:
-                d_obj = datetime.fromisoformat(d_str).date()
-                ws_us = int(
-                    datetime(d_obj.year, d_obj.month, d_obj.day, start_h, start_m, tzinfo=win_tz).astimezone(UTC).timestamp()
-                    * 1_000_000
-                )
-                we_us = int(
-                    datetime(d_obj.year, d_obj.month, d_obj.day, end_h, end_m, tzinfo=win_tz).astimezone(UTC).timestamp()
-                    * 1_000_000
-                )
-                window_ranges_by_date[d_str] = (ws_us, we_us)
-            min_win_us = min(r[0] for r in window_ranges_by_date.values())
-            max_win_us = max(r[1] for r in window_ranges_by_date.values())
-
-            cur.execute(
-                db.adapt_sql(
-                    "SELECT installation_id, batch_id, sync_session_id, sync_trigger, root_trigger, "
-                    "queue_remaining, policy_revision, cohort_high_water_seq, "
-                    "effective_window_start, effective_window_end, received_at_us "
-                    "FROM telemetry_batches WHERE organization_id = ? "
-                    "AND received_at_us >= ? AND received_at_us < ? "
-                    "ORDER BY received_at_us DESC, batch_id DESC"
-                ),
-                (principal.organization_id, min_win_us, max_win_us),
-            )
-            batches_by_inst_day: dict[tuple[str, str], list[dict[str, Any]]] = {}
-            for br in cur.fetchall():
-                b_dict = dict(br)
-                b_us = int(b_dict.get("received_at_us") or 0)
-                iid = str(b_dict.get("installation_id") or "")
-                for d_str, (ws_us, we_us) in window_ranges_by_date.items():
-                    if ws_us <= b_us < we_us:
-                        batches_by_inst_day.setdefault((iid, d_str), []).append(b_dict)
-                        break
-
-            cur.execute(
-                db.adapt_sql(
-                    "SELECT installation_id, sync_session_id, policy_revision, trigger, root_trigger, queue_state, "
-                    "window_date, window_start, window_end, window_timezone, "
-                    "pending_count, in_flight_count, cohort_high_water_seq, cohort_target_count, "
-                    "cohort_acked_count, cohort_pending_count, cohort_quarantined_count, "
-                    "dead_letter_count, permanently_rejected_count, "
-                    "queue_snapshot_at, queue_snapshot_stage, result, received_at_us "
-                    "FROM telemetry_sync_sessions WHERE organization_id = ? "
-                    "AND received_at_us >= ? AND received_at_us < ? "
-                    "ORDER BY received_at_us DESC, sync_session_id DESC"
-                ),
-                (principal.organization_id, min_win_us, max_win_us),
-            )
-            sessions_by_inst_day: dict[tuple[str, str], list[dict[str, Any]]] = {}
-            for sr in cur.fetchall():
-                s_dict = dict(sr)
-                s_us = int(s_dict.get("received_at_us") or 0)
-                iid = str(s_dict.get("installation_id") or "")
-                for d_str, (ws_us, we_us) in window_ranges_by_date.items():
-                    if ws_us <= s_us < we_us:
-                        sessions_by_inst_day.setdefault((iid, d_str), []).append(s_dict)
-                        break
-
-            verified_sessions_by_inst: dict[str, set[str]] = {}
-            verified_upload_count = 0
-            verified_empty_count = 0
-            roster_set = set(roster_ids)
-            for iid in roster_set:
-                for d_str in completed_window_dates:
-                    day_batches = batches_by_inst_day.get((iid, d_str), [])
-                    day_sessions = sessions_by_inst_day.get((iid, d_str), [])
-                    if not day_batches and not day_sessions:
-                        continue
-                    verdict = verify_window_sync_closure(
-                        day_batches,
-                        day_sessions,
-                        expected_window_start=eff_win.window_start,
-                        expected_window_end=eff_win.window_end,
-                        expected_policy_revision=eff_win.policy_revision,
-                    )
-                    if verdict["scheduledBusinessUploadVerified"]:
-                        verified_sessions_by_inst.setdefault(iid, set()).add(d_str)
-                        if d_str == latest_win_date_str:
-                            verified_upload_count += 1
-                    elif verdict["scheduledEmptyVerified"]:
-                        verified_sessions_by_inst.setdefault(iid, set()).add(d_str)
-                        if d_str == latest_win_date_str:
-                            verified_empty_count += 1
-
-            window_covered_count = verified_upload_count
-            window_check_covered_count = verified_upload_count + verified_empty_count
-            max_missed_windows = 0
-            missed_sample = 0
-            for iid in roster_ids:
-                c_date = inst_created_dates.get(iid, "")
-                # Count consecutive missed completed windows strictly after enrollment date.
-                eligible_dates = [d for d in completed_window_dates if (not c_date or d >= c_date)]
-                if not eligible_dates:
-                    continue
-                missed_sample += 1
-                seen = verified_sessions_by_inst.get(iid, set())
-                streak = 0
-                for d in eligible_dates:
-                    if d in seen:
-                        break
-                    streak += 1
-                if streak > max_missed_windows:
-                    max_missed_windows = streak
 
             cur.execute(
                 db.adapt_sql(
@@ -2248,8 +2502,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ev_recv,
             ),
             "sync_window_coverage_rate": (
-                round(window_check_covered_count / len(roster_ids), 4) if roster_ids else None,
-                len(roster_ids),
+                round(window_check_covered_count / roster_n, 4) if roster_n else None,
+                roster_n,
             ),
             "backlog_terminal_count": (float(backlog_count), total_active),
             "max_consecutive_missed_windows": (
@@ -2273,7 +2527,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "latestCompletedWindowDate": latest_win_date_str,
             "windowTimezone": eff_win.timezone,
             "windowInterval": f"[{eff_win.window_start}, {eff_win.window_end})",
-            "fixedRosterCount": len(roster_ids),
+            "fixedRosterCount": roster_n,
             "verifiedScheduledWindowCount": window_covered_count,
             "verifiedScheduledBusinessUploadCount": verified_upload_count,
             "verifiedScheduledEmptyCheckCount": verified_empty_count,

@@ -1,9 +1,10 @@
-"""Unified server-side post-ACK sync session receipt verifier (Phase 12.2-R).
+"""Unified server-side post-ACK sync session receipt verifier (Phase 12.2-R / 12.3).
 
-Shared by:
+Single business-logic entry point shared by:
 - Reconciliation (`telemetry_repo.py` -> `windowSyncEvidence`)
+- Read-only window coverage API (`app/main.py` -> `GET /api/v1/analytics/window-coverage`)
 - Operational alerting (`app/main.py` -> `POST /api/v1/ops/alerts/evaluate`)
-- Strict pilot window observer (`deploy/observability/pilot.py`, consuming the server verdict)
+- Strict pilot window observer (`deploy/observability/pilot.py`, consuming server verdict)
 """
 
 from __future__ import annotations
@@ -12,6 +13,41 @@ from typing import Any
 
 _SCHEDULED_TRIGGERS = frozenset({"scheduled", "alarm", "auto"})
 _VALID_ROOT_TRIGGERS = frozenset({"scheduled", "manual", "catchup", "alarm", "auto"})
+
+REASON_LABELS_ZH: dict[str, str] = {
+    "verified": "计划业务上传已验证",
+    "scheduled_empty_check": "无业务计划检查已验证",
+    "no_batches": "窗口内无上传批次",
+    "post_ack_receipt_missing": "已收业务批次，缺 ACK 后回执",
+    "receipt_session_mismatch": "回执会话与最新批次不匹配",
+    "legacy_batch_missing_session_id": "旧版批次缺会话号（证据不足）",
+    "receipt_without_matching_batch": "仅收到回执，无对应业务批次",
+    "manual_empty_check": "手动空检查不计计划覆盖",
+    "receipt_not_post_ack": "回执快照阶段非 after_ack_commit",
+    "receipt_result_failed": "回执声明同步失败",
+    "receipt_result_invalid": "回执结果字段非法",
+    "receipt_missing_required_counts": "回执缺少必填队列计数",
+    "cohort_watermark_mismatch": "批次与回执水位不一致",
+    "policy_version_mismatch": "策略版本与预期不一致",
+    "window_date_mismatch": "回执窗口日期与预期不一致",
+    "window_bounds_mismatch": "回执窗口起止与预期不一致",
+    "window_timezone_mismatch": "回执窗口时区与预期不一致",
+    "receipt_permanent_rejections": "回执存在永久拒收事件",
+    "queue_backlog_remaining": "回执显示仍有待传或在途积压",
+    "cohort_quarantined_or_dead_letter": "目标集合存在隔离或死信事件",
+    "queue_state_unknown": "回执队列状态未知",
+    "cohort_target_zero_with_batch": "存在批次但回执目标数为零",
+    "cohort_accounting_incomplete": "回执已确认数小于目标数",
+    "cohort_accounting_inconsistent": "回执已确认数大于目标数",
+    "cohort_target_exceeds_server_batches": "回执目标数超过服务端可证批次上界",
+    "receipt_precedes_latest_batch": "回执接收时间早于目标会话最新批次",
+    "receipt_trigger_root_contradiction": "回执 trigger 与 rootTrigger 来源矛盾",
+    "receipt_content_conflict": "同会话回执发生内容冲突",
+}
+
+
+def reason_label_zh(code: str) -> str:
+    return REASON_LABELS_ZH.get(code, code or "未知原因")
 
 
 def effective_batch_trigger(batch: dict[str, Any]) -> str:
@@ -32,21 +68,51 @@ def _opt_int(value: Any) -> int | None:
         return None
 
 
-def _is_valid_empty_check_receipt(
+def _is_trigger_root_consistent(trigger: str | None, root_trigger: str | None) -> bool:
+    """Reject contradictory trigger/rootTrigger combinations (e.g. manual + scheduled)."""
+    t = str(trigger or "").strip().lower()
+    r = str(root_trigger or "").strip().lower()
+    if not r:
+        return True
+    if t == "retry":
+        return r in _VALID_ROOT_TRIGGERS
+    if t in _SCHEDULED_TRIGGERS:
+        return r in _SCHEDULED_TRIGGERS
+    if t == "manual":
+        return r == "manual"
+    if t == "catchup":
+        return r == "catchup"
+    return t == "unknown"
+
+
+def _evaluate_empty_check_receipt(
     sess: dict[str, Any],
     *,
+    expected_window_date: str | None = None,
     expected_window_start: str | None = None,
     expected_window_end: str | None = None,
+    expected_timezone: str | None = None,
     expected_policy_revision: int | None = None,
-) -> bool:
-    """Return True only when a batch-less receipt strictly proves a scheduled empty check."""
+) -> tuple[bool, str]:
+    """Return (True, 'scheduled_empty_check') only when a batch-less receipt strictly proves a scheduled empty check."""
+    if int(_opt_int(sess.get("conflict_count")) or 0) > 0 or bool(sess.get("conflict_detected")):
+        return False, "receipt_content_conflict"
     if str(sess.get("queue_snapshot_stage") or "").strip() != "after_ack_commit":
-        return False
-    s_root = str(sess.get("root_trigger") or sess.get("trigger") or "").strip().lower()
-    if s_root not in _SCHEDULED_TRIGGERS:
-        return False
-    if str(sess.get("result") or "").strip().lower() != "empty":
-        return False
+        return False, "receipt_not_post_ack"
+    raw_trig = str(sess.get("trigger") or "").strip().lower()
+    raw_root = str(sess.get("root_trigger") or "").strip().lower()
+    if not _is_trigger_root_consistent(raw_trig, raw_root):
+        return False, "receipt_trigger_root_contradiction"
+    eff_root = raw_root or raw_trig
+    if eff_root == "manual":
+        return False, "manual_empty_check"
+    if eff_root not in _SCHEDULED_TRIGGERS:
+        return False, "receipt_without_matching_batch"
+    res_str = str(sess.get("result") or "").strip().lower()
+    if res_str == "failed":
+        return False, "receipt_result_failed"
+    if res_str != "empty":
+        return False, "receipt_without_matching_batch"
     c_target = _opt_int(sess.get("cohort_target_count"))
     c_acked = _opt_int(sess.get("cohort_acked_count"))
     c_pending = _opt_int(sess.get("cohort_pending_count"))
@@ -56,28 +122,42 @@ def _is_valid_empty_check_receipt(
     c_quar = _opt_int(sess.get("cohort_quarantined_count")) or 0
     dlq = _opt_int(sess.get("dead_letter_count")) or 0
     q_state = str(sess.get("queue_state") or "").strip().lower()
+    if c_target is None or c_pending is None or pending is None or in_flight is None:
+        return False, "receipt_missing_required_counts"
     if c_target != 0 or c_acked not in (0, None) or c_pending != 0 or pending != 0 or in_flight != 0:
-        return False
-    if perm_rej > 0 or c_quar > 0 or dlq > 0:
-        return False
+        return False, "queue_backlog_remaining"
+    if perm_rej > 0:
+        return False, "receipt_permanent_rejections"
+    if c_quar > 0 or dlq > 0:
+        return False, "cohort_quarantined_or_dead_letter"
     if q_state not in ("drained", "cohort_drained"):
-        return False
+        return False, "queue_state_unknown"
     s_pol = _opt_int(sess.get("policy_revision"))
     if expected_policy_revision is not None and expected_policy_revision > 0 and s_pol != expected_policy_revision:
-        return False
+        return False, "policy_version_mismatch"
+    s_wd = str(sess.get("window_date") or "").strip()
+    if expected_window_date and s_wd and s_wd != expected_window_date:
+        return False, "window_date_mismatch"
+    s_tz = str(sess.get("window_timezone") or "").strip()
+    if expected_timezone and s_tz and s_tz != expected_timezone:
+        return False, "window_timezone_mismatch"
     s_ws = str(sess.get("window_start") or "").strip()
     s_we = str(sess.get("window_end") or "").strip()
-    if expected_window_start and s_ws and s_ws != expected_window_start:
-        return False
-    return not (expected_window_end and s_we and s_we != expected_window_end)
+    if (expected_window_start and s_ws and s_ws != expected_window_start) or (
+        expected_window_end and s_we and s_we != expected_window_end
+    ):
+        return False, "window_bounds_mismatch"
+    return True, "scheduled_empty_check"
 
 
 def verify_window_sync_closure(
     batches: list[dict[str, Any]],
     sessions: list[dict[str, Any]],
     *,
+    expected_window_date: str | None = None,
     expected_window_start: str | None = None,
     expected_window_end: str | None = None,
+    expected_timezone: str | None = None,
     expected_policy_revision: int | None = None,
 ) -> dict[str, Any]:
     """Verify window sync closure from ordered batches & sessions (newest first).
@@ -85,8 +165,10 @@ def verify_window_sync_closure(
     Fail-closed contract:
     - Never falls back from a newer target session to an older drained receipt.
     - Never matches a legacy batch missing `sync_session_id` to an arbitrary receipt.
-    - Never accepts failed/invalid results, missing counts, watermark mismatches,
-      quarantined/dead-letter/missing cohort targets, or incomplete ack accounting.
+    - Rejects contradictory trigger/rootTrigger, receipt conflicts, temporal inversion
+      (receipt received before target session's latest batch), and target counts
+      exceeding the server-provable accepted+duplicate upper bound.
+    - Allows legitimate ACK-lost replays where events return as duplicate_count.
     - Distinguishes scheduled business upload verified vs scheduled empty check.
     """
     b_total = len(batches)
@@ -132,6 +214,10 @@ def verify_window_sync_closure(
     post_ack_cohort_drained: bool | None = None
     closure_kind = "none"
     reason = "no_batches"
+    provable_bound: int | None = None
+    session_batch_count = 0
+    latest_batch_us: int | None = None
+    receipt_us: int | None = None
 
     if focus_batches:
         latest_focus = focus_batches[0]
@@ -148,23 +234,25 @@ def verify_window_sync_closure(
             else:
                 reason = "post_ack_receipt_missing"
         else:
-            # Legacy batch without sync_session_id: preserve diagnostics, never forge closure from another session.
             legacy_batch_without_session = True
             reason = "legacy_batch_missing_session_id"
     elif sessions:
-        matched_empty = next(
-            (
-                s
-                for s in sessions
-                if _is_valid_empty_check_receipt(
-                    s,
-                    expected_window_start=expected_window_start,
-                    expected_window_end=expected_window_end,
-                    expected_policy_revision=expected_policy_revision,
-                )
-            ),
-            None,
-        )
+        matched_empty: dict[str, Any] | None = None
+        first_fail_reason = "receipt_without_matching_batch"
+        for idx, s in enumerate(sessions):
+            ok, empty_reason = _evaluate_empty_check_receipt(
+                s,
+                expected_window_date=expected_window_date,
+                expected_window_start=expected_window_start,
+                expected_window_end=expected_window_end,
+                expected_timezone=expected_timezone,
+                expected_policy_revision=expected_policy_revision,
+            )
+            if ok:
+                matched_empty = s
+                break
+            if idx == 0:
+                first_fail_reason = empty_reason
         if matched_empty is not None:
             latest_sess = matched_empty
             session_receipt_matched = True
@@ -175,7 +263,7 @@ def verify_window_sync_closure(
             closure_kind = "scheduled_empty_check"
             reason = "scheduled_empty_check"
         else:
-            reason = "receipt_without_matching_batch"
+            reason = first_fail_reason
     else:
         reason = "no_batches"
 
@@ -191,6 +279,8 @@ def verify_window_sync_closure(
 
     if latest_sess is not None and session_receipt_matched:
         stage = str(latest_sess.get("queue_snapshot_stage") or "").strip()
+        raw_trig = str(latest_sess.get("trigger") or "").strip().lower()
+        raw_root = str(latest_sess.get("root_trigger") or "").strip().lower()
         post_ack_state = str(latest_sess.get("queue_state") or "unknown").strip().lower() or "unknown"
         post_ack_pending = _opt_int(latest_sess.get("pending_count"))
         post_ack_in_flight = _opt_int(latest_sess.get("in_flight_count"))
@@ -200,20 +290,61 @@ def verify_window_sync_closure(
         post_ack_cohort_quar = _opt_int(latest_sess.get("cohort_quarantined_count")) or 0
         post_ack_dlq = _opt_int(latest_sess.get("dead_letter_count")) or 0
         post_ack_perm_rej = _opt_int(latest_sess.get("permanently_rejected_count")) or 0
-        post_ack_root_trigger = str(latest_sess.get("root_trigger") or latest_sess.get("trigger") or "").strip().lower() or None
+        post_ack_root_trigger = raw_root or raw_trig or None
         post_ack_result = str(latest_sess.get("result") or "").strip().lower() or None
+        receipt_us = _opt_int(latest_sess.get("received_at_us"))
+        conflict_count = _opt_int(latest_sess.get("conflict_count")) or 0
+        has_conflict = conflict_count > 0 or bool(latest_sess.get("conflict_detected"))
 
         if focus_batches:
             latest_focus = focus_batches[0]
+            latest_sid = str(latest_focus.get("sync_session_id") or "").strip()
+            linked_sids = {latest_sid}
+            for ref_key in ("parent_sync_session_id", "retry_of_session_id"):
+                ref_sid = str(latest_sess.get(ref_key) or "").strip()
+                if ref_sid:
+                    linked_sids.add(ref_sid)
+
+            # Deduplicate session/retry-chain batches by batch_id
+            seen_batch_ids: set[str] = set()
+            session_batches: list[dict[str, Any]] = []
+            for b in batches:
+                b_sid = str(b.get("sync_session_id") or "").strip()
+                bid = str(b.get("batch_id") or "")
+                if b_sid in linked_sids and (not bid or bid not in seen_batch_ids):
+                    if bid:
+                        seen_batch_ids.add(bid)
+                    session_batches.append(b)
+            session_batch_count = len(session_batches)
+            if session_batches:
+                acc_dup_vals = [
+                    (_opt_int(b.get("accepted_count")) or 0) + (_opt_int(b.get("duplicate_count")) or 0) for b in session_batches
+                ]
+                has_count_cols = any(
+                    b.get("accepted_count") is not None or b.get("duplicate_count") is not None for b in session_batches
+                )
+                if has_count_cols:
+                    provable_bound = sum(acc_dup_vals)
+                ts_vals = [_opt_int(b.get("received_at_us")) or 0 for b in session_batches]
+                max_b_us = max(ts_vals, default=0)
+                if max_b_us > 0:
+                    latest_batch_us = max_b_us
+
             b_hw = _opt_int(latest_focus.get("cohort_high_water_seq"))
             s_hw = _opt_int(latest_sess.get("cohort_high_water_seq"))
             b_pol = _opt_int(latest_focus.get("policy_revision"))
             s_pol = _opt_int(latest_sess.get("policy_revision"))
+            s_wd = str(latest_sess.get("window_date") or "").strip()
+            s_tz = str(latest_sess.get("window_timezone") or "").strip()
             s_ws = str(latest_sess.get("window_start") or "").strip()
             s_we = str(latest_sess.get("window_end") or "").strip()
 
-            if stage != "after_ack_commit":
+            if has_conflict:
+                reason = "receipt_content_conflict"
+            elif stage != "after_ack_commit":
                 reason = "receipt_not_post_ack"
+            elif not _is_trigger_root_consistent(raw_trig, raw_root):
+                reason = "receipt_trigger_root_contradiction"
             elif post_ack_result == "failed":
                 reason = "receipt_result_failed"
             elif post_ack_result != "synced":
@@ -226,12 +357,18 @@ def verify_window_sync_closure(
                 or post_ack_in_flight is None
             ):
                 reason = "receipt_missing_required_counts"
+            elif latest_batch_us is not None and receipt_us is not None and receipt_us > 0 and receipt_us < latest_batch_us:
+                reason = "receipt_precedes_latest_batch"
             elif b_hw is not None and (s_hw is None or b_hw != s_hw):
                 reason = "cohort_watermark_mismatch"
             elif (b_pol is not None and s_pol is not None and b_pol != s_pol) or (
                 expected_policy_revision is not None and expected_policy_revision > 0 and s_pol != expected_policy_revision
             ):
                 reason = "policy_version_mismatch"
+            elif expected_window_date and s_wd and s_wd != expected_window_date:
+                reason = "window_date_mismatch"
+            elif expected_timezone and s_tz and s_tz != expected_timezone:
+                reason = "window_timezone_mismatch"
             elif (expected_window_start and s_ws and s_ws != expected_window_start) or (
                 expected_window_end and s_we and s_we != expected_window_end
             ):
@@ -255,6 +392,8 @@ def verify_window_sync_closure(
                 reason = "cohort_accounting_incomplete"
             elif post_ack_cohort_acked > post_ack_cohort_target:
                 reason = "cohort_accounting_inconsistent"
+            elif provable_bound is not None and provable_bound > 0 and post_ack_cohort_target > provable_bound:
+                reason = "cohort_target_exceeds_server_batches"
             else:
                 post_ack_verified = True
                 post_ack_cohort_drained = True
@@ -299,6 +438,10 @@ def verify_window_sync_closure(
         "sessionReceiptMismatch": session_receipt_mismatch,
         "legacyBatchWithoutSession": legacy_batch_without_session,
         "windowSessionCount": len(sessions),
+        "sessionBatchCount": session_batch_count,
+        "provableBatchEventBound": provable_bound,
+        "latestBatchReceivedAtUs": latest_batch_us,
+        "receiptReceivedAtUs": receipt_us,
         "postAckReceiptVerified": post_ack_verified,
         "postAckQueueState": post_ack_state,
         "postAckPendingCount": post_ack_pending,
@@ -312,6 +455,7 @@ def verify_window_sync_closure(
         "postAckResult": post_ack_result,
         "postAckSnapshotAt": latest_sess.get("queue_snapshot_at") if (latest_sess and post_ack_verified) else None,
         "receiptVerificationReason": reason,
+        "receiptVerificationLabelZh": reason_label_zh(reason),
         "closureKind": closure_kind,
         "scheduledBusinessUploadVerified": scheduled_business_upload_verified,
         "scheduledEmptyVerified": scheduled_empty_verified,
