@@ -67,6 +67,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -118,6 +120,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -429,7 +433,7 @@ jobs:
   chromium-observability-e2e:
     name: Chromium Observability E2E (PostgreSQL 16)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16-alpine
@@ -449,7 +453,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
+      - name: 缓存 Playwright 浏览器
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
       - name: Install telemetry server deps
         working-directory: patmail-telemetry-server
         run: |
@@ -460,13 +471,13 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm build
-      - name: Build extension and run real Chromium E2E against PostgreSQL 16
+      - name: Build extension and run core/R5 Chromium E2E against PostgreSQL 16
         working-directory: patmail-extension
         env:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
           PYTHON_CMD: python
         run: |
-          pnpm build:ci
+          node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
           npx playwright install --with-deps chromium
           xvfb-run -a node tests/e2e/observability-fullstack.e2e.mjs
           xvfb-run -a node tests/e2e/observability-business-ui.e2e.mjs
@@ -480,12 +491,6 @@ jobs:
           xvfb-run -a node tests/e2e/observability-e05-dual-metric-onboarding.e2e.mjs
           xvfb-run -a node tests/e2e/observability-synthetic-22nd-workflow.e2e.mjs
           node scripts/ci/estimate-lunch-capacity.mjs
-          xvfb-run -a node tests/e2e/observability-phase11-1-pilot-drill.e2e.mjs
-          xvfb-run -a node tests/e2e/observability-phase12-0-web-ui.e2e.mjs
-          xvfb-run -a node tests/e2e/observability-phase12-1-dashboard.e2e.mjs
-          xvfb-run -a node tests/e2e/observability-phase12-2-ops.e2e.mjs
-          xvfb-run -a node tests/e2e/observability-phase12-3-closure.e2e.mjs
-          xvfb-run -a node tests/e2e/observability-phase12-4-remote-sync.e2e.mjs
       - name: Upload browser E2E evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -497,10 +502,73 @@ jobs:
             artifacts/observability/observability-test-results.json
             artifacts/observability/independent-server-evidence.json
             artifacts/observability/r52e-scheduled-drain.json
+
+  chromium-observability-console-e2e:
+    name: Chromium Observability Console E2E (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: patmail_telemetry
+          POSTGRES_USER: patmail
+          POSTGRES_PASSWORD: ci-test-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U patmail -d patmail_telemetry"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: patmail-telemetry-server/pyproject.toml
+      - uses: ./.github/actions/setup-patmail
+      - name: 缓存 Playwright 浏览器
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
+      - name: Install telemetry server deps
+        working-directory: patmail-telemetry-server
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" psycopg2-binary
+      - name: Build observability web console
+        working-directory: patmail-observability-web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Build extension and run Phase 11/12 console Chromium E2E against PostgreSQL 16
+        working-directory: patmail-extension
+        env:
+          TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
+          PYTHON_CMD: python
+        run: |
+          node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
+          npx playwright install --with-deps chromium
+          xvfb-run -a node tests/e2e/observability-phase11-1-pilot-drill.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-phase12-0-web-ui.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-phase12-1-dashboard.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-phase12-2-ops.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-phase12-3-closure.e2e.mjs
+          xvfb-run -a node tests/e2e/observability-phase12-4-remote-sync.e2e.mjs
+      - name: Upload console E2E evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: observability-console-e2e
+          path: |
             artifacts/observability/phase11-1/**
             artifacts/observability/phase12-0/**
             artifacts/observability/phase12-1/**
             artifacts/observability/phase12-2/**
+            artifacts/observability/phase12-3/**
             artifacts/observability/phase12-4/**
 
   r52f-chromium-idb-faults:
@@ -526,19 +594,26 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
+      - name: 缓存 Playwright 浏览器
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
       - name: Install telemetry server deps
         working-directory: patmail-telemetry-server
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" psycopg2-binary
-      - name: Build extension and run real Chromium IDB dead-letter & uncertain commit faults
+      - name: Run real Chromium IDB dead-letter & uncertain commit faults
         working-directory: patmail-extension
         env:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
           PYTHON_CMD: python
         run: |
-          pnpm build:ci
+          node scripts/build/ensure-sme-snapshot.mjs
           npx playwright install --with-deps chromium
           xvfb-run -a node tests/e2e/observability-f3-chromium-idb-faults.e2e.mjs
       - name: Upload AC1178 Chromium IDB evidence
@@ -548,14 +623,10 @@ jobs:
           name: r52f-chromium-idb-evidence
           path: artifacts/observability/r52f-chromium-idb.json
 
-  r52f-sdk-e2e-bench:
-    name: R5.2F SDK E2E (${{ matrix.tier }})
+  r52f-sdk-e2e-fast:
+    name: R5.2F SDK E2E (fast tiers)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        tier: ["1000", "10000", "50000", "overload", "recovery"]
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16-alpine
@@ -575,27 +646,92 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
+      - name: 缓存 Playwright 浏览器
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
       - name: Install telemetry server deps
         working-directory: patmail-telemetry-server
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" psycopg2-binary
-      - name: Build extension and run real Chromium TelemetryClient.emit() tier=${{ matrix.tier }}
+      - name: Run real Chromium TelemetryClient.emit() fast tiers (1000, 10000, overload, recovery)
         working-directory: patmail-extension
         env:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
           PYTHON_CMD: python
         run: |
-          pnpm build:ci
+          node scripts/build/ensure-sme-snapshot.mjs
           npx playwright install --with-deps chromium
-          xvfb-run -a node tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs --tier "${{ matrix.tier }}"
-      - name: Upload AC1203 SDK tier evidence
+          for tier in 1000 10000 overload recovery; do
+            xvfb-run -a node tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs --tier "$tier"
+          done
+      - name: Upload AC1203 SDK fast tier evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: r52f-sdk-${{ matrix.tier }}
-          path: artifacts/observability/r52f-sdk-${{ matrix.tier }}.json
+          name: r52f-sdk-fast
+          path: |
+            artifacts/observability/r52f-sdk-1000.json
+            artifacts/observability/r52f-sdk-10000.json
+            artifacts/observability/r52f-sdk-overload.json
+            artifacts/observability/r52f-sdk-recovery.json
+
+  r52f-sdk-e2e-50000:
+    name: R5.2F SDK E2E (50000)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: patmail_telemetry
+          POSTGRES_USER: patmail
+          POSTGRES_PASSWORD: ci-test-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U patmail -d patmail_telemetry"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: patmail-telemetry-server/pyproject.toml
+      - uses: ./.github/actions/setup-patmail
+      - name: 缓存 Playwright 浏览器
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
+      - name: Install telemetry server deps
+        working-directory: patmail-telemetry-server
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" psycopg2-binary
+      - name: Run real Chromium TelemetryClient.emit() tier=50000
+        working-directory: patmail-extension
+        env:
+          TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
+          PYTHON_CMD: python
+        run: |
+          node scripts/build/ensure-sme-snapshot.mjs
+          npx playwright install --with-deps chromium
+          xvfb-run -a node tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs --tier 50000
+      - name: Upload AC1203 SDK tier=50000 evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: r52f-sdk-50000
+          path: artifacts/observability/r52f-sdk-50000.json
 
   observability-gate:
     name: Observability Gate
@@ -607,8 +743,10 @@ jobs:
         observability-web,
         extension-telemetry,
         chromium-observability-e2e,
+        chromium-observability-console-e2e,
         r52f-chromium-idb-faults,
-        r52f-sdk-e2e-bench,
+        r52f-sdk-e2e-fast,
+        r52f-sdk-e2e-50000,
       ]
     if: always()
     runs-on: ubuntu-latest
@@ -632,6 +770,11 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: observability-browser-e2e
+          path: ci-artifacts/e2e
+      - name: Download console E2E artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: observability-console-e2e
           path: ci-artifacts/e2e
       - name: Download PostgreSQL & R5.2F verification artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

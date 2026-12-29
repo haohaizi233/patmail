@@ -166,8 +166,15 @@ function startDropAckProxy(backendPort) {
   let droppedFirstBatch = false
   let requestCount = 0
   let batchRequestCount = 0
+  const activeSockets = new Set()
+  const trackSocket = sock => {
+    activeSockets.add(sock)
+    sock.once('close', () => activeSockets.delete(sock))
+  }
   const proxy = createServer(clientSock => {
     const upstream = createConnection({ host: '127.0.0.1', port: backendPort })
+    trackSocket(clientSock)
+    trackSocket(upstream)
     let pendingBatchOnSocket = false
     let firstRespSent = false
     clientSock.on('data', chunk => {
@@ -210,7 +217,13 @@ function startDropAckProxy(backendPort) {
       res({
         port: typeof addr === 'object' && addr ? addr.port : 0,
         stats: () => ({ requestCount, batchRequestCount, droppedFirstBatch }),
-        close: () => new Promise(r => proxy.close(() => r())),
+        close: () => {
+          for (const sock of activeSockets) {
+            try { sock.destroy() } catch { /* ignore */ }
+          }
+          activeSockets.clear()
+          return new Promise(r => proxy.close(() => r()))
+        },
       })
     })
   })
@@ -665,7 +678,7 @@ import type { EventCatalogBinding } from '../telemetry/contracts/events'
         alarmTicks += 1
         await worker.evaluate(() => chrome.alarms.create('patmail.telemetry.sync', { when: Date.now() + 250 }))
         inFlightOnlyStallMs = 0
-        await new Promise(r => setTimeout(r, count >= 50000 ? 4000 : 1200))
+        await new Promise(r => setTimeout(r, count >= 50000 ? 1500 : 1200))
       } else {
         await new Promise(r => setTimeout(r, 500))
         inFlightOnlyStallMs += 500
@@ -740,8 +753,8 @@ import type { EventCatalogBinding } from '../telemetry/contracts/events'
   if (serverStderrTail) console.error(`[ac1203-${tier}] uvicorn stderr tail:\n${serverStderrTail}`)
   throw err
 } finally {
-  if (proxy) await proxy.close().catch(() => undefined)
   if (context) await context.close().catch(() => undefined)
+  if (proxy) await proxy.close().catch(() => undefined)
   await stopProc(serverProc)
   if (isPg) {
     try {
