@@ -15,6 +15,7 @@ import { sceneOwnerChanged } from '../../shared/connection'
 import { readLimitTimeout } from '../../api/query-timeout'
 import { MessageType, type MessageBridge } from '../../shared/message'
 import { useMailConcurrency } from '../../settings/use-mail-concurrency'
+import MailConcurrencyControl from './MailConcurrencyControl.vue'
 import { useWorkspace } from '../composables/useWorkspace'
 import { isWriteSwitchOpen, isWriteSwitchReady } from '../../settings/write-switch'
 import { useWriteSwitch } from '../../settings/use-write-switch'
@@ -885,5 +886,9 @@ watch(() => props.seedToken, () => {
     @select="selected = $event"
     @confirm="onConfirm"
     @submit="onSubmitAsk"
-  />
+  >
+    <template #toolbar-extra>
+      <MailConcurrencyControl :disabled="loading || checkingGates" />
+    </template>
+  </LimitPage>
 </template>

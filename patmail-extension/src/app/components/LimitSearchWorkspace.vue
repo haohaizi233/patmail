@@ -20,6 +20,7 @@ import { useWorkflowCatalog } from '../composables/useWorkflowCatalog'
 import { useWorkspace } from '../composables/useWorkspace'
 import { beginProgress, classifySubmitText, clipCompany, endProgress, logProgress, noteProgress, openSummary, progressSummaryLine, tallyProgress, warnBusinessRecipients } from '../dialog'
 import { useMailConcurrency } from '../../settings/use-mail-concurrency'
+import MailConcurrencyControl from './MailConcurrencyControl.vue'
 import { useWriteSwitch } from '../../settings/use-write-switch'
 
 const { open: writesOpen, ready: writesReady } = useWriteSwitch()
@@ -627,6 +628,9 @@ onUnmounted(() => { void flushRecovery('limit-query', limitScope, readLimitDesk)
 
 <template>
   <LimitPage live hide-form selectable :ipr-gap="hasIprGap" :writes-open="writesOpen" :writes-ready="writesReady" :selected="selected" :rows="rows" :gates="gates" :checking="checkingGates" :total="sheetMerged ? rows.length : total" :loading="loading" :message="message" :connected="connected" :page-index="pageIndex" :page-size="shownPageSize" @page="goPage" @select="onSelect" @confirm="onConfirm" @submit="onSubmitAsk">
+    <template #toolbar-extra>
+      <MailConcurrencyControl :disabled="loading || checkingGates" />
+    </template>
     <section v-if="!connected" class="card"><p class="empty">尚未确认 EASY 用户，不能读取期限模板。</p></section>
     <template v-else>
       <LimitQuerySection :bridge="bridge" :user-id="connection.operatorId" :can-search="connected && !loading" :seed="seed" :seed-token="seedToken" @search="search" @draft="draftFields = $event" />

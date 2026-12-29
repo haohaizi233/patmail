@@ -22,14 +22,12 @@ import {
   type AgentFailoverEvent,
 } from '../../agent/config'
 import { confirmDialog } from '../dialog'
-import { useMailConcurrency } from '../../settings/use-mail-concurrency'
 import { useWriteSwitch } from '../../settings/use-write-switch'
 import TelemetrySettingsSection from '../components/TelemetrySettingsSection.vue'
 import { sendToBackground } from '../../utils/runtime'
 import { MessageType } from '../../shared/message'
 
 const { open, ready, setOpen } = useWriteSwitch()
-const { concurrency, ready: concurrencyReady, setConcurrency } = useMailConcurrency()
 const { src, presetId, uploadId, uploads, custom, note, signedIn, choosePreset, chooseUpload, upload, removeUpload, clear, openZoom } = useAccountAvatar()
 const { config: agentConfig, ready: agentReady, setThinking, save: saveAgent } = useAgentConfig()
 const agentEndpoint = ref('')
@@ -174,7 +172,6 @@ watch(agentConfig, config => {
 }, { immediate: true })
 const file = ref<HTMLInputElement | null>(null)
 const presets = AVATAR_PRESET_IDS.map(id => ({ id, src: presetAvatarUrl(id) }))
-const concurrencyOptions = [1, 2, 3, 4].map(count => ({ value: count, label: String(count) }))
 /** 右侧大图预览：鼠标停在某张上就先看这张，移开回到当前头像。 */
 const previewSrc = ref('')
 const bigSrc = computed(() => previewSrc.value || src.value)
@@ -481,22 +478,33 @@ async function run(action: () => Promise<void>): Promise<void> {
       </aside>
     </div>
   </section>
-  <section class="card">
-    <h2>发文写入</h2>
-    <form class="stack-form" @submit.prevent>
-      <div class="write-row">
-        <label class="concurrency-line">并发数
-          <ThemeSelect :model-value="concurrency" :disabled="!concurrencyReady" :options="concurrencyOptions" @update:model-value="setConcurrency(Number($event))" />
-        </label>
-        <label>
-          <input type="checkbox" :checked="open" :disabled="!ready" @change="onToggle" />
-          写开关
-        </label>
+  <section class="card write-switch-card">
+    <div class="write-switch-head">
+      <div class="write-switch-title">
+        <h2>全局写开关</h2>
+        <span class="write-switch-badge" :class="!ready ? 'loading' : open ? 'on' : 'off'">
+          {{ !ready ? '读取中' : open ? '已开启' : '已关闭' }}
+        </span>
       </div>
-      <p v-if="!ready" class="hint">正在读取写开关。</p>
-      <p v-else-if="open" class="hint">已打开。可以写回查询模板。创建邮件、保存草稿和流程提交还要等响应核对完，现在仍不会发出。</p>
-      <p v-else class="hint">已关闭。不会写回查询模板，也不会创建邮件、保存草稿或提交流程。</p>
-    </form>
+      <p class="write-switch-sub">全插件共用的写入总闸，控制所有工作流向 EASY 及外部系统执行写入；发文并发数已移至「PCT 提醒」与「文件管理」页面。</p>
+    </div>
+    <div class="write-switch-bar" :class="{ 'is-open': ready && open }">
+      <div class="write-switch-copy">
+        <strong v-if="!ready">正在读取全局写开关状态…</strong>
+        <strong v-else-if="open">允许执行写入操作</strong>
+        <strong v-else>当前为只读保护模式</strong>
+        <p v-if="!ready" class="hint">请稍候，状态同步完成后即可切换。</p>
+        <p v-else-if="open" class="hint">已开启全局写入权限。允许各工作流向 EASY 及外部系统执行写入（创建发文、保存草稿、提交审核、保存查询模板等）。</p>
+        <p v-else class="hint">已关闭全局写入权限。所有工作流仅允许只读查询与预览，写入操作将被后台安全拦截。</p>
+      </div>
+      <label class="write-switch-toggle">
+        <input type="checkbox" role="switch" aria-label="全局写开关" :checked="open" :disabled="!ready" @change="onToggle" />
+        <span class="write-switch-track" aria-hidden="true">
+          <span class="write-switch-thumb"></span>
+        </span>
+        <span class="write-switch-state">{{ open ? '开启' : '关闭' }}</span>
+      </label>
+    </div>
   </section>
   <section class="card agent-settings">
     <div class="agent-settings-head">

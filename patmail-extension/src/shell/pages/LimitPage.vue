@@ -261,6 +261,7 @@ const emptyNotice = computed(() => {
         <span>{{ pageIndex }} / {{ totalPages }}</span>
         <button class="ghost tiny" type="button" :disabled="pageIndex >= totalPages || (loading && !pageWhileLoading)" @click="goPage(pageIndex + 1)">下一页</button>
       </div>
+      <slot name="toolbar-extra" />
       <button v-if="!iprGap" key="submit-auto" class="ghost tiny" type="button" v-hint="submitTitle" @click="askSubmit('auto')">提交到 EASY</button>
       <template v-else>
         <button key="submit-trust" class="ghost tiny" type="button" v-hint="'信任 AI：有名字的行按助手写回的收件人和抄送提交。还空着的行按这封发文规则勾选客户联系人，业务人员作为抄送。写成「不用发」的不创建发文；写成「只发业务」的只写业务人员。'" @click="askSubmit('trust')">提交到 EASY：信任AI</button>

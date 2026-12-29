@@ -38,6 +38,7 @@ import { flushRecovery, holdRecovery, peekRecovery, recallRecovery, scheduleReco
 import { sceneOwnerChanged, scopeFromConnection } from '../../shared/connection'
 import { MessageType, type MessageBridge } from '../../shared/message'
 import { useMailConcurrency } from '../../settings/use-mail-concurrency'
+import MailConcurrencyControl from './MailConcurrencyControl.vue'
 import { useWorkspace } from '../composables/useWorkspace'
 import { openQueryBinding } from '../services/query-binding-navigation'
 import { beginProgress, classifySubmitText, endProgress, logProgress, noteProgress, progressSummaryLine, tallyProgress } from '../dialog'
@@ -880,7 +881,10 @@ function chooseMapping(letter: FileManageLetterPlan, key: string): void {
           </tr>
         </tbody>
       </table>
-      <button v-if="letters.length" type="button" class="solid" :disabled="sending || Boolean(resumingKey) || pickedLetters.length === 0" @click="submit">{{ sending ? '正在创建并提交…' : (pickedLetters.length ? `创建并提交（${pickedLetters.length} 封）` : '创建并提交') }}</button>
+      <div v-if="letters.length" class="file-manage-submit-bar">
+        <button type="button" class="solid" :disabled="sending || Boolean(resumingKey) || pickedLetters.length === 0" @click="submit">{{ sending ? '正在创建并提交…' : (pickedLetters.length ? `创建并提交（${pickedLetters.length} 封）` : '创建并提交') }}</button>
+        <MailConcurrencyControl :disabled="sending || Boolean(resumingKey)" />
+      </div>
       <div v-if="activeReceiptLetter && activeReceipt" class="fm-modal-backdrop" @click.self="receiptModalKey = null">
         <div class="fm-modal" role="dialog" aria-modal="true" :aria-label="`发文回执详情 · ${letterLabel(activeReceiptLetter)}`">
           <div class="fm-modal-header">
@@ -942,6 +946,13 @@ function chooseMapping(letter: FileManageLetterPlan, key: string): void {
   align-items: center;
   gap: 8px 12px;
   margin-block: 12px 10px;
+}
+.file-manage-submit-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-top: 12px;
 }
 .suffix-matching-switch {
   display: inline-flex;
