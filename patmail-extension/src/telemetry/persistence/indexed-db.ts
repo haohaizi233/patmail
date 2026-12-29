@@ -391,15 +391,6 @@ export class TelemetryOutboxStore {
           : {}),
       }
     }
-    if (this.getOrganizationId && liveOrg === null && this.cachedEnrollmentScope?.organizationId) {
-      return {
-        switching: true,
-        organizationId: this.cachedEnrollmentScope.organizationId,
-        ...(this.cachedEnrollmentScope.enrollmentGeneration !== undefined
-          ? { enrollmentGeneration: this.cachedEnrollmentScope.enrollmentGeneration }
-          : {}),
-      }
-    }
     if (this.cachedEnrollmentScope) {
       if (liveOrg && this.cachedEnrollmentScope.organizationId && liveOrg !== this.cachedEnrollmentScope.organizationId) {
         return { organizationId: liveOrg }
