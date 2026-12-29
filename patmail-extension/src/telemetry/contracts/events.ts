@@ -6,7 +6,7 @@
 export const TELEMETRY_SCHEMA_VERSION = 1 as const
 export const TELEMETRY_PROTOCOL_VERSION = 1 as const
 export const TELEMETRY_DB_NAME = 'patmail-telemetry'
-export const TELEMETRY_DB_VERSION = 1
+export const TELEMETRY_DB_VERSION = 2
 
 export const TELEMETRY_MAX_STRING_LEN = 256
 export const TELEMETRY_MAX_ATTRIBUTES = 32
@@ -492,12 +492,14 @@ export interface TelemetryBatchRequest {
   catalogDigest?: string
   extensionVersion?: string
   catalogIdentityState?: CatalogIdentityState
-  syncTrigger?: 'scheduled' | 'alarm' | 'auto' | 'retry' | 'catchup' | 'manual' | 'unknown'
+  syncTrigger?: 'scheduled' | 'alarm' | 'auto' | 'retry' | 'catchup' | 'manual' | 'remote_command' | 'unknown'
   queueRemaining?: number
   syncSessionId?: string
-  rootTrigger?: 'scheduled' | 'manual' | 'catchup' | 'unknown'
+  rootTrigger?: 'scheduled' | 'manual' | 'catchup' | 'remote_command' | 'unknown'
   parentSyncSessionId?: string
   retryOfSessionId?: string
+  commandId?: string
+  leaseGeneration?: number
   policyRevision?: number
   effectiveWindow?: {
     timezone: string
@@ -513,10 +515,12 @@ export interface TelemetrySyncSessionReceipt {
   installationId: string
   policyId?: string
   policyRevision?: number
-  trigger: 'scheduled' | 'manual' | 'retry' | 'catchup' | 'unknown'
-  rootTrigger: 'scheduled' | 'manual' | 'catchup' | 'unknown'
+  trigger: 'scheduled' | 'manual' | 'retry' | 'catchup' | 'remote_command' | 'unknown'
+  rootTrigger: 'scheduled' | 'manual' | 'catchup' | 'remote_command' | 'unknown'
   parentSyncSessionId?: string
   retryOfSessionId?: string
+  commandId?: string
+  leaseGeneration?: number
   windowDate?: string
   windowStart?: string
   windowEnd?: string

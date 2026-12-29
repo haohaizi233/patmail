@@ -457,6 +457,8 @@ class TelemetryRepository:
         effective_window_end: str | None = None,
         effective_timezone: str | None = None,
         cohort_high_water_seq: int | None = None,
+        command_id: str | None = None,
+        lease_generation: int | None = None,
     ) -> tuple[list[str], list[str], list[RejectedEvent]]:
         now = utc_now_iso()
         now_us = parse_rfc3339_utc(now)[2]
@@ -648,8 +650,8 @@ class TelemetryRepository:
                     "last_sequence, event_count, accepted_count, duplicate_count, rejected_count, received_at, "
                     "received_at_us, sync_trigger, queue_remaining, sync_session_id, root_trigger, "
                     "parent_sync_session_id, retry_of_session_id, policy_revision, effective_window_start, "
-                    "effective_window_end, effective_timezone, cohort_high_water_seq) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "effective_window_end, effective_timezone, cohort_high_water_seq, command_id, lease_generation) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT (batch_id) DO NOTHING"
                 ),
                 (
@@ -675,6 +677,8 @@ class TelemetryRepository:
                     effective_window_end,
                     effective_timezone,
                     cohort_high_water_seq,
+                    command_id,
+                    lease_generation,
                 ),
             )
             is_new_batch = cur.rowcount > 0
@@ -3094,8 +3098,8 @@ class TelemetryRepository:
                     "cohort_quarantined_count, claimed_count, accepted_count, duplicate_count, "
                     "permanently_rejected_count, retryable_rejected_count, pending_count, in_flight_count, "
                     "quarantined_count, dead_letter_count, locally_acknowledged_count, queue_snapshot_stage, "
-                    "queue_snapshot_at, queue_state, result, error_code, received_at, received_at_us"
-                    ") VALUES (" + ", ".join(["?"] * 37) + ") "
+                    "queue_snapshot_at, queue_state, result, error_code, command_id, lease_generation, received_at, received_at_us"
+                    ") VALUES (" + ", ".join(["?"] * 39) + ") "
                     "ON CONFLICT (organization_id, installation_id, sync_session_id) DO NOTHING"
                 ),
                 (
@@ -3134,6 +3138,8 @@ class TelemetryRepository:
                     str(payload.get("queueState") or "unknown"),
                     str(payload.get("result") or "unknown"),
                     payload.get("errorCode"),
+                    payload.get("commandId"),
+                    payload.get("leaseGeneration"),
                     now_iso,
                     now_us,
                 ),

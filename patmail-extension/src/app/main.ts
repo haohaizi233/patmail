@@ -4,6 +4,7 @@ import { bindFileManageRecovery } from '../customer/file-manage-submit'
 import { bindLimitMailRecovery } from '../customer/limit-mail-submit'
 import { recallRecovery, rememberRecovery } from '../recovery/wal-ledger'
 import { bootstrapTelemetryRuntime } from '../telemetry/core/runtime-singleton'
+import { installActivityPageBridge } from '../activity/bridge'
 import { installStaleChunkGuard } from './utils/async-component'
 import App from './App.vue'
 import '../floating/style.css'
@@ -22,6 +23,7 @@ bindFileManageRecovery({
 })
 
 void bootstrapTelemetryRuntime()
+installActivityPageBridge()
 
 const app = createApp(App)
 app.directive('hint', hintDirective)

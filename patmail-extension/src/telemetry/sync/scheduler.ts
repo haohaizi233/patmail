@@ -10,6 +10,7 @@ import {
   type TelemetrySyncSessionReceipt,
 } from '../contracts/events'
 import { TelemetryOutboxStore } from '../persistence/indexed-db'
+import type { RemoteFlushExecutionContext, RemoteFlushResult } from '../remote/contracts'
 import { sanitizeTelemetryEvent } from '../redaction/sanitizer'
 import { isWithinWindowHalfOpen } from './window'
 
@@ -397,6 +398,426 @@ export class TelemetrySyncScheduler {
 
   async runCoordinatedSync(trigger: 'scheduled' | 'retry' | 'manual' | 'catchup' = 'scheduled'): Promise<SyncRunResult> {
     return this.runSync(trigger)
+  }
+
+  /**
+   * Typed entry point for server-issued FLUSH_PENDING remote commands (W4).
+   * - Shares the single concurrency lock (`this.inProgress`) with manual/scheduled/retry/catchup.
+   * - Never mutates `lastSyncedWindowKey`, `missedWindowDetected`, `pendingRetryRootTrigger`, or `lastEmptyCheckKey`.
+   * - Never emits synthetic business events or recursive telemetry.
+   * - Persists durable cohort settlement proof BEFORE pruneAcknowledged() (T19).
+   */
+  async runRemoteFlushCommand(ctx: RemoteFlushExecutionContext): Promise<RemoteFlushResult> {
+    if (this.inProgress) {
+      return {
+        status: 'skipped_busy',
+        syncSessionId: ctx.syncSessionId,
+        highWaterSeq: 0,
+        targetCount: 0,
+        acceptedCount: 0,
+        duplicateCount: 0,
+        pendingCount: 0,
+        inFlightCount: 0,
+        quarantinedCount: 0,
+        deadLetterCount: 0,
+        missingCount: 0,
+        uploadedBatches: 0,
+      }
+    }
+    this.inProgress = true
+    let uploadedBatches = 0
+    try {
+      if (this.canUpload) {
+        const allowed = await Promise.resolve(this.canUpload()).catch(() => false)
+        if (!allowed) {
+          return {
+            status: 'cancelled',
+            syncSessionId: ctx.syncSessionId,
+            highWaterSeq: 0,
+            targetCount: 0,
+            acceptedCount: 0,
+            duplicateCount: 0,
+            pendingCount: 0,
+            inFlightCount: 0,
+            quarantinedCount: 0,
+            deadLetterCount: 0,
+            missingCount: 0,
+            uploadedBatches: 0,
+            errorCode: 'policy_disabled',
+          }
+        }
+      }
+      if (!this.policy.endpointUrl) {
+        return {
+          status: 'offline',
+          syncSessionId: ctx.syncSessionId,
+          highWaterSeq: 0,
+          targetCount: 0,
+          acceptedCount: 0,
+          duplicateCount: 0,
+          pendingCount: 0,
+          inFlightCount: 0,
+          quarantinedCount: 0,
+          deadLetterCount: 0,
+          missingCount: 0,
+          uploadedBatches: 0,
+          errorCode: 'telemetry_endpoint_unconfigured',
+        }
+      }
+
+      const startMs = this.now()
+      const cohort = await this.store.captureFilteredCohort(ctx.command.commandId, ctx.command.filter, startMs)
+      if (cohort.blockingInFlightCount > 0 && cohort.targetCount === 0) {
+        return {
+          status: 'paused_busy',
+          syncSessionId: ctx.syncSessionId,
+          highWaterSeq: cohort.highWaterSeq,
+          targetCount: 0,
+          acceptedCount: 0,
+          duplicateCount: 0,
+          pendingCount: 0,
+          inFlightCount: cohort.blockingInFlightCount,
+          quarantinedCount: cohort.quarantinedMatchingCount,
+          deadLetterCount: 0,
+          missingCount: 0,
+          uploadedBatches: 0,
+          waitReason: 'in_flight_settlement_pending',
+        }
+      }
+
+      if (cohort.targetCount === 0) {
+        return {
+          status: 'empty',
+          syncSessionId: ctx.syncSessionId,
+          highWaterSeq: cohort.highWaterSeq,
+          targetCount: 0,
+          acceptedCount: 0,
+          duplicateCount: 0,
+          pendingCount: 0,
+          inFlightCount: 0,
+          quarantinedCount: cohort.quarantinedMatchingCount,
+          deadLetterCount: 0,
+          missingCount: 0,
+          uploadedBatches: 0,
+        }
+      }
+
+      const targetSet = new Set(cohort.targetEventIds)
+      let currentCohort = cohort
+      const alreadyDone = () =>
+        new Set([...currentCohort.settledAcceptedIds, ...currentCohort.settledDuplicateIds, ...currentCohort.settledQuarantinedIds])
+      const skippedBindingKeys = new Set<string>()
+      let scanAfterSequence = 0
+      const maxBatches = 200
+      let stopReason: RemoteFlushResult['status'] | null = null
+      let lastErrCode: string | undefined
+      let lastRetryAfterMs: number | undefined
+      let waitReason: string | undefined
+
+      while (uploadedBatches < maxBatches) {
+        const shouldGo = await Promise.resolve(ctx.shouldContinue()).catch(() => false)
+        if (!shouldGo) {
+          stopReason = 'paused_busy'
+          waitReason = 'business_activity_or_preempt'
+          break
+        }
+        if (this.canUpload) {
+          const allowed = await Promise.resolve(this.canUpload()).catch(() => false)
+          if (!allowed) {
+            stopReason = 'cancelled'
+            lastErrCode = 'policy_disabled'
+            break
+          }
+        }
+        const effectiveMaxEvents = Math.max(
+          1,
+          Math.min(
+            ctx.maxBatchEvents,
+            this.runtimeBatchCap !== null ? Math.min(this.policy.maxBatchEvents, this.runtimeBatchCap) : this.policy.maxBatchEvents,
+          ),
+        )
+        const effectiveMaxBytes = Math.max(4096, Math.min(ctx.maxBatchBytes, this.policy.maxBatchBytes))
+        const step = await this.store.claimPendingBatchStep({
+          maxEvents: effectiveMaxEvents,
+          maxBytes: effectiveMaxBytes,
+          nowMs: this.now(),
+          allowedEventIds: targetSet,
+          maxSequence: cohort.highWaterSeq > 0 ? cohort.highWaterSeq : undefined,
+          eventFilter: ctx.command.filter,
+          startAfterSequence: scanAfterSequence,
+          ...(skippedBindingKeys.size > 0 ? { excludeBindingKeys: skippedBindingKeys } : {}),
+        })
+        if (!step.claimed) {
+          if (step.hitScanCap) {
+            scanAfterSequence = step.nextAfterSequence
+            continue
+          }
+          break
+        }
+
+        const claimed = step.claimed
+        const sanitizedEvents = claimed.events.map(ev => sanitizeTelemetryEvent(ev))
+        const binding = resolveEventCatalogBinding(claimed.batch.catalogBinding, claimed.batch.catalogRef)
+        const catalogMeta = binding.state === 'known' ? binding.ref : undefined
+        const payload: TelemetryBatchRequest = {
+          protocolVersion: TELEMETRY_PROTOCOL_VERSION,
+          batchId: claimed.batch.batchId,
+          installationId: claimed.batch.installationId,
+          firstSequence: claimed.batch.firstSequence,
+          lastSequence: claimed.batch.lastSequence,
+          catalogIdentityState: binding.state,
+          syncTrigger: 'remote_command',
+          syncSessionId: ctx.syncSessionId,
+          rootTrigger: 'remote_command',
+          commandId: ctx.command.commandId,
+          leaseGeneration: ctx.command.leaseGeneration,
+          policyRevision: ctx.command.policyRevision,
+          cohortHighWaterSeq: cohort.highWaterSeq,
+          ...(catalogMeta?.schemaVersion !== undefined ? { catalogSchemaVersion: catalogMeta.schemaVersion } : {}),
+          ...(catalogMeta?.catalogVersion ? { catalogVersion: catalogMeta.catalogVersion } : {}),
+          ...(catalogMeta?.catalogDigest ? { catalogDigest: catalogMeta.catalogDigest } : {}),
+          ...(catalogMeta?.extensionVersion ? { extensionVersion: catalogMeta.extensionVersion } : {}),
+          events: sanitizedEvents,
+        }
+        const jsonText = JSON.stringify(payload)
+        const prepared =
+          this.policy.enableCompression && jsonText.length > 2048 ? await tryCompressGzip(jsonText) : { body: jsonText }
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-PatMail-Installation-Id': payload.installationId,
+          'X-PatMail-Batch-Id': payload.batchId,
+        }
+        if (prepared.encoding) headers['Content-Encoding'] = prepared.encoding
+        const token = await this.getAuthToken?.().catch(() => null)
+        if (token) headers.Authorization = `Bearer ${token}`
+
+        const controller = new AbortController()
+        this.activeAbortController = controller
+        const timer = setTimeout(() => controller.abort(), 30_000)
+        let response: Response
+        try {
+          response = await this.fetchImpl(this.policy.endpointUrl, {
+            method: 'POST',
+            headers,
+            body: prepared.body,
+            signal: controller.signal,
+          })
+        } catch (err) {
+          clearTimeout(timer)
+          this.activeAbortController = null
+          await this.store.releaseBatchToPending(claimed.batch.batchId, 'remote_network_error', this.now())
+          stopReason = 'offline'
+          lastErrCode = err instanceof Error ? err.message.slice(0, 80) : 'network_error'
+          break
+        } finally {
+          clearTimeout(timer)
+          if (this.activeAbortController === controller) this.activeAbortController = null
+        }
+
+        if (response.status === 401 || response.status === 403) {
+          await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, this.now())
+          stopReason = 'paused_auth'
+          lastErrCode = `HTTP_${response.status}`
+          break
+        }
+        if (response.status === 413) {
+          await this.store.releaseBatchToPending(claimed.batch.batchId, 'HTTP_413', this.now())
+          if (claimed.events.length === 1) {
+            await this.store.settleBatch(
+              claimed.batch.batchId,
+              {
+                acceptedEventIds: [],
+                duplicateEventIds: [],
+                rejectedEvents: [{ eventId: claimed.events[0].eventId, errorCode: 'HTTP_413', reason: 'single_event_too_large', permanent: true }],
+              },
+              this.now(),
+            )
+            currentCohort =
+              (await this.store.recordCohortSettlement(ctx.command.commandId, {
+                acceptedEventIds: [],
+                duplicateEventIds: [],
+                quarantinedEventIds: [claimed.events[0].eventId],
+              })) ?? currentCohort
+            continue
+          }
+          const reduced = Math.max(1, Math.floor(effectiveMaxEvents / 2))
+          this.runtimeBatchCap = reduced
+          continue
+        }
+        if (response.status === 429 || response.status === 503 || response.status >= 500) {
+          const retryMs = parseRetryAfterMs(response.headers.get('Retry-After'), this.now(), this.policy.retryPolicy.maxDelayMs)
+          await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, this.now())
+          stopReason = 'failed'
+          lastErrCode = `HTTP_${response.status}`
+          lastRetryAfterMs = retryMs ?? undefined
+          break
+        }
+        if (!response.ok) {
+          await this.store.releaseBatchToPending(claimed.batch.batchId, `HTTP_${response.status}`, this.now())
+          stopReason = 'failed'
+          lastErrCode = `HTTP_${response.status}`
+          break
+        }
+
+        let rawJson: unknown
+        try {
+          rawJson = await response.json()
+        } catch {
+          await this.store.releaseBatchToPending(claimed.batch.batchId, 'invalid_json_response', this.now())
+          stopReason = 'failed'
+          lastErrCode = 'invalid_json_response'
+          break
+        }
+        const validated = validateBatchResponse(claimed.batch.batchId, claimed.batch.eventIds, rawJson)
+        if (!validated.ok) {
+          await this.store.releaseBatchToPending(claimed.batch.batchId, validated.reason, this.now())
+          stopReason = 'failed'
+          lastErrCode = validated.reason
+          break
+        }
+
+        const body = validated.body
+        const permRejIds = body.rejectedEvents.filter(r => r.permanent).map(r => r.eventId)
+        await this.store.settleBatch(
+          claimed.batch.batchId,
+          {
+            acceptedEventIds: body.acceptedEventIds,
+            duplicateEventIds: body.duplicateEventIds,
+            rejectedEvents: body.rejectedEvents,
+          },
+          this.now(),
+        )
+        // Persist durable cohort settlement BEFORE pruneAcknowledged (T19).
+        currentCohort =
+          (await this.store.recordCohortSettlement(ctx.command.commandId, {
+            acceptedEventIds: body.acceptedEventIds,
+            duplicateEventIds: body.duplicateEventIds,
+            quarantinedEventIds: permRejIds,
+          })) ?? currentCohort
+        uploadedBatches += 1
+
+        const doneCount = alreadyDone().size
+        const remainingCount = Math.max(0, cohort.targetCount - doneCount)
+        if (ctx.onBatchSettled) {
+          const ctrl = await ctx.onBatchSettled({
+            highWaterSeq: cohort.highWaterSeq,
+            targetCount: cohort.targetCount,
+            acceptedCount: currentCohort.settledAcceptedIds.length,
+            duplicateCount: currentCohort.settledDuplicateIds.length,
+            pendingCount: remainingCount,
+            inFlightCount: 0,
+            quarantinedCount: currentCohort.settledQuarantinedIds.length,
+            deadLetterCount: 0,
+            missingCount: 0,
+            batchIndex: uploadedBatches,
+          })
+          if (ctrl?.cancelRequested || ctrl?.policyDisabled || ctrl?.expired) {
+            stopReason = 'cancelled'
+            lastErrCode = ctrl.expired ? 'command_expired' : ctrl.policyDisabled ? 'policy_disabled' : 'admin_cancelled'
+            break
+          }
+        }
+      }
+
+      const accCount = currentCohort.settledAcceptedIds.length
+      const dupCount = currentCohort.settledDuplicateIds.length
+      const quarCount = currentCohort.settledQuarantinedIds.length
+      const remaining = Math.max(0, cohort.targetCount - (accCount + dupCount + quarCount))
+
+      let finalStatus: RemoteFlushResult['status']
+      if (stopReason) {
+        finalStatus = stopReason
+      } else if (remaining === 0 && quarCount === 0) {
+        finalStatus = accCount + dupCount > 0 ? 'succeeded' : 'empty'
+      } else if (remaining === 0 && quarCount > 0) {
+        finalStatus = 'partial'
+        lastErrCode = lastErrCode ?? 'quarantined_items_present'
+      } else {
+        finalStatus = 'partial'
+      }
+
+      return {
+        status: finalStatus,
+        syncSessionId: ctx.syncSessionId,
+        highWaterSeq: cohort.highWaterSeq,
+        targetCount: cohort.targetCount,
+        acceptedCount: accCount,
+        duplicateCount: dupCount,
+        pendingCount: remaining,
+        inFlightCount: 0,
+        quarantinedCount: quarCount,
+        deadLetterCount: 0,
+        missingCount: 0,
+        uploadedBatches,
+        ...(lastErrCode ? { errorCode: lastErrCode } : {}),
+        ...(lastRetryAfterMs !== undefined ? { retryAfterMs: lastRetryAfterMs } : {}),
+        ...(waitReason ? { waitReason } : {}),
+      }
+    } finally {
+      this.inProgress = false
+    }
+  }
+
+  /** Send a single explicit repair batch for RECONCILE_RETAINED recoverable missing events (W5). */
+  async sendExplicitRepairBatch(options: {
+    commandId: string
+    leaseGeneration: number
+    syncSessionId: string
+    eventIds: readonly string[]
+  }): Promise<{ accepted: number; duplicate: number; rejected: number; ok: boolean; errorCode?: string }> {
+    if (!this.policy.endpointUrl || options.eventIds.length === 0) {
+      return { accepted: 0, duplicate: 0, rejected: 0, ok: true }
+    }
+    const claimed = await this.store.claimExplicitEventIdsForRepair(options.eventIds, this.now())
+    if (!claimed) return { accepted: 0, duplicate: 0, rejected: 0, ok: true }
+    const sanitizedEvents = claimed.events.map(ev => sanitizeTelemetryEvent(ev))
+    const binding = resolveEventCatalogBinding(claimed.batch.catalogBinding, claimed.batch.catalogRef)
+    const catalogMeta = binding.state === 'known' ? binding.ref : undefined
+    const payload: TelemetryBatchRequest = {
+      protocolVersion: TELEMETRY_PROTOCOL_VERSION,
+      batchId: claimed.batch.batchId,
+      installationId: claimed.batch.installationId,
+      firstSequence: claimed.batch.firstSequence,
+      lastSequence: claimed.batch.lastSequence,
+      catalogIdentityState: binding.state,
+      syncTrigger: 'remote_command',
+      syncSessionId: options.syncSessionId,
+      rootTrigger: 'remote_command',
+      commandId: options.commandId,
+      leaseGeneration: options.leaseGeneration,
+      events: sanitizedEvents,
+    }
+    void catalogMeta
+    if (catalogMeta?.schemaVersion !== undefined) payload.catalogSchemaVersion = catalogMeta.schemaVersion
+    if (catalogMeta?.catalogVersion) payload.catalogVersion = catalogMeta.catalogVersion
+    if (catalogMeta?.catalogDigest) payload.catalogDigest = catalogMeta.catalogDigest
+    if (catalogMeta?.extensionVersion) payload.extensionVersion = catalogMeta.extensionVersion
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-PatMail-Installation-Id': payload.installationId,
+      'X-PatMail-Batch-Id': payload.batchId,
+    }
+    const token = await this.getAuthToken?.().catch(() => null)
+    if (token) headers.Authorization = `Bearer ${token}`
+    const resp = await this.fetchImpl(this.policy.endpointUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    })
+    if (!resp.ok) {
+      return { accepted: 0, duplicate: 0, rejected: 0, ok: false, errorCode: `HTTP_${resp.status}` }
+    }
+    const raw = await resp.json()
+    const validated = validateBatchResponse(claimed.batch.batchId, claimed.batch.eventIds, raw)
+    if (!validated.ok) {
+      return { accepted: 0, duplicate: 0, rejected: 0, ok: false, errorCode: validated.reason }
+    }
+    return {
+      accepted: validated.body.acceptedEventIds.length,
+      duplicate: validated.body.duplicateEventIds.length,
+      rejected: validated.body.rejectedEvents.length,
+      ok: true,
+    }
   }
 
   async runSync(trigger: 'scheduled' | 'retry' | 'manual' | 'catchup' = 'scheduled'): Promise<SyncRunResult> {

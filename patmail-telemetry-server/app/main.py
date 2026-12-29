@@ -14,7 +14,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
@@ -36,12 +36,24 @@ from app.domain.history_inspector import inspect_history
 from app.domain.measurement_catalog import TrustedMeasurementCatalog
 from app.domain.ops_metrics import OpsMetricsCollector
 from app.domain.receipt_verifier import verify_window_sync_closure
+from app.domain.remote_sync import RemoteSyncError
 from app.domain.retention import evaluate_retention_dry_run
 from app.domain.sync_window import resolve_effective_window
 from app.domain.timestamps import ReportTimeRangeError, parse_rfc3339_utc
 from app.repositories.analytics_repo import AnalyticsRepository
 from app.repositories.phase10_repo import Phase10Repository
+from app.repositories.remote_sync_repo import RemoteSyncRepository
 from app.repositories.telemetry_repo import TelemetryRepository
+from app.schemas.remote_sync import (
+    DeviceClaimRequest,
+    DeviceFinishRequest,
+    DeviceProgressRequest,
+    DeviceReconcileRequest,
+    SyncCommandCancelRequest,
+    SyncCommandCreateRequest,
+    SyncCommandPreviewRequest,
+    SyncCommandRetryFailedRequest,
+)
 from app.schemas.telemetry import (
     AdminUserCreate,
     AlertActionRequest,
@@ -129,8 +141,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db.ensure_phase12_0_schema()
     db.ensure_phase12_1_schema()
     db.ensure_phase12_2_schema()
+    db.ensure_phase12_4_schema()
     repo = TelemetryRepository(db, report_timezone=cfg.report_timezone)
     p10 = Phase10Repository(db)
+    remote_sync_repo = RemoteSyncRepository(db)
     analytics_repo = AnalyticsRepository(db, p10, report_timezone=cfg.report_timezone)
     measurement_catalog = TrustedMeasurementCatalog()
     catalog_service = MeasurementCatalogService(db, repo, measurement_catalog)
@@ -149,6 +163,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.db = db
     app.state.repo = repo
     app.state.p10 = p10
+    app.state.remote_sync_repo = remote_sync_repo
     app.state.analytics_repo = analytics_repo
     app.state.measurement_catalog = measurement_catalog
     app.state.catalog_service = catalog_service
@@ -967,7 +982,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             norm_trig = batch.syncTrigger.strip().lower()
             if norm_trig in _auto_triggers:
                 batch_sync_trigger = "scheduled"
-            elif norm_trig in {"retry", "catchup", "manual"}:
+            elif norm_trig in {"retry", "catchup", "manual", "remote_command"}:
                 batch_sync_trigger = norm_trig
             else:
                 batch_sync_trigger = "unknown"
@@ -1016,6 +1031,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             effective_window_end=eff_win_doc.get("windowEnd"),
             effective_timezone=eff_win_doc.get("timezone"),
             cohort_high_water_seq=batch.cohortHighWaterSeq,
+            command_id=batch.commandId,
+            lease_generation=batch.leaseGeneration,
         )
         ops_metrics.record_ingest_batch(
             received=len(batch.events),
@@ -1262,7 +1279,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def installations_list(
         principal: AuthPrincipal = Depends(require_permission("installations:read")),
     ) -> dict[str, Any]:
-        return {"items": repo.list_installations(principal.tenant_scope())}
+        items = repo.list_installations(principal.tenant_scope())
+        active_cmds = remote_sync_repo.get_active_command_summary_for_installations(principal.organization_id)
+        for item in items:
+            iid = str(item.get("installation_id") or "")
+            item["activeRemoteCommand"] = active_cmds.get(iid)
+        return {"items": items}
 
     @app.post("/api/v1/aggregation/rebuild")
     def rebuild_agg(
@@ -1493,9 +1515,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def telemetry_effective_policy(
         response: Response,
         if_none_match: str | None = Header(default=None),
+        x_patmail_client_capabilities: str | None = Header(default=None),
         inst: dict[str, Any] = Depends(resolve_installation),
     ) -> Any:
         policy = p10.get_effective_policy_for_installation(str(inst["organization_id"]), str(inst["installation_id"]))
+        # Gate remoteSync field strictly behind capability negotiation so legacy strict validators never break.
+        caps = {c.strip() for c in (x_patmail_client_capabilities or "").split(",") if c.strip()}
+        supports_remote_sync = "remote_sync_v1" in caps or int(inst.get("remote_sync_protocol_version") or 0) >= 1
+        if not supports_remote_sync and "remoteSync" in policy:
+            policy = {k: v for k, v in policy.items() if k != "remoteSync"}
         etag = str(policy.get("etag") or '"policy-revision-0"')
         response.headers["ETag"] = etag
         if if_none_match and if_none_match.strip() == etag:
@@ -2574,6 +2602,187 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if detail is None:
             raise HTTPException(status_code=404, detail="installation_not_found")
         return detail
+
+    def _handle_remote_sync_error(exc: RemoteSyncError) -> HTTPException:
+        detail: dict[str, Any] = {"errorCode": exc.error_code, "message": exc.message, **exc.extra}
+        return HTTPException(status_code=exc.status_code, detail=detail)
+
+    def _require_create_permission_for_payload(principal: AuthPrincipal, cmd_type: str, target_kind: str) -> None:
+        if cmd_type == "RECONCILE_RETAINED" and not principal.has_permission("remote_sync:reconcile"):
+            raise HTTPException(status_code=403, detail="missing_permission:remote_sync:reconcile")
+        if target_kind == "all_authorized":
+            if not principal.has_permission("remote_sync:create_org_all"):
+                raise HTTPException(status_code=403, detail="missing_permission:remote_sync:create_org_all")
+        elif target_kind in ("selected", "department", "extension_version"):
+            if not principal.has_permission("remote_sync:create_batch"):
+                raise HTTPException(status_code=403, detail="missing_permission:remote_sync:create_batch")
+        elif not principal.has_permission("remote_sync:create_single"):
+            raise HTTPException(status_code=403, detail="missing_permission:remote_sync:create_single")
+
+    # --- Phase 12.4 Remote Sync Command Center APIs (Admin) ---
+
+    @app.post("/api/v1/admin/sync-commands/preview")
+    def admin_sync_commands_preview(
+        payload: SyncCommandPreviewRequest,
+        principal: AuthPrincipal = Depends(resolve_principal),
+    ) -> dict[str, Any]:
+        _require_create_permission_for_payload(principal, payload.type, payload.target.kind)
+        try:
+            return remote_sync_repo.preview_command(principal, payload.model_dump())
+        except RemoteSyncError as exc:
+            raise _handle_remote_sync_error(exc) from exc
+
+    @app.post("/api/v1/admin/sync-commands")
+    def admin_sync_commands_create(
+        payload: SyncCommandCreateRequest,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        principal: AuthPrincipal = Depends(resolve_principal),
+    ) -> dict[str, Any]:
+        _require_create_permission_for_payload(principal, payload.type, payload.target.kind)
+        if not idempotency_key:
+            raise HTTPException(
+                status_code=400,
+                detail={"errorCode": "MISSING_IDEMPOTENCY_KEY", "message": "Idempotency-Key header is required"},
+            )
+        try:
+            return remote_sync_repo.create_command(principal, payload.model_dump(), idempotency_key)
+        except RemoteSyncError as exc:
+            raise _handle_remote_sync_error(exc) from exc
+
+    @app.get("/api/v1/admin/sync-commands")
+    def admin_sync_commands_list(
+        principal: AuthPrincipal = Depends(require_permission("remote_sync:summary:read")),
+        command_type: str | None = Query(default=None, alias="type"),
+        target_kind: str | None = Query(default=None, alias="targetKind"),
+        created_by: str | None = Query(default=None, alias="createdBy"),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        return remote_sync_repo.list_commands(
+            principal,
+            command_type=command_type,
+            target_kind=target_kind,
+            created_by=created_by,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/api/v1/admin/sync-commands/{command_id}")
+    def admin_sync_command_detail(
+        command_id: str,
+        principal: AuthPrincipal = Depends(require_permission("remote_sync:summary:read")),
+    ) -> dict[str, Any]:
+        try:
+            return remote_sync_repo.get_command_detail(principal, command_id)
+        except RemoteSyncError as exc:
+            raise _handle_remote_sync_error(exc) from exc
+
+    @app.get("/api/v1/admin/sync-commands/{command_id}/targets")
+    def admin_sync_command_targets(
+        command_id: str,
+        principal: AuthPrincipal = Depends(require_permission("remote_sync:devices:read")),
+        status_filter: str | None = Query(default=None, alias="status"),
+        error_code: str | None = Query(default=None, alias="errorCode"),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        return remote_sync_repo.list_command_targets(
+            principal,
+            command_id,
+            status_filter=status_filter,
+            error_code=error_code,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.post("/api/v1/admin/sync-commands/{command_id}/cancel")
+    def admin_sync_command_cancel(
+        command_id: str,
+        payload: SyncCommandCancelRequest,
+        principal: AuthPrincipal = Depends(require_permission("remote_sync:cancel")),
+    ) -> dict[str, Any]:
+        try:
+            return remote_sync_repo.cancel_command(principal, command_id, payload.reason)
+        except RemoteSyncError as exc:
+            raise _handle_remote_sync_error(exc) from exc
+
+    @app.post("/api/v1/admin/sync-commands/{command_id}/retry-failed")
+    def admin_sync_command_retry_failed(
+        command_id: str,
+        payload: SyncCommandRetryFailedRequest,
+        principal: AuthPrincipal = Depends(require_permission("remote_sync:retry")),
+    ) -> dict[str, Any]:
+        try:
+            return remote_sync_repo.retry_failed_command(principal, command_id, payload.reason, payload.ttlMinutes)
+        except RemoteSyncError as exc:
+            raise _handle_remote_sync_error(exc) from exc
+
+    @app.get("/api/v1/admin/sync-commands/{command_id}/export.csv")
+    def admin_sync_command_export_csv(
+        command_id: str,
+        principal: AuthPrincipal = Depends(require_permission("remote_sync:export")),
+    ) -> PlainTextResponse:
+        csv_text = remote_sync_repo.export_command_csv(principal, command_id)
+        return PlainTextResponse(
+            content=csv_text,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="sync-command-{command_id[:16]}.csv"'},
+        )
+
+    # --- Phase 12.4 Remote Sync Command Device Endpoints (Installation Bearer Auth) ---
+
+    @app.post("/api/v1/telemetry/sync-commands/claim")
+    def telemetry_sync_command_claim(
+        payload: DeviceClaimRequest,
+        inst: dict[str, Any] = Depends(resolve_installation),
+    ) -> Any:
+        try:
+            claimed = remote_sync_repo.claim_command(inst, payload.model_dump())
+        except RemoteSyncError as exc:
+            headers = {}
+            if exc.status_code == 429 and exc.extra.get("retryAfterSeconds"):
+                headers["Retry-After"] = str(exc.extra["retryAfterSeconds"])
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"errorCode": exc.error_code, "message": exc.message, **exc.extra},
+                headers=headers,
+            ) from exc
+        if claimed is None:
+            return Response(status_code=204)
+        return claimed
+
+    @app.post("/api/v1/telemetry/sync-commands/{command_id}/progress")
+    def telemetry_sync_command_progress(
+        command_id: str,
+        payload: DeviceProgressRequest,
+        inst: dict[str, Any] = Depends(resolve_installation),
+    ) -> dict[str, Any]:
+        try:
+            return remote_sync_repo.report_progress(inst, command_id, payload.model_dump())
+        except RemoteSyncError as exc:
+            raise _handle_remote_sync_error(exc) from exc
+
+    @app.post("/api/v1/telemetry/sync-commands/{command_id}/finish")
+    def telemetry_sync_command_finish(
+        command_id: str,
+        payload: DeviceFinishRequest,
+        inst: dict[str, Any] = Depends(resolve_installation),
+    ) -> dict[str, Any]:
+        try:
+            return remote_sync_repo.finish_command(inst, command_id, payload.model_dump())
+        except RemoteSyncError as exc:
+            raise _handle_remote_sync_error(exc) from exc
+
+    @app.post("/api/v1/telemetry/sync-commands/{command_id}/reconcile")
+    def telemetry_sync_command_reconcile(
+        command_id: str,
+        payload: DeviceReconcileRequest,
+        inst: dict[str, Any] = Depends(resolve_installation),
+    ) -> dict[str, Any]:
+        try:
+            return remote_sync_repo.reconcile_retained_page(inst, command_id, payload.model_dump())
+        except RemoteSyncError as exc:
+            raise _handle_remote_sync_error(exc) from exc
 
     # --- Static observability console bundle ---
     static_dir = Path(os.getenv("TELEMETRY_STATIC_DIR", str(Path(__file__).resolve().parent.parent / "static")))

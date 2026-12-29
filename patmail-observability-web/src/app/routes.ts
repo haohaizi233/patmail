@@ -71,6 +71,18 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '终端管理', subtitle: '终端注册凭证、心跳同步健康度与策略应用状态', permission: 'installations:read' },
   },
   {
+    path: '/remote-sync',
+    name: 'remote-sync',
+    component: () => import('../pages/administration/RemoteSyncPage.vue'),
+    meta: { title: '远程同步任务', subtitle: '空闲触发的待传清空、保留期对账与执行状态跟踪', permission: 'remote_sync:summary:read' },
+  },
+  {
+    path: '/remote-sync/:commandId',
+    name: 'remote-sync-detail',
+    component: () => import('../pages/administration/RemoteSyncDetailPage.vue'),
+    meta: { title: '同步任务详情', subtitle: '冻结名单互斥分布、设备时间线与脱敏导出', permission: 'remote_sync:summary:read' },
+  },
+  {
     path: '/reconciliation',
     name: 'reconciliation',
     component: () => import('../pages/administration/ReconciliationPage.vue'),

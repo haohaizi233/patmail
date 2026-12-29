@@ -129,6 +129,7 @@ class Phase10Repository:
                 "sync": payload.sync.model_dump(),
                 "retry": payload.retry.model_dump(),
                 "retention": payload.retention.model_dump(),
+                **({"remoteSync": payload.remoteSync.model_dump()} if payload.remoteSync is not None else {}),
                 "workflowOverrides": {k: v.model_dump(exclude_none=True) for k, v in payload.workflowOverrides.items()},
                 "activeDiagnostic": None,
             }

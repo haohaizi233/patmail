@@ -23,6 +23,7 @@ import { QIHU360_PROPOSAL_CHANNEL } from '../shared/qihu360-proposal-channel'
 import { YUNNAN_GRID_PROPOSAL_CHANNEL } from '../shared/yunnan-grid-proposal-channel'
 import { PUBLICATION_INTAKE_CHANNEL } from '../shared/publication-intake-channel'
 import { CNIPA_HTTP_CHANNEL, CNIPA_SESSION_CHANNEL } from '../cnipa/session-contract'
+import { ACTIVITY_BRIDGE_CHANNEL } from '../activity/contracts'
 import { TELEMETRY_CHANNEL } from '../telemetry'
 
 export const CALL_CHANNEL = 'patmail-call'
@@ -131,6 +132,7 @@ export interface BackgroundRegistryDeps {
   handleYunnanGridProposalAutomation?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handlePublicationIntakeAutomation?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleTelemetry?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
+  handleActivity?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): { ok: boolean; error?: string }
   handleEasyPageWorld(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleEasyFileStatus?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
   handleCnipaSession?(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown>
@@ -552,6 +554,17 @@ export function createChannelHandlers(deps: BackgroundRegistryDeps): Map<string,
             })
           })
         return true
+      },
+    },
+    {
+      channel: ACTIVITY_BRIDGE_CHANNEL,
+      handle(message, sender, sendResponse) {
+        if (!deps.handleActivity) {
+          sendResponse({ ok: false, error: 'activity_coordinator_unavailable' })
+          return false
+        }
+        sendResponse(deps.handleActivity(message, sender))
+        return false
       },
     },
     {

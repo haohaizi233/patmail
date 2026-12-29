@@ -202,6 +202,7 @@ export interface ErrorItem {
 
 export interface InstallationItem {
   installation_id: string
+  device_alias?: string | null
   department_id?: string | null
   extension_version: string
   desktop_version: string | null
@@ -210,6 +211,20 @@ export interface InstallationItem {
   last_received_at: string | null
   last_sync_at: string | null
   last_sync_error: string | null
+  last_activity_state?: string | null
+  last_activity_reported_at?: string | null
+  last_sync_state?: string | null
+  last_poll_at?: string | null
+  last_pending_count?: number | null
+  last_pending_sampled_at?: string | null
+  remote_sync_protocol_version?: number | null
+  activeRemoteCommand?: {
+    commandId: string
+    status: string
+    statusLabelZh: string
+    waitReason: string | null
+    updatedAt: string
+  } | null
   healthStatus: string
 }
 

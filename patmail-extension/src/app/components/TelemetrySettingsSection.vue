@@ -21,6 +21,20 @@ const config = ref<TelemetryConfigView>({
   enrollmentStatus: 'unenrolled',
   enabled: true,
 })
+const activityStateLabel = ref('未报告')
+const remoteSyncSummary = ref<{
+  enabled: boolean
+  pollIntervalMinutes: number
+  lastSuccessfulPollAtMs: number | null
+  hasActiveCommand: boolean
+  lastCompletedSummary: {
+    commandId: string
+    status: string
+    acceptedCount: number
+    duplicateCount: number
+    remainingCount: number
+  } | null
+} | null>(null)
 const serverUrlInput = ref(DEFAULT_TELEMETRY_SERVER_URL)
 const enrollmentTokenInput = ref('')
 
@@ -98,9 +112,39 @@ function formatTime(ms?: number): string {
 async function refreshHealth(): Promise<void> {
   loading.value = true
   try {
-    const reply = await sendBg<{ ok?: boolean; health?: TelemetryHealthSnapshot; config?: TelemetryConfigView }>({ action: 'health' })
+    const reply = await sendBg<{
+      ok?: boolean
+      health?: TelemetryHealthSnapshot
+      config?: TelemetryConfigView
+      activitySnapshot?: { businessState?: string }
+      remoteSyncStatus?: {
+        enabled: boolean
+        pollIntervalMinutes: number
+        lastSuccessfulPollAtMs: number | null
+        hasActiveCommand: boolean
+        lastCompletedSummary: {
+          commandId: string
+          status: string
+          acceptedCount: number
+          duplicateCount: number
+          remainingCount: number
+        } | null
+      }
+    }>({ action: 'health' })
     if (reply?.ok && reply.health) {
       health.value = reply.health
+      const bMap: Record<string, string> = {
+        IDLE: '空闲',
+        RUNNING: '工作流运行中',
+        BUSY: '操作执行中',
+        WAITING_USER: '等待确认',
+        RECOVERING: '恢复中',
+        UNKNOWN: '状态确认中',
+        INITIALIZING: '初始化中',
+      }
+      const bState = reply.activitySnapshot?.businessState
+      activityStateLabel.value = bState ? (bMap[bState] ?? bState) : '未报告'
+      remoteSyncSummary.value = reply.remoteSyncStatus ?? null
       if (reply.config) {
         config.value = reply.config
         serverUrlInput.value = reply.config.serverBaseUrl || DEFAULT_TELEMETRY_SERVER_URL
@@ -319,6 +363,13 @@ onMounted(() => {
       <span v-if="config.organizationId" class="tel-chip">组织 <code>{{ config.organizationId }}</code></span>
       <span v-if="config.departmentId" class="tel-chip">部门 <code>{{ config.departmentId }}</code></span>
       <span class="tel-chip">午休同步 {{ health.syncPolicy.timezone }} {{ health.syncPolicy.windowStart }}–{{ health.syncPolicy.windowEnd }}</span>
+      <span class="tel-chip">插件状态：{{ activityStateLabel }}</span>
+      <span v-if="remoteSyncSummary" class="tel-chip">
+        远程同步：{{ !remoteSyncSummary.enabled ? '未启用' : remoteSyncSummary.hasActiveCommand ? '执行中' : '空闲待命' }}
+        <template v-if="remoteSyncSummary.lastCompletedSummary">
+          （上次 {{ remoteSyncSummary.lastCompletedSummary.status }} · 剩余 {{ remoteSyncSummary.lastCompletedSummary.remainingCount }}）
+        </template>
+      </span>
       <span class="tel-chip">{{ health.desktopMirrorAvailable ? `桌面副本已连接（${health.desktopMirroredCount} 条）` : '纯 IndexedDB 离线模式' }}</span>
       <span v-if="health.lastSyncError" class="tel-chip is-err">最近错误：{{ health.lastSyncError }}</span>
       <span v-if="health.dataGapDetected" class="tel-chip is-err">数据缺口：{{ health.dataGapReason || '存储受限' }}</span>

@@ -61,7 +61,7 @@ async function seedRawLegacyRecord(
   extensionVersion: string,
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const req = idb.open(dbName, 1)
+    const req = idb.open(dbName, 2)
     req.onerror = () => reject(req.error ?? new Error('idb open failed'))
     req.onsuccess = () => {
       const db = req.result

@@ -45,10 +45,15 @@ import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
 import { getBundledMeasurementCatalogIdentity } from '../telemetry/measurement/bundled-catalog-identity'
 import type { EventCatalogBinding } from '../telemetry/contracts/events'
+import { ACTIVITY_PORT_NAME, getPluginActivityCoordinator } from '../activity'
 import {
+  DEFAULT_REMOTE_SYNC_POLICY,
   DEFAULT_TELEMETRY_FALLBACK_SERVER_URL,
   DEFAULT_TELEMETRY_SERVER_URL,
   DownloadReceiptCoordinator,
+  REMOTE_SYNC_POLL_ALARM,
+  REMOTE_SYNC_RECHECK_ALARM,
+  RemoteSyncCommandPoller,
   TELEMETRY_RECEIPT_CHECK_ALARM,
   TELEMETRY_POLICY_REFRESH_ALARM,
   TELEMETRY_RETRY_ALARM,
@@ -65,6 +70,7 @@ import {
   getTelemetryScheduler,
   getTelemetryHealthSnapshot,
   getTelemetryStore,
+  isWithinSyncWindow,
   loadTelemetryConfig,
   loadTelemetryCredential,
   refreshTelemetrySchedulerConfig,
@@ -150,6 +156,8 @@ let activeRequests = 0
 let activityRevision = 0
 const tasks = globalThis.indexedDB ? new IndexedTaskStore(globalThis.indexedDB) : null
 const evidence = globalThis.indexedDB ? new IndexedEvidenceStore(globalThis.indexedDB) : new MemoryEvidenceStore()
+const activityCoordinator = getPluginActivityCoordinator()
+void activityCoordinator.hydrateAndRecover()
 const connection = new EasyConnectionController()
 const handleGeelyAutomation = createGeelyAutomationHandler({
   extensionId: chrome.runtime.id,
@@ -584,7 +592,10 @@ const messageRegistry = createBackgroundMessageRegistry({
   }),
   handleRecovery: (message, sender, respond, context) =>
     handleFeeReduceCheckpoint(message, sender, respond) || handleRecoveryMessage(message, sender, respond, context),
-  handleDocumentExport: (message, sender) => handleDocumentExport(message, sender, documentDownloads),
+  handleDocumentExport: (message, sender) =>
+    activityCoordinator.withBackgroundOperation('batch_export', `doc_export_${Date.now()}`, () =>
+      handleDocumentExport(message, sender, documentDownloads),
+    ),
   handleHagueHttp,
   handleHagueDraft: handleHagueDraftMessage,
   handleHagueSession: handleHagueSessionMessage,
@@ -614,10 +625,22 @@ const messageRegistry = createBackgroundMessageRegistry({
       const health = await client.getHealth()
       const config = await loadTelemetryConfig(health.installationId)
       const runtimeHealth = await getTelemetryHealthSnapshot()
+      const remoteState = await getTelemetryStore().getRemoteCommandState().catch(() => null)
+      const remotePolicy = getTelemetryPolicyManager().current().remoteSync ?? DEFAULT_REMOTE_SYNC_POLICY
       return {
         ok: true,
         ...runtimeHealth,
         health,
+        activitySnapshot: activityCoordinator.getSnapshot(),
+        remoteSyncStatus: {
+          enabled: remotePolicy.enabled,
+          pollIntervalMinutes: remotePolicy.pollIntervalMinutes,
+          lastSuccessfulPollAtMs: remoteState?.lastSuccessfulPollAtMs ?? null,
+          nextPollAtMs: remoteState?.nextPollAtMs ?? null,
+          hasActiveCommand: Boolean(remoteState?.activeCommand),
+          activeCommandType: remoteState?.activeCommand?.type ?? null,
+          lastCompletedSummary: remoteState?.lastCompletedSummary ?? null,
+        },
         config: {
           serverBaseUrl: config.serverBaseUrl,
           enrollmentStatus: config.enrollmentStatus,
@@ -626,6 +649,9 @@ const messageRegistry = createBackgroundMessageRegistry({
           enabled: config.enabled,
         },
       }
+    }
+    if (action === 'activity-diagnostics') {
+      return { ok: true, ...activityCoordinator.getDiagnostics() }
     }
     if (action === 'configure') {
       const serverBaseUrl = typeof message.serverBaseUrl === 'string' ? message.serverBaseUrl : ''
@@ -789,6 +815,8 @@ const messageRegistry = createBackgroundMessageRegistry({
     }
     return { ok: false, error: 'unknown_telemetry_action' }
   },
+  handleActivity: (message, sender) =>
+    activityCoordinator.handleBridgeMessage(message, sender, chrome.runtime.id),
   handleEasyPageWorld: (message, sender) => handleEasyPageWorld(message, sender, {
     extensionId: chrome.runtime.id,
     allowsOrigin: origin => Boolean(trustedOrigin(origin)) && originMatchesMode(origin),
@@ -892,6 +920,20 @@ if (chrome.alarms) {
       }
     })()
   }
+  const remoteSyncPoller = new RemoteSyncCommandPoller({
+    store: getTelemetryStore(),
+    scheduler: getTelemetryScheduler(),
+    activityCoordinator,
+    getRemotePolicy: () => getTelemetryPolicyManager().current().remoteSync ?? DEFAULT_REMOTE_SYNC_POLICY,
+    getServerBaseUrl: async () => (await loadTelemetryConfig()).serverBaseUrl,
+    getAuthToken: () => loadTelemetryCredential(),
+    getAckRetentionMs: () => getTelemetryScheduler().getPolicy().ackRetentionMs,
+    canPollNetwork: async () => {
+      const perms = await getEffectiveTelemetryPermissions()
+      return perms.canUpload
+    },
+    isNaturalWindowActive: () => isWithinSyncWindow(Date.now(), getTelemetryScheduler().getPolicy()).inWindow,
+  })
   const handleTelemetryAlarm = createTelemetryAlarmCoordinator({
     onPolicyRefreshAlarm: () => runControlPlanePolicyRefresh(),
     onSyncAlarm: trigger => runCoordinatedTelemetryAlarm(trigger),
@@ -899,13 +941,17 @@ if (chrome.alarms) {
       await downloadReceiptCoordinator.hydrate()
       await downloadReceiptCoordinator.reconcilePending()
     },
+    onRemoteSyncPollAlarm: () => remoteSyncPoller.tick().then(() => undefined),
+    onRemoteSyncRecheckAlarm: () => remoteSyncPoller.tick().then(() => undefined),
   })
   chrome.alarms.onAlarm.addListener(alarm => {
     if (
       alarm.name === TELEMETRY_POLICY_REFRESH_ALARM ||
       alarm.name === TELEMETRY_SYNC_ALARM ||
       alarm.name === TELEMETRY_RETRY_ALARM ||
-      alarm.name === TELEMETRY_RECEIPT_CHECK_ALARM
+      alarm.name === TELEMETRY_RECEIPT_CHECK_ALARM ||
+      alarm.name === REMOTE_SYNC_POLL_ALARM ||
+      alarm.name === REMOTE_SYNC_RECHECK_ALARM
     ) {
       void handleTelemetryAlarm(alarm.name)
       return
@@ -928,6 +974,7 @@ if (chrome.alarms) {
   ).catch(() => undefined)
   ensureTelemetryPolicyRefreshAlarm(chrome.alarms)
   ensureTelemetrySyncAlarm(chrome.alarms)
+  void remoteSyncPoller.ensureAlarms().catch(() => undefined)
   void getTelemetryStore().getSyncState().then(state => {
     if (state.nextRetryAtMs && state.nextRetryAtMs > Date.now()) {
       scheduleTelemetryRetryAlarm(state.nextRetryAtMs, chrome.alarms)
@@ -940,6 +987,15 @@ let agentPorts = 0
 chrome.runtime.onConnect.addListener(port => {
   if (port.sender?.id !== chrome.runtime.id) {
     port.disconnect()
+    return
+  }
+  if (port.name === ACTIVITY_PORT_NAME) {
+    const portId = `port_${Math.random().toString(36).slice(2, 10)}`
+    activityCoordinator.trackPort(port, portId, port.sender?.tab?.id)
+    port.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError
+      activityCoordinator.handlePortDisconnect(port)
+    })
     return
   }
   if (port.name === 'patmail-page') {

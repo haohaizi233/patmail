@@ -1,4 +1,4 @@
-import type { TelemetryPolicyV1 } from './contracts'
+import { DEFAULT_REMOTE_SYNC_POLICY, type RemoteSyncCommandType, type TelemetryPolicyRemoteSync, type TelemetryPolicyV1 } from './contracts'
 
 const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/
 const FORBIDDEN_POLICY_KEYS = new Set([
@@ -130,6 +130,45 @@ export function validateTelemetryPolicy(raw: unknown, nowMs = Date.now()): Polic
     }
   }
 
+  let remoteSync: TelemetryPolicyRemoteSync = {
+    ...DEFAULT_REMOTE_SYNC_POLICY,
+    allowedCommandTypes: [...DEFAULT_REMOTE_SYNC_POLICY.allowedCommandTypes],
+  }
+  if (p.remoteSync !== undefined && p.remoteSync !== null) {
+    if (typeof p.remoteSync !== 'object' || Array.isArray(p.remoteSync)) {
+      return { ok: false, reason: 'invalid_remote_sync' }
+    }
+    const rs = p.remoteSync as Partial<TelemetryPolicyRemoteSync>
+    const pollMin = rs.pollIntervalMinutes ?? DEFAULT_REMOTE_SYNC_POLICY.pollIntervalMinutes
+    if (typeof pollMin !== 'number' || !Number.isFinite(pollMin) || pollMin < 5 || pollMin > 240) {
+      return { ok: false, reason: 'invalid_remote_sync_poll_interval' }
+    }
+    const idleSec = rs.idleGraceSeconds ?? DEFAULT_REMOTE_SYNC_POLICY.idleGraceSeconds
+    if (typeof idleSec !== 'number' || !Number.isFinite(idleSec) || idleSec < 10 || idleSec > 1800) {
+      return { ok: false, reason: 'invalid_remote_sync_idle_grace' }
+    }
+    const recheckMin = rs.busyRecheckMinutes ?? DEFAULT_REMOTE_SYNC_POLICY.busyRecheckMinutes
+    if (typeof recheckMin !== 'number' || !Number.isFinite(recheckMin) || recheckMin < 1 || recheckMin > 60) {
+      return { ok: false, reason: 'invalid_remote_sync_busy_recheck' }
+    }
+    const allowedRaw = Array.isArray(rs.allowedCommandTypes) ? rs.allowedCommandTypes : DEFAULT_REMOTE_SYNC_POLICY.allowedCommandTypes
+    const validTypes = allowedRaw.filter((t): t is RemoteSyncCommandType => t === 'FLUSH_PENDING' || t === 'RECONCILE_RETAINED')
+    if (validTypes.length !== allowedRaw.length) {
+      return { ok: false, reason: 'invalid_remote_sync_command_type' }
+    }
+    remoteSync = {
+      enabled: Boolean(rs.enabled),
+      pollIntervalMinutes: Math.round(pollMin),
+      idleGraceSeconds: Math.round(idleSec),
+      busyRecheckMinutes: Math.round(recheckMin),
+      defaultTtlMinutes: Math.max(5, Math.min(1440, Math.round(rs.defaultTtlMinutes ?? DEFAULT_REMOTE_SYNC_POLICY.defaultTtlMinutes))),
+      maxRetries: Math.max(0, Math.min(10, Math.round(rs.maxRetries ?? DEFAULT_REMOTE_SYNC_POLICY.maxRetries))),
+      allowedCommandTypes: validTypes,
+      maxBatchEvents: Math.max(1, Math.min(1000, Math.round(rs.maxBatchEvents ?? DEFAULT_REMOTE_SYNC_POLICY.maxBatchEvents))),
+      maxBatchBytes: Math.max(4096, Math.min(5 * 1024 * 1024, Math.round(rs.maxBatchBytes ?? DEFAULT_REMOTE_SYNC_POLICY.maxBatchBytes))),
+    }
+  }
+
   const compiled: TelemetryPolicyV1 = {
     schemaVersion: 1,
     policyId: p.policyId,
@@ -170,6 +209,7 @@ export function validateTelemetryPolicy(raw: unknown, nowMs = Date.now()): Polic
       acknowledgedDays: Math.round(ret.acknowledgedDays),
       diagnosticDays: typeof ret.diagnosticDays === 'number' && ret.diagnosticDays >= 1 && ret.diagnosticDays <= 90 ? Math.round(ret.diagnosticDays) : 7,
     },
+    remoteSync,
     workflowOverrides: p.workflowOverrides ? { ...p.workflowOverrides } : {},
     activeDiagnostic: activeDiagnostic ? { ...activeDiagnostic } : null,
   }

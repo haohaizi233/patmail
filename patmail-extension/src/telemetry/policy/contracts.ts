@@ -59,6 +59,32 @@ export interface TelemetryWorkflowPolicyOverride {
   diagnostic?: boolean
 }
 
+export type RemoteSyncCommandType = 'FLUSH_PENDING' | 'RECONCILE_RETAINED'
+
+export interface TelemetryPolicyRemoteSync {
+  enabled: boolean
+  pollIntervalMinutes: number
+  idleGraceSeconds: number
+  busyRecheckMinutes: number
+  defaultTtlMinutes: number
+  maxRetries: number
+  allowedCommandTypes: RemoteSyncCommandType[]
+  maxBatchEvents: number
+  maxBatchBytes: number
+}
+
+export const DEFAULT_REMOTE_SYNC_POLICY: Readonly<TelemetryPolicyRemoteSync> = Object.freeze({
+  enabled: false,
+  pollIntervalMinutes: 30,
+  idleGraceSeconds: 120,
+  busyRecheckMinutes: 5,
+  defaultTtlMinutes: 240,
+  maxRetries: 3,
+  allowedCommandTypes: ['FLUSH_PENDING'] as RemoteSyncCommandType[],
+  maxBatchEvents: 250,
+  maxBatchBytes: 256 * 1024,
+})
+
 export interface TelemetryPolicyV1 {
   schemaVersion: 1
   policyId: string
@@ -69,6 +95,7 @@ export interface TelemetryPolicyV1 {
   sync: TelemetryPolicySync
   retry: TelemetryPolicyRetry
   retention: TelemetryPolicyRetention
+  remoteSync?: TelemetryPolicyRemoteSync
   workflowOverrides?: Record<string, TelemetryWorkflowPolicyOverride>
   activeDiagnostic?: ActiveDiagnosticPolicy | null
 }
@@ -113,6 +140,7 @@ export const DEFAULT_RUNTIME_POLICY: Readonly<TelemetryPolicyV1> = Object.freeze
     acknowledgedDays: 7,
     diagnosticDays: 7,
   }),
+  remoteSync: DEFAULT_REMOTE_SYNC_POLICY,
   workflowOverrides: Object.freeze({}),
   activeDiagnostic: null,
 })

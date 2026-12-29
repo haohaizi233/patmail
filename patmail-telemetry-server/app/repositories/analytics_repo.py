@@ -1505,10 +1505,14 @@ class AnalyticsRepository:
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT measurement_classification, COUNT(*) AS cnt FROM telemetry_events "
-                    f"WHERE organization_id = ? AND event_type LIKE ? AND COALESCE(measurement_eligible, 0) = 0{dept_sql}{extra_ev}{visit_time_sql} "
+                    "WHERE organization_id = ? AND measurement_eligible = 0 "
+                    "AND event_type IN ("
+                    "'business.item.detected', 'business.item.processed', 'business.item.verified', "
+                    "'business.item.failed', 'business.item.skipped', 'business.item.pending', 'business.item.unknown'"
+                    f"){dept_sql}{extra_ev}{visit_time_sql} "
                     "GROUP BY measurement_classification"
                 ),
-                tuple([scope.organization_id, "business.item.%", *dept_params, *extra_ev_params, *visit_time_params]),
+                tuple([scope.organization_id, *dept_params, *extra_ev_params, *visit_time_params]),
             )
             inelig: dict[str, int] = {}
             for row in cur.fetchall():
@@ -1796,32 +1800,37 @@ class AnalyticsRepository:
             category=category,
         )
 
-        # Separate upload series strictly by server received_at (never mixed with occurred_at!)
+        # Separate upload series strictly by server received_at_us (pushed down to SQL range scan!)
         dept_sql, dept_params = _dept_clause(scope, "i.department_id")
+        recv_time_sql, recv_time_params = _aliased_time_sql(tr, "received_at_us", "b")
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
                 self.db.adapt_sql(
-                    "SELECT b.received_at, b.event_count FROM telemetry_batches b "
+                    "SELECT b.received_at, b.received_at_us, b.event_count FROM telemetry_batches b "
                     "JOIN installations i ON i.installation_id = b.installation_id "
-                    f"WHERE b.organization_id = ?{dept_sql} "
-                    "ORDER BY b.received_at ASC"
+                    f"WHERE b.organization_id = ?{dept_sql}{recv_time_sql} "
+                    "ORDER BY b.received_at_us ASC"
                 ),
-                tuple([scope.organization_id, *dept_params]),
+                tuple([scope.organization_id, *dept_params, *recv_time_params]),
             )
             batch_rows = [_row_to_dict(r) for r in cur.fetchall()]
 
         upload_buckets: dict[str, dict[str, Any]] = {}
         for br in batch_rows:
-            raw_recv = br.get("received_at")
-            if not raw_recv:
-                continue
-            try:
-                _dt, _c, recv_us = parse_rfc3339_utc(str(raw_recv))
-            except ValueError:
-                continue
-            if not tr.matches_us(recv_us):
-                continue
+            raw_us = br.get("received_at_us")
+            if raw_us is not None:
+                recv_us = int(raw_us)
+            else:
+                raw_recv = br.get("received_at")
+                if not raw_recv:
+                    continue
+                try:
+                    _dt, _c, recv_us = parse_rfc3339_utc(str(raw_recv))
+                except ValueError:
+                    continue
+                if not tr.matches_us(recv_us):
+                    continue
             bkey, blabel = _bucket_key(recv_us, eff_g, tr.timezone)
             if bkey not in upload_buckets:
                 upload_buckets[bkey] = {"bucket": bkey, "label": blabel, "receivedEvents": 0, "batchCount": 0}

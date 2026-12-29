@@ -257,8 +257,12 @@ def test_t01_zero_accepted_batch_with_forged_receipt_is_rejected_across_all_view
     assert dev1["reasonLabelZh"] == REASON_LABELS_ZH["server_batch_zero_accepted"]
 
     # 2. reconciliation agrees for dev-1
-    win_start_iso = (datetime.fromisoformat(win_iso.replace("Z", "+00:00")) - timedelta(minutes=12)).isoformat().replace("+00:00", "Z")
-    win_end_iso = (datetime.fromisoformat(win_start_iso.replace("Z", "+00:00")) + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    win_start_iso = (
+        (datetime.fromisoformat(win_iso.replace("Z", "+00:00")) - timedelta(minutes=12)).isoformat().replace("+00:00", "Z")
+    )
+    win_end_iso = (
+        (datetime.fromisoformat(win_start_iso.replace("Z", "+00:00")) + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    )
     rec = client.get(
         "/api/v1/reconciliation",
         params={

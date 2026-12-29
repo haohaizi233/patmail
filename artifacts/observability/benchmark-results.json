@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-25T09:38:47.151Z",
+  "generatedAt": "2026-12-29T04:18:23.595Z",
   "env": {
     "node": "v26.13.0",
     "platform": "win32 x64",
@@ -14,15 +14,15 @@
   "collectionGate200OverridesMs": {
     "samples": 9500,
     "p50": 0.0002,
-    "p95": 0.0003,
-    "p99": 0.0005,
+    "p95": 0.0004,
+    "p99": 0.0008,
     "checksum": 10000
   },
   "discoveryColdCompileMs": {
-    "21": 0.307,
+    "21": 0.37,
     "67": 0.077,
-    "117": 0.082,
-    "217": 0.145
+    "117": 0.089,
+    "217": 0.151
   },
   "measurementNormalizeMs": {
     "samples": 4500,

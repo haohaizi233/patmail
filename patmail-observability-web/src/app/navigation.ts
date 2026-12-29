@@ -115,6 +115,14 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         requiredPermission: 'installations:read',
       },
       {
+        id: 'remote-sync',
+        path: '/remote-sync',
+        label: '远程同步任务',
+        subtitle: '空闲触发的待传清空、保留期对账与执行状态跟踪',
+        icon: 'reconciliation',
+        requiredPermission: 'remote_sync:summary:read',
+      },
+      {
         id: 'reconciliation',
         path: '/reconciliation',
         label: '数据对账',

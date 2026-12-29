@@ -317,6 +317,7 @@ export class TelemetryPolicyManager {
     this.lastCheckAtMs = this.now()
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
+      'X-PatMail-Client-Capabilities': 'remote_sync_v1',
     }
     if (this.currentPolicy.etag) {
       headers['If-None-Match'] = this.currentPolicy.etag

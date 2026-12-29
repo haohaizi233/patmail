@@ -20,6 +20,12 @@ import {
   type TelemetryReleaseInfo,
   type WorkflowRunStateRecord,
 } from '../contracts/events'
+import type {
+  RemoteCommandCohortRecord,
+  RemoteCommandEventFilter,
+  RemoteCommandStateRecord,
+  RetainedEventRef,
+} from '../remote/contracts'
 import { sanitizeTelemetryEvent, validateEventSize } from '../redaction/sanitizer'
 
 const RECOVERABLE_COMPAT_ERROR_CODES = new Set([
@@ -113,6 +119,26 @@ const STORE_INSTALLATIONS = 'installations'
 const STORE_RUN_STATE = 'workflow_run_state'
 const STORE_DEAD_LETTER = 'dead_letter_events'
 const STORE_STORAGE_HEALTH = 'storage_health'
+const STORE_REMOTE_COHORTS = 'remote_command_cohorts'
+const STORE_REMOTE_STATE = 'remote_command_state'
+
+function matchesRemoteEventFilter(rec: OutboxRecord, filter?: RemoteCommandEventFilter | null): boolean {
+  if (!filter) return true
+  if (Array.isArray(filter.workflowIds) && filter.workflowIds.length > 0) {
+    const wfId = rec.event.workflow?.workflowId
+    if (!wfId || !filter.workflowIds.includes(wfId)) return false
+  }
+  const occMs = Date.parse(rec.event.occurredAt)
+  if (filter.occurredFrom) {
+    const fromMs = Date.parse(filter.occurredFrom)
+    if (!Number.isFinite(occMs) || !Number.isFinite(fromMs) || occMs < fromMs) return false
+  }
+  if (filter.occurredTo) {
+    const toMs = Date.parse(filter.occurredTo)
+    if (!Number.isFinite(occMs) || !Number.isFinite(toMs) || occMs >= toMs) return false
+  }
+  return true
+}
 
 function randomUuid(): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
@@ -240,6 +266,12 @@ export class TelemetryOutboxStore {
           }
           if (!db.objectStoreNames.contains(STORE_STORAGE_HEALTH)) {
             db.createObjectStore(STORE_STORAGE_HEALTH, { keyPath: 'id' })
+          }
+          if (!db.objectStoreNames.contains(STORE_REMOTE_COHORTS)) {
+            db.createObjectStore(STORE_REMOTE_COHORTS, { keyPath: 'commandId' })
+          }
+          if (!db.objectStoreNames.contains(STORE_REMOTE_STATE)) {
+            db.createObjectStore(STORE_REMOTE_STATE, { keyPath: 'id' })
           }
         }
         request.onsuccess = () => {
@@ -773,6 +805,9 @@ export class TelemetryOutboxStore {
     excludeBindingKeys?: ReadonlySet<string>
     maxScanRecords?: number
     startAfterSequence?: number
+    allowedEventIds?: ReadonlySet<string>
+    maxSequence?: number
+    eventFilter?: RemoteCommandEventFilter | null
   }): Promise<ClaimPendingBatchStepResult> {
     const nowMs = options.nowMs ?? this.now()
     const leaseMs = options.leaseMs ?? TELEMETRY_DEFAULT_LEASE_MS
@@ -830,7 +865,19 @@ export class TelemetryOutboxStore {
         }
         const rec = cursor.value as OutboxRecord
         lastScannedSeq = rec.sequence
+        if (options.maxSequence !== undefined && rec.sequence > options.maxSequence) {
+          resolve()
+          return
+        }
         if (rec.status !== 'pending') {
+          cursor.continue()
+          return
+        }
+        if (options.allowedEventIds && !options.allowedEventIds.has(rec.eventId)) {
+          cursor.continue()
+          return
+        }
+        if (options.eventFilter && !matchesRemoteEventFilter(rec, options.eventFilter)) {
           cursor.continue()
           return
         }
@@ -1586,5 +1633,292 @@ export class TelemetryOutboxStore {
     await txDone(tx)
     all.sort((a, b) => b.updatedAtMs - a.updatedAtMs)
     return all.slice(0, Math.max(1, Math.min(limit, 500)))
+  }
+
+  // --- Phase 12.4 Remote Sync Command Cohorts & Retained Reconciliation ---
+
+  async getRemoteCommandState(): Promise<RemoteCommandStateRecord> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_REMOTE_STATE], 'readonly')
+    const existing = await reqPromise(
+      tx.objectStore(STORE_REMOTE_STATE).get('singleton') as IDBRequest<RemoteCommandStateRecord | undefined>,
+    )
+    await txDone(tx)
+    return existing ?? {
+      id: 'singleton',
+      nextPollAtMs: 0,
+      progressSeq: 0,
+      consecutivePollFailures: 0,
+      activeCommand: null,
+      pendingClaimRequestId: null,
+      pendingFinish: null,
+      lastCompletedSummary: null,
+    }
+  }
+
+  async updateRemoteCommandState(patch: Partial<Omit<RemoteCommandStateRecord, 'id'>>): Promise<RemoteCommandStateRecord> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_REMOTE_STATE], 'readwrite')
+    const store = tx.objectStore(STORE_REMOTE_STATE)
+    const current = (await reqPromise(store.get('singleton') as IDBRequest<RemoteCommandStateRecord | undefined>)) ?? {
+      id: 'singleton',
+      nextPollAtMs: 0,
+      progressSeq: 0,
+      consecutivePollFailures: 0,
+      activeCommand: null,
+      pendingClaimRequestId: null,
+      pendingFinish: null,
+      lastCompletedSummary: null,
+    }
+    const next: RemoteCommandStateRecord = { ...current, ...patch, id: 'singleton' }
+    store.put(next)
+    await txDone(tx)
+    return next
+  }
+
+  async getRemoteCommandCohort(commandId: string): Promise<RemoteCommandCohortRecord | null> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_REMOTE_COHORTS], 'readonly')
+    const rec = await reqPromise(
+      tx.objectStore(STORE_REMOTE_COHORTS).get(commandId) as IDBRequest<RemoteCommandCohortRecord | undefined>,
+    )
+    await txDone(tx)
+    return rec ?? null
+  }
+
+  /**
+   * Freeze an immutable filtered cohort for FLUSH_PENDING without scanning acknowledged rows.
+   * Persists durable evidence in `remote_command_cohorts` so ackRetentionMs=0 cannot erase settlement proof (T19).
+   */
+  async captureFilteredCohort(
+    commandId: string,
+    filter: RemoteCommandEventFilter,
+    nowMs = this.now(),
+  ): Promise<RemoteCommandCohortRecord> {
+    const existing = await this.getRemoteCommandCohort(commandId)
+    if (existing) return existing
+
+    await this.recoverExpiredLeases(nowMs)
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS, STORE_REMOTE_COHORTS], 'readwrite')
+    const evStore = tx.objectStore(STORE_EVENTS)
+    const cohortStore = tx.objectStore(STORE_REMOTE_COHORTS)
+    const index = evStore.index('by_status_sequence')
+
+    const targetEventIds: string[] = []
+    let highWaterSeq = 0
+    let blockingInFlightCount = 0
+    let quarantinedMatchingCount = 0
+
+    const scanStatus = (status: 'pending' | 'in_flight' | 'quarantined') =>
+      new Promise<void>((resolve, reject) => {
+        const range =
+          typeof IDBKeyRange !== 'undefined'
+            ? IDBKeyRange.bound([status, -Infinity], [status, Infinity])
+            : undefined
+        const req = index.openCursor(range)
+        req.onerror = () => reject(req.error ?? new Error('cohort_scan_failed'))
+        req.onsuccess = () => {
+          const cursor = req.result
+          if (!cursor) {
+            resolve()
+            return
+          }
+          const rec = cursor.value as OutboxRecord
+          if (rec.status === status && matchesRemoteEventFilter(rec, filter)) {
+            if (status === 'pending') {
+              targetEventIds.push(rec.eventId)
+              if (rec.sequence > highWaterSeq) highWaterSeq = rec.sequence
+            } else if (status === 'in_flight') {
+              blockingInFlightCount += 1
+            } else if (status === 'quarantined') {
+              quarantinedMatchingCount += 1
+            }
+          }
+          cursor.continue()
+        }
+      })
+
+    await scanStatus('pending')
+    await scanStatus('in_flight')
+    await scanStatus('quarantined')
+
+    const cohort: RemoteCommandCohortRecord = {
+      commandId,
+      filter,
+      highWaterSeq,
+      targetEventIds,
+      targetCount: targetEventIds.length,
+      blockingInFlightCount,
+      quarantinedMatchingCount,
+      settledAcceptedIds: [],
+      settledDuplicateIds: [],
+      settledQuarantinedIds: [],
+      physicalAttempts: 0,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    }
+    cohortStore.put(cohort)
+    await txDone(tx)
+    return cohort
+  }
+
+  /**
+   * Persist settlement evidence into `remote_command_cohorts` BEFORE pruneAcknowledged() runs.
+   */
+  async recordCohortSettlement(
+    commandId: string,
+    result: {
+      acceptedEventIds: readonly string[]
+      duplicateEventIds: readonly string[]
+      quarantinedEventIds?: readonly string[]
+    },
+    nowMs = this.now(),
+  ): Promise<RemoteCommandCohortRecord | null> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_REMOTE_COHORTS], 'readwrite')
+    const store = tx.objectStore(STORE_REMOTE_COHORTS)
+    const cur = await reqPromise(store.get(commandId) as IDBRequest<RemoteCommandCohortRecord | undefined>)
+    if (!cur) {
+      await txDone(tx)
+      return null
+    }
+    const accSet = new Set(cur.settledAcceptedIds)
+    const dupSet = new Set(cur.settledDuplicateIds)
+    const quarSet = new Set(cur.settledQuarantinedIds)
+    for (const id of result.acceptedEventIds) {
+      if (!dupSet.has(id)) accSet.add(id)
+    }
+    for (const id of result.duplicateEventIds) {
+      if (!accSet.has(id)) dupSet.add(id)
+    }
+    for (const id of result.quarantinedEventIds ?? []) {
+      quarSet.add(id)
+    }
+    const next: RemoteCommandCohortRecord = {
+      ...cur,
+      settledAcceptedIds: [...accSet],
+      settledDuplicateIds: [...dupSet],
+      settledQuarantinedIds: [...quarSet],
+      physicalAttempts: cur.physicalAttempts + 1,
+      updatedAtMs: nowMs,
+    }
+    store.put(next)
+    await txDone(tx)
+    return next
+  }
+
+  /**
+   * Bounded cursor scan of locally retained events (`pending` + `acknowledged`) matching filter.
+   * Never mutates `acknowledged` back to `pending` and never includes `quarantined` records.
+   */
+  async scanRetainedEventRefsPage(options: {
+    filter: RemoteCommandEventFilter
+    afterSequence?: number
+    pageSize?: number
+  }): Promise<{ refs: RetainedEventRef[]; nextAfterSequence: number; done: boolean; oldestRetainedAtMs?: number }> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS], 'readonly')
+    const index = tx.objectStore(STORE_EVENTS).index('by_sequence')
+    const startSeq = Math.max(0, options.afterSequence ?? 0)
+    const pageSize = Math.max(1, Math.min(options.pageSize ?? 200, 500))
+    const range =
+      typeof IDBKeyRange !== 'undefined' && startSeq > 0
+        ? IDBKeyRange.lowerBound(startSeq, true)
+        : undefined
+    const refs: RetainedEventRef[] = []
+    let lastSeq = startSeq
+    let done = true
+    let oldestRetainedAtMs: number | undefined
+
+    await new Promise<void>((resolve, reject) => {
+      const req = index.openCursor(range)
+      req.onerror = () => reject(req.error ?? new Error('retained_scan_failed'))
+      req.onsuccess = () => {
+        const cursor = req.result
+        if (!cursor) {
+          done = true
+          resolve()
+          return
+        }
+        const rec = cursor.value as OutboxRecord
+        lastSeq = rec.sequence
+        const occMs = Date.parse(rec.event.occurredAt)
+        if (Number.isFinite(occMs) && (oldestRetainedAtMs === undefined || occMs < oldestRetainedAtMs)) {
+          oldestRetainedAtMs = occMs
+        }
+        if ((rec.status === 'pending' || rec.status === 'acknowledged') && matchesRemoteEventFilter(rec, options.filter)) {
+          refs.push({
+            eventId: rec.eventId,
+            occurredAt: rec.event.occurredAt,
+            ...(rec.event.workflow?.workflowId ? { workflowId: rec.event.workflow.workflowId } : {}),
+            sequence: rec.sequence,
+          })
+          if (refs.length >= pageSize) {
+            done = false
+            resolve()
+            return
+          }
+        }
+        cursor.continue()
+      }
+    })
+    await txDone(tx)
+    return { refs, nextAfterSequence: lastSeq, done, oldestRetainedAtMs }
+  }
+
+  /**
+   * Build an isolated repair batch strictly for server-proven recoverable missing event IDs.
+   * Keeps original eventId and catalogBinding intact without bulk-resetting acknowledged records to pending.
+   */
+  async claimExplicitEventIdsForRepair(
+    eventIds: readonly string[],
+    nowMs = this.now(),
+  ): Promise<ClaimBatchResult | null> {
+    if (eventIds.length === 0) return null
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS, STORE_BATCHES, STORE_INSTALLATIONS], 'readwrite')
+    const eventStore = tx.objectStore(STORE_EVENTS)
+    const batchStore = tx.objectStore(STORE_BATCHES)
+    const instStore = tx.objectStore(STORE_INSTALLATIONS)
+    const inst = await reqPromise(instStore.get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    if (!inst) {
+      await txDone(tx)
+      return null
+    }
+    const chosen: OutboxRecord[] = []
+    for (const eid of Array.from(new Set(eventIds))) {
+      const rec = await reqPromise(eventStore.get(eid) as IDBRequest<OutboxRecord | undefined>)
+      if (rec && (rec.status === 'acknowledged' || rec.status === 'pending')) {
+        chosen.push(rec)
+      }
+    }
+    if (chosen.length === 0) {
+      await txDone(tx)
+      return null
+    }
+    chosen.sort((a, b) => a.sequence - b.sequence)
+    const batchId = randomUuid()
+    const batchBinding = resolveEventCatalogBinding(chosen[0].catalogBinding, chosen[0].catalogRef)
+    const batch: SyncBatchRecord = {
+      batchId,
+      installationId: inst.installationId,
+      firstSequence: chosen[0].sequence,
+      lastSequence: chosen[chosen.length - 1].sequence,
+      eventIds: chosen.map(r => r.eventId),
+      status: 'in_flight',
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      attemptCount: 1,
+      catalogBinding: batchBinding,
+      ...(batchBinding.state === 'known' && batchBinding.ref ? { catalogRef: { ...batchBinding.ref } } : {}),
+    }
+    batchStore.put(batch)
+    await txDone(tx)
+    return {
+      batch,
+      events: chosen.map(r => r.event),
+      records: chosen,
+    }
   }
 }

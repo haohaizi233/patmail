@@ -6,8 +6,8 @@ import { useSession } from './useSession'
  * Authorization is ALWAYS enforced server-side.
  */
 const ROLE_PERMISSIONS: Record<string, ReadonlySet<string>> = {
-  enterprise_manager: new Set(['metrics:read', 'efficiency:read', 'policy:read']),
-  department_manager: new Set(['metrics:read', 'efficiency:read']),
+  enterprise_manager: new Set(['metrics:read', 'efficiency:read', 'policy:read', 'remote_sync:summary:read']),
+  department_manager: new Set(['metrics:read', 'efficiency:read', 'remote_sync:summary:read', 'remote_sync:devices:read']),
   developer: new Set([
     'metrics:read',
     'runs:read',
@@ -18,6 +18,11 @@ const ROLE_PERMISSIONS: Record<string, ReadonlySet<string>> = {
     'policy:read',
     'diagnostics:write',
     'reconciliation:read',
+    'remote_sync:summary:read',
+    'remote_sync:devices:read',
+    'remote_sync:create_single',
+    'remote_sync:cancel',
+    'remote_sync:retry',
   ]),
   system_admin: new Set([
     'metrics:read',
@@ -35,8 +40,25 @@ const ROLE_PERMISSIONS: Record<string, ReadonlySet<string>> = {
     'policy:write',
     'diagnostics:write',
     'reconciliation:read',
+    'remote_sync:summary:read',
+    'remote_sync:devices:read',
+    'remote_sync:create_single',
+    'remote_sync:create_batch',
+    'remote_sync:create_org_all',
+    'remote_sync:reconcile',
+    'remote_sync:cancel',
+    'remote_sync:retry',
+    'remote_sync:export',
   ]),
-  auditor: new Set(['audit:read', 'metrics:read', 'policy:read', 'reconciliation:read']),
+  auditor: new Set([
+    'audit:read',
+    'metrics:read',
+    'policy:read',
+    'reconciliation:read',
+    'remote_sync:summary:read',
+    'remote_sync:devices:read',
+    'remote_sync:export',
+  ]),
 }
 
 export function usePermissions() {
@@ -63,6 +85,15 @@ export function usePermissions() {
   const canReadPolicy = computed(() => hasPermission('policy:read'))
   const canWritePolicy = computed(() => hasPermission('policy:write'))
   const canWriteDiagnostics = computed(() => hasPermission('diagnostics:write'))
+  const canReadRemoteSyncSummary = computed(() => hasPermission('remote_sync:summary:read'))
+  const canReadRemoteSyncDevices = computed(() => hasPermission('remote_sync:devices:read'))
+  const canCreateSingleRemoteSync = computed(() => hasPermission('remote_sync:create_single'))
+  const canCreateBatchRemoteSync = computed(() => hasPermission('remote_sync:create_batch'))
+  const canCreateOrgRemoteSync = computed(() => hasPermission('remote_sync:create_org_all'))
+  const canCreateReconcile = computed(() => hasPermission('remote_sync:reconcile'))
+  const canCancelRemoteSync = computed(() => hasPermission('remote_sync:cancel'))
+  const canRetryRemoteSync = computed(() => hasPermission('remote_sync:retry'))
+  const canExportRemoteSync = computed(() => hasPermission('remote_sync:export'))
 
   return {
     roles,
@@ -81,5 +112,14 @@ export function usePermissions() {
     canReadPolicy,
     canWritePolicy,
     canWriteDiagnostics,
+    canReadRemoteSyncSummary,
+    canReadRemoteSyncDevices,
+    canCreateSingleRemoteSync,
+    canCreateBatchRemoteSync,
+    canCreateOrgRemoteSync,
+    canCreateReconcile,
+    canCancelRemoteSync,
+    canRetryRemoteSync,
+    canExportRemoteSync,
   }
 }

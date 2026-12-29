@@ -108,12 +108,14 @@ class BatchRequest(BaseModel):
     catalogDigest: str | None = Field(default=None, max_length=128)
     extensionVersion: str | None = Field(default=None, max_length=32)
     catalogIdentityState: Literal["known", "legacy_unknown", "capture_unavailable", "invalid_reference"] | None = None
-    syncTrigger: Literal["scheduled", "alarm", "auto", "retry", "catchup", "manual", "unknown"] | None = None
+    syncTrigger: Literal["scheduled", "alarm", "auto", "retry", "catchup", "manual", "remote_command", "unknown"] | None = None
     queueRemaining: int | None = Field(default=None, ge=0)
     syncSessionId: str | None = Field(default=None, max_length=96)
-    rootTrigger: Literal["scheduled", "manual", "catchup", "unknown"] | None = None
+    rootTrigger: Literal["scheduled", "manual", "catchup", "remote_command", "unknown"] | None = None
     parentSyncSessionId: str | None = Field(default=None, max_length=96)
     retryOfSessionId: str | None = Field(default=None, max_length=96)
+    commandId: str | None = Field(default=None, max_length=96)
+    leaseGeneration: int | None = Field(default=None, ge=1)
     policyRevision: int | None = Field(default=None, ge=0)
     effectiveWindow: dict[str, str] | None = None
     cohortHighWaterSeq: int | None = Field(default=None, ge=0)
@@ -126,10 +128,12 @@ class SyncSessionReceiptRequest(BaseModel):
     installationId: str = Field(min_length=1, max_length=96)
     policyId: str | None = Field(default=None, max_length=80)
     policyRevision: int | None = Field(default=None, ge=0)
-    trigger: Literal["scheduled", "manual", "retry", "catchup", "unknown"] = "unknown"
-    rootTrigger: Literal["scheduled", "manual", "catchup", "unknown"] | None = None
+    trigger: Literal["scheduled", "manual", "retry", "catchup", "remote_command", "unknown"] = "unknown"
+    rootTrigger: Literal["scheduled", "manual", "catchup", "remote_command", "unknown"] | None = None
     parentSyncSessionId: str | None = Field(default=None, max_length=96)
     retryOfSessionId: str | None = Field(default=None, max_length=96)
+    commandId: str | None = Field(default=None, max_length=96)
+    leaseGeneration: int | None = Field(default=None, ge=1)
     windowDate: str | None = Field(default=None, max_length=16)
     windowStart: str | None = Field(default=None, max_length=16)
     windowEnd: str | None = Field(default=None, max_length=16)
@@ -328,6 +332,25 @@ class PolicyWorkflowOverride(BaseModel):
     diagnostic: bool | None = None
 
 
+def _default_allowed_command_types() -> list[Literal["FLUSH_PENDING", "RECONCILE_RETAINED"]]:
+    return ["FLUSH_PENDING"]
+
+
+class PolicyRemoteSyncConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    pollIntervalMinutes: int = Field(default=30, ge=5, le=240)
+    idleGraceSeconds: int = Field(default=120, ge=10, le=1800)
+    busyRecheckMinutes: int = Field(default=5, ge=1, le=60)
+    defaultTtlMinutes: int = Field(default=240, ge=5, le=1440)
+    maxRetries: int = Field(default=3, ge=0, le=10)
+    allowedCommandTypes: list[Literal["FLUSH_PENDING", "RECONCILE_RETAINED"]] = Field(
+        default_factory=_default_allowed_command_types, max_length=5
+    )
+    maxBatchEvents: int = Field(default=250, ge=1, le=1000)
+    maxBatchBytes: int = Field(default=262_144, ge=4096, le=5_242_880)
+
+
 class PolicyDraftCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     policyId: str = Field(default="enterprise-default", pattern=r"^[a-zA-Z0-9._-]{2,80}$")
@@ -337,6 +360,7 @@ class PolicyDraftCreate(BaseModel):
     sync: PolicySyncConfig = Field(default_factory=PolicySyncConfig)
     retry: PolicyRetryConfig = Field(default_factory=PolicyRetryConfig)
     retention: PolicyRetentionConfig = Field(default_factory=PolicyRetentionConfig)
+    remoteSync: PolicyRemoteSyncConfig | None = None
     workflowOverrides: dict[str, PolicyWorkflowOverride] = Field(default_factory=dict)
     notes: str | None = Field(default=None, max_length=256)
 

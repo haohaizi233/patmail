@@ -145,8 +145,18 @@ ALLOWED_ATTRIBUTE_KEYS = {
 }
 
 ROLE_PERMISSIONS: dict[str, set[str]] = {
-    "enterprise_manager": {"metrics:read", "efficiency:read", "policy:read"},
-    "department_manager": {"metrics:read", "efficiency:read"},
+    "enterprise_manager": {
+        "metrics:read",
+        "efficiency:read",
+        "policy:read",
+        "remote_sync:summary:read",
+    },
+    "department_manager": {
+        "metrics:read",
+        "efficiency:read",
+        "remote_sync:summary:read",
+        "remote_sync:devices:read",
+    },
     "developer": {
         "metrics:read",
         "runs:read",
@@ -157,6 +167,11 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "policy:read",
         "diagnostics:write",
         "reconciliation:read",
+        "remote_sync:summary:read",
+        "remote_sync:devices:read",
+        "remote_sync:create_single",
+        "remote_sync:cancel",
+        "remote_sync:retry",
     },
     "system_admin": {
         "metrics:read",
@@ -174,8 +189,25 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "policy:write",
         "diagnostics:write",
         "reconciliation:read",
+        "remote_sync:summary:read",
+        "remote_sync:devices:read",
+        "remote_sync:create_single",
+        "remote_sync:create_batch",
+        "remote_sync:create_org_all",
+        "remote_sync:reconcile",
+        "remote_sync:cancel",
+        "remote_sync:retry",
+        "remote_sync:export",
     },
-    "auditor": {"audit:read", "metrics:read", "policy:read", "reconciliation:read"},
+    "auditor": {
+        "audit:read",
+        "metrics:read",
+        "policy:read",
+        "reconciliation:read",
+        "remote_sync:summary:read",
+        "remote_sync:devices:read",
+        "remote_sync:export",
+    },
 }
 
 
