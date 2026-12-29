@@ -11,6 +11,12 @@ const repoRoot = resolve(import.meta.dirname, '../../..')
 const webDist = resolve(repoRoot, 'patmail-observability-web/dist')
 const outDir = resolve(repoRoot, 'artifacts/observability/phase12-1')
 const shotDir = join(outDir, 'screenshots')
+const gateManifestPath = resolve(repoRoot, 'patmail-extension/ci/observability-gate-manifest.json')
+const gateManifest = JSON.parse(await readFile(gateManifestPath, 'utf8'))
+const phase121Manifest = gateManifest.phase12_1
+const expectedScreenshotCount =
+  phase121Manifest.screenshotPages.length * phase121Manifest.screenshotViewports.length +
+  (phase121Manifest.extraScreenshots?.length ?? 0)
 const gitSha = process.env.GITHUB_SHA || 'local'
 const envName = process.env.CI ? 'ci' : 'local'
 const nowIso = () => new Date().toISOString()
@@ -494,21 +500,7 @@ const server = createServer(async (req, res) => {
 await new Promise(r => server.listen(0, '127.0.0.1', r))
 const baseUrl = `http://127.0.0.1:${server.address().port}`
 
-const screenshotDefs = [
-  ['01-overview', '#/overview'],
-  ['02-workflow-efficiency', '#/workflows'],
-  ['03-workflow-detail', '#/workflows/publicationIntake'],
-  ['04-department-analytics', '#/departments'],
-  ['05-efficiency-baselines', '#/baselines'],
-  ['06-workflow-runs', '#/runs'],
-  ['07-run-waterfall', '#/trace/inst-pilot-01/run-demo-001'],
-  ['08-error-analytics', '#/errors'],
-  ['09-error-detail', '#/errors'],
-  ['10-version-regression', '#/releases'],
-  ['11-installation-health', '#/installations'],
-  ['12-reconciliation', '#/reconciliation'],
-  ['13-telemetry-policy', '#/policies'],
-]
+const screenshotDefs = phase121Manifest.screenshotPages.map(page => [page.slug, page.route])
 
 const consoleErrors = []
 const pageErrors = []
@@ -1097,11 +1089,15 @@ try {
       passed: bundle.chunkCount >= 1 && bundle.totalJs > 0,
     }),
     'visual-regression.json': makeArtifact('visual-regression', {
-      expected: { screenshotCount: 27, consoleErrors: 0, pageErrors: 0, overflowIssues: 0 },
+      expected: { screenshotCount: expectedScreenshotCount, consoleErrors: 0, pageErrors: 0, overflowIssues: 0 },
       actual: { screenshotCount: capturedShots.length, consoleErrors: consoleErrors.length, pageErrors: pageErrors.length, overflowIssues },
       assertionCount: 4,
-      passed: capturedShots.length === 27 && consoleErrors.length === 0 && pageErrors.length === 0 && overflowIssues.length === 0,
+      passed: capturedShots.length === expectedScreenshotCount && consoleErrors.length === 0 && pageErrors.length === 0 && overflowIssues.length === 0,
     }),
+  }
+
+  for (const requiredName of phase121Manifest.requiredArtifacts) {
+    assert.ok(Object.prototype.hasOwnProperty.call(artifacts, requiredName), `Missing generated Phase 12.1 artifact: ${requiredName}`)
   }
 
   for (const [fname, doc] of Object.entries(artifacts)) {

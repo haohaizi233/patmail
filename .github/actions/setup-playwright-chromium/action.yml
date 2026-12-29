@@ -1,0 +1,30 @@
+name: Setup Playwright Chromium
+description: >
+  跨平台（Linux / Windows）缓存并安装 Playwright 锁定版本的 Chromium。
+  Linux 环境执行系统依赖安装（带超时重试）；缓存命中时跳过浏览器二进制下载。
+inputs:
+  working-directory:
+    description: 包含 playwright 依赖与 package.json 的目录
+    required: false
+    default: patmail-extension
+runs:
+  using: composite
+  steps:
+    - name: 缓存 Playwright 浏览器
+      id: playwright-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/ms-playwright
+          ~/AppData/Local/ms-playwright
+        key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
+    - name: 安装 Linux 浏览器系统依赖（带重试）
+      if: runner.os == 'Linux'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: timeout 180 npx playwright install-deps chromium || timeout 180 npx playwright install-deps chromium
+    - name: 安装 Chromium（缓存未命中时）
+      if: steps.playwright-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: npx playwright install chromium

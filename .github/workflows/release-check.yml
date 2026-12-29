@@ -46,13 +46,7 @@ jobs:
         run: node scripts/ci/ci-check.mjs --steps build,manifest,dist
       - name: 密钥扫描与许可策略（交付前最后一次）
         run: node scripts/ci/ci-check.mjs --steps secrets,licenses
-      - name: 缓存 Playwright 浏览器
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
-      - name: 安装 Chromium
-        run: npx playwright install --with-deps chromium
+      - uses: ./.github/actions/setup-playwright-chromium
       - name: E2E Smoke
         run: node scripts/ci/run-e2e.mjs smoke
       - name: 打包源码与交付件（bsdtar 生成 zip）

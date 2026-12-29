@@ -839,7 +839,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const catalogPath = getArgValue(args, '--required-workflows-from-catalog')
   const requiredWorkflowsArg = getArgValue(args, '--required-workflows')
   const requiredBrowserArg = getArgValue(args, '--required-browser-workflows')
+  const requiredBrowserManifestPath = getArgValue(args, '--required-browser-workflows-from-manifest')
   const requiredScenariosArg = getArgValue(args, '--required-scenarios')
+  const requiredScenariosFromContracts = args.includes('--required-scenarios-from-contracts')
   const scenarioContractsPath = getArgValue(args, '--scenario-contracts')
   const allowedJobsArg = getArgValue(args, '--allowed-jobs')
   const allowedServerJobsArg = getArgValue(args, '--allowed-server-jobs')
@@ -864,6 +866,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     '--required-workflows-from-catalog',
     '--required-workflows',
     '--required-browser-workflows',
+    '--required-browser-workflows-from-manifest',
     '--required-scenarios',
     '--scenario-contracts',
     '--allowed-jobs',
@@ -889,18 +892,70 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const fromCat = (catDoc.workflows || []).map(w => String(w.workflowId || '')).filter(Boolean)
     requiredWorkflowIds = [...new Set([...requiredWorkflowIds, ...fromCat])]
   }
-  const requiredBrowserWorkflowIds = requiredBrowserArg
+  let scenarioContracts = null
+  if (scenarioContractsPath) {
+    if (!existsSync(scenarioContractsPath)) {
+      console.error(
+        `Observability evidence merge gate FAILED: missing scenario contracts file ${scenarioContractsPath}`,
+      )
+      process.exit(1)
+    }
+    scenarioContracts = JSON.parse(readFileSync(scenarioContractsPath, 'utf8'))
+  }
+
+  let requiredBrowserWorkflowIds = requiredBrowserArg
     ? requiredBrowserArg
         .split(',')
         .map(s => s.trim())
         .filter(Boolean)
     : []
-  const requiredScenarioIds = requiredScenariosArg
+  let requiredScenarioIds = requiredScenariosArg
     ? requiredScenariosArg
         .split(',')
         .map(s => s.trim())
         .filter(Boolean)
     : []
+  if (requiredScenariosFromContracts) {
+    if (!scenarioContracts || !Array.isArray(scenarioContracts.scenarios) || scenarioContracts.scenarios.length === 0) {
+      console.error(
+        'Observability evidence merge gate FAILED: --required-scenarios-from-contracts requires a valid --scenario-contracts with non-empty scenarios',
+      )
+      process.exit(1)
+    }
+    const fromContracts = scenarioContracts.scenarios
+      .map(s => String(s?.scenarioId || '').trim())
+      .filter(Boolean)
+    requiredScenarioIds = [...new Set([...requiredScenarioIds, ...fromContracts])]
+  }
+  if (requiredBrowserManifestPath) {
+    if (!existsSync(requiredBrowserManifestPath)) {
+      console.error(
+        `Observability evidence merge gate FAILED: missing manifest file ${requiredBrowserManifestPath}`,
+      )
+      process.exit(1)
+    }
+    if (!scenarioContracts || !Array.isArray(scenarioContracts.scenarios)) {
+      console.error(
+        'Observability evidence merge gate FAILED: --required-browser-workflows-from-manifest requires --scenario-contracts',
+      )
+      process.exit(1)
+    }
+    const manifestDoc = JSON.parse(readFileSync(requiredBrowserManifestPath, 'utf8'))
+    const minCount = Number(manifestDoc.minScenarioContractCount ?? 0)
+    if (Number.isFinite(minCount) && scenarioContracts.scenarios.length < minCount) {
+      console.error(
+        `Observability evidence merge gate FAILED: scenario contract count ${scenarioContracts.scenarios.length} < minScenarioContractCount ${minCount} (possible contract deletion downgrade)`,
+      )
+      process.exit(1)
+    }
+    const syntheticSet = new Set((manifestDoc.syntheticWorkflowIds || []).map(String))
+    const fromExtra = (manifestDoc.extraRequiredBrowserWorkflows || []).map(s => String(s || '').trim()).filter(Boolean)
+    const fromContractsWf = scenarioContracts.scenarios
+      .filter(s => s?.requiredLayer === 'browser-e2e' && s?.workflowId && !syntheticSet.has(String(s.workflowId)))
+      .map(s => String(s.workflowId).trim())
+      .filter(Boolean)
+    requiredBrowserWorkflowIds = [...new Set([...requiredBrowserWorkflowIds, ...fromExtra, ...fromContractsWf])].sort()
+  }
   const allowedJobs = allowedJobsArg
     ? allowedJobsArg
         .split(',')
@@ -947,17 +1002,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   if (parseErrors.length > 0) {
     console.error('Observability evidence merge gate FAILED:\n- ' + parseErrors.join('\n- '))
     process.exit(1)
-  }
-
-  let scenarioContracts = null
-  if (scenarioContractsPath) {
-    if (!existsSync(scenarioContractsPath)) {
-      console.error(
-        `Observability evidence merge gate FAILED: missing scenario contracts file ${scenarioContractsPath}`,
-      )
-      process.exit(1)
-    }
-    scenarioContracts = JSON.parse(readFileSync(scenarioContractsPath, 'utf8'))
   }
 
   const res = mergeObservabilityEvidence(docs, {

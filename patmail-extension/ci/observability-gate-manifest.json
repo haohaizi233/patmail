@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "catalogPath": "patmail-telemetry-server/app/catalog/measurement-catalog.json",
+  "scenarioContractsPath": "patmail-extension/scripts/ci/observability-scenario-contracts.json",
+  "syntheticWorkflowIds": ["synthetic-observability-workflow"],
+  "extraRequiredBrowserWorkflows": ["monthlyReport"],
+  "minScenarioContractCount": 9,
+  "r52f": {
+    "requiredArtifacts": [
+      "coverage/r52f-independent-scope.json",
+      "postgres/r52f-time-scope.json",
+      "postgres/r52f-pg16-explain.json",
+      "postgres/r52f-child-sql.json",
+      "r52f/r52f-chromium-idb.json",
+      "r52f-sdk/r52f-sdk-1000.json",
+      "r52f-sdk/r52f-sdk-10000.json",
+      "r52f-sdk/r52f-sdk-50000.json",
+      "r52f-sdk/r52f-sdk-overload.json",
+      "r52f-sdk/r52f-sdk-recovery.json"
+    ]
+  },
+  "phase12_1": {
+    "artifactsSubdir": "e2e/phase12-1",
+    "requiredArtifacts": [
+      "dashboard-summary.json",
+      "metric-semantics.json",
+      "trends-and-comparison.json",
+      "business-volume.json",
+      "workflow-discovery.json",
+      "department-identity.json",
+      "baseline-calculation.json",
+      "trace-waterfall.json",
+      "error-drilldown.json",
+      "privacy-and-permissions.json",
+      "real-api-e2e.json",
+      "performance-baseline.json",
+      "bundle-analysis.json",
+      "visual-regression.json"
+    ],
+    "screenshotViewports": ["1366x768", "1920x1080"],
+    "screenshotPages": [
+      { "slug": "01-overview", "route": "#/overview" },
+      { "slug": "02-workflow-efficiency", "route": "#/workflows" },
+      { "slug": "03-workflow-detail", "route": "#/workflows/publicationIntake" },
+      { "slug": "04-department-analytics", "route": "#/departments" },
+      { "slug": "05-efficiency-baselines", "route": "#/baselines" },
+      { "slug": "06-workflow-runs", "route": "#/runs" },
+      { "slug": "07-run-waterfall", "route": "#/trace/inst-pilot-01/run-demo-001" },
+      { "slug": "08-error-analytics", "route": "#/errors" },
+      { "slug": "09-error-detail", "route": "#/errors" },
+      { "slug": "10-version-regression", "route": "#/releases" },
+      { "slug": "11-installation-health", "route": "#/installations" },
+      { "slug": "12-reconciliation", "route": "#/reconciliation" },
+      { "slug": "13-telemetry-policy", "route": "#/policies" }
+    ],
+    "extraScreenshots": [{ "slug": "01-overview", "route": "#/overview", "viewport": "1440x900" }],
+    "minScreenshotBytes": 5000
+  }
+}

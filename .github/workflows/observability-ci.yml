@@ -394,6 +394,35 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm build
+      - name: Upload built observability web console
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          overwrite: true
+          name: observability-web-dist
+          path: patmail-observability-web/dist
+          retention-days: 1
+
+  build-extension:
+    name: Build Extension (shared dist)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: patmail-extension
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-patmail
+      - name: Build extension dist
+        run: node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
+      - name: Upload shared extension dist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          overwrite: true
+          name: observability-extension-dist
+          path: patmail-extension/dist
+          retention-days: 1
 
   extension-telemetry:
     name: Extension Telemetry & Coverage Gate
@@ -435,6 +464,7 @@ jobs:
 
   chromium-observability-e2e:
     name: Chromium Observability E2E (PostgreSQL 16)
+    needs: [build-extension, observability-web]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -459,31 +489,42 @@ jobs:
           cache: pip
           cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
-      - name: 缓存 Playwright 浏览器
-        id: playwright-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
+      - uses: ./.github/actions/setup-playwright-chromium
       - name: Install telemetry server deps
         working-directory: patmail-telemetry-server
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" psycopg2-binary
-      - name: Build observability web console
+      - name: Download shared extension dist
+        id: ext-dist
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: observability-extension-dist
+          path: patmail-extension/dist
+      - name: Fallback build extension dist
+        if: steps.ext-dist.outcome != 'success'
+        working-directory: patmail-extension
+        run: node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
+      - name: Download shared observability web dist
+        id: web-dist
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: observability-web-dist
+          path: patmail-observability-web/dist
+      - name: Fallback build observability web console
+        if: steps.web-dist.outcome != 'success'
         working-directory: patmail-observability-web
         run: |
           pnpm install --frozen-lockfile
           pnpm build
-      - name: Build extension and run core/R5 Chromium E2E against PostgreSQL 16
+      - name: Run core/R5 Chromium E2E against PostgreSQL 16
         working-directory: patmail-extension
         env:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
           PYTHON_CMD: python
         run: |
-          node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
-          timeout 180 npx playwright install-deps chromium || timeout 180 npx playwright install-deps chromium
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then npx playwright install chromium; fi
           xvfb-run -a node tests/e2e/observability-fullstack.e2e.mjs
           xvfb-run -a node tests/e2e/observability-business-ui.e2e.mjs
           xvfb-run -a node tests/e2e/observability-monthly-hague-ui.e2e.mjs
@@ -511,6 +552,7 @@ jobs:
 
   chromium-observability-console-e2e:
     name: Chromium Observability Console E2E (PostgreSQL 16)
+    needs: [build-extension, observability-web]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -535,31 +577,42 @@ jobs:
           cache: pip
           cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
-      - name: 缓存 Playwright 浏览器
-        id: playwright-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
+      - uses: ./.github/actions/setup-playwright-chromium
       - name: Install telemetry server deps
         working-directory: patmail-telemetry-server
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" psycopg2-binary
-      - name: Build observability web console
+      - name: Download shared extension dist
+        id: ext-dist
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: observability-extension-dist
+          path: patmail-extension/dist
+      - name: Fallback build extension dist
+        if: steps.ext-dist.outcome != 'success'
+        working-directory: patmail-extension
+        run: node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
+      - name: Download shared observability web dist
+        id: web-dist
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: observability-web-dist
+          path: patmail-observability-web/dist
+      - name: Fallback build observability web console
+        if: steps.web-dist.outcome != 'success'
         working-directory: patmail-observability-web
         run: |
           pnpm install --frozen-lockfile
           pnpm build
-      - name: Build extension and run Phase 11/12 console Chromium E2E against PostgreSQL 16
+      - name: Run Phase 11/12 console Chromium E2E against PostgreSQL 16
         working-directory: patmail-extension
         env:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
           PYTHON_CMD: python
         run: |
-          node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
-          timeout 180 npx playwright install-deps chromium || timeout 180 npx playwright install-deps chromium
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then npx playwright install chromium; fi
           xvfb-run -a node tests/e2e/observability-phase11-1-pilot-drill.e2e.mjs
           xvfb-run -a node tests/e2e/observability-phase12-0-web-ui.e2e.mjs
           xvfb-run -a node tests/e2e/observability-phase12-1-dashboard.e2e.mjs
@@ -582,6 +635,7 @@ jobs:
 
   r52f-chromium-idb-faults:
     name: R5.2F Chromium IDB Faults (AC1178)
+    needs: [build-extension]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -606,26 +660,29 @@ jobs:
           cache: pip
           cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
-      - name: 缓存 Playwright 浏览器
-        id: playwright-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
+      - uses: ./.github/actions/setup-playwright-chromium
       - name: Install telemetry server deps
         working-directory: patmail-telemetry-server
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" psycopg2-binary
+      - name: Download shared extension dist
+        id: ext-dist
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: observability-extension-dist
+          path: patmail-extension/dist
+      - name: Fallback build extension dist
+        if: steps.ext-dist.outcome != 'success'
+        working-directory: patmail-extension
+        run: node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
       - name: Run real Chromium IDB dead-letter & uncertain commit faults
         working-directory: patmail-extension
         env:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
           PYTHON_CMD: python
         run: |
-          node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
-          timeout 180 npx playwright install-deps chromium || timeout 180 npx playwright install-deps chromium
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then npx playwright install chromium; fi
           xvfb-run -a node tests/e2e/observability-f3-chromium-idb-faults.e2e.mjs
       - name: Upload AC1178 Chromium IDB evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -637,6 +694,7 @@ jobs:
 
   r52f-sdk-e2e-fast:
     name: R5.2F SDK E2E (fast tiers)
+    needs: [build-extension]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -661,26 +719,29 @@ jobs:
           cache: pip
           cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
-      - name: 缓存 Playwright 浏览器
-        id: playwright-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
+      - uses: ./.github/actions/setup-playwright-chromium
       - name: Install telemetry server deps
         working-directory: patmail-telemetry-server
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" psycopg2-binary
+      - name: Download shared extension dist
+        id: ext-dist
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: observability-extension-dist
+          path: patmail-extension/dist
+      - name: Fallback build extension dist
+        if: steps.ext-dist.outcome != 'success'
+        working-directory: patmail-extension
+        run: node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
       - name: Run real Chromium TelemetryClient.emit() fast tiers (1000, 10000, overload, recovery)
         working-directory: patmail-extension
         env:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
           PYTHON_CMD: python
         run: |
-          node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
-          timeout 180 npx playwright install-deps chromium || timeout 180 npx playwright install-deps chromium
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then npx playwright install chromium; fi
           for tier in 1000 10000 overload recovery; do
             xvfb-run -a node tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs --tier "$tier"
           done
@@ -698,6 +759,7 @@ jobs:
 
   r52f-sdk-e2e-50000:
     name: R5.2F SDK E2E (50000)
+    needs: [build-extension]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -722,26 +784,29 @@ jobs:
           cache: pip
           cache-dependency-path: patmail-telemetry-server/pyproject.toml
       - uses: ./.github/actions/setup-patmail
-      - name: 缓存 Playwright 浏览器
-        id: playwright-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('patmail-extension/pnpm-lock.yaml') }}
+      - uses: ./.github/actions/setup-playwright-chromium
       - name: Install telemetry server deps
         working-directory: patmail-telemetry-server
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" psycopg2-binary
+      - name: Download shared extension dist
+        id: ext-dist
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: observability-extension-dist
+          path: patmail-extension/dist
+      - name: Fallback build extension dist
+        if: steps.ext-dist.outcome != 'success'
+        working-directory: patmail-extension
+        run: node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
       - name: Run real Chromium TelemetryClient.emit() tier=50000
         working-directory: patmail-extension
         env:
           TELEMETRY_DATABASE_URL: postgresql://patmail:ci-test-password@127.0.0.1:5432/patmail_telemetry
           PYTHON_CMD: python
         run: |
-          node scripts/build/ensure-sme-snapshot.mjs && npx vite build && npx vite build --config vite.content.config.ts
-          timeout 180 npx playwright install-deps chromium || timeout 180 npx playwright install-deps chromium
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then npx playwright install chromium; fi
           xvfb-run -a node tests/e2e/observability-f3-sdk-e2e-bench.e2e.mjs --tier 50000
       - name: Upload AC1203 SDK tier=50000 evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -759,6 +824,7 @@ jobs:
         telemetry-server-postgres,
         observability-docker-smoke,
         observability-web,
+        build-extension,
         extension-telemetry,
         chromium-observability-e2e,
         chromium-observability-console-e2e,
@@ -810,105 +876,20 @@ jobs:
           pattern: r52f-sdk-*
           path: ci-artifacts/r52f-sdk
           merge-multiple: true
-      - name: Verify all R5.2F artifacts match candidate SHA and passed
-        env:
-          EXPECTED_SHA: ${{ github.sha }}
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            const path = require("node:path");
-            const sha = process.env.EXPECTED_SHA;
-            const checks = [
-              "ci-artifacts/coverage/r52f-independent-scope.json",
-              "ci-artifacts/postgres/r52f-time-scope.json",
-              "ci-artifacts/postgres/r52f-pg16-explain.json",
-              "ci-artifacts/postgres/r52f-child-sql.json",
-              "ci-artifacts/r52f/r52f-chromium-idb.json",
-              "ci-artifacts/r52f-sdk/r52f-sdk-1000.json",
-              "ci-artifacts/r52f-sdk/r52f-sdk-10000.json",
-              "ci-artifacts/r52f-sdk/r52f-sdk-50000.json",
-              "ci-artifacts/r52f-sdk/r52f-sdk-overload.json",
-              "ci-artifacts/r52f-sdk/r52f-sdk-recovery.json",
-            ];
-            for (const f of checks) {
-              if (!fs.existsSync(f)) throw new Error("Missing R5.2F artifact: " + f);
-              const doc = JSON.parse(fs.readFileSync(f, "utf8"));
-              if (doc.gitSha !== sha) throw new Error("SHA mismatch in " + f + ": got=" + doc.gitSha + " expected=" + sha);
-              if (doc.passed !== true) throw new Error("Artifact did not pass: " + f);
-            }
-            console.log("All 10 R5.2F artifacts verified for SHA " + sha.slice(0, 8));
-          '
-      - name: Verify Phase 12.1 dashboard artifacts and screenshots match candidate SHA
-        env:
-          EXPECTED_SHA: ${{ github.sha }}
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            const sha = process.env.EXPECTED_SHA;
-            const required = [
-              "dashboard-summary.json",
-              "metric-semantics.json",
-              "trends-and-comparison.json",
-              "business-volume.json",
-              "workflow-discovery.json",
-              "department-identity.json",
-              "baseline-calculation.json",
-              "trace-waterfall.json",
-              "error-drilldown.json",
-              "privacy-and-permissions.json",
-              "real-api-e2e.json",
-              "performance-baseline.json",
-              "bundle-analysis.json",
-              "visual-regression.json",
-            ];
-            for (const name of required) {
-              const f = "ci-artifacts/e2e/phase12-1/" + name;
-              if (!fs.existsSync(f)) throw new Error("Missing Phase 12.1 artifact: " + f);
-              const doc = JSON.parse(fs.readFileSync(f, "utf8"));
-              if (doc.gitSha !== sha) throw new Error("SHA mismatch in " + f);
-              if (doc.passed !== true) throw new Error("Artifact did not pass: " + f);
-              if (doc.skipped !== 0) throw new Error("Artifact has skipped checks in " + f + ": " + doc.skipped);
-              if (typeof doc.assertionCount !== "number" || doc.assertionCount <= 0) {
-                throw new Error("Artifact missing positive assertionCount in " + f);
-              }
-              if (!doc.testType || !doc.actual || typeof doc.actual !== "object") {
-                throw new Error("Artifact missing testType or actual object in " + f);
-              }
-            }
-            const realDoc = JSON.parse(fs.readFileSync("ci-artifacts/e2e/phase12-1/real-api-e2e.json", "utf8"));
-            if (realDoc.testType !== "real_api_e2e") throw new Error("real-api-e2e must have testType real_api_e2e");
-            if (realDoc.actual.drilldown1To1Passed !== true) throw new Error("real-api-e2e missing drilldown1To1Passed");
-            if (realDoc.actual.negativeControlCaughtMismatch !== true) throw new Error("real-api-e2e negative control did not catch mismatch");
-            const privDoc = JSON.parse(fs.readFileSync("ci-artifacts/e2e/phase12-1/privacy-and-permissions.json", "utf8"));
-            if (privDoc.actual.enterpriseManagerRunsStatus !== 403) throw new Error("RBAC check failed: enterprise_manager runs != 403");
-            if (privDoc.actual.deptManagerCrossDeptRuns !== 0) throw new Error("RBAC check failed: cross-dept runs != 0");
-            const pages = [
-              "01-overview", "02-workflow-efficiency", "03-workflow-detail", "04-department-analytics",
-              "05-efficiency-baselines", "06-workflow-runs", "07-run-waterfall", "08-error-analytics",
-              "09-error-detail", "10-version-regression", "11-installation-health", "12-reconciliation",
-              "13-telemetry-policy",
-            ];
-            let shotCount = 0;
-            for (const p of pages) {
-              for (const vp of ["1366x768", "1920x1080"]) {
-                const sf = `ci-artifacts/e2e/phase12-1/screenshots/${p}-${vp}.png`;
-                if (!fs.existsSync(sf) || fs.statSync(sf).size < 5000) throw new Error("Missing or empty screenshot: " + sf);
-                shotCount += 1;
-              }
-            }
-            const ov1440 = "ci-artifacts/e2e/phase12-1/screenshots/01-overview-1440x900.png";
-            if (!fs.existsSync(ov1440) || fs.statSync(ov1440).size < 5000) throw new Error("Missing or empty screenshot: " + ov1440);
-            shotCount += 1;
-            console.log("All 14 Phase 12.1 artifacts & " + shotCount + " screenshots strictly verified for SHA " + sha.slice(0, 8));
-          '
+      - name: Verify R5.2F & Phase 12.1 artifacts and screenshots from declarative manifest
+        run: >-
+          node patmail-extension/scripts/ci/verify-observability-gate.mjs
+          --manifest patmail-extension/ci/observability-gate-manifest.json
+          --artifacts-dir ci-artifacts
+          --sha "${{ github.sha }}"
       - name: Merge current-run evidence (schemaVersion 3)
         run: >-
           node patmail-extension/scripts/ci/merge-observability-evidence.mjs
           --sha "${{ github.sha }}"
           --run-id "${{ github.run_id }}"
           --required-workflows-from-catalog patmail-telemetry-server/app/catalog/measurement-catalog.json
-          --required-browser-workflows billing,monthlyReport,hague,patent-annuity-verification,qihu360Workspace
-          --required-scenarios E2E-ANNUITY-UI,E2E-QIHU360-PROPOSAL-UI,E2E-QIHU360-TRANSFER-UI,E2E-HAGUE-DRAFT-5-3-2-UI,E2E-CATALOG-RECOVERY,E2E-ALARM-IN-WINDOW,E2E-ALARM-MISSED-WINDOW,E2E-IDB-SW-RECYCLE-CURSOR,E2E-SYNTHETIC-22ND-DUAL-METRIC-UI
+          --required-browser-workflows-from-manifest patmail-extension/ci/observability-gate-manifest.json
+          --required-scenarios-from-contracts
           --scenario-contracts patmail-extension/scripts/ci/observability-scenario-contracts.json
           --require-independent-server-evidence
           --server-evidence ci-artifacts/e2e/independent-server-evidence.json
