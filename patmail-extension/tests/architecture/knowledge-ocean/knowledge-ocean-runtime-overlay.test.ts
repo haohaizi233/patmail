@@ -84,6 +84,7 @@ function makeStaticBundle(): KnowledgeOceanSnapshot {
       entryCount: 0,
       unresolvedEntryWorkflowIds: [],
       legacyAliases: [],
+      legacyWorkflowMigrations: [],
     },
     inventory: {
       topLevel: {},

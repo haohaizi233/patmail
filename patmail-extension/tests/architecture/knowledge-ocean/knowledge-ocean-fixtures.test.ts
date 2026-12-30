@@ -637,11 +637,16 @@ describe('Phase 14.0 Knowledge Ocean — Synthetic Fixtures (A03, A04, A07–A12
     expect(() => assertWithinRoot(root, join(root, '..', 'escape.txt'))).toThrow(/traversal|outside/i)
 
     const linkPath = join(root, 'escape-link')
+    let linkCreated = false
     try {
       symlinkSync(outside, linkPath, 'junction')
+      linkCreated = true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (code !== 'EPERM' && code !== 'EACCES') throw error
+    }
+    if (linkCreated) {
       expect(() => assertWithinRoot(root, join(linkPath, 'secret.txt'))).toThrow(/traversal|outside/i)
-    } catch {
-      // If OS denies symlink creation in unprivileged mode, path traversal checks above still verified.
     }
 
     expect(escapeCsvCell('=CMD|"/C calc"!A0')).toBe('"\'=CMD|""/C calc""!A0"')
