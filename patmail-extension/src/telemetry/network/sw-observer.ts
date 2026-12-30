@@ -1,4 +1,4 @@
-import { getTelemetryClient, resolveCanonicalWorkflowId } from '../core/runtime-singleton'
+import { getTelemetryClient, isNetworkTelemetryEnabled, resolveCanonicalWorkflowId } from '../core/runtime-singleton'
 import { BackgroundNetworkContextTracker } from './context-bridge'
 import {
   buildNetworkTelemetryEvent,
@@ -65,6 +65,7 @@ export function installSwExecuteScriptObserver(): void {
   const wrapped = createObservedExecuteScript(
     (injection: chrome.scripting.ScriptInjection<unknown[], unknown>) => origExec(injection),
     {
+      isEnabled: isNetworkTelemetryEnabled,
       getContext: () => bgNetContext.getActiveOrRecentContext(),
       onRecords: (records, ctx) => emitSwNetworkObservations(records, ctx),
     },
@@ -83,6 +84,7 @@ export function createSwObservedExecuteScript(
   const exec = (injection: chrome.scripting.ScriptInjection<unknown[], unknown>) =>
     invokeRawExecuteScript(injection)
   return createObservedExecuteScript(exec, {
+    isEnabled: isNetworkTelemetryEnabled,
     getContext: () => bgNetContext.resolveChannelContext(channel),
     onRecords: (records, ctx) => emitSwNetworkObservations(records, ctx),
   }) as unknown as typeof chrome.scripting.executeScript

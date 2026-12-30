@@ -19,13 +19,20 @@ export interface ContentNetRecord {
 const INSTALLED_KEY = '__patmailContentNetObsV1'
 const SAFE_ACTION_KEYS = new Set(['Call', 'call', 'funcCode', 'FuncCode', 'action', 'javax.faces.source'])
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,80}$/
+const PURE_NUMBER_RE = /^\d+(?:\.\d+)?$/
+
+function isSafeAction(v: string | null): v is string {
+  if (!v) return false
+  const trimmed = v.trim()
+  return Boolean(trimmed && SAFE_TOKEN_RE.test(trimmed) && !PURE_NUMBER_RE.test(trimmed))
+}
 
 function readBodyAction(body: unknown): string | undefined {
   try {
     if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
       for (const k of SAFE_ACTION_KEYS) {
         const v = body.get(k)
-        if (v && SAFE_TOKEN_RE.test(v.trim())) return v.trim()
+        if (isSafeAction(v)) return v.trim()
       }
     } else if (typeof body === 'string' && body.length > 0 && body.length <= 65536) {
       const lead = body.trimStart()
@@ -33,7 +40,7 @@ function readBodyAction(body: unknown): string | undefined {
         const sp = new URLSearchParams(body)
         for (const k of SAFE_ACTION_KEYS) {
           const v = sp.get(k)
-          if (v && SAFE_TOKEN_RE.test(v.trim())) return v.trim()
+          if (isSafeAction(v)) return v.trim()
         }
       }
     }
@@ -50,7 +57,7 @@ function sanitizeContentUrl(rawUrl: string): string {
     const safe = new URLSearchParams()
     for (const k of ['Call', 'call', 'funcCode', 'FuncCode', 'action', 's', 'flag', 't']) {
       const v = u.searchParams.get(k)
-      if (v && SAFE_TOKEN_RE.test(v.trim())) safe.set(k, v.trim())
+      if (isSafeAction(v)) safe.set(k, v.trim())
     }
     const qs = safe.toString()
     return qs ? `${u.origin}${u.pathname}?${qs}` : `${u.origin}${u.pathname}`
@@ -226,5 +233,10 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
 
   if (typeof globalThis.addEventListener === 'function') {
     globalThis.addEventListener('pagehide', flush)
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flush()
+    })
   }
 }

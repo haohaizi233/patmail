@@ -140,6 +140,7 @@ function isSessionSummary(value: unknown): value is SessionSummary {
     ['unknown', 'checking', 'authenticated', 'unauthenticated', 'expired', 'error'].includes(String(value.status)) &&
     typeof value.checkedAt === 'string' && optionalString(value.displayName) &&
     optionalString(value.userId) && optionalString(value.loginName) &&
+    optionalString(value.deptId) &&
     optionalString(value.deptName) && optionalString(value.deptFullName) &&
     optionalStringArray(value.roleNames) && optionalString(value.message)
 }

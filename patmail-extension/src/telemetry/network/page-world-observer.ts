@@ -1,4 +1,5 @@
 import type { NetworkCorrelationContext, NetworkErrorKind, RawNetworkObservation } from './normalizer'
+import { recordNetworkObserverStat } from './stats'
 
 export interface PageWorldNetRecord {
   seq: number
@@ -63,7 +64,14 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
   const MAX_RECORDS = 400
   const TTL_MS = 120_000
   const SAFE_ACTION_RE = /^[A-Za-z0-9_.:-]{1,80}$/
+  const PURE_NUMBER_RE = /^\d+(?:\.\d+)?$/
   const SAFE_KEYS = ['Call', 'call', 'funcCode', 'FuncCode', 'action', 's', 'flag', 't', 'javax.faces.source']
+
+  const isSafeAction = (v: string | null): v is string => {
+    if (!v) return false
+    const t = v.trim()
+    return Boolean(t && SAFE_ACTION_RE.test(t) && !PURE_NUMBER_RE.test(t))
+  }
 
   const sanitizeUrl = (rawUrl: string): string => {
     try {
@@ -73,7 +81,7 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
       for (let i = 0; i < SAFE_KEYS.length; i += 1) {
         const k = SAFE_KEYS[i]
         const v = u.searchParams.get(k)
-        if (v && SAFE_ACTION_RE.test(v.trim())) {
+        if (isSafeAction(v)) {
           safeParams.set(k, v.trim())
         }
       }
@@ -89,7 +97,7 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
       if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
         for (let i = 0; i < SAFE_KEYS.length; i += 1) {
           const v = body.get(SAFE_KEYS[i])
-          if (v && SAFE_ACTION_RE.test(v.trim())) return v.trim()
+          if (isSafeAction(v)) return v.trim()
         }
       } else if (typeof body === 'string' && body.length > 0 && body.length <= 65536) {
         const lead = body.trimStart()
@@ -97,7 +105,7 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
           const sp = new URLSearchParams(body)
           for (let i = 0; i < SAFE_KEYS.length; i += 1) {
             const v = sp.get(SAFE_KEYS[i])
-            if (v && SAFE_ACTION_RE.test(v.trim())) return v.trim()
+            if (isSafeAction(v)) return v.trim()
           }
         }
       }
@@ -246,16 +254,24 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
  * Returns only records with seq > sinceCursor and releases the caller's activeToken.
  */
 export function drainPageWorldNetworkCollector(
-  sinceCursor: number,
-  activeToken?: string,
+  sinceCursor: number | Record<string, number>,
+  activeToken?: string | Record<string, string>,
 ): { instanceId: string; records: PageWorldNetRecord[] } {
   const g = globalThis as unknown as Record<string, unknown>
+  const state = g.__patmailPageNetObsV1 as CollectorState | undefined
+  const instId = state?.instanceId ?? ''
+  const tokenToDelete =
+    typeof activeToken === 'string'
+      ? activeToken
+      : activeToken && typeof activeToken === 'object' && instId
+        ? activeToken[instId]
+        : undefined
   const now = Date.now()
   const rawTokens = g.__patmailPageNetActiveTokens
   if (rawTokens && typeof rawTokens === 'object') {
     const tokens = rawTokens as Record<string, number>
-    if (typeof activeToken === 'string' && activeToken) {
-      delete tokens[activeToken]
+    if (typeof tokenToDelete === 'string' && tokenToDelete) {
+      delete tokens[tokenToDelete]
     }
     let activeCount = 0
     let maxExpiry = 0
@@ -275,11 +291,17 @@ export function drainPageWorldNetworkCollector(
     g.__patmailPageNetActiveCount = nextActive
     if (nextActive === 0) g.__patmailPageNetActiveUntil = 0
   }
-  const state = g.__patmailPageNetObsV1 as CollectorState | undefined
   if (!state || !Array.isArray(state.records)) {
     return { instanceId: '', records: [] }
   }
-  const threshold = Number.isFinite(sinceCursor) ? sinceCursor : 0
+  const threshold =
+    typeof sinceCursor === 'number'
+      ? Number.isFinite(sinceCursor)
+        ? sinceCursor
+        : 0
+      : sinceCursor && typeof sinceCursor === 'object' && instId
+        ? Number(sinceCursor[instId]) || 0
+        : 0
   return {
     instanceId: state.instanceId,
     records: state.records.filter(r => r.seq > threshold),
@@ -291,6 +313,7 @@ export type ExecuteScriptFn = <Args extends unknown[], Result>(
 ) => Promise<chrome.scripting.InjectionResult<Awaited<Result>>[]>
 
 export interface ObservedExecuteScriptOptions {
+  isEnabled?: () => boolean
   getContext?: () => NetworkCorrelationContext | undefined
   onRecords: (records: RawNetworkObservation[], ctx?: NetworkCorrelationContext) => void
   drainTimeoutMs?: number
@@ -332,6 +355,11 @@ export function createObservedExecuteScript<TExec extends (injection: never) => 
     if (!injection || !('func' in injection) || typeof injection.func !== 'function') {
       return exec(injection)
     }
+    if (options.isEnabled && !options.isEnabled()) {
+      recordNetworkObserverStat('skippedDisabled')
+      return exec(injection)
+    }
+    recordNetworkObserverStat('pageWorldExecutions')
     const target = injection.target
     const world = injection.world ?? 'ISOLATED'
     const tabId = target?.tabId
@@ -375,8 +403,21 @@ export function createObservedExecuteScript<TExec extends (injection: never) => 
     } finally {
       if (frameCursors.size > 0) {
         try {
-          const drainArgs: [number] | [number, string] =
-            primaryToken !== undefined ? [primaryCursor, primaryToken] : [primaryCursor]
+          let drainArgs:
+            | [number]
+            | [number, string]
+            | [Record<string, number>, Record<string, string>]
+          if (frameCursors.size > 1) {
+            const cursorMap: Record<string, number> = {}
+            const tokenMap: Record<string, string> = {}
+            for (const [id, meta] of frameCursors.entries()) {
+              cursorMap[id] = meta.cursor
+              if (meta.activeToken) tokenMap[id] = meta.activeToken
+            }
+            drainArgs = [cursorMap, tokenMap]
+          } else {
+            drainArgs = primaryToken !== undefined ? [primaryCursor, primaryToken] : [primaryCursor]
+          }
           const drained = await withTimeout(
             exec({
               target,
@@ -386,7 +427,9 @@ export function createObservedExecuteScript<TExec extends (injection: never) => 
             }),
             drainTimeoutMs,
           )
-          if (Array.isArray(drained)) {
+          if (drained === null) {
+            recordNetworkObserverStat('pageWorldDrainTimeouts')
+          } else if (Array.isArray(drained)) {
             const fresh: RawNetworkObservation[] = []
             for (const entry of drained) {
               const rawRes = (entry as RawInjectionResult | undefined)?.result
@@ -420,6 +463,7 @@ export function createObservedExecuteScript<TExec extends (injection: never) => 
               }
             }
             if (fresh.length > 0) {
+              recordNetworkObserverStat('pageWorldRecordsDrained', fresh.length)
               options.onRecords(fresh, ctx)
             }
           }

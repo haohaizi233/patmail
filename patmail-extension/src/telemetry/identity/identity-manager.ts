@@ -66,6 +66,7 @@ export class TelemetryIdentityManager {
   private updateSeq = 0
   private activeIdentityFingerprint = ''
   private lastObservedDeptKey = ''
+  private lastObservedDisplayAlias = ''
   private hasConflict = false
   private orgIdCache: string | null = null
 
@@ -149,6 +150,7 @@ export class TelemetryIdentityManager {
       this.deptResolver.invalidate()
       this.activeIdentityFingerprint = ''
       this.lastObservedDeptKey = ''
+      this.lastObservedDisplayAlias = ''
       this.currentSnapshot = null
     }
     this.orgIdCache = orgId
@@ -163,6 +165,7 @@ export class TelemetryIdentityManager {
       // Synchronously revoke previous subject as the default for any new runs (including pending/unauth/expired).
       this.activeIdentityFingerprint = ''
       this.lastObservedDeptKey = ''
+      this.lastObservedDisplayAlias = ''
       this.currentSnapshot = this.makeUnknownSnapshot()
       return this.captureRunIdentitySnapshot()
     }
@@ -173,6 +176,7 @@ export class TelemetryIdentityManager {
     if (!normalizedGuid || !sourceSystemId || !orgId) {
       this.activeIdentityFingerprint = ''
       this.lastObservedDeptKey = ''
+      this.lastObservedDisplayAlias = ''
       this.currentSnapshot = this.makeUnknownSnapshot()
       return this.captureRunIdentitySnapshot()
     }
@@ -185,6 +189,7 @@ export class TelemetryIdentityManager {
     if (identityChanged) {
       this.activeIdentityFingerprint = ''
       this.lastObservedDeptKey = ''
+      this.lastObservedDisplayAlias = ''
       this.currentSnapshot = this.makeUnknownSnapshot()
     }
 
@@ -238,16 +243,30 @@ export class TelemetryIdentityManager {
       return this.captureRunIdentitySnapshot()
     }
 
-    const deptKey = deptResult.sourceDepartmentKey ?? `${deptResult.method}:${deptResult.state}`
-    const deptChanged = deptKey !== this.lastObservedDeptKey
+    const displayAlias = ctx.displayName.trim().slice(0, 80)
+    const deptKey = [
+      deptResult.sourceDepartmentKey ?? '',
+      deptResult.method,
+      deptResult.state,
+      deptResult.deptName ?? '',
+      deptResult.deptFullName ?? '',
+    ].join('|')
+    const prevDeptKey = this.lastObservedDeptKey || record.lastDeptKey || ''
+    const prevAlias = this.lastObservedDisplayAlias || record.lastDisplayAlias || ''
+    const deptChanged = deptKey !== prevDeptKey
+    const displayAliasChanged = Boolean(displayAlias) && displayAlias !== prevAlias
     let deptObsRef = record.departmentObservationRef
+    const shouldEmit =
+      isNewBinding || !deptObsRef || deptChanged || displayAliasChanged || (identityChanged && !record.synced)
 
-    if (identityChanged || isNewBinding || deptChanged || !deptObsRef) {
+    if (shouldEmit) {
       deptObsRef = genDeptObsRef()
       record = {
         ...record,
         lastObservedAt: nowIso,
         departmentObservationRef: deptObsRef,
+        lastDeptKey: deptKey,
+        ...(displayAlias ? { lastDisplayAlias: displayAlias } : {}),
       }
       this.bindingsCache.set(bindingKey, record)
       await this.storage?.saveBinding(record)
@@ -262,6 +281,7 @@ export class TelemetryIdentityManager {
           keyVersion: record.keyVersion,
           bindingVersion: record.bindingVersion,
           observedAt: nowIso,
+          ...(displayAlias ? { displayAlias } : {}),
           protocolCapabilities: this.capabilities,
           departmentObservation: {
             ref: deptObsRef,
@@ -294,6 +314,7 @@ export class TelemetryIdentityManager {
     if (isCurrent()) {
       this.activeIdentityFingerprint = identityFingerprint
       this.lastObservedDeptKey = deptKey
+      this.lastObservedDisplayAlias = displayAlias || prevAlias
       this.currentSnapshot = localSnapshot
     }
     return localSnapshot
@@ -307,6 +328,7 @@ export class TelemetryIdentityManager {
     this.updateSeq += 1
     this.activeIdentityFingerprint = ''
     this.lastObservedDeptKey = ''
+    this.lastObservedDisplayAlias = ''
     this.hasConflict = false
     this.orgIdCache = null
   }

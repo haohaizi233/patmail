@@ -5,6 +5,7 @@ import {
   BackgroundNetworkContextTracker,
   buildNetworkTelemetryEvent,
   clearActiveRunContextsForTests,
+  createExcludedTelemetryOriginsTracker,
   createObservedExecuteScript,
   createSwObservedExecuteScript,
   DEFAULT_RUNTIME_POLICY,
@@ -14,6 +15,7 @@ import {
   extractAndStripTelemetryContext,
   extractSafeActionFromBody,
   getActiveRunContext,
+  getNetworkObserverStats,
   getUnambiguousActiveRunContext,
   installNetworkTelemetryObserver,
   installSwExecuteScriptObserver,
@@ -21,6 +23,7 @@ import {
   normalizeNetworkObservation,
   popActiveRunContext,
   pushActiveRunContext,
+  resetNetworkObserverStatsForTests,
   resolveCanonicalWorkflowId,
   runWithBypassedNetworkObserver,
   sanitizeAttributes,
@@ -669,5 +672,119 @@ describe('fetch observer bypass & page-world collector deduplication', () => {
         attributes: { apiHost: 'api.example.com', apiPath: '/submit' },
       }).allowed,
     ).toBe(true)
+  })
+
+  it('final audit: rejects cache-buster timestamps as apiAction while preserving real actions', () => {
+    const cacheBust = normalizeNetworkObservation({
+      method: 'GET',
+      url: 'https://assets.example.com/sme-customers.json?t=1735520000123',
+      status: 200,
+      durationMs: 25,
+      transport: 'ext-fetch',
+    })
+    expect(cacheBust?.apiAction).toBeUndefined()
+
+    const realRead = normalizeNetworkObservation({
+      method: 'GET',
+      url: 'https://exmail.qq.com/cgi-bin/readmail?sid=abc&t=readmail',
+      status: 200,
+      durationMs: 40,
+      transport: 'page-world-fetch',
+    })
+    expect(realRead?.apiAction).toBe('readmail')
+
+    const realSearch = normalizeNetworkObservation({
+      method: 'GET',
+      url: 'https://exmail.qq.com/cgi-bin/mail_list?sid=abc&s=search',
+      status: 200,
+      durationMs: 50,
+      transport: 'page-world-fetch',
+    })
+    expect(realSearch?.apiAction).toBe('search')
+
+    const realFlag = normalizeNetworkObservation({
+      method: 'POST',
+      url: 'https://11.139.66.114:8080/uploadHandler.ashx?flag=file',
+      status: 200,
+      durationMs: 60,
+      transport: 'page-world-fetch',
+    })
+    expect(realFlag?.apiAction).toBe('file')
+  })
+
+  it('final audit: drainPageWorldNetworkCollector supports per-frame cursor and token maps', () => {
+    const g = globalThis as Record<string, unknown>
+    g.__patmailPageNetObsV1 = {
+      instanceId: 'frame_2',
+      seq: 5,
+      records: [
+        { seq: 2, startedAtMs: 1, durationMs: 5, method: 'GET', url: 'https://f2.local/old', status: 200, errorKind: null, transport: 'page-world-fetch' },
+        { seq: 3, startedAtMs: 2, durationMs: 6, method: 'GET', url: 'https://f2.local/new', status: 200, errorKind: null, transport: 'page-world-fetch' },
+      ],
+    }
+    g.__patmailPageNetActiveTokens = {
+      tok_f1: Date.now() + 60_000,
+      tok_f2: Date.now() + 60_000,
+    }
+    try {
+      const res = drainPageWorldNetworkCollector(
+        { frame_1: 10, frame_2: 2 },
+        { frame_1: 'tok_f1', frame_2: 'tok_f2' },
+      )
+      expect(res.records.map(r => r.url)).toEqual(['https://f2.local/new'])
+      expect((g.__patmailPageNetActiveTokens as Record<string, number>).tok_f2).toBeUndefined()
+      expect((g.__patmailPageNetActiveTokens as Record<string, number>).tok_f1).toBeDefined()
+      expect(g.__patmailPageNetActiveCount).toBe(1)
+    } finally {
+      delete g.__patmailPageNetObsV1
+      delete g.__patmailPageNetActiveTokens
+      delete g.__patmailPageNetActiveCount
+      delete g.__patmailPageNetActiveUntil
+    }
+  })
+
+  it('optimization: isEnabled fast-path skips page-world collector and fetch observer work while incrementing stats', async () => {
+    resetNetworkObserverStatsForTests()
+    const rawCalls: unknown[] = []
+    const fakeExec = async (injection: { func: (...a: unknown[]) => unknown }) => {
+      rawCalls.push(injection.func?.name || 'anon')
+      return [{ result: 'biz-ok' }]
+    }
+    const observed = createObservedExecuteScript(fakeExec as never, {
+      isEnabled: () => false,
+      onRecords: () => {
+        throw new Error('must not be called when disabled')
+      },
+    })
+    await (observed as typeof fakeExec)({ func: () => 'biz' })
+    expect(rawCalls).toHaveLength(1)
+    expect(getNetworkObserverStats().skippedDisabled).toBeGreaterThanOrEqual(1)
+
+    const origFetch = globalThis.fetch
+    const emitted: unknown[] = []
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
+    try {
+      delete (globalThis as Record<string, unknown>).__patmailNetFetchObsInstalledV1
+      installNetworkTelemetryObserver({
+        transportPrefix: 'ext',
+        isEnabled: () => false,
+        onRecord: r => emitted.push(r),
+      })
+      await globalThis.fetch('https://example.com/should-skip')
+      expect(emitted).toHaveLength(0)
+      expect(getNetworkObserverStats().skippedDisabled).toBeGreaterThanOrEqual(2)
+    } finally {
+      globalThis.fetch = origFetch
+      delete (globalThis as Record<string, unknown>).__patmailNetFetchObsInstalledV1
+    }
+  })
+
+  it('optimization: createExcludedTelemetryOriginsTracker safely tracks and normalizes origins outside extension runtime', () => {
+    const tracker = createExcludedTelemetryOriginsTracker()
+    const origins = tracker.getOrigins()
+    expect(origins instanceof Set).toBe(true)
+    tracker.addOrigin('https://telemetry.example.com/api/v1/events')
+    tracker.addOrigin('not-a-valid-url')
+    expect(origins.has('https://telemetry.example.com')).toBe(true)
   })
 })

@@ -219,4 +219,75 @@ describe('Phase 12.5 Identity & Department Resolver (T01-T16)', () => {
       await store.close()
     }
   })
+
+  it('populates displayAlias from confirmed displayName and re-emits when alias or dept enriches', async () => {
+    const bindings = new Map<string, LocalIdentityBindingRecord>()
+    const observations: IdentityObservationPayload[] = []
+    const mgr = new TelemetryIdentityManager({
+      getOrganizationId: () => 'O1',
+      departmentResolver: new DepartmentResolver({
+        fetcher: {
+          fetchTreeUserAndDeptTree: async () => ({
+            treeUsers: [{ id: GUID_A, pid: DEPT_Q, TreeType: 'User' }],
+            deptTree: [
+              { id: DEPT_P, name: '专利事业部' },
+              { id: DEPT_Q, pid: DEPT_P, name: '流程部' },
+            ],
+          }),
+        },
+      }),
+      storage: {
+        getBinding: async k => bindings.get(k) ?? null,
+        saveBinding: async r => {
+          bindings.set(r.key, r)
+        },
+        enqueueObservation: async o => {
+          observations.push(o)
+        },
+      },
+    })
+
+    // First call with empty displayName -> no displayAlias, enriches directDeptId via deptTree
+    await mgr.onConnectionUpdated(
+      makeConn({
+        operatorId: GUID_A,
+        displayName: '',
+        lastDisplayName: '旧姓名不应使用',
+        accountOffer: { operatorId: GUID_B, displayName: '候选姓名', tabId: 2 },
+        connectionVersion: 1,
+      }),
+      { directDeptId: DEPT_Q },
+    )
+    expect(observations).toHaveLength(1)
+    expect(observations[0].displayAlias).toBeUndefined()
+    expect(observations[0].departmentObservation?.deptName).toBe('流程部')
+    expect(observations[0].departmentObservation?.deptFullName).toBe('专利事业部/流程部')
+
+    // Second call with confirmed displayName -> re-emits observation with displayAlias
+    await mgr.onConnectionUpdated(
+      makeConn({
+        operatorId: GUID_A,
+        displayName: '张三',
+        lastDisplayName: '张三',
+        connectionVersion: 2,
+      }),
+      { directDeptId: DEPT_Q },
+    )
+    expect(observations).toHaveLength(2)
+    expect(observations[1].displayAlias).toBe('张三')
+    expect(observations[1].departmentObservation?.deptName).toBe('流程部')
+    expect(observations[1].departmentObservation?.deptFullName).toBe('专利事业部/流程部')
+
+    // Identical third call -> deduplicated, no extra observation
+    await mgr.onConnectionUpdated(
+      makeConn({
+        operatorId: GUID_A,
+        displayName: '张三',
+        lastDisplayName: '张三',
+        connectionVersion: 3,
+      }),
+      { directDeptId: DEPT_Q },
+    )
+    expect(observations).toHaveLength(2)
+  })
 })

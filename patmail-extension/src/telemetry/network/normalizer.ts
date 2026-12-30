@@ -70,6 +70,7 @@ export interface NormalizedNetworkObservation {
 const SAFE_ACTION_KEYS = new Set(['Call', 'call', 'funcCode', 'FuncCode', 'action', 'javax.faces.source'])
 const SAFE_QUERY_ACTION_KEYS = ['Call', 'call', 'funcCode', 'FuncCode', 'action', 's', 'flag', 't']
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,80}$/
+const PURE_NUMBER_RE = /^\d+(?:\.\d+)?$/
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const HEX_ID_RE = /^[0-9a-f]{16,}$/i
 const PATENT_NO_RE = /^(?:CN|PCT|US|EP|WO|JP|KR)\d{6,14}(?:\.\d|[A-Z]\d?)?$/i
@@ -88,6 +89,7 @@ function isSafeActionValue(value: unknown): value is string {
   if (typeof value !== 'string') return false
   const trimmed = value.trim()
   if (!trimmed || !SAFE_TOKEN_RE.test(trimmed)) return false
+  if (PURE_NUMBER_RE.test(trimmed) || UUID_RE.test(trimmed) || HEX_ID_RE.test(trimmed)) return false
   return !detectContainsSensitiveContent(trimmed)
 }
 

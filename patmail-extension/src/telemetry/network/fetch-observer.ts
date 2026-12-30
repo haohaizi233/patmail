@@ -3,6 +3,7 @@ import {
   type NetworkCorrelationContext,
   type RawNetworkObservation,
 } from './normalizer'
+import { recordNetworkObserverStat } from './stats'
 
 const OBSERVER_INSTALLED_KEY = '__patmailNetFetchObsInstalledV1'
 let bypassDepth = 0
@@ -24,6 +25,7 @@ export function runWithBypassedNetworkObserver<T>(fn: () => T): T {
 
 export interface NetworkObserverOptions {
   transportPrefix: 'ext' | 'sw' | 'content'
+  isEnabled?: () => boolean
   getExcludedOrigins?: () => ReadonlySet<string>
   getContext?: () => NetworkCorrelationContext | undefined
   onRecord: (obs: RawNetworkObservation, ctx?: NetworkCorrelationContext) => void
@@ -84,6 +86,7 @@ export function installNetworkTelemetryObserver(options: NetworkObserverOptions)
 
   const safeEmit = (obs: RawNetworkObservation, ctx?: NetworkCorrelationContext): void => {
     try {
+      recordNetworkObserverStat('observedRequests')
       options.onRecord(obs, ctx)
     } catch {
       // Telemetry isolation: never affect business execution.
@@ -94,6 +97,10 @@ export function installNetworkTelemetryObserver(options: NetworkObserverOptions)
     const origFetch = globalThis.fetch
     globalThis.fetch = function observedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
       if (bypassDepth > 0) {
+        return origFetch.call(globalThis, input, init)
+      }
+      if (options.isEnabled && !options.isEnabled()) {
+        recordNetworkObserverStat('skippedDisabled')
         return origFetch.call(globalThis, input, init)
       }
       const urlStr = readFetchUrl(input)
@@ -190,7 +197,9 @@ export function installNetworkTelemetryObserver(options: NetworkObserverOptions)
       XhrProto.send = function observedSend(this: typeof XhrProto, body?: Document | XMLHttpRequestBodyInit | null): void {
         try {
           const meta = this.__pmNetMeta
-          if (bypassDepth === 0 && meta && !shouldQuickSkip(meta.url, options.getExcludedOrigins?.())) {
+          if (options.isEnabled && !options.isEnabled()) {
+            recordNetworkObserverStat('skippedDisabled')
+          } else if (bypassDepth === 0 && meta && !shouldQuickSkip(meta.url, options.getExcludedOrigins?.())) {
             meta.startedAtMs = Date.now()
             meta.bodyAction = extractSafeActionFromBody(body)
             meta.ctx = options.getContext?.()

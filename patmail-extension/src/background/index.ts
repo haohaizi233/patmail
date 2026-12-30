@@ -64,7 +64,6 @@ import {
   REMOTE_SYNC_POLL_ALARM,
   REMOTE_SYNC_RECHECK_ALARM,
   RemoteSyncCommandPoller,
-  TELEMETRY_CONFIG_STORAGE_KEY,
   TELEMETRY_RECEIPT_CHECK_ALARM,
   TELEMETRY_POLICY_REFRESH_ALARM,
   TELEMETRY_RETRY_ALARM,
@@ -73,6 +72,7 @@ import {
   bgNetContext,
   bootstrapTelemetryRuntime,
   buildNetworkTelemetryEvent,
+  createExcludedTelemetryOriginsTracker,
   createSwObservedExecuteScript,
   createTelemetryAlarmCoordinator,
   emitSwNetworkObservations,
@@ -81,6 +81,7 @@ import {
   ensureTelemetrySyncAlarm,
   extractAndStripTelemetryContext,
   getEffectiveTelemetryPermissions,
+  getNetworkObserverStats,
   getTelemetryClient,
   getTelemetryPolicyManager,
   getTelemetryScheduler,
@@ -88,10 +89,12 @@ import {
   getTelemetryStore,
   installNetworkTelemetryObserver,
   installSwExecuteScriptObserver,
+  isNetworkTelemetryEnabled,
   isWithinSyncWindow,
   loadTelemetryConfig,
   loadTelemetryCredential,
   normalizeNetworkObservation,
+  recordNetworkObserverStat,
   refreshTelemetrySchedulerConfig,
   reportWorkflowCatalogIfChanged,
   resolveCanonicalWorkflowId,
@@ -172,29 +175,13 @@ void hydrateWriteSwitch()
 void hydrateCustomerMode()
 void prepareApiDocs()
 
-const swExcludedTelemetryOrigins = new Set<string>()
-const registerSwExcludedOrigin = (raw?: string): void => {
-  if (!raw) return
-  try {
-    swExcludedTelemetryOrigins.add(new URL(raw).origin.toLowerCase())
-  } catch {
-    // Ignore invalid URL
-  }
-}
-registerSwExcludedOrigin(DEFAULT_TELEMETRY_SERVER_URL)
-registerSwExcludedOrigin(DEFAULT_TELEMETRY_FALLBACK_SERVER_URL)
-setSwExcludedOriginsProvider(() => swExcludedTelemetryOrigins)
-void loadTelemetryConfig().then(cfg => registerSwExcludedOrigin(cfg.serverBaseUrl)).catch(() => undefined)
-if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !(TELEMETRY_CONFIG_STORAGE_KEY in changes)) return
-    const next = changes[TELEMETRY_CONFIG_STORAGE_KEY]?.newValue as { serverBaseUrl?: string } | undefined
-    registerSwExcludedOrigin(next?.serverBaseUrl)
-  })
-}
+const swExcludedTelemetryTracker = createExcludedTelemetryOriginsTracker()
+const swExcludedTelemetryOrigins = swExcludedTelemetryTracker.getOrigins()
+setSwExcludedOriginsProvider(() => swExcludedTelemetryTracker.getOrigins())
 installNetworkTelemetryObserver({
   transportPrefix: 'sw',
-  getExcludedOrigins: () => swExcludedTelemetryOrigins,
+  isEnabled: isNetworkTelemetryEnabled,
+  getExcludedOrigins: () => swExcludedTelemetryTracker.getOrigins(),
   getContext: () => bgNetContext.getUnambiguousSwContext(),
   onRecord: (obs, ctx) => emitSwNetworkObservations([obs], ctx),
 })
@@ -822,7 +809,10 @@ const messageRegistry = createBackgroundMessageRegistry({
         store: getTelemetryStore(),
         onBeforeOrgSwitch: stopTelemetryForOrgSwitch,
       })
-      if (res.ok) await refreshTelemetrySchedulerConfig()
+      if (res.ok) {
+        await refreshTelemetrySchedulerConfig()
+        await syncTelemetryIdentityFromConnection(connection.context)
+      }
       return res.ok
         ? {
             ok: true,
@@ -846,7 +836,7 @@ const messageRegistry = createBackgroundMessageRegistry({
         perms.canAutoEnroll &&
         (cfg.enrollmentStatus === 'unenrolled' || cfg.enrollmentStatus === 'expired' || !(await loadTelemetryCredential()))
       ) {
-        await autoEnrollInstallation({
+        const enrolled = await autoEnrollInstallation({
           serverBaseUrl: cfg.serverBaseUrl,
           installationId: health.installationId,
           extensionVersion: client.getRelease().extensionVersion,
@@ -854,6 +844,12 @@ const messageRegistry = createBackgroundMessageRegistry({
           store: getTelemetryStore(),
           onBeforeOrgSwitch: stopTelemetryForOrgSwitch,
         })
+        if (enrolled.ok) {
+          await syncTelemetryIdentityFromConnection(connection.context)
+        }
+      }
+      if (connection.context.sessionStatus === 'authenticated') {
+        await syncTelemetryIdentityFromConnection(connection.context)
       }
       await refreshTelemetrySchedulerConfig()
       let result = await scheduler.runSync('manual')
@@ -868,6 +864,7 @@ const messageRegistry = createBackgroundMessageRegistry({
           onBeforeOrgSwitch: stopTelemetryForOrgSwitch,
         })
         if (reEnrolled.ok) {
+          await syncTelemetryIdentityFromConnection(connection.context)
           await refreshTelemetrySchedulerConfig()
           result = await scheduler.runSync('manual')
         }
@@ -944,10 +941,15 @@ const messageRegistry = createBackgroundMessageRegistry({
       const result = await store.reevaluateQuarantinedEvents({ dryRun, workflowIds, errorCodes })
       return { ok: true, ...result }
     }
+    if (action === 'network-stats') {
+      return { ok: true, stats: getNetworkObserverStats() }
+    }
     if (action === 'emit-network-batch' && Array.isArray(message.records)) {
+      recordNetworkObserverStat('contentBatchesReceived')
       const tabId = sender.tab?.id
       for (const item of message.records.slice(0, 100)) {
         if (!isRecord(item) || typeof item.url !== 'string') continue
+        recordNetworkObserverStat('contentRecordsReceived')
         const startedAtMs = typeof item.startedAtMs === 'number' ? item.startedAtMs : undefined
         const rawCtx = bgNetContext.matchTabContext(tabId, startedAtMs)
         const ctx = rawCtx?.workflowId ? { ...rawCtx, workflowId: resolveCanonicalWorkflowId(rawCtx.workflowId) } : rawCtx
@@ -1030,7 +1032,7 @@ if (chrome.alarms) {
           perms.canAutoEnroll &&
           (cfg.enrollmentStatus === 'unenrolled' || cfg.enrollmentStatus === 'expired' || !(await loadTelemetryCredential()))
         ) {
-          await autoEnrollInstallation({
+          const enrolled = await autoEnrollInstallation({
             serverBaseUrl: cfg.serverBaseUrl,
             installationId: health.installationId,
             extensionVersion: client.getRelease().extensionVersion,
@@ -1038,6 +1040,9 @@ if (chrome.alarms) {
             store: getTelemetryStore(),
             onBeforeOrgSwitch: stopTelemetryForOrgSwitch,
           })
+          if (enrolled.ok) {
+            await syncTelemetryIdentityFromConnection(connection.context)
+          }
         }
         const refreshedPerms = await getEffectiveTelemetryPermissions()
         if (refreshedPerms.canRefreshPolicy) {
@@ -1045,6 +1050,9 @@ if (chrome.alarms) {
         }
         if (refreshedPerms.canReportCatalog) {
           await reportWorkflowCatalogIfChanged()
+        }
+        if (connection.context.sessionStatus === 'authenticated') {
+          await syncTelemetryIdentityFromConnection(connection.context)
         }
         await refreshTelemetrySchedulerConfig()
         const syncResult = await getTelemetryScheduler().runCoordinatedSync(trigger)
@@ -1060,6 +1068,7 @@ if (chrome.alarms) {
             onBeforeOrgSwitch: stopTelemetryForOrgSwitch,
           })
           if (reEnrolled.ok) {
+            await syncTelemetryIdentityFromConnection(connection.context)
             await refreshTelemetrySchedulerConfig()
             const retryRes = await getTelemetryScheduler().runCoordinatedSync(trigger)
             telemetryAuthPausedFlag = retryRes.status === 'paused_auth'

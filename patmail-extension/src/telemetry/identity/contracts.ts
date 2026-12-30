@@ -66,6 +66,8 @@ export interface LocalIdentityBindingRecord {
   lastObservedAt: string
   synced: boolean
   departmentObservationRef?: string
+  lastDisplayAlias?: string
+  lastDeptKey?: string
 }
 
 export interface AccountIdentityScopeClause {

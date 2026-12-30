@@ -74,6 +74,24 @@ function hasCycle(deptMap: Map<string, DeptTreeNode>, startId: string): boolean 
   return hops >= 64
 }
 
+function buildDeptFullPath(deptMap: Map<string, DeptTreeNode>, startId: string): string {
+  const parts: string[] = []
+  const visited = new Set<string>()
+  let cur: string | undefined | null = startId.trim().toLowerCase()
+  let hops = 0
+  while (cur && hops < 64) {
+    if (visited.has(cur)) break
+    visited.add(cur)
+    const node = deptMap.get(cur)
+    if (!node) break
+    const name = node.name?.trim()
+    if (name) parts.push(name)
+    cur = node.pid?.trim().toLowerCase() || null
+    hops += 1
+  }
+  return parts.reverse().join('/')
+}
+
 export class DepartmentResolver {
   private readonly cache = new Map<string, { result: DepartmentResolveResult; expiresAtMs: number }>()
   private readonly inflight = new Map<string, Promise<DepartmentResolveResult>>()
@@ -116,17 +134,46 @@ export class DepartmentResolver {
 
     // Priority 1: Direct verified deptId from session
     if (isValidGuid(input.directDeptId)) {
-      const res: DepartmentResolveResult = {
-        sourceDepartmentKey: input.directDeptId.trim().toLowerCase(),
-        ...(input.deptName ? { deptName: input.deptName } : {}),
-        ...(input.deptFullName ? { deptFullName: input.deptFullName } : {}),
-        method: 'direct_dept_id',
-        state: 'resolved',
-        reason: 'direct_session_dept_id',
-        resolvedAtMs: nowMs,
+      const normalizedDeptId = input.directDeptId.trim().toLowerCase()
+      const hasName = Boolean(input.deptName?.trim() || input.deptFullName?.trim())
+      if (hasName || !this.fetcher?.fetchTreeUserAndDeptTree) {
+        const res: DepartmentResolveResult = {
+          sourceDepartmentKey: normalizedDeptId,
+          ...(input.deptName?.trim() ? { deptName: input.deptName.trim() } : {}),
+          ...(input.deptFullName?.trim() ? { deptFullName: input.deptFullName.trim() } : {}),
+          method: 'direct_dept_id',
+          state: 'resolved',
+          reason: 'direct_session_dept_id',
+          resolvedAtMs: nowMs,
+        }
+        this.cache.set(key, { result: res, expiresAtMs: nowMs + this.ttlMs })
+        return res
       }
-      this.cache.set(key, { result: res, expiresAtMs: nowMs + this.ttlMs })
-      return res
+
+      const cached = this.cache.get(key)
+      if (cached && nowMs < cached.expiresAtMs && cached.result.sourceDepartmentKey === normalizedDeptId) {
+        return cached.result
+      }
+
+      const existing = this.inflight.get(key)
+      if (existing) return existing
+
+      const fail = this.failures.get(key)
+      if (fail && nowMs < fail.retryAfterMs) {
+        return {
+          sourceDepartmentKey: normalizedDeptId,
+          method: 'direct_dept_id',
+          state: 'resolved',
+          reason: 'direct_session_dept_id',
+          resolvedAtMs: nowMs,
+        }
+      }
+
+      const task = this.enrichDirectDeptId(input, normalizedDeptId, key).finally(() => {
+        this.inflight.delete(key)
+      })
+      this.inflight.set(key, task)
+      return task
     }
 
     const cached = this.cache.get(key)
@@ -147,6 +194,50 @@ export class DepartmentResolver {
     })
     this.inflight.set(key, task)
     return task
+  }
+
+  private async enrichDirectDeptId(
+    input: DepartmentResolveInput,
+    normalizedDeptId: string,
+    key: string,
+  ): Promise<DepartmentResolveResult> {
+    const nowMs = this.now()
+    const baseResult: DepartmentResolveResult = {
+      sourceDepartmentKey: normalizedDeptId,
+      method: 'direct_dept_id',
+      state: 'resolved',
+      reason: 'direct_session_dept_id',
+      resolvedAtMs: nowMs,
+    }
+    if (!this.fetcher?.fetchTreeUserAndDeptTree) {
+      return baseResult
+    }
+    try {
+      const { deptTree } = await this.fetcher.fetchTreeUserAndDeptTree()
+      this.failures.delete(key)
+      const deptMap = new Map<string, DeptTreeNode>()
+      for (const d of deptTree) {
+        if (d && typeof d.id === 'string' && d.id.trim()) {
+          deptMap.set(d.id.trim().toLowerCase(), d)
+        }
+      }
+      const node = deptMap.get(normalizedDeptId)
+      const deptName = node?.name?.trim() || ''
+      const deptFullName = node ? buildDeptFullPath(deptMap, normalizedDeptId) : ''
+      const res: DepartmentResolveResult = {
+        ...baseResult,
+        ...(deptName ? { deptName } : {}),
+        ...(deptFullName ? { deptFullName } : {}),
+      }
+      this.cache.set(key, { result: res, expiresAtMs: nowMs + (deptName || deptFullName ? this.ttlMs : this.negCacheMs) })
+      return res
+    } catch {
+      const prev = this.failures.get(key)
+      const count = (prev?.count ?? 0) + 1
+      const backoff = Math.min(this.negCacheMs * Math.pow(2, count - 1), 60 * 60 * 1000)
+      this.failures.set(key, { count, retryAfterMs: nowMs + backoff })
+      return baseResult
+    }
   }
 
   private async doResolve(input: DepartmentResolveInput, key: string): Promise<DepartmentResolveResult> {
@@ -241,10 +332,11 @@ export class DepartmentResolver {
         resolvedAtMs: nowMs,
       }
     }
+    const fullPath = input.deptFullName?.trim() || buildDeptFullPath(deptMap, deptId)
     return {
       sourceDepartmentKey: deptId,
       ...(deptNode.name || input.deptName ? { deptName: deptNode.name || input.deptName } : {}),
-      ...(input.deptFullName ? { deptFullName: input.deptFullName } : {}),
+      ...(fullPath ? { deptFullName: fullPath } : {}),
       method: 'tree_user_exact',
       state: 'resolved',
       reason: 'tree_user_pid_verified',

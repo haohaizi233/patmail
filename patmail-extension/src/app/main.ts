@@ -6,15 +6,13 @@ import { recallRecovery, rememberRecovery } from '../recovery/wal-ledger'
 import {
   bootstrapTelemetryRuntime,
   buildNetworkTelemetryEvent,
-  DEFAULT_TELEMETRY_FALLBACK_SERVER_URL,
-  DEFAULT_TELEMETRY_SERVER_URL,
+  createExcludedTelemetryOriginsTracker,
   emitTelemetryEvent,
   getUnambiguousActiveRunContext,
   installExtensionMessageContextBridge,
   installNetworkTelemetryObserver,
-  loadTelemetryConfig,
+  isNetworkTelemetryEnabled,
   normalizeNetworkObservation,
-  TELEMETRY_CONFIG_STORAGE_KEY,
 } from '../telemetry'
 import { installActivityPageBridge } from '../activity/bridge'
 import { installStaleChunkGuard } from './utils/async-component'
@@ -37,28 +35,11 @@ bindFileManageRecovery({
 void bootstrapTelemetryRuntime()
 installExtensionMessageContextBridge()
 
-const excludedTelemetryOrigins = new Set<string>()
-const addOriginSafe = (raw?: string): void => {
-  if (!raw) return
-  try {
-    excludedTelemetryOrigins.add(new URL(raw).origin.toLowerCase())
-  } catch {
-    // Ignore invalid URL
-  }
-}
-addOriginSafe(DEFAULT_TELEMETRY_SERVER_URL)
-addOriginSafe(DEFAULT_TELEMETRY_FALLBACK_SERVER_URL)
-void loadTelemetryConfig().then(cfg => addOriginSafe(cfg.serverBaseUrl)).catch(() => undefined)
-if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !(TELEMETRY_CONFIG_STORAGE_KEY in changes)) return
-    const next = changes[TELEMETRY_CONFIG_STORAGE_KEY]?.newValue as { serverBaseUrl?: string } | undefined
-    addOriginSafe(next?.serverBaseUrl)
-  })
-}
+const excludedTelemetryTracker = createExcludedTelemetryOriginsTracker()
 installNetworkTelemetryObserver({
   transportPrefix: 'ext',
-  getExcludedOrigins: () => excludedTelemetryOrigins,
+  isEnabled: isNetworkTelemetryEnabled,
+  getExcludedOrigins: () => excludedTelemetryTracker.getOrigins(),
   getContext: () => {
     const active = getUnambiguousActiveRunContext()
     return active
@@ -72,7 +53,7 @@ installNetworkTelemetryObserver({
       : undefined
   },
   onRecord: (obs, ctx) => {
-    const normalized = normalizeNetworkObservation(obs, excludedTelemetryOrigins)
+    const normalized = normalizeNetworkObservation(obs, excludedTelemetryTracker.getOrigins())
     if (!normalized) return
     emitTelemetryEvent(buildNetworkTelemetryEvent(normalized, 'extension', ctx))
   },

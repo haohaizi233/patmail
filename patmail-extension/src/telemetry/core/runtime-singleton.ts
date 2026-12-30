@@ -44,6 +44,7 @@ let sharedCollectionGate: DefaultCollectionGate | null = null
 let sharedIdentityManager: TelemetryIdentityManager | null = null
 let cachedOrganizationId: string | null = null
 let cachedEasyOrigin: string | null = null
+let lastSyncedConnectionContext: EasyConnectionContext | null = null
 let lifecycleObserverUnsub: (() => void) | null = null
 let localPermissions: LocalTelemetryPermissions = {
   enabled: true,
@@ -130,11 +131,21 @@ function ensureConfigWatch(): void {
             controlPlaneEnabled?: boolean
             nativeMirrorEnabled?: boolean
             configRevision?: number
+            organizationId?: string
           }
         | undefined
       if (next && typeof next.enabled === 'boolean') {
         applyLocalConfig({ ...next, enabled: next.enabled })
         void refreshTelemetrySchedulerConfig().catch(() => undefined)
+      }
+      if (next && typeof next.organizationId === 'string' && next.organizationId.trim()) {
+        const nextOrgId = next.organizationId.trim()
+        if (nextOrgId !== cachedOrganizationId) {
+          cachedOrganizationId = nextOrgId
+          if (lastSyncedConnectionContext?.sessionStatus === 'authenticated') {
+            void syncTelemetryIdentityFromConnection(lastSyncedConnectionContext)
+          }
+        }
       }
     })
   }
@@ -323,6 +334,9 @@ export function resetTelemetrySingletonsForTests(): void {
   bootstrapPromise = null
   configWatchRegistered = false
   lastReportedCatalogRevision = ''
+  lastSyncedConnectionContext = null
+  cachedOrganizationId = null
+  cachedEasyOrigin = null
 }
 
 /**
@@ -411,6 +425,7 @@ export function getTelemetryIdentityManager(): TelemetryIdentityManager {
 
 export async function syncTelemetryIdentityFromConnection(ctx: EasyConnectionContext): Promise<void> {
   try {
+    lastSyncedConnectionContext = ctx
     if (ctx.easyOrigin) cachedEasyOrigin = ctx.easyOrigin
     if (ctx.sessionStatus !== 'authenticated') {
       await getTelemetryIdentityManager().onConnectionUpdated(ctx, { directDeptId: ctx.deptId })
@@ -438,6 +453,7 @@ export function stopTelemetryForOrgSwitch(): void {
     // ignore
   }
   sharedIdentityManager?.resetForTests()
+  lastSyncedConnectionContext = null
   cachedOrganizationId = null
 }
 
@@ -750,6 +766,11 @@ export async function getTelemetryHealthSnapshot(): Promise<TelemetryRuntimeHeal
     ...(syncState.lastSyncErrorCode ? { lastSyncErrorCode: syncState.lastSyncErrorCode } : {}),
     ...(syncState.lastReceiptRecoveryAtMs ? { lastReceiptRecoveryAt: new Date(syncState.lastReceiptRecoveryAtMs).toISOString() } : {}),
   }
+}
+
+export function isNetworkTelemetryEnabled(): boolean {
+  const policy = getTelemetryPolicyManager().current()
+  return Boolean(policy.collection.enabled && policy.collection.networkRequests?.enabled !== false)
 }
 
 export function resolveCanonicalWorkflowId(rawId?: string): string | undefined {
