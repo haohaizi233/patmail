@@ -358,13 +358,14 @@ class IdentityRepository:
     ) -> str:
         cur.execute(
             self.db.adapt_sql(
-                "SELECT account_id, first_observed_at_us, last_observed_at_us, display_alias "
+                "SELECT account_id, first_observed_at_us, last_observed_at_us, display_alias, alias_observed_at_us "
                 "FROM telemetry_accounts "
                 "WHERE organization_id = ? AND source_system_id = ? AND source_subject_key = ? AND key_version = ?"
             ),
             (org_id, source_system_id, source_subject_key, key_version),
         )
         existing = _row_dict(cur.fetchone())
+        clean_alias = display_alias.strip()[:80] if display_alias and display_alias.strip() else ""
         if existing:
             acct_id = str(existing["account_id"])
             new_first_us = min(int(existing["first_observed_at_us"]), observed_us)
@@ -377,9 +378,17 @@ class IdentityRepository:
             if new_last_us > int(existing["last_observed_at_us"]):
                 updates.extend(["last_observed_at = ?", "last_observed_at_us = ?"])
                 params.extend([observed_iso, observed_us])
-            if display_alias and display_alias.strip():
-                updates.append("display_alias = ?")
-                params.append(display_alias.strip()[:80])
+            if clean_alias:
+                existing_alias_us = int(existing.get("alias_observed_at_us") or 0)
+                existing_alias = str(existing.get("display_alias") or "")
+                should_update_alias = (
+                    existing_alias_us == 0
+                    or observed_us > existing_alias_us
+                    or (observed_us == existing_alias_us and clean_alias > existing_alias)
+                )
+                if should_update_alias:
+                    updates.extend(["display_alias = ?", "alias_observed_at = ?", "alias_observed_at_us = ?"])
+                    params.extend([clean_alias, observed_iso, observed_us])
             params.append(acct_id)
             cur.execute(
                 self.db.adapt_sql(f"UPDATE telemetry_accounts SET {', '.join(updates)} WHERE account_id = ?"),
@@ -388,18 +397,34 @@ class IdentityRepository:
             return acct_id
 
         acct_id = f"acct_{uuid.uuid4().hex[:16]}"
-        alias = _make_alias(source_system_id, acct_id, display_alias)
+        has_alias = bool(clean_alias)
+        alias = _make_alias(source_system_id, acct_id, clean_alias or None)
+        alias_obs_iso = observed_iso if has_alias else None
+        alias_obs_us = observed_us if has_alias else 0
         if self.db.is_postgres:
-            has_alias = bool(display_alias and display_alias.strip())
-            alias_update = "display_alias = EXCLUDED.display_alias, " if has_alias else ""
             cur.execute(
                 "INSERT INTO telemetry_accounts "
                 "(account_id, organization_id, source_system_id, source_subject_key, key_version, display_alias, "
+                "alias_observed_at, alias_observed_at_us, "
                 "status, first_observed_at, first_observed_at_us, last_observed_at, last_observed_at_us, created_at, updated_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, 'active', %s, %s, %s, %s, %s, %s) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'active', %s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (organization_id, source_system_id, source_subject_key, key_version) "
                 "DO UPDATE SET "
-                f"{alias_update}"
+                "display_alias = CASE WHEN EXCLUDED.alias_observed_at_us > 0 AND ("
+                "  COALESCE(telemetry_accounts.alias_observed_at_us, 0) = 0 "
+                "  OR EXCLUDED.alias_observed_at_us > telemetry_accounts.alias_observed_at_us "
+                "  OR (EXCLUDED.alias_observed_at_us = telemetry_accounts.alias_observed_at_us AND EXCLUDED.display_alias > telemetry_accounts.display_alias)"
+                ") THEN EXCLUDED.display_alias ELSE telemetry_accounts.display_alias END, "
+                "alias_observed_at = CASE WHEN EXCLUDED.alias_observed_at_us > 0 AND ("
+                "  COALESCE(telemetry_accounts.alias_observed_at_us, 0) = 0 "
+                "  OR EXCLUDED.alias_observed_at_us > telemetry_accounts.alias_observed_at_us "
+                "  OR (EXCLUDED.alias_observed_at_us = telemetry_accounts.alias_observed_at_us AND EXCLUDED.display_alias > telemetry_accounts.display_alias)"
+                ") THEN EXCLUDED.alias_observed_at ELSE telemetry_accounts.alias_observed_at END, "
+                "alias_observed_at_us = CASE WHEN EXCLUDED.alias_observed_at_us > 0 AND ("
+                "  COALESCE(telemetry_accounts.alias_observed_at_us, 0) = 0 "
+                "  OR EXCLUDED.alias_observed_at_us > telemetry_accounts.alias_observed_at_us "
+                "  OR (EXCLUDED.alias_observed_at_us = telemetry_accounts.alias_observed_at_us AND EXCLUDED.display_alias > telemetry_accounts.display_alias)"
+                ") THEN EXCLUDED.alias_observed_at_us ELSE telemetry_accounts.alias_observed_at_us END, "
                 "first_observed_at = CASE WHEN EXCLUDED.first_observed_at_us < telemetry_accounts.first_observed_at_us THEN EXCLUDED.first_observed_at ELSE telemetry_accounts.first_observed_at END, "
                 "first_observed_at_us = LEAST(telemetry_accounts.first_observed_at_us, EXCLUDED.first_observed_at_us), "
                 "last_observed_at = CASE WHEN EXCLUDED.last_observed_at_us > telemetry_accounts.last_observed_at_us THEN EXCLUDED.last_observed_at ELSE telemetry_accounts.last_observed_at END, "
@@ -413,6 +438,8 @@ class IdentityRepository:
                     source_subject_key,
                     key_version,
                     alias,
+                    alias_obs_iso,
+                    alias_obs_us,
                     observed_iso,
                     observed_us,
                     observed_iso,
@@ -426,8 +453,9 @@ class IdentityRepository:
         cur.execute(
             "INSERT OR IGNORE INTO telemetry_accounts "
             "(account_id, organization_id, source_system_id, source_subject_key, key_version, display_alias, "
+            "alias_observed_at, alias_observed_at_us, "
             "status, first_observed_at, first_observed_at_us, last_observed_at, last_observed_at_us, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)",
             (
                 acct_id,
                 org_id,
@@ -435,6 +463,8 @@ class IdentityRepository:
                 source_subject_key,
                 key_version,
                 alias,
+                alias_obs_iso,
+                alias_obs_us,
                 observed_iso,
                 observed_us,
                 observed_iso,

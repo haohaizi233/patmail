@@ -25,6 +25,7 @@ SENSITIVE_VALUE_PATTERNS = [
     re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"),
     re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
     re.compile(r"\b(?:CN|PCT/CN|US|EP)\d{6,14}(?:\.\d|[A-Z]\d?)?\b", re.IGNORECASE),
+    re.compile(r"(?<![0-9A-Za-z])(?:19|20)\d{10}\.[\dX](?![0-9A-Za-z])", re.IGNORECASE),
     re.compile(r"[A-Za-z]:\\(?:[^\s\\/:*?\"<>|\r\n]+\\)*[^\s\\/:*?\"<>|\r\n]*"),
     re.compile(r"https?://[^\s\"'<>?]+\?[^\s\"'<>]+", re.IGNORECASE),
 ]
@@ -152,6 +153,10 @@ ALLOWED_ATTRIBUTE_KEYS = {
     "businessPeriod",
     "operationSemantic",
     "sourceSystemId",
+    "requestStartedAtMs",
+    "timestampBasis",
+    "sampleRate",
+    "samplingMode",
 }
 
 ROLE_PERMISSIONS: dict[str, set[str]] = {

@@ -122,6 +122,16 @@ _OUTCOME_KEY_V1_RE = re.compile(r"^ok_v[1-9]\d*_[0-9a-f]{16,64}$")
 _OUTCOME_KEY_LEGACY_CANON_RE = re.compile(r"^[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+){4,12}$")
 
 
+def _is_usable_operation_key(raw: Any) -> bool:
+    if raw is None:
+        return False
+    val = str(raw).strip()
+    if not val:
+        return False
+    upper = val.upper()
+    return not ("[REDACTED]" in upper or "REDACTED" in upper or "***" in val)
+
+
 def is_valid_outcome_key(raw: Any) -> bool:
     """CR-07: Validate outcomeKey against versioned opaque (ok_v1_...) or legacy structured canonical contract."""
     if not isinstance(raw, str):
@@ -867,7 +877,20 @@ class TelemetryRepository:
                 if is_biz and meas_elig and not (elig_info.get("normalized_business_unit") or ev_attrs.get("businessUnit")):
                     meas_cls = "legacy_unclassified"
                     meas_elig = 0
-                op_id_col = str(ev_attrs.get("operationId") or ev_attrs.get("businessItemId") or ev.eventId) if is_biz else None
+                if is_biz:
+                    raw_op_id = ev_attrs.get("operationId")
+                    raw_biz_id = ev_attrs.get("businessItemId")
+                    raw_ok = ev_attrs.get("outcomeKey")
+                    if _is_usable_operation_key(raw_op_id):
+                        op_id_col = str(raw_op_id).strip()
+                    elif _is_usable_operation_key(raw_biz_id):
+                        op_id_col = str(raw_biz_id).strip()
+                    elif is_valid_outcome_key(raw_ok):
+                        op_id_col = str(raw_ok).strip()
+                    else:
+                        op_id_col = ev.eventId
+                else:
+                    op_id_col = None
                 metric_id_col = (
                     str(elig_info.get("normalized_metric_id") or ev_attrs.get("metricId") or "default") if is_biz else None
                 )
@@ -904,8 +927,8 @@ class TelemetryRepository:
                         "measurement_classification, measurement_eligible, "
                         "catalog_identity_state, original_catalog_version, original_catalog_digest, classification_reason, "
                         "occurred_at_us, timestamp_quality, "
-                        "api_host, api_path, api_action, http_method, http_status, transport"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        "api_host, api_path, api_action, http_method, http_status, transport, network_indexed_v"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     ),
                     (
                         ev.eventId,
@@ -962,6 +985,7 @@ class TelemetryRepository:
                         http_method_col,
                         http_status_col,
                         transport_col,
+                        1,
                     ),
                 )
                 accepted.append(ev.eventId)
