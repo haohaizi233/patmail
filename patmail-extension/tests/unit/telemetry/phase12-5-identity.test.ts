@@ -290,4 +290,48 @@ describe('Phase 12.5 Identity & Department Resolver (T01-T16)', () => {
     )
     expect(observations).toHaveLength(2)
   })
+
+  it('freezes getDefaultActor on startWorkflow and attaches it to workflow.opened', async () => {
+    const store = new TelemetryOutboxStore({ indexedDB: new IDBFactory() })
+    let activeRef = 'sref_initial'
+    const sdk = new TelemetryClient({
+      store,
+      maxBatchPersistSize: 1,
+      getDefaultActor: () => ({
+        sourceSystemId: 'large',
+        subjectRef: activeRef,
+        bindingVersion: 1,
+        departmentObservationRef: 'dobs_1',
+        attributionState: 'resolved',
+      }),
+    })
+
+    try {
+      sdk.emit({
+        eventType: 'workflow.opened',
+        eventClass: 'audit',
+        severity: 'info',
+        source: 'extension',
+        workflow: { workflowId: 'cmbTransfer' },
+      })
+
+      const run = sdk.startWorkflow({ workflowId: 'cmbTransfer' })
+      // Switch account mid-run -> completed event MUST still carry sref_initial
+      activeRef = 'sref_switched'
+      sdk.completeWorkflow(run.runId, { status: 'success' })
+      await sdk.flush()
+
+      const batch = await store.claimPendingBatch({ maxEvents: 10, maxBytes: 1024 * 1024 })
+      const events = batch?.events ?? []
+      const opened = events.find(e => e.eventType === 'workflow.opened')
+      const started = events.find(e => e.eventType === 'workflow.started')
+      const completed = events.find(e => e.eventType === 'workflow.completed')
+
+      expect(opened?.actor?.subjectRef).toBe('sref_initial')
+      expect(started?.actor?.subjectRef).toBe('sref_initial')
+      expect(completed?.actor?.subjectRef).toBe('sref_initial')
+    } finally {
+      await store.close()
+    }
+  })
 })

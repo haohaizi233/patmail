@@ -45,7 +45,7 @@ import { MIDEA_AUTOMATION_CHANNEL } from '../shared/midea-oa-channel'
 import { createQihu360AutomationHandler } from './qihu360-automation'
 import { createQihu360ProposalAutomationHandler } from './qihu360-proposal-page-world'
 import { QIHU360_PROPOSAL_CHANNEL } from '../shared/qihu360-proposal-channel'
-import { syncTelemetryIdentityFromConnection } from '../telemetry/core/runtime-singleton'
+import { flushPendingTelemetryIdentity, syncTelemetryIdentityFromConnection } from '../telemetry/core/runtime-singleton'
 import { createYunnanGridProposalAutomationHandler } from './yunnan-grid-proposal-page-world'
 import { YUNNAN_GRID_PROPOSAL_CHANNEL } from '../shared/yunnan-grid-proposal-channel'
 import { createPublicationIntakeHandler } from './publication-intake-page-world'
@@ -1121,11 +1121,17 @@ if (chrome.alarms) {
     onRemoteSyncPollAlarm: async () => {
       await bootstrapTelemetryRuntime().catch(() => undefined)
       await refreshTelemetrySchedulerConfig().catch(() => undefined)
+      if (connection.context.sessionStatus === 'authenticated') {
+        void flushPendingTelemetryIdentity()
+      }
       await remoteSyncPoller.tick()
     },
     onRemoteSyncRecheckAlarm: async () => {
       await bootstrapTelemetryRuntime().catch(() => undefined)
       await refreshTelemetrySchedulerConfig().catch(() => undefined)
+      if (connection.context.sessionStatus === 'authenticated') {
+        void flushPendingTelemetryIdentity()
+      }
       await remoteSyncPoller.tick()
     },
   })

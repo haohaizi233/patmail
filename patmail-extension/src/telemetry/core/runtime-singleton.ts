@@ -45,6 +45,7 @@ let sharedIdentityManager: TelemetryIdentityManager | null = null
 let cachedOrganizationId: string | null = null
 let cachedEasyOrigin: string | null = null
 let lastSyncedConnectionContext: EasyConnectionContext | null = null
+let identityFlushInflight: Promise<void> | null = null
 let lifecycleObserverUnsub: (() => void) | null = null
 let localPermissions: LocalTelemetryPermissions = {
   enabled: true,
@@ -335,6 +336,7 @@ export function resetTelemetrySingletonsForTests(): void {
   configWatchRegistered = false
   lastReportedCatalogRevision = ''
   lastSyncedConnectionContext = null
+  identityFlushInflight = null
   cachedOrganizationId = null
   cachedEasyOrigin = null
 }
@@ -423,6 +425,23 @@ export function getTelemetryIdentityManager(): TelemetryIdentityManager {
   return sharedIdentityManager
 }
 
+export function flushPendingTelemetryIdentity(): Promise<void> {
+  if (identityFlushInflight) return identityFlushInflight
+  identityFlushInflight = (async () => {
+    try {
+      const perms = await getEffectiveTelemetryPermissions()
+      if (!perms.canUpload) return
+      await refreshTelemetrySchedulerConfig()
+      await getTelemetryScheduler().flushIdentityOutbox()
+    } catch {
+      // Offline-first invariant: identity flush failure must never disrupt business execution.
+    } finally {
+      identityFlushInflight = null
+    }
+  })()
+  return identityFlushInflight
+}
+
 export async function syncTelemetryIdentityFromConnection(ctx: EasyConnectionContext): Promise<void> {
   try {
     lastSyncedConnectionContext = ctx
@@ -436,6 +455,7 @@ export async function syncTelemetryIdentityFromConnection(ctx: EasyConnectionCon
       if (cfg.organizationId) cachedOrganizationId = cfg.organizationId
     }
     await getTelemetryIdentityManager().onConnectionUpdated(ctx, { directDeptId: ctx.deptId })
+    void flushPendingTelemetryIdentity()
   } catch {
     // Offline-first invariant: identity resolution failure must never break business execution.
   }
@@ -454,6 +474,7 @@ export function stopTelemetryForOrgSwitch(): void {
   }
   sharedIdentityManager?.resetForTests()
   lastSyncedConnectionContext = null
+  identityFlushInflight = null
   cachedOrganizationId = null
 }
 
@@ -489,6 +510,7 @@ export function getTelemetryNativeMirror(): TelemetryNativeMirror {
 export function getTelemetryClient(source: TelemetrySource = 'extension'): TelemetryClient {
   if (!sharedClient) {
     ensureTelemetryLifecycleObserver()
+    getTelemetryIdentityManager()
     const mirror = getTelemetryNativeMirror()
     sharedClient = new TelemetryClient({
       store: getTelemetryStore(),

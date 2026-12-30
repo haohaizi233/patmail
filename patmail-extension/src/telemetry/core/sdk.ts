@@ -164,8 +164,9 @@ export class TelemetryClient {
   private readonly onEventPersisted?: (eventId: string) => void
   private readonly desktopMirrorStatus?: () => boolean
 
-  private readonly runs = new Map<string, ActiveWorkflowRun>()
+  private readonly runs = new Map<string, ActiveWorkflowRun & { actor?: TelemetryActorInfo }>()
   private readonly runScopes = new Map<string, { organizationId?: string; enrollmentGeneration?: number; switching?: boolean }>()
+  private readonly runActors = new Map<string, TelemetryActorInfo>()
   private readonly spans = new Map<string, ActiveSpan>()
   private pendingQueue: TelemetryEventInput[] = []
   private flushPromise: Promise<void> | null = null
@@ -233,24 +234,31 @@ export class TelemetryClient {
       eventId: input.eventId || genId('ev'),
       occurredAt: input.occurredAt || new Date(this.now()).toISOString(),
     }
-    if (
-      !eventToQueue.actor &&
-      this.getDefaultActor &&
-      (eventToQueue.eventType.startsWith('api.request.') ||
-        eventToQueue.eventType.startsWith('agent.request.') ||
-        eventToQueue.eventType.startsWith('download.'))
-    ) {
-      try {
-        const defaultActor = this.getDefaultActor()
-        if (defaultActor) {
-          eventToQueue = { ...eventToQueue, actor: { ...defaultActor } }
-        }
-      } catch {
-        // Offline-first isolation: never fail emit when identity snapshot is unavailable.
-      }
-    }
     const runId = eventToQueue.workflow?.runId
     const activeRun = runId ? this.runs.get(runId) : undefined
+    if (!eventToQueue.actor) {
+      if (runId) {
+        const frozenActor = activeRun?.actor ?? this.runActors.get(runId)
+        if (frozenActor) {
+          eventToQueue = { ...eventToQueue, actor: { ...frozenActor } }
+        }
+      } else if (
+        this.getDefaultActor &&
+        (eventToQueue.eventType === 'workflow.opened' ||
+          eventToQueue.eventType.startsWith('api.request.') ||
+          eventToQueue.eventType.startsWith('agent.request.') ||
+          eventToQueue.eventType.startsWith('download.'))
+      ) {
+        try {
+          const defaultActor = this.getDefaultActor()
+          if (defaultActor) {
+            eventToQueue = { ...eventToQueue, actor: { ...defaultActor } }
+          }
+        } catch {
+          // Offline-first isolation: never fail emit when identity snapshot is unavailable.
+        }
+      }
+    }
     const frozenScope =
       eventToQueue.enrollmentScope ??
       (runId ? this.runScopes.get(runId) : undefined) ??
@@ -439,7 +447,19 @@ export class TelemetryClient {
       typeof (this.store as { getActiveEnrollmentScope?: () => { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } | null }).getActiveEnrollmentScope === 'function'
         ? (this.store as { getActiveEnrollmentScope: () => { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } | null }).getActiveEnrollmentScope() ?? undefined
         : undefined
-    const run: ActiveWorkflowRun & { enrollmentScope?: { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } } = {
+    let capturedActor: TelemetryActorInfo | undefined
+    if (this.getDefaultActor) {
+      try {
+        const rawActor = this.getDefaultActor()
+        if (rawActor) capturedActor = { ...rawActor }
+      } catch {
+        // Offline-first isolation: never fail run start when identity snapshot is unavailable.
+      }
+    }
+    const run: ActiveWorkflowRun & {
+      enrollmentScope?: { organizationId?: string; enrollmentGeneration?: number; switching?: boolean }
+      actor?: TelemetryActorInfo
+    } = {
       workflowId: context.workflowId,
       categoryId: context.categoryId,
       workflowVersion: context.workflowVersion,
@@ -450,8 +470,16 @@ export class TelemetryClient {
       businessUnit: context.businessUnit,
       ...(capturedBinding ? { catalogBinding: capturedBinding } : {}),
       ...(capturedScope ? { enrollmentScope: { ...capturedScope } } : {}),
+      ...(capturedActor ? { actor: { ...capturedActor } } : {}),
     }
     this.runs.set(runId, run)
+    if (capturedActor) {
+      if (this.runActors.size >= 2000) {
+        const oldestKey = this.runActors.keys().next().value
+        if (oldestKey !== undefined) this.runActors.delete(oldestKey)
+      }
+      this.runActors.set(runId, { ...capturedActor })
+    }
     if (capturedScope) {
       if (this.runScopes.size >= 2000) {
         const oldestKey = this.runScopes.keys().next().value
@@ -464,6 +492,7 @@ export class TelemetryClient {
       eventClass: 'audit',
       severity: 'info',
       source: this.source,
+      ...(capturedActor ? { actor: { ...capturedActor } } : {}),
       ...(capturedScope ? { enrollmentScope: { ...capturedScope } } : {}),
       workflow: {
         workflowId: run.workflowId,
