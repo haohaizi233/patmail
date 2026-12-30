@@ -587,3 +587,124 @@ def test_auto_register_verified_dept_and_alias_display(managed_db_url: str) -> N
     assert det["currentDepartmentName"] == "流程一部"
     assert det["departmentsInRangeNames"][dept_guid] == "流程一部"
     assert det["departmentHistory"][0]["department_name"] == "流程一部"
+
+    # 5. Verify /api/v1/installations and detail expose latestAccount + businessDepartmentName with alias RBAC
+    inst_list = client.get("/api/v1/installations", headers=hdrs).json()["items"]
+    inst_row = next(i for i in inst_list if i["installation_id"] == "d-auto-dept")
+    assert inst_row["latestAccount"]["displayAlias"] == "李四"
+    assert inst_row["businessDepartmentName"] == "流程一部"
+
+    inst_det = client.get("/api/v1/installations/d-auto-dept", headers=hdrs).json()["installation"]
+    assert inst_det["latestAccount"]["displayAlias"] == "李四"
+    assert inst_det["businessDepartmentName"] == "流程一部"
+
+    dev_hdrs = {"X-Admin-Key": "test-key", "X-Org-Id": "org-id-125", "X-Role": "developer"}
+    inst_dev_list = client.get("/api/v1/installations", headers=dev_hdrs).json()["items"]
+    inst_dev_row = next(i for i in inst_dev_list if i["installation_id"] == "d-auto-dept")
+    assert inst_dev_row["latestAccount"]["displayAlias"].startswith("账号-")
+    assert inst_dev_row["latestAccount"]["displayAlias"] != "李四"
+    assert inst_dev_row["businessDepartmentName"] == "流程一部"
+
+    # 6. Verify /api/v1/workflow-runs and run detail expose resolved identity and observedAccountsCount
+    runs_admin = client.get("/api/v1/workflow-runs", headers=hdrs).json()["items"]
+    run_row = next(r for r in runs_admin if r["run_id"] == "run-auto-1")
+    assert run_row["account_display_alias"] == "李四"
+    assert run_row["business_department_name"] == "流程一部"
+    assert run_row["identity_attribution_source"] == "run"
+
+    run_det = client.get("/api/v1/installations/d-auto-dept/workflow-runs/run-auto-1", headers=hdrs).json()
+    assert run_det["account_display_alias"] == "李四"
+    assert run_det["business_department_name"] == "流程一部"
+
+    runs_dev = client.get("/api/v1/workflow-runs", headers=dev_hdrs).json()["items"]
+    run_dev_row = next(r for r in runs_dev if r["run_id"] == "run-auto-1")
+    assert run_dev_row["account_display_alias"].startswith("账号-")
+    assert run_dev_row["account_display_alias"] != "李四"
+    assert run_dev_row["business_department_name"] == "流程一部"
+
+    cov = client.get("/api/v1/analytics/account-coverage", headers=hdrs).json()
+    assert cov["observedAccountsCount"] == 1
+
+    # 7. Verify legacy run without actor falls back to installation_fallback without mutating run state
+    b_leg = client.post(
+        "/api/v1/telemetry/events/batch",
+        json={
+            "protocolVersion": 1,
+            "batchId": "b-auto-legacy",
+            "installationId": "d-auto-dept",
+            "firstSequence": 2,
+            "lastSequence": 2,
+            "catalogIdentityState": "known",
+            "catalogSchemaVersion": cat["schemaVersion"],
+            "catalogVersion": cat["catalogVersion"],
+            "catalogDigest": cat["contentDigest"],
+            "events": [
+                {
+                    "schemaVersion": 1,
+                    "eventId": "ev-auto-legacy",
+                    "installationId": "d-auto-dept",
+                    "sequence": 2,
+                    "occurredAt": "2026-12-28T02:10:00Z",
+                    "eventType": "workflow.started",
+                    "severity": "info",
+                    "source": "extension",
+                    "release": {"extensionVersion": "2.0.0"},
+                    "workflow": {"workflowId": "publicationIntake", "runId": "run-auto-legacy"},
+                    "trace": {"traceId": "trc-auto-legacy"},
+                    "outcome": {"status": "started", "certainty": "not_applicable"},
+                }
+            ],
+        },
+        headers=auth,
+    )
+    assert b_leg.status_code == 200, b_leg.text
+    runs_after = client.get("/api/v1/workflow-runs", headers=hdrs).json()["items"]
+    leg_row = next(r for r in runs_after if r["run_id"] == "run-auto-legacy")
+    assert leg_row["identity_attribution_source"] == "installation_fallback"
+    assert leg_row["account_display_alias"] is None
+    assert leg_row["installation_account_alias"] == "李四"
+    assert leg_row["installation_department_name"] == "流程一部"
+
+    # 8. Verify /api/v1/analytics/departments counts bound terminal under its business department
+    dep_res = client.get("/api/v1/analytics/departments", headers=hdrs).json()
+    assert dep_res["summary"]["identifiedDepartments"] >= 1
+    assert dep_res["summary"]["assignedTerminals"] >= 1
+    assert dep_res["summary"]["unassignedTerminals"] == 0
+    dep_item = next(d for d in dep_res["items"] if d["departmentId"] == dept_guid)
+    assert dep_item["displayName"] == "流程一部"
+    assert dep_item["enrolledTerminals"] >= 1
+
+    # 9. Verify observed 0-run account is visible to system_admin but NOT to restricted department_manager
+    skey_zero = _sub_key("org-id-125", "large", "guid-zero-run")
+    client.post(
+        "/api/v1/telemetry/identity/observations",
+        json={
+            "observations": [
+                {
+                    "schemaVersion": 1,
+                    "observationId": "obs-zero-1",
+                    "sourceSystemId": "large",
+                    "subjectRef": "ref-zero-1",
+                    "sourceSubjectKey": skey_zero,
+                    "bindingVersion": 1,
+                    "observedAt": "2026-12-28T03:00:00Z",
+                    "displayAlias": "王五",
+                    "departmentObservation": {
+                        "ref": "dobs-zero-1",
+                        "sourceDepartmentKey": dept_guid,
+                        "deptName": "流程一部",
+                        "method": "direct_dept_id",
+                    },
+                }
+            ]
+        },
+        headers=auth,
+    )
+    accts_admin = client.get("/api/v1/analytics/accounts", headers=hdrs).json()["items"]
+    zero_item = next(a for a in accts_admin if a["displayAlias"] == "王五")
+    assert zero_item["executions"] == 0
+    assert zero_item["currentDepartmentName"] == "流程一部"
+
+    mgr_hdrs = {"X-Admin-Key": "test-key", "X-Org-Id": "org-id-125", "X-Role": "department_manager", "X-Department-Id": dept_guid}
+    accts_mgr = client.get("/api/v1/analytics/accounts", headers=mgr_hdrs).json()["items"]
+    assert all(a["accountId"] != zero_item["accountId"] for a in accts_mgr)

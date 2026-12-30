@@ -2823,14 +2823,41 @@ class AnalyticsRepository:
                 op_params = [scope.organization_id, *op_dept_params, *op_extra_params, *op_time_params]
 
             offset_sec = _fixed_tz_offset_seconds(tr.timezone, tr)
+            bound_dept_by_inst: dict[str, str] = {}
+            try:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT ai.installation_id, a.current_business_department_id "
+                        "FROM account_installations ai "
+                        "JOIN telemetry_accounts a "
+                        "ON a.organization_id = ai.organization_id AND a.account_id = ai.account_id "
+                        "WHERE ai.organization_id = ? "
+                        "ORDER BY ai.last_observed_at DESC"
+                    ),
+                    (scope.organization_id,),
+                )
+                for br in cur.fetchall():
+                    bd_row = _row_to_dict(br)
+                    iid = str(bd_row.get("installation_id") or "")
+                    bdept = str(bd_row.get("current_business_department_id") or "").strip()
+                    if iid and bdept and iid not in bound_dept_by_inst:
+                        bound_dept_by_inst[iid] = bdept
+            except Exception:
+                bound_dept_by_inst = {}
+
             cur.execute(
-                self.db.adapt_sql(
-                    "SELECT COALESCE(NULLIF(department_id, ''), 'unassigned') AS dept_id, COUNT(*) AS cnt "
-                    f"FROM installations WHERE organization_id = ?{dept_sql} GROUP BY dept_id"
-                ),
-                tuple([scope.organization_id, *dept_params]),
+                self.db.adapt_sql("SELECT installation_id, department_id FROM installations WHERE organization_id = ?"),
+                (scope.organization_id,),
             )
-            inst_by_dept = {str(r["dept_id"]): int(r["cnt"] or 0) for r in (_row_to_dict(x) for x in cur.fetchall())}
+            inst_by_dept: dict[str, int] = defaultdict(int)
+            for ir in cur.fetchall():
+                id_row = _row_to_dict(ir)
+                iid = str(id_row.get("installation_id") or "")
+                raw_dept = str(id_row.get("department_id") or "").strip()
+                eff_dept = bound_dept_by_inst.get(iid) or (raw_dept if (not strict_biz and raw_dept) else "") or "unassigned"
+                if exp_depts is not None and eff_dept not in exp_depts:
+                    continue
+                inst_by_dept[eff_dept] += 1
 
             cur.execute(
                 self.db.adapt_sql(
@@ -2959,8 +2986,9 @@ class AnalyticsRepository:
         total_accts_all = int(tot_acct_row.get("total_accts") or 0)
         total_acct_runs_all = int(tot_acct_row.get("acct_runs") or 0)
         if total_acct_runs_all > 0:
-            # Identity-enabled org: show business departments from runs, NOT empty registration buckets like OPS.
-            all_depts = sorted(dept_agg_map.keys())
+            # Identity-enabled org: show business departments from runs and bound business departments,
+            # NOT empty registration buckets like OPS.
+            all_depts = sorted(set(dept_agg_map.keys()) | {d for d in inst_by_dept if d != "unassigned"})
         else:
             all_depts = sorted(set(inst_by_dept.keys()) | set(dept_agg_map.keys()))
 
@@ -3681,6 +3709,8 @@ class AnalyticsRepository:
         self,
         scope: TenantScope,
         installation_id: str,
+        *,
+        include_aliases: bool = False,
     ) -> dict[str, Any] | None:
         dept_sql, dept_params = _dept_clause(scope)
         with self.db.transaction() as conn:
@@ -3695,6 +3725,56 @@ class AnalyticsRepository:
             inst = _row_to_dict(row)
             inst.pop("credential_hash", None)
             inst["healthStatus"] = classify_installation_status(inst.get("last_received_at"), inst.get("last_sync_error"))
+            dept_name_map: dict[str, str] = {}
+            cur.execute(
+                self.db.adapt_sql("SELECT department_id, name FROM departments WHERE organization_id = ?"),
+                (scope.organization_id,),
+            )
+            for dr in cur.fetchall():
+                dd = _row_to_dict(dr)
+                did = str(dd.get("department_id") or "")
+                if did:
+                    dept_name_map[did] = str(dd.get("name") or did)
+            assoc_accts: list[dict[str, Any]] = []
+            try:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT ai.account_id, ai.last_observed_at, "
+                        "a.display_alias, a.source_system_id, a.current_business_department_id "
+                        "FROM account_installations ai "
+                        "JOIN telemetry_accounts a "
+                        "ON a.organization_id = ai.organization_id AND a.account_id = ai.account_id "
+                        "WHERE ai.organization_id = ? AND ai.installation_id = ? "
+                        "ORDER BY ai.last_observed_at DESC LIMIT 10"
+                    ),
+                    (scope.organization_id, installation_id),
+                )
+                for ar in cur.fetchall():
+                    ad = _row_to_dict(ar)
+                    acct_id = str(ad.get("account_id") or "")
+                    if not acct_id:
+                        continue
+                    bdept = str(ad["current_business_department_id"]) if ad.get("current_business_department_id") else None
+                    short_alias = f"账号-{acct_id.replace('acct_', '')[:6].upper()}"
+                    assoc_accts.append(
+                        {
+                            "accountId": acct_id,
+                            "displayAlias": str(ad.get("display_alias") or short_alias) if include_aliases else short_alias,
+                            "sourceSystemId": ad.get("source_system_id"),
+                            "businessDepartmentId": bdept,
+                            "businessDepartmentName": dept_name_map.get(bdept, bdept) if bdept else None,
+                            "lastObservedAt": ad.get("last_observed_at"),
+                        }
+                    )
+            except Exception:
+                pass
+            raw_dept = str(inst["department_id"]) if inst.get("department_id") else None
+            latest_acct = assoc_accts[0] if assoc_accts else None
+            inst["department_name"] = dept_name_map.get(raw_dept, raw_dept) if raw_dept else None
+            inst["associatedAccounts"] = assoc_accts
+            inst["latestAccount"] = latest_acct
+            inst["businessDepartmentId"] = latest_acct["businessDepartmentId"] if latest_acct else None
+            inst["businessDepartmentName"] = latest_acct["businessDepartmentName"] if latest_acct else None
 
             cur.execute(
                 self.db.adapt_sql(

@@ -354,10 +354,33 @@ class AccountAnalyticsRepository:
             identity_cov: float | None = round(identified_runs / executions, 4) if executions > 0 else None
             dept_cov: float | None = round(dept_resolved_runs / executions, 4) if executions > 0 else None
 
+            observed_accounts_count = 0
+            try:
+                obs_clauses = ["organization_id = ?"]
+                obs_params: list[Any] = [scope.organization_id]
+                if source_system_id:
+                    obs_clauses.append("source_system_id = ?")
+                    obs_params.append(source_system_id.strip().lower())
+                if allowed_depts is not None:
+                    if allowed_depts:
+                        ph_o = ", ".join(["?"] * len(allowed_depts))
+                        obs_clauses.append(f"current_business_department_id IN ({ph_o})")
+                        obs_params.extend(sorted(allowed_depts))
+                    else:
+                        obs_clauses.append("1 = 0")
+                cur.execute(
+                    self.db.adapt_sql(f"SELECT COUNT(*) AS cnt FROM telemetry_accounts WHERE {' AND '.join(obs_clauses)}"),
+                    tuple(obs_params),
+                )
+                observed_accounts_count = int(_row_dict(cur.fetchone()).get("cnt") or 0)
+            except Exception:
+                observed_accounts_count = 0
+
             return {
                 "organizationId": scope.organization_id,
                 "timezone": tz,
                 "activeAccounts": len(active_accounts),
+                "observedAccountsCount": observed_accounts_count,
                 "activeInstallations": len(active_installations),
                 "executions": executions,
                 "identifiedRuns": identified_runs,
@@ -463,6 +486,67 @@ class AccountAnalyticsRepository:
                     ad = _row_dict(ar)
                     acct_meta[str(ad["account_id"])] = ad
 
+            # Include observed accounts without workflow runs yet (unrestricted org view or admin dept filter;
+            # NEVER relax restricted department_manager isolation).
+            if not scope.restrict_departments and not workflow_id:
+                obs_clauses = ["organization_id = ?"]
+                obs_params: list[Any] = [scope.organization_id]
+                if source_system_id:
+                    obs_clauses.append("source_system_id = ?")
+                    obs_params.append(source_system_id.strip().lower())
+                if from_us is not None:
+                    obs_clauses.append("last_observed_at_us >= ?")
+                    obs_params.append(from_us)
+                if to_us is not None:
+                    obs_clauses.append("last_observed_at_us < ?")
+                    obs_params.append(to_us)
+                if allowed_depts is not None:
+                    if allowed_depts:
+                        ph_d = ", ".join(["?"] * len(allowed_depts))
+                        obs_clauses.append(f"current_business_department_id IN ({ph_d})")
+                        obs_params.extend(sorted(allowed_depts))
+                    else:
+                        obs_clauses.append("1 = 0")
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT account_id, display_alias, source_system_id, current_business_department_id, "
+                        "status, last_observed_at "
+                        f"FROM telemetry_accounts WHERE {' AND '.join(obs_clauses)}"
+                    ),
+                    tuple(obs_params),
+                )
+                obs_rows = [_row_dict(r) for r in cur.fetchall()]
+                if obs_rows:
+                    bound_insts_map: dict[str, set[str]] = defaultdict(set)
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT account_id, installation_id FROM account_installations WHERE organization_id = ?"
+                        ),
+                        (scope.organization_id,),
+                    )
+                    for bi in cur.fetchall():
+                        bd = _row_dict(bi)
+                        if bd.get("account_id") and bd.get("installation_id"):
+                            bound_insts_map[str(bd["account_id"])].add(str(bd["installation_id"]))
+                    for ob in obs_rows:
+                        ak = str(ob["account_id"])
+                        acct_meta.setdefault(ak, ob)
+                        if ak not in by_acct:
+                            cur_d = ob.get("current_business_department_id")
+                            by_acct[ak] = {
+                                "accountId": ak,
+                                "sourceSystemId": ob.get("source_system_id"),
+                                "installations": bound_insts_map.get(ak, set()),
+                                "departmentsInRange": {str(cur_d)} if cur_d else set(),
+                                "executions": 0,
+                                "errorRuns": 0,
+                                "lastBusinessAt": None,
+                                "lastBusinessAtUs": -1,
+                                "lastObservedAt": ob.get("last_observed_at"),
+                            }
+                        else:
+                            by_acct[ak].setdefault("lastObservedAt", ob.get("last_observed_at"))
+
             items: list[dict[str, Any]] = []
             for ak, rec in by_acct.items():
                 meta = acct_meta.get(ak, {})
@@ -492,6 +576,7 @@ class AccountAnalyticsRepository:
                         "uniqueOutcomes": ost["uniqueOutcomes"],
                         "dedupCapability": ost["dedupCapability"],
                         "lastBusinessAt": rec["lastBusinessAt"],
+                        "lastObservedAt": rec.get("lastObservedAt") or meta.get("last_observed_at"),
                     }
                 )
             q_norm = (search or "").strip().lower()
@@ -507,7 +592,7 @@ class AccountAnalyticsRepository:
                     or any(q_norm in str(d).lower() for d in (it.get("departmentsInRange") or []))
                     or any(q_norm in str(n).lower() for n in (it.get("departmentsInRangeNames") or {}).values())
                 ]
-            items.sort(key=lambda x: (-int(x["executions"]), str(x["accountId"])))
+            items.sort(key=lambda x: (-int(x["executions"]), -int(x["activeInstallations"]), str(x["accountId"])))
             total = len(items)
             safe_page = max(1, page)
             safe_size = max(1, min(page_size, 200))
@@ -581,6 +666,25 @@ class AccountAnalyticsRepository:
                     ir["lastBusinessAt"] = r.get("started_at")
                 if r.get("business_department_id") and str(r.get("department_state")) == "resolved":
                     depts_in_range.add(str(r["business_department_id"]))
+
+            if allowed_depts is None and include_devices:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT installation_id, last_observed_at FROM account_installations "
+                        "WHERE organization_id = ? AND account_id = ?"
+                    ),
+                    (scope.organization_id, account_id),
+                )
+                for bi in cur.fetchall():
+                    bd = _row_dict(bi)
+                    iid = str(bd.get("installation_id") or "")
+                    if iid and iid not in by_inst:
+                        by_inst[iid] = {
+                            "installationId": iid,
+                            "executions": 0,
+                            "lastBusinessAt": None,
+                            "lastObservedAt": bd.get("last_observed_at"),
+                        }
 
             cur.execute(
                 self.db.adapt_sql(

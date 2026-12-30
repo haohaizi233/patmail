@@ -1242,6 +1242,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 weekday=weekday,
                 hour=hour,
                 cursor=cursor,
+                include_aliases=principal.has_permission("accounts:alias:read"),
             )
         except ReportTimeRangeError as exc:
             raise HTTPException(status_code=400, detail={"errorCode": exc.error_code, "message": str(exc)}) from exc
@@ -1252,7 +1253,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         run_id: str,
         principal: AuthPrincipal = Depends(require_permission("runs:read")),
     ) -> dict[str, Any]:
-        detail = repo.get_run_detail(principal.tenant_scope(), installation_id, run_id)
+        detail = repo.get_run_detail(
+            principal.tenant_scope(),
+            installation_id,
+            run_id,
+            include_aliases=principal.has_permission("accounts:alias:read"),
+        )
         if not detail:
             raise HTTPException(status_code=404, detail="workflow_run_not_found")
         return detail
@@ -1404,7 +1410,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def installations_list(
         principal: AuthPrincipal = Depends(require_permission("installations:read")),
     ) -> dict[str, Any]:
-        items = repo.list_installations(principal.tenant_scope())
+        items = repo.list_installations(
+            principal.tenant_scope(),
+            include_aliases=principal.has_permission("accounts:alias:read"),
+        )
         active_cmds = remote_sync_repo.get_active_command_summary_for_installations(principal.organization_id)
         for item in items:
             iid = str(item.get("installation_id") or "")
@@ -2730,7 +2739,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         installation_id: str,
         principal: AuthPrincipal = Depends(require_permission("installations:read")),
     ) -> dict[str, Any]:
-        detail = analytics_repo.get_installation_detail(principal.tenant_scope(), installation_id)
+        detail = analytics_repo.get_installation_detail(
+            principal.tenant_scope(),
+            installation_id,
+            include_aliases=principal.has_permission("accounts:alias:read"),
+        )
         if detail is None:
             raise HTTPException(status_code=404, detail="installation_not_found")
         return detail

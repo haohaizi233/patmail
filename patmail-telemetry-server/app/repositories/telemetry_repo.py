@@ -2302,6 +2302,139 @@ class TelemetryRepository:
             "rebuiltOperations": len(touched_ops) if not dry_run else 0,
         }
 
+    def _enrich_runs_with_identity_in_tx(
+        self,
+        cur: Any,
+        scope: TenantScope,
+        rows: list[dict[str, Any]],
+        *,
+        include_aliases: bool = False,
+    ) -> None:
+        if not rows:
+            return
+        dept_name_map: dict[str, str] = {}
+        cur.execute(
+            self.db.adapt_sql("SELECT department_id, name, parent_department_id FROM departments WHERE organization_id = ?"),
+            (scope.organization_id,),
+        )
+        dept_rows = [_row_to_dict(r) for r in cur.fetchall()]
+        children_by_parent: dict[str, list[str]] = defaultdict(list)
+        for dr in dept_rows:
+            did = str(dr.get("department_id") or "")
+            if did:
+                dept_name_map[did] = str(dr.get("name") or did)
+                pid = str(dr.get("parent_department_id") or "").strip()
+                if pid:
+                    children_by_parent[pid].append(did)
+
+        allowed_depts: set[str] | None = None
+        if scope.restrict_departments:
+            if not scope.department_ids or scope.department_ids == ("__denied__",):
+                allowed_depts = set()
+            else:
+                allowed_depts = set()
+                stack = list(scope.department_ids)
+                while stack:
+                    cur_d = stack.pop()
+                    if cur_d in allowed_depts:
+                        continue
+                    allowed_depts.add(cur_d)
+                    for ch in children_by_parent.get(cur_d, ()):
+                        if ch not in allowed_depts:
+                            stack.append(ch)
+
+        resolved_acct_ids = sorted(
+            {str(r["account_id"]) for r in rows if r.get("account_id") and str(r.get("account_state") or "") == "resolved"}
+        )
+        acct_meta_map: dict[str, dict[str, Any]] = {}
+        if resolved_acct_ids:
+            ph = ", ".join(["?"] * len(resolved_acct_ids))
+            try:
+                cur.execute(
+                    self.db.adapt_sql(
+                        f"SELECT account_id, display_alias FROM telemetry_accounts "
+                        f"WHERE organization_id = ? AND account_id IN ({ph})"
+                    ),
+                    tuple([scope.organization_id, *resolved_acct_ids]),
+                )
+                for ar in cur.fetchall():
+                    ad = _row_to_dict(ar)
+                    acct_meta_map[str(ad["account_id"])] = ad
+            except Exception:
+                pass
+
+        fallback_inst_ids = sorted(
+            {
+                str(r["installation_id"])
+                for r in rows
+                if r.get("installation_id") and not (r.get("account_id") and str(r.get("account_state") or "") == "resolved")
+            }
+        )
+        inst_fallback_map: dict[str, dict[str, Any]] = {}
+        if fallback_inst_ids:
+            ph_i = ", ".join(["?"] * len(fallback_inst_ids))
+            try:
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT ai.installation_id, ai.account_id, a.display_alias, a.current_business_department_id "
+                        "FROM account_installations ai "
+                        "JOIN telemetry_accounts a "
+                        "ON a.organization_id = ai.organization_id AND a.account_id = ai.account_id "
+                        f"WHERE ai.organization_id = ? AND ai.installation_id IN ({ph_i}) "
+                        "ORDER BY ai.last_observed_at DESC"
+                    ),
+                    tuple([scope.organization_id, *fallback_inst_ids]),
+                )
+                for ir in cur.fetchall():
+                    id_row = _row_to_dict(ir)
+                    iid = str(id_row.get("installation_id") or "")
+                    if not iid or iid in inst_fallback_map:
+                        continue
+                    bdept = (
+                        str(id_row["current_business_department_id"]) if id_row.get("current_business_department_id") else None
+                    )
+                    if allowed_depts is not None and bdept and bdept not in allowed_depts:
+                        continue
+                    inst_fallback_map[iid] = id_row
+            except Exception:
+                pass
+
+        for r in rows:
+            acct_id = str(r["account_id"]) if r.get("account_id") else None
+            is_acct_resolved = bool(acct_id and str(r.get("account_state") or "") == "resolved")
+            bdept_id = str(r["business_department_id"]) if r.get("business_department_id") else None
+            is_dept_resolved = bool(bdept_id and str(r.get("department_state") or "") == "resolved")
+
+            if is_acct_resolved and acct_id:
+                short_alias = f"账号-{acct_id.replace('acct_', '')[:6].upper()}"
+                meta = acct_meta_map.get(acct_id, {})
+                r["account_display_alias"] = str(meta.get("display_alias") or short_alias) if include_aliases else short_alias
+                r["business_department_name"] = dept_name_map.get(bdept_id, bdept_id) if (is_dept_resolved and bdept_id) else None
+                r["installation_account_id"] = None
+                r["installation_account_alias"] = None
+                r["installation_department_id"] = None
+                r["installation_department_name"] = None
+                r["identity_attribution_source"] = "run"
+            else:
+                r["account_display_alias"] = None
+                r["business_department_name"] = dept_name_map.get(bdept_id, bdept_id) if (is_dept_resolved and bdept_id) else None
+                fb = inst_fallback_map.get(str(r.get("installation_id") or ""))
+                if fb and fb.get("account_id"):
+                    fb_acct_id = str(fb["account_id"])
+                    fb_short = f"账号-{fb_acct_id.replace('acct_', '')[:6].upper()}"
+                    fb_dept = str(fb["current_business_department_id"]) if fb.get("current_business_department_id") else None
+                    r["installation_account_id"] = fb_acct_id
+                    r["installation_account_alias"] = str(fb.get("display_alias") or fb_short) if include_aliases else fb_short
+                    r["installation_department_id"] = fb_dept
+                    r["installation_department_name"] = dept_name_map.get(fb_dept, fb_dept) if fb_dept else None
+                    r["identity_attribution_source"] = "installation_fallback"
+                else:
+                    r["installation_account_id"] = None
+                    r["installation_account_alias"] = None
+                    r["installation_department_id"] = None
+                    r["installation_department_name"] = None
+                    r["identity_attribution_source"] = "none"
+
     def list_runs(
         self,
         scope: TenantScope,
@@ -2319,6 +2452,7 @@ class TelemetryRepository:
         weekday: int | None = None,
         hour: int | None = None,
         cursor: str | None = None,
+        include_aliases: bool = False,
     ) -> dict[str, Any]:
         import base64
         import hashlib
@@ -2543,9 +2677,11 @@ class TelemetryRepository:
                 tuple(page_params),
             )
             page_rows = [_row_to_dict(r) for r in cur.fetchall()]
+            items_in_tx = page_rows[:safe_limit]
+            self._enrich_runs_with_identity_in_tx(cur, scope, items_in_tx, include_aliases=include_aliases)
 
         has_more = len(page_rows) > safe_limit
-        items = page_rows[:safe_limit]
+        items = items_in_tx
         next_cursor: str | None = None
         if has_more and items and items[-1].get("started_at_us") is not None:
             last = items[-1]
@@ -2574,7 +2710,14 @@ class TelemetryRepository:
             "items": items,
         }
 
-    def get_run_detail(self, scope: TenantScope, installation_id: str, run_id: str) -> dict[str, Any] | None:
+    def get_run_detail(
+        self,
+        scope: TenantScope,
+        installation_id: str,
+        run_id: str,
+        *,
+        include_aliases: bool = False,
+    ) -> dict[str, Any] | None:
         dept_sql, dept_params = _dept_clause(scope)
         with self.db.transaction() as conn:
             cur = conn.cursor()
@@ -2585,7 +2728,11 @@ class TelemetryRepository:
                 tuple([scope.organization_id, installation_id, run_id, *dept_params]),
             )
             row = cur.fetchone()
-            return _row_to_dict(row) if row else None
+            if not row:
+                return None
+            detail = _row_to_dict(row)
+            self._enrich_runs_with_identity_in_tx(cur, scope, [detail], include_aliases=include_aliases)
+            return detail
 
     def get_run_spans(self, scope: TenantScope, run_id: str, installation_id: str | None = None) -> list[dict[str, Any]]:
         dept_sql, dept_params = _dept_clause(scope)
@@ -3852,7 +3999,7 @@ class TelemetryRepository:
                 )
             return [_row_to_dict(r) for r in cur.fetchall()]
 
-    def list_installations(self, scope: TenantScope) -> list[dict[str, Any]]:
+    def list_installations(self, scope: TenantScope, *, include_aliases: bool = False) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
             cur = conn.cursor()
             cur.execute(
@@ -3860,9 +4007,63 @@ class TelemetryRepository:
                 (scope.organization_id,),
             )
             rows = [_row_to_dict(r) for r in cur.fetchall()]
+            dept_name_map: dict[str, str] = {}
+            accts_by_inst: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            if rows:
+                cur.execute(
+                    self.db.adapt_sql("SELECT department_id, name FROM departments WHERE organization_id = ?"),
+                    (scope.organization_id,),
+                )
+                for dr in cur.fetchall():
+                    dd = _row_to_dict(dr)
+                    did = str(dd.get("department_id") or "")
+                    if did:
+                        dept_name_map[did] = str(dd.get("name") or did)
+                try:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "SELECT ai.installation_id, ai.account_id, ai.last_observed_at, "
+                            "a.display_alias, a.source_system_id, a.current_business_department_id "
+                            "FROM account_installations ai "
+                            "JOIN telemetry_accounts a "
+                            "ON a.organization_id = ai.organization_id AND a.account_id = ai.account_id "
+                            "WHERE ai.organization_id = ? "
+                            "ORDER BY ai.last_observed_at DESC"
+                        ),
+                        (scope.organization_id,),
+                    )
+                    for ar in cur.fetchall():
+                        ad = _row_to_dict(ar)
+                        iid = str(ad.get("installation_id") or "")
+                        acct_id = str(ad.get("account_id") or "")
+                        if not iid or not acct_id or len(accts_by_inst[iid]) >= 10:
+                            continue
+                        bdept = str(ad["current_business_department_id"]) if ad.get("current_business_department_id") else None
+                        short_alias = f"账号-{acct_id.replace('acct_', '')[:6].upper()}"
+                        accts_by_inst[iid].append(
+                            {
+                                "accountId": acct_id,
+                                "displayAlias": str(ad.get("display_alias") or short_alias) if include_aliases else short_alias,
+                                "sourceSystemId": ad.get("source_system_id"),
+                                "businessDepartmentId": bdept,
+                                "businessDepartmentName": dept_name_map.get(bdept, bdept) if bdept else None,
+                                "lastObservedAt": ad.get("last_observed_at"),
+                            }
+                        )
+                except Exception:
+                    pass
         for row in rows:
             row.pop("credential_hash", None)
             row["healthStatus"] = classify_installation_status(row.get("last_received_at"), row.get("last_sync_error"))
+            iid = str(row.get("installation_id") or "")
+            raw_dept = str(row["department_id"]) if row.get("department_id") else None
+            assoc = accts_by_inst.get(iid, [])
+            latest = assoc[0] if assoc else None
+            row["department_name"] = dept_name_map.get(raw_dept, raw_dept) if raw_dept else None
+            row["associatedAccounts"] = assoc
+            row["latestAccount"] = latest
+            row["businessDepartmentId"] = latest["businessDepartmentId"] if latest else None
+            row["businessDepartmentName"] = latest["businessDepartmentName"] if latest else None
         return rows
 
     def upsert_baseline(self, organization_id: str, payload: BaselineUpsert, actor_id: str | None = None) -> dict[str, Any]:
