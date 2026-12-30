@@ -582,3 +582,34 @@ def test_create_rate_limit_and_list_status_date_filters(tmp_path: Path, monkeypa
     empty_lst = client.get("/api/v1/admin/sync-commands?status=succeeded", headers=hdrs)
     assert empty_lst.status_code == 200
     assert empty_lst.json()["total"] == 0
+
+
+def test_delete_sync_command_blocks_active_and_deletes_terminal(tmp_path: Path) -> None:
+    _app, client, hdrs = _make_app(tmp_path, org_id="org-del-1")
+    _enable_remote_sync_policy(client, hdrs)
+    ih = _enroll_device(client, hdrs, "dev-del-1")
+    cmd = _create_cmd(client, hdrs, {"kind": "single", "installationIds": ["dev-del-1"]}, idem_key="del-1")
+    cmd_id = cmd["commandId"]
+
+    # Claim puts target into leased state -> DELETE must be rejected with 409
+    cl = client.post(
+        "/api/v1/telemetry/sync-commands/claim",
+        json={"claimRequestId": "cr-del-1", "protocolVersion": 1, "supportedCommandTypes": ["FLUSH_PENDING"]},
+        headers=ih,
+    )
+    assert cl.status_code == 200
+    r_blocked = client.delete(f"/api/v1/admin/sync-commands/{cmd_id}", headers=hdrs)
+    assert r_blocked.status_code == 409
+    assert r_blocked.json()["detail"]["errorCode"] == "COMMAND_ACTIVE_DELETE_BLOCKED"
+
+    # Finish target -> DELETE succeeds and command returns 404 afterwards
+    fin = client.post(
+        f"/api/v1/telemetry/sync-commands/{cmd_id}/finish",
+        json={"leaseGeneration": cl.json()["leaseGeneration"], "attempt": 1, "resultStatus": "empty", "targetCount": 0},
+        headers=ih,
+    )
+    assert fin.status_code == 200
+    r_del = client.delete(f"/api/v1/admin/sync-commands/{cmd_id}", headers=hdrs)
+    assert r_del.status_code == 200
+    assert r_del.json() == {"ok": True, "deleted": True, "commandId": cmd_id}
+    assert client.get(f"/api/v1/admin/sync-commands/{cmd_id}", headers=hdrs).status_code == 404

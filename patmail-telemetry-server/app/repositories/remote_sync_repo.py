@@ -2016,6 +2016,46 @@ class RemoteSyncRepository:
             )
             return self._get_command_detail_in_tx(cur, principal.organization_id, command_id)
 
+    def delete_command(self, principal: AuthPrincipal, command_id: str) -> dict[str, Any]:
+        for_update = " FOR UPDATE" if self.db.is_postgres else ""
+        with self.db.transaction(immediate=True) as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db.adapt_sql(
+                    f"SELECT command_id FROM sync_commands WHERE organization_id = ? AND command_id = ?{for_update}"
+                ),
+                (principal.organization_id, command_id),
+            )
+            if not cur.fetchone():
+                raise RemoteSyncError(404, "COMMAND_NOT_FOUND", "命令不存在")
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT COUNT(*) AS cnt FROM sync_command_targets "
+                    "WHERE organization_id = ? AND command_id = ? AND status IN ('running', 'leased')"
+                ),
+                (principal.organization_id, command_id),
+            )
+            active_cnt = int(_row_dict(cur.fetchone()).get("cnt") or 0)
+            if active_cnt > 0:
+                raise RemoteSyncError(
+                    409,
+                    "COMMAND_ACTIVE_DELETE_BLOCKED",
+                    "有终端正在同步中，请先取消任务并等待结束后再删除",
+                )
+            cur.execute(
+                self.db.adapt_sql("DELETE FROM sync_command_events WHERE organization_id = ? AND command_id = ?"),
+                (principal.organization_id, command_id),
+            )
+            cur.execute(
+                self.db.adapt_sql("DELETE FROM sync_command_targets WHERE organization_id = ? AND command_id = ?"),
+                (principal.organization_id, command_id),
+            )
+            cur.execute(
+                self.db.adapt_sql("DELETE FROM sync_commands WHERE organization_id = ? AND command_id = ?"),
+                (principal.organization_id, command_id),
+            )
+        return {"ok": True, "deleted": True, "commandId": command_id}
+
     def retry_failed_command(
         self,
         principal: AuthPrincipal,
@@ -2461,37 +2501,99 @@ class RemoteSyncRepository:
             )
             total = int(_row_dict(cur.fetchone()).get("cnt") or 0)
 
-        items = [
-            {
-                "installationId": str(r["installation_id"]),
-                "maskedInstallationId": mask_device_id(str(r["installation_id"])),
-                "deviceAlias": r.get("device_alias"),
-                "departmentId": r.get("department_id") or "unassigned",
-                "extensionVersion": r.get("extension_version"),
-                "status": str(r["status"]),
-                "statusLabelZh": TARGET_STATUS_LABELS_ZH.get(str(r["status"]), str(r["status"])),
-                "waitReason": r.get("wait_reason"),
-                "attempt": int(r.get("attempt") or 0),
-                "leaseGeneration": int(r.get("lease_generation") or 0),
-                "leaseUntil": r.get("lease_until"),
-                "targetCount": r.get("target_count"),
-                "acceptedCount": int(r.get("accepted_count") or 0),
-                "duplicateCount": int(r.get("duplicate_count") or 0),
-                "pendingCount": r.get("pending_count"),
-                "inFlightCount": r.get("in_flight_count"),
-                "quarantinedCount": int(r.get("quarantined_count") or 0),
-                "missingCount": int(r.get("missing_count") or 0),
-                "syncSessionId": r.get("sync_session_id"),
-                "lastErrorCode": r.get("last_error_code"),
-                "lastContactAt": r.get("last_contact_at"),
-                "lastActivityState": r.get("last_activity_state"),
-                "lastActivityReportedAt": r.get("last_activity_reported_at"),
-                "reconcileSummary": json.loads(str(r["reconcile_summary_json"])) if r.get("reconcile_summary_json") else None,
-                "terminalAt": r.get("terminal_at"),
-                "updatedAt": str(r["updated_at"]),
-            }
-            for r in rows
-        ]
+            include_aliases = principal.has_permission("accounts:alias:read")
+            dept_name_map: dict[str, str] = {}
+            latest_account_by_inst: dict[str, dict[str, Any]] = {}
+            if rows:
+                try:
+                    cur.execute(
+                        self.db.adapt_sql("SELECT department_id, name FROM departments WHERE organization_id = ?"),
+                        (principal.organization_id,),
+                    )
+                    for dr in cur.fetchall():
+                        dd = _row_dict(dr)
+                        did = str(dd.get("department_id") or "")
+                        if did:
+                            dept_name_map[did] = str(dd.get("name") or did)
+                except Exception:
+                    pass
+
+                inst_ids = sorted({str(r["installation_id"]) for r in rows})
+                ip = ", ".join(["?"] * len(inst_ids))
+                try:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            f"SELECT ai.installation_id, ai.account_id, ai.last_observed_at, "
+                            f"a.display_alias, a.source_system_id, a.current_business_department_id "
+                            f"FROM account_installations ai "
+                            f"JOIN telemetry_accounts a "
+                            f"ON a.organization_id = ai.organization_id AND a.account_id = ai.account_id "
+                            f"WHERE ai.organization_id = ? AND ai.installation_id IN ({ip}) "
+                            f"ORDER BY ai.last_observed_at DESC"
+                        ),
+                        tuple([principal.organization_id, *inst_ids]),
+                    )
+                    for ar in cur.fetchall():
+                        ad = _row_dict(ar)
+                        iid = str(ad.get("installation_id") or "")
+                        acct_id = str(ad.get("account_id") or "")
+                        if not iid or not acct_id or iid in latest_account_by_inst:
+                            continue
+                        bdept = str(ad["current_business_department_id"]) if ad.get("current_business_department_id") else None
+                        short_alias = f"账号-{acct_id.replace('acct_', '')[:6].upper()}"
+                        latest_account_by_inst[iid] = {
+                            "accountId": acct_id,
+                            "accountDisplayAlias": str(ad.get("display_alias") or short_alias)
+                            if include_aliases
+                            else short_alias,
+                            "sourceSystemId": str(ad["source_system_id"]) if ad.get("source_system_id") else None,
+                            "businessDepartmentId": bdept,
+                            "businessDepartmentName": dept_name_map.get(bdept, bdept) if bdept else None,
+                        }
+                except Exception:
+                    pass
+
+        items = []
+        for r in rows:
+            iid = str(r["installation_id"])
+            raw_dept = str(r.get("department_id") or "unassigned")
+            acct_info = latest_account_by_inst.get(iid)
+            items.append(
+                {
+                    "installationId": iid,
+                    "maskedInstallationId": mask_device_id(iid),
+                    "deviceAlias": r.get("device_alias"),
+                    "departmentId": raw_dept,
+                    "departmentName": dept_name_map.get(raw_dept, raw_dept) if raw_dept and raw_dept != "unassigned" else None,
+                    "accountId": acct_info["accountId"] if acct_info else None,
+                    "accountDisplayAlias": acct_info["accountDisplayAlias"] if acct_info else None,
+                    "sourceSystemId": acct_info["sourceSystemId"] if acct_info else None,
+                    "businessDepartmentId": acct_info["businessDepartmentId"] if acct_info else None,
+                    "businessDepartmentName": acct_info["businessDepartmentName"] if acct_info else None,
+                    "extensionVersion": r.get("extension_version"),
+                    "status": str(r["status"]),
+                    "statusLabelZh": TARGET_STATUS_LABELS_ZH.get(str(r["status"]), str(r["status"])),
+                    "waitReason": r.get("wait_reason"),
+                    "attempt": int(r.get("attempt") or 0),
+                    "leaseGeneration": int(r.get("lease_generation") or 0),
+                    "leaseUntil": r.get("lease_until"),
+                    "targetCount": r.get("target_count"),
+                    "acceptedCount": int(r.get("accepted_count") or 0),
+                    "duplicateCount": int(r.get("duplicate_count") or 0),
+                    "pendingCount": r.get("pending_count"),
+                    "inFlightCount": r.get("in_flight_count"),
+                    "quarantinedCount": int(r.get("quarantined_count") or 0),
+                    "missingCount": int(r.get("missing_count") or 0),
+                    "syncSessionId": r.get("sync_session_id"),
+                    "lastErrorCode": r.get("last_error_code"),
+                    "lastContactAt": r.get("last_contact_at"),
+                    "lastActivityState": r.get("last_activity_state"),
+                    "lastActivityReportedAt": r.get("last_activity_reported_at"),
+                    "reconcileSummary": json.loads(str(r["reconcile_summary_json"])) if r.get("reconcile_summary_json") else None,
+                    "terminalAt": r.get("terminal_at"),
+                    "updatedAt": str(r["updated_at"]),
+                }
+            )
         return {"items": items, "total": total, "limit": safe_lim, "offset": safe_off}
 
     def export_command_csv(self, principal: AuthPrincipal, command_id: str) -> str:

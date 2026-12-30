@@ -446,3 +446,43 @@ def test_t43_account_dual_view_partial_when_one_device_offline_and_t40_reconcile
         headers=auth2,
     )
     assert r_bad_rec.status_code == 400 and r_bad_rec.json()["detail"]["errorCode"] == "COMMAND_IDENTITY_SCOPE_VIOLATION"
+
+
+@pytest.mark.dual_backend
+def test_list_command_targets_includes_account_alias_source_and_business_dept(managed_db_url: str) -> None:
+    app, client, hdrs = _make_app(managed_db_url)
+    _enable_policy(client, hdrs)
+    _enroll_and_bind(client, hdrs, "DEV-ENRICH", [("A", "ref-enrich-A", "P")])
+
+    with app.state.db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            app.state.db.adapt_sql("SELECT account_id FROM telemetry_accounts WHERE organization_id = ?"),
+            ("org-rs-125",),
+        )
+        acct_a = str(cur.fetchone()["account_id"])
+        cur.execute(
+            app.state.db.adapt_sql(
+                "UPDATE telemetry_accounts SET display_alias = ?, source_system_id = ?, current_business_department_id = ? "
+                "WHERE organization_id = ? AND account_id = ?"
+            ),
+            ("张志梅", "large", "dept-proc", "org-rs-125", acct_a),
+        )
+        cur.execute(
+            app.state.db.adapt_sql(
+                "INSERT INTO departments (organization_id, department_id, name, created_at) VALUES (?, ?, ?, ?)"
+            ),
+            ("org-rs-125", "dept-proc", "大客户流程管理部", datetime.now(UTC).isoformat().replace("+00:00", "Z")),
+        )
+
+    cmd = _create_scoped_cmd(client, hdrs, {"kind": "account", "accountIds": [acct_a]}, "k-enrich-targets")
+    res = client.get(f"/api/v1/admin/sync-commands/{cmd['commandId']}/targets", headers=hdrs)
+    assert res.status_code == 200
+    items = res.json()["items"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["accountId"] == acct_a
+    assert item["accountDisplayAlias"] == "张志梅"
+    assert item["sourceSystemId"] == "large"
+    assert item["businessDepartmentId"] == "dept-proc"
+    assert item["businessDepartmentName"] == "大客户流程管理部"

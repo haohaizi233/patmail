@@ -2883,6 +2883,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except RemoteSyncError as exc:
             raise _handle_remote_sync_error(exc) from exc
 
+    @app.delete("/api/v1/admin/sync-commands/{command_id}")
+    def admin_sync_command_delete(
+        command_id: str,
+        principal: AuthPrincipal = Depends(require_permission("remote_sync:cancel")),
+    ) -> dict[str, Any]:
+        try:
+            return remote_sync_repo.delete_command(principal, command_id)
+        except RemoteSyncError as exc:
+            raise _handle_remote_sync_error(exc) from exc
+
     @app.post("/api/v1/admin/sync-commands/{command_id}/retry-failed")
     def admin_sync_command_retry_failed(
         command_id: str,
