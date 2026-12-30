@@ -26,6 +26,7 @@ const remoteSyncSummary = ref<{
   enabled: boolean
   pollIntervalMinutes: number
   lastSuccessfulPollAtMs: number | null
+  nextPollAtMs?: number | null
   hasActiveCommand: boolean
   lastCompletedSummary: {
     commandId: string
@@ -41,6 +42,7 @@ const enrollmentTokenInput = ref('')
 
 const loading = ref(false)
 const syncing = ref(false)
+const checkingRemote = ref(false)
 const enrolling = ref(false)
 const testing = ref(false)
 const exporting = ref(false)
@@ -122,6 +124,7 @@ async function refreshHealth(): Promise<void> {
         enabled: boolean
         pollIntervalMinutes: number
         lastSuccessfulPollAtMs: number | null
+        nextPollAtMs?: number | null
         hasActiveCommand: boolean
         lastCompletedSummary: {
           commandId: string
@@ -129,6 +132,7 @@ async function refreshHealth(): Promise<void> {
           acceptedCount: number
           duplicateCount: number
           remainingCount: number
+          errorCode?: string
         } | null
       }
     }>({ action: 'health' })
@@ -256,6 +260,53 @@ async function triggerManualSync(): Promise<void> {
   }
 }
 
+async function triggerRemoteTaskCheck(manual: boolean): Promise<void> {
+  if (checkingRemote.value) return
+  checkingRemote.value = true
+  if (manual) setNotice('正在检测后台是否有下发拉取任务…', 'ok')
+  try {
+    const reply = await sendBg<{
+      ok?: boolean
+      throttled?: boolean
+      result?: { action?: string; status?: string; commandId?: string; errorCode?: string }
+      remoteSyncStatus?: NonNullable<typeof remoteSyncSummary.value>
+    }>({
+      action: 'check-remote-sync',
+      manual,
+    })
+    if (reply?.remoteSyncStatus) {
+      remoteSyncSummary.value = reply.remoteSyncStatus
+    }
+    const action = reply?.result?.action
+    if (manual) {
+      if (reply?.throttled) {
+        setNotice('刚刚已检测过，请稍候再试～', 'ok')
+      } else if (action === 'executed') {
+        const st = reply?.result?.status ?? 'done'
+        const tone = st === 'succeeded' || st === 'empty' ? 'ok' : st === 'paused_busy' || st === 'pending_confirmation' ? 'warn' : 'err'
+        setNotice(`已自动领取并执行拉取任务（状态：${st}${reply?.result?.commandId ? ` · ${reply.result.commandId}` : ''}）`, tone)
+      } else if (action === 'no_command') {
+        setNotice('当前后台没有待执行的拉取任务～', 'ok')
+      } else if (action === 'skipped_busy') {
+        setNotice('当前有业务操作正在执行或处于午休同步窗口，已延后拉取任务检测。', 'warn')
+      } else if (action === 'skipped_disabled') {
+        setNotice('后台尚未启用远程同步策略，请在管理端「策略管理」开启远程同步。', 'warn')
+      } else if (action === 'skipped_offline') {
+        setNotice('当前离线、未注册或权限受限，暂时无法检测后台拉取任务。', 'warn')
+      } else if (action === 'skipped_unsupported') {
+        setNotice('当前后端版本暂不支持远程拉取任务接口。', 'warn')
+      } else {
+        setNotice(`检测未完成：${reply?.result?.errorCode || '未知状态'}`, 'err')
+      }
+    }
+    if (manual || action === 'executed') {
+      await refreshHealth()
+    }
+  } finally {
+    checkingRemote.value = false
+  }
+}
+
 async function exportBundle(): Promise<void> {
   if (exporting.value) return
   exporting.value = true
@@ -278,7 +329,11 @@ async function exportBundle(): Promise<void> {
 }
 
 onMounted(() => {
-  void refreshHealth()
+  void refreshHealth().then(() => {
+    if (remoteSyncSummary.value?.enabled) {
+      void triggerRemoteTaskCheck(false)
+    }
+  })
 })
 </script>
 
@@ -366,9 +421,9 @@ onMounted(() => {
       <span class="tel-chip">午休同步 {{ health.syncPolicy.timezone }} {{ health.syncPolicy.windowStart }}–{{ health.syncPolicy.windowEnd }}</span>
       <span class="tel-chip">插件状态：{{ activityStateLabel }}</span>
       <span v-if="remoteSyncSummary" class="tel-chip">
-        远程同步：{{ !remoteSyncSummary.enabled ? '未启用' : remoteSyncSummary.hasActiveCommand ? '执行中' : '空闲待命' }}
+        远程同步：{{ !remoteSyncSummary.enabled ? '未启用' : remoteSyncSummary.hasActiveCommand ? '执行中' : '空闲待命' }}（每 {{ remoteSyncSummary.pollIntervalMinutes }} 分钟<template v-if="remoteSyncSummary.enabled && remoteSyncSummary.nextPollAtMs"> · 下次自动检测 {{ formatTime(remoteSyncSummary.nextPollAtMs) }}</template>）
         <template v-if="remoteSyncSummary.lastCompletedSummary">
-          （上次 {{ remoteSyncSummary.lastCompletedSummary.status }} · 剩余 {{ remoteSyncSummary.lastCompletedSummary.remainingCount }}<template v-if="remoteSyncSummary.lastCompletedSummary.errorCode"> · {{ remoteSyncSummary.lastCompletedSummary.errorCode }}</template>）
+          · 上次 {{ remoteSyncSummary.lastCompletedSummary.status }} · 剩余 {{ remoteSyncSummary.lastCompletedSummary.remainingCount }}<template v-if="remoteSyncSummary.lastCompletedSummary.errorCode"> · {{ remoteSyncSummary.lastCompletedSummary.errorCode }}</template>
         </template>
       </span>
       <span class="tel-chip">{{ health.desktopMirrorAvailable ? `桌面副本已连接（${health.desktopMirroredCount} 条）` : '纯 IndexedDB 离线模式' }}</span>
@@ -380,6 +435,9 @@ onMounted(() => {
       <div class="tel-footer-btns">
         <button type="button" class="tel-btn primary" :disabled="syncing" @click="triggerManualSync">
           {{ syncing ? '同步中…' : '立即增量同步' }}
+        </button>
+        <button type="button" class="tel-btn ghost" :disabled="checkingRemote" @click="triggerRemoteTaskCheck(true)">
+          {{ checkingRemote ? '检测中…' : '检测后台拉取任务' }}
         </button>
         <button type="button" class="tel-btn ghost" :disabled="exporting" @click="exportBundle">
           {{ exporting ? '导出中…' : '导出脱敏诊断包' }}

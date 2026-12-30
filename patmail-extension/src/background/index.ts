@@ -661,6 +661,37 @@ if (typeof chrome !== 'undefined' && chrome.downloads?.onChanged) {
   })
 }
 
+const remoteSyncPoller = new RemoteSyncCommandPoller({
+  store: getTelemetryStore(),
+  scheduler: getTelemetryScheduler(),
+  activityCoordinator,
+  getRemotePolicy: () => getTelemetryPolicyManager().current().remoteSync ?? DEFAULT_REMOTE_SYNC_POLICY,
+  getServerBaseUrl: async () => (await loadTelemetryConfig()).serverBaseUrl,
+  getAuthToken: () => loadTelemetryCredential(),
+  getAckRetentionMs: () => getTelemetryScheduler().getPolicy().ackRetentionMs,
+  canPollNetwork: async () => {
+    const perms = await getEffectiveTelemetryPermissions()
+    return perms.canUpload
+  },
+  isNaturalWindowActive: () => isWithinSyncWindow(Date.now(), getTelemetryScheduler().getPolicy()).inWindow,
+})
+remoteSyncPoller.attachToActivityAndPolicy(getTelemetryPolicyManager())
+let lastActiveRemoteCheckAtMs = 0
+
+async function buildRemoteSyncStatus() {
+  const remoteState = await getTelemetryStore().getRemoteCommandState().catch(() => null)
+  const remotePolicy = getTelemetryPolicyManager().current().remoteSync ?? DEFAULT_REMOTE_SYNC_POLICY
+  return {
+    enabled: remotePolicy.enabled,
+    pollIntervalMinutes: remotePolicy.pollIntervalMinutes,
+    lastSuccessfulPollAtMs: remoteState?.lastSuccessfulPollAtMs ?? null,
+    nextPollAtMs: remoteState?.nextPollAtMs ?? null,
+    hasActiveCommand: Boolean(remoteState?.activeCommand),
+    activeCommandType: remoteState?.activeCommand?.type ?? null,
+    lastCompletedSummary: remoteState?.lastCompletedSummary ?? null,
+  }
+}
+
 const messageRegistry = createBackgroundMessageRegistry({
   extensionId: chrome.runtime.id,
   extensionOrigin: chrome.runtime.getURL(''),
@@ -756,22 +787,13 @@ const messageRegistry = createBackgroundMessageRegistry({
       const health = await client.getHealth()
       const config = await loadTelemetryConfig(health.installationId)
       const runtimeHealth = await getTelemetryHealthSnapshot()
-      const remoteState = await getTelemetryStore().getRemoteCommandState().catch(() => null)
-      const remotePolicy = getTelemetryPolicyManager().current().remoteSync ?? DEFAULT_REMOTE_SYNC_POLICY
+      const remoteSyncStatus = await buildRemoteSyncStatus()
       return {
         ok: true,
         ...runtimeHealth,
         health,
         activitySnapshot: activityCoordinator.getSnapshot(),
-        remoteSyncStatus: {
-          enabled: remotePolicy.enabled,
-          pollIntervalMinutes: remotePolicy.pollIntervalMinutes,
-          lastSuccessfulPollAtMs: remoteState?.lastSuccessfulPollAtMs ?? null,
-          nextPollAtMs: remoteState?.nextPollAtMs ?? null,
-          hasActiveCommand: Boolean(remoteState?.activeCommand),
-          activeCommandType: remoteState?.activeCommand?.type ?? null,
-          lastCompletedSummary: remoteState?.lastCompletedSummary ?? null,
-        },
+        remoteSyncStatus,
         config: {
           serverBaseUrl: config.serverBaseUrl,
           enrollmentStatus: config.enrollmentStatus,
@@ -779,6 +801,35 @@ const messageRegistry = createBackgroundMessageRegistry({
           departmentId: config.departmentId,
           enabled: config.enabled,
         },
+      }
+    }
+    if (action === 'check-remote-sync') {
+      const manual = message.manual === true
+      const nowMs = Date.now()
+      const cooldownMs = manual ? 3_000 : 30_000
+      if (nowMs - lastActiveRemoteCheckAtMs < cooldownMs) {
+        return {
+          ok: true,
+          throttled: true,
+          result: { action: 'skipped_not_due', httpClaimRequests: 0 },
+          remoteSyncStatus: await buildRemoteSyncStatus(),
+        }
+      }
+      lastActiveRemoteCheckAtMs = nowMs
+      await bootstrapTelemetryRuntime().catch(() => undefined)
+      const perms = await getEffectiveTelemetryPermissions().catch(() => null)
+      if (perms?.canRefreshPolicy) {
+        await getTelemetryPolicyManager().refresh().catch(() => undefined)
+      }
+      await refreshTelemetrySchedulerConfig().catch(() => undefined)
+      if (connection.context.sessionStatus === 'authenticated') {
+        void flushPendingTelemetryIdentity()
+      }
+      const result = await remoteSyncPoller.tick({ forceCheck: true, bypassGrace: manual })
+      return {
+        ok: true,
+        result,
+        remoteSyncStatus: await buildRemoteSyncStatus(),
       }
     }
     if (action === 'activity-diagnostics') {
@@ -827,6 +878,8 @@ const messageRegistry = createBackgroundMessageRegistry({
       if (res.ok) {
         await refreshTelemetrySchedulerConfig()
         await syncTelemetryIdentityFromConnection(connection.context)
+        void remoteSyncPoller.ensureAlarms().catch(() => undefined)
+        void remoteSyncPoller.tick({ forceCheck: true }).catch(() => undefined)
       }
       return res.ok
         ? {
@@ -1121,26 +1174,14 @@ if (chrome.alarms) {
           await reportWorkflowCatalogIfChanged()
         }
         await refreshTelemetrySchedulerConfig()
+        if (getTelemetryPolicyManager().current().remoteSync?.enabled) {
+          void remoteSyncPoller.tick().catch(() => undefined)
+        }
       } catch {
         // Offline-first: control plane failure never interrupts business execution.
       }
     })()
   }
-  const remoteSyncPoller = new RemoteSyncCommandPoller({
-    store: getTelemetryStore(),
-    scheduler: getTelemetryScheduler(),
-    activityCoordinator,
-    getRemotePolicy: () => getTelemetryPolicyManager().current().remoteSync ?? DEFAULT_REMOTE_SYNC_POLICY,
-    getServerBaseUrl: async () => (await loadTelemetryConfig()).serverBaseUrl,
-    getAuthToken: () => loadTelemetryCredential(),
-    getAckRetentionMs: () => getTelemetryScheduler().getPolicy().ackRetentionMs,
-    canPollNetwork: async () => {
-      const perms = await getEffectiveTelemetryPermissions()
-      return perms.canUpload
-    },
-    isNaturalWindowActive: () => isWithinSyncWindow(Date.now(), getTelemetryScheduler().getPolicy()).inWindow,
-  })
-  remoteSyncPoller.attachToActivityAndPolicy(getTelemetryPolicyManager())
   const handleTelemetryAlarm = createTelemetryAlarmCoordinator({
     onPolicyRefreshAlarm: () => runControlPlanePolicyRefresh(),
     onSyncAlarm: trigger => runCoordinatedTelemetryAlarm(trigger),

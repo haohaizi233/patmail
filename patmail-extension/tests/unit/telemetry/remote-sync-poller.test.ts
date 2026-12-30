@@ -662,4 +662,213 @@ describe('W3/W4 RemoteSyncCommandPoller & FLUSH_PENDING (T07-T09, T12-T13, T19-T
     expect(afterReplay.lastCompletedSummary?.errorCode).toBe('COUNT_CONSERVATION_MISMATCH')
     expect(afterReplay.lastCompletedSummary?.localExpectedStatus).toBe('succeeded')
   })
+
+  it('forceCheck immediately claims and uploads a pending FLUSH_PENDING command before nextPollAtMs', async () => {
+    const base = Date.parse('2026-12-30T07:00:00Z')
+    let nowMs = base
+    const store = new TelemetryOutboxStore({ dbName: `rs-force-${Math.random()}` })
+    stores.push(store)
+    await store.appendEvent(makeEvent(1))
+    // Simulate a 30-minute wait scheduled into the future
+    await store.updateRemoteCommandState({ nextPollAtMs: base + 125_000 + 30 * 60_000 })
+
+    const coord = new PluginActivityCoordinator({
+      storage: new MemoryActivityStorageAdapter(),
+      now: () => nowMs,
+      isOnline: () => true,
+      isPolicyEligible: () => true,
+    })
+    await coord.hydrateAndRecover()
+    nowMs = base + 125_000
+
+    let claims = 0
+    let uploads = 0
+    let finishes = 0
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = reqUrl(input)
+      if (url.endsWith('/claim')) {
+        claims += 1
+        return new Response(
+          JSON.stringify({
+            commandId: 'cmd-force-1',
+            type: 'FLUSH_PENDING',
+            leaseGeneration: 1,
+            attempt: 1,
+            leaseUntil: new Date(nowMs + 300_000).toISOString(),
+            expiresAt: new Date(nowMs + 600_000).toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/events/batch')) {
+        uploads += 1
+        const parsed = JSON.parse(bodyText(init?.body)) as { batchId?: string; events?: Array<{ eventId: string }> }
+        return new Response(
+          JSON.stringify({
+            protocolVersion: 1,
+            batchId: parsed.batchId,
+            acceptedEventIds: (parsed.events ?? []).map(e => e.eventId),
+            duplicateEventIds: [],
+            rejectedEvents: [],
+            serverTime: new Date(nowMs).toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/progress')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.endsWith('/finish')) {
+        finishes += 1
+        return new Response(JSON.stringify({ ok: true, duplicate: false, commandId: 'cmd-force-1', status: 'succeeded' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response('{}', { status: 200 })
+    }
+
+    const scheduler = new TelemetrySyncScheduler({
+      store,
+      policy: { enabled: true, endpointUrl: 'https://telemetry.example/api/v1/telemetry/events/batch', maxBatchEvents: 10 },
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+    })
+    const poller = new RemoteSyncCommandPoller({
+      store,
+      scheduler,
+      activityCoordinator: coord,
+      getRemotePolicy: () => ({ ...DEFAULT_REMOTE_SYNC_POLICY, enabled: true, pollIntervalMinutes: 30, idleGraceSeconds: 120 }),
+      getServerBaseUrl: async () => 'https://telemetry.example',
+      getAuthToken: async () => 'tok-1',
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+      scheduleAlarm: () => undefined,
+    })
+
+    // Default tick respects nextPollAtMs
+    const skipped = await poller.tick()
+    expect(skipped.action).toBe('skipped_not_due')
+    expect(claims).toBe(0)
+
+    // forceCheck immediately claims, uploads pending event, and finishes
+    const forced = await poller.tick({ forceCheck: true })
+    expect(forced.action).toBe('executed')
+    expect(forced.commandId).toBe('cmd-force-1')
+    expect(forced.status).toBe('succeeded')
+    expect(claims).toBe(1)
+    expect(uploads).toBe(1)
+    expect(finishes).toBe(1)
+    expect((await store.getCounts()).pendingCount).toBe(0)
+  })
+
+  it('bypassGrace claims when IDLE before grace expires but still defers during active business', async () => {
+    const base = Date.parse('2026-12-30T07:00:00Z')
+    const nowMs = base + 5_000 // only 5s idle < 120s grace
+    const store = new TelemetryOutboxStore({ dbName: `rs-grace-${Math.random()}` })
+    stores.push(store)
+    const coord = new PluginActivityCoordinator({
+      storage: new MemoryActivityStorageAdapter(),
+      now: () => nowMs,
+      isOnline: () => true,
+      isPolicyEligible: () => true,
+    })
+    await coord.hydrateAndRecover()
+
+    let claims = 0
+    const fetchMock: typeof fetch = async input => {
+      if (reqUrl(input).endsWith('/claim')) {
+        claims += 1
+        return new Response(null, { status: 204 })
+      }
+      return new Response('{}', { status: 200 })
+    }
+    const scheduler = new TelemetrySyncScheduler({
+      store,
+      policy: { enabled: true, endpointUrl: 'https://telemetry.example/api/v1/telemetry/events/batch' },
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+    })
+    const poller = new RemoteSyncCommandPoller({
+      store,
+      scheduler,
+      activityCoordinator: coord,
+      getRemotePolicy: () => ({ ...DEFAULT_REMOTE_SYNC_POLICY, enabled: true, pollIntervalMinutes: 30, idleGraceSeconds: 120 }),
+      getServerBaseUrl: async () => 'https://telemetry.example',
+      getAuthToken: async () => 'tok-1',
+      fetchImpl: fetchMock,
+      now: () => nowMs,
+      scheduleAlarm: () => undefined,
+    })
+
+    // Active business still blocks even with bypassGrace
+    const endOp = coord.beginBackgroundOperation('workflow_run', 'wf-active')
+    expect((await poller.tick({ forceCheck: true, bypassGrace: true })).action).toBe('skipped_busy')
+    expect(claims).toBe(0)
+    endOp()
+
+    // Idle with < 120s grace: bypassGrace proceeds immediately
+    expect((await poller.tick({ forceCheck: true, bypassGrace: true })).action).toBe('no_command')
+    expect(claims).toBe(1)
+  })
+
+  it('shortens nextPollAtMs and reschedules alarm when policy enables remoteSync or lowers pollIntervalMinutes', async () => {
+    const nowMs = Date.parse('2026-12-30T07:00:00Z')
+    const store = new TelemetryOutboxStore({ dbName: `rs-pol-${Math.random()}` })
+    stores.push(store)
+    await store.updateRemoteCommandState({ nextPollAtMs: nowMs + 30 * 60_000 })
+
+    const coord = new PluginActivityCoordinator({
+      storage: new MemoryActivityStorageAdapter(),
+      now: () => nowMs,
+      isOnline: () => true,
+      isPolicyEligible: () => true,
+    })
+    await coord.hydrateAndRecover()
+    coord.setSyncState('DISABLED')
+
+    const scheduled: Array<{ name: string; whenMs: number }> = []
+    let listener: ((policy: { remoteSync?: typeof DEFAULT_REMOTE_SYNC_POLICY }) => void) | null = null
+    const fakePolicyManager = {
+      subscribe(fn: (policy: { remoteSync?: typeof DEFAULT_REMOTE_SYNC_POLICY }) => void) {
+        listener = fn
+        return () => {
+          listener = null
+        }
+      },
+    }
+
+    const scheduler = new TelemetrySyncScheduler({
+      store,
+      policy: { enabled: true, endpointUrl: 'https://telemetry.example/api/v1/telemetry/events/batch' },
+      fetchImpl: async () => new Response('{}', { status: 200 }),
+      now: () => nowMs,
+    })
+    const poller = new RemoteSyncCommandPoller({
+      store,
+      scheduler,
+      activityCoordinator: coord,
+      getRemotePolicy: () => ({ ...DEFAULT_REMOTE_SYNC_POLICY, enabled: true, pollIntervalMinutes: 5, idleGraceSeconds: 120 }),
+      getServerBaseUrl: async () => 'https://telemetry.example',
+      getAuthToken: async () => 'tok-1',
+      fetchImpl: async () => new Response('{}', { status: 200 }),
+      now: () => nowMs,
+      scheduleAlarm: (name, whenMs) => scheduled.push({ name, whenMs }),
+    })
+
+    const cleanup = poller.attachToActivityAndPolicy(fakePolicyManager as never)
+    // Enabling from DISABLED pulls nextPollAtMs forward to ~now+1s
+    listener!({ remoteSync: { ...DEFAULT_REMOTE_SYNC_POLICY, enabled: true, pollIntervalMinutes: 30 } })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect((await store.getRemoteCommandState()).nextPollAtMs).toBe(nowMs + 1000)
+    expect(scheduled.at(-1)?.whenMs).toBe(nowMs + 1000)
+
+    // Already enabled with 30m scheduled -> lowering policy to 5m clamps it immediately
+    await store.updateRemoteCommandState({ nextPollAtMs: nowMs + 30 * 60_000 })
+    listener!({ remoteSync: { ...DEFAULT_REMOTE_SYNC_POLICY, enabled: true, pollIntervalMinutes: 5 } })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect((await store.getRemoteCommandState()).nextPollAtMs).toBe(nowMs + 5 * 60_000)
+    expect(scheduled.at(-1)?.whenMs).toBe(nowMs + 5 * 60_000)
+    cleanup()
+  })
 })

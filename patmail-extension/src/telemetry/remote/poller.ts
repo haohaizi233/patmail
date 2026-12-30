@@ -45,6 +45,13 @@ export interface RemoteSyncPollerOptions {
   scheduleAlarm?: (name: string, whenMs: number) => void
 }
 
+export interface PollTickOptions {
+  /** Skip nextPollAtMs wait and check backend /claim immediately. */
+  forceCheck?: boolean
+  /** Allow checking and starting when businessState === 'IDLE' even before idleGraceSeconds has elapsed (never interrupts active business). */
+  bypassGrace?: boolean
+}
+
 export interface PollTickResult {
   action: 'skipped_disabled' | 'skipped_not_due' | 'skipped_busy' | 'skipped_offline' | 'skipped_unsupported' | 'no_command' | 'executed' | 'error'
   httpClaimRequests: number
@@ -235,6 +242,21 @@ export class RemoteSyncCommandPoller {
     return { kind: 'retry', errorCode: `HTTP_${resp.status}` }
   }
 
+  private async reconcilePollScheduleForPolicy(rs: TelemetryPolicyRemoteSync, wasDisabled: boolean): Promise<void> {
+    try {
+      const state = await this.store.getRemoteCommandState()
+      const nowMs = this.now()
+      const maxNextPollAtMs = nowMs + rs.pollIntervalMinutes * 60_000
+      if (wasDisabled || !state.nextPollAtMs || state.nextPollAtMs > maxNextPollAtMs) {
+        const targetMs = wasDisabled ? nowMs + 1000 : maxNextPollAtMs
+        await this.store.updateRemoteCommandState({ nextPollAtMs: targetMs })
+        this.scheduleAlarm(REMOTE_SYNC_POLL_ALARM, targetMs)
+      }
+    } catch {
+      // Best-effort schedule adjustment
+    }
+  }
+
   /**
    * Subscribe to activity idle transitions (to wake overdue polls/commands immediately after grace)
    * and policy updates (to abort in-flight remote sync immediately when disabled).
@@ -272,8 +294,12 @@ export class RemoteSyncCommandPoller {
               void Promise.resolve(chrome.alarms.clear(REMOTE_SYNC_POLL_ALARM)).catch(() => undefined)
               void Promise.resolve(chrome.alarms.clear(REMOTE_SYNC_RECHECK_ALARM)).catch(() => undefined)
             }
-          } else if (rs && rs.enabled === true && this.activity.getSnapshot().syncState === 'DISABLED') {
-            this.activity.setSyncState('IDLE')
+          } else if (rs && rs.enabled === true) {
+            const wasDisabled = this.activity.getSnapshot().syncState === 'DISABLED'
+            if (wasDisabled) {
+              this.activity.setSyncState('IDLE')
+            }
+            void this.reconcilePollScheduleForPolicy(rs, wasDisabled)
           }
         }),
       )
@@ -337,12 +363,35 @@ export class RemoteSyncCommandPoller {
   }
 
   /**
-   * Main tick called by REMOTE_SYNC_POLL_ALARM, REMOTE_SYNC_RECHECK_ALARM, or idle transition.
+   * Main tick called by REMOTE_SYNC_POLL_ALARM, REMOTE_SYNC_RECHECK_ALARM, idle transition,
+   * or active detection trigger.
    */
-  async tick(): Promise<PollTickResult> {
+  async tick(options?: PollTickOptions): Promise<PollTickResult> {
     if (this.ticking) {
       return { action: 'skipped_busy', httpClaimRequests: 0 }
     }
+    const forceCheck = options?.forceCheck === true
+    const bypassGrace = options?.bypassGrace === true
+    const isIdleForPoll = (s: ReturnType<PluginActivityCoordinator['getSnapshot']>): boolean =>
+      bypassGrace
+        ? s.businessState === 'IDLE' &&
+          !s.recoveryInProgress &&
+          s.activeRunCount === 0 &&
+          s.activeOperationCount === 0 &&
+          s.connectivity !== 'OFFLINE' &&
+          s.policyEligibility &&
+          (s.syncState === 'IDLE' || s.syncState === 'PAUSED_BUSY')
+        : s.canPoll
+    const isIdleForBatch = (s: ReturnType<PluginActivityCoordinator['getSnapshot']>): boolean =>
+      bypassGrace
+        ? s.businessState === 'IDLE' &&
+          !s.recoveryInProgress &&
+          s.activeRunCount === 0 &&
+          s.activeOperationCount === 0 &&
+          s.connectivity !== 'OFFLINE' &&
+          s.policyEligibility &&
+          !s.blockingReasons.some(reason => reason.startsWith('sync_state_'))
+        : s.canStartBatch
     this.ticking = true
     try {
       const nowMs = this.now()
@@ -370,7 +419,7 @@ export class RemoteSyncCommandPoller {
 
       // Check idle + grace BEFORE any network request to claim endpoint
       const snap = this.activity.getSnapshot({ params: this.activity.getParams() })
-      if (!snap.canPoll || this.isNaturalWindowActive()) {
+      if (!isIdleForPoll(snap) || this.isNaturalWindowActive()) {
         const recheckMs = policy.busyRecheckMinutes * 60_000
         this.scheduleLocalRecheck(nowMs, recheckMs)
         return { action: 'skipped_busy', httpClaimRequests: 0 }
@@ -421,7 +470,7 @@ export class RemoteSyncCommandPoller {
       }
 
       const nextPollAtMs = state.nextPollAtMs > 0 ? state.nextPollAtMs : nowMs
-      if (nowMs < nextPollAtMs && !state.activeCommand) {
+      if (!forceCheck && nowMs < nextPollAtMs && !state.activeCommand) {
         this.scheduleAlarm(REMOTE_SYNC_POLL_ALARM, nextPollAtMs)
         return { action: 'skipped_not_due', httpClaimRequests: 0, nextPollAtMs }
       }
@@ -431,7 +480,7 @@ export class RemoteSyncCommandPoller {
 
       if (!activeCmd) {
         // Re-check activity immediately before fetch('/claim')
-        if (!this.activity.getSnapshot().canPoll) {
+        if (!isIdleForPoll(this.activity.getSnapshot())) {
           this.scheduleLocalRecheck(nowMs, policy.busyRecheckMinutes * 60_000)
           return { action: 'skipped_busy', httpClaimRequests: 0 }
         }
@@ -550,7 +599,7 @@ export class RemoteSyncCommandPoller {
 
       // Post-claim re-check: if business started while claim was in flight, do NOT start batch 1 (T12)
       const holderId = `remote:${activeCmd.commandId}`
-      if (!this.activity.getSnapshot({ holderId }).canStartBatch || this.isNaturalWindowActive()) {
+      if (!isIdleForBatch(this.activity.getSnapshot({ holderId })) || this.isNaturalWindowActive()) {
         this.activity.setSyncState('PAUSED_BUSY')
         this.scheduleLocalRecheck(nowMs, policy.busyRecheckMinutes * 60_000)
         return { action: 'skipped_busy', httpClaimRequests, commandId: activeCmd.commandId, status: 'paused_busy' }
@@ -573,7 +622,7 @@ export class RemoteSyncCommandPoller {
             shouldContinue: () =>
               this.getRemotePolicy().enabled &&
               !this.isNaturalWindowActive() &&
-              this.activity.getSnapshot({ holderId }).canStartBatch,
+              isIdleForBatch(this.activity.getSnapshot({ holderId })),
           })
           pendingFinish = {
             commandId: activeCmd.commandId,
@@ -602,7 +651,7 @@ export class RemoteSyncCommandPoller {
             shouldContinue: () =>
               this.getRemotePolicy().enabled &&
               !this.isNaturalWindowActive() &&
-              this.activity.getSnapshot({ holderId }).canStartBatch,
+              isIdleForBatch(this.activity.getSnapshot({ holderId })),
             onBatchSettled: async prog => {
               progressSeq += 1
               const leaseRemainingMs = Date.parse(activeCmd!.leaseUntil) - this.now()

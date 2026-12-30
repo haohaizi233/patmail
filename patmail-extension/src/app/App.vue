@@ -5,6 +5,7 @@ import { customerMode, hydrateCustomerMode, setCustomerMode, watchCustomerMode, 
 import { resetTaskCheckProgress } from './check-progress'
 import { confirmDialog, progressDialog } from './dialog'
 import { runWhenIdle } from '../utils/idle'
+import { TELEMETRY_CHANNEL } from '../telemetry'
 import { createFullPageBridge } from './services/full-page-bridge'
 import { useWorkspace } from './composables/useWorkspace'
 import { useAccountAvatar } from '../settings/use-account-avatar'
@@ -168,6 +169,13 @@ onMounted(() => {
   // 开恢复账本要编译 WASM、抄执行记录，都不挡首屏：排到空闲里干。
   runWhenIdle(() => {
     void restoreLocalExecutions().finally(() => { void mirrorLocalExecutions() })
+    try {
+      chrome.runtime?.sendMessage?.({ channel: TELEMETRY_CHANNEL, action: 'check-remote-sync', manual: false }, () => {
+        void chrome.runtime.lastError
+      })
+    } catch {
+      // Best-effort idle check for backend pull tasks
+    }
   })
   void hydrateCustomerMode().then(async () => {
     mode.value = customerMode()
