@@ -29,9 +29,22 @@ export function methodBadgeClass(method: string): string {
 }
 
 export function statusCodeClass(code: string): string {
+  if (code === 'cancelled') return 'neutral'
   if (code.startsWith('2') || code.startsWith('3') || code === 'ok') return 'ok'
   if (code.startsWith('4')) return 'warn'
   return 'err'
+}
+
+export function formatSuccessSubtext(summary?: {
+  failedCount?: number
+  timeoutCount?: number
+  cancelledCount?: number
+}): string {
+  const parts = [`异常 ${summary?.failedCount ?? 0}`, `超时 ${summary?.timeoutCount ?? 0}`]
+  if ((summary?.cancelledCount ?? 0) > 0) {
+    parts.push(`取消 ${summary?.cancelledCount ?? 0}`)
+  }
+  return parts.join(' · ')
 }
 
 export function buildNetworkApiCsvColumns(

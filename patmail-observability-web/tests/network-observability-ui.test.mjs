@@ -152,4 +152,26 @@ test('NetworkApisPage uses decoupled drawer, server-side sortDir, debounced sear
   assert.match(src, /activeFilterChips/)
   assert.match(src, /na-refetching/)
   assert.match(src, /transportLabelZh/)
+  assert.match(src, /isDataStale/)
+  assert.match(src, /canExportCsv/)
+  assert.match(src, /isSampled/)
+  assert.match(src, /backfillIncomplete/)
+  assert.match(src, /value="cancelled"/)
+})
+
+test('network-api-format maps cancelled status class to neutral and formats subtext cleanly', async () => {
+  const fmt = await loadTsModule('src/utils/network-api-format.ts')
+  assert.equal(fmt.statusCodeClass('cancelled'), 'neutral')
+  assert.equal(fmt.formatSuccessSubtext({ failedCount: 1, timeoutCount: 2, cancelledCount: 3 }), '异常 1 · 超时 2 · 取消 3')
+  assert.equal(fmt.formatSuccessSubtext({ failedCount: 0, timeoutCount: 0, cancelledCount: 0 }), '异常 0 · 超时 0')
+})
+
+test('NetworkApisPage binds KPI cards, charts, and sampling banner to displayData so stale error state never leaks', () => {
+  const src = readFileSync(resolve(webRoot, 'src/pages/diagnostics/NetworkApisPage.vue'), 'utf8')
+  assert.match(src, /const displayData = computed\(\(\) => \(isDataStale\.value && error\.value \? null : data\.value\)\)/)
+  assert.match(src, /const isSampled = computed\(\(\) => Boolean\(displayData\.value\?\.summary\.isSampled\)\)/)
+  assert.match(src, /displayData\?\.summary\.totalRequests/)
+  assert.match(src, /displayData\?\.summary\.uniqueHosts/)
+  assert.match(src, /displayData\?\.summary\.effectiveSampleRate/)
+  assert.doesNotMatch(src, /:value="data\?\.summary\./)
 })

@@ -47,6 +47,7 @@ export interface NetworkApiEndpointItem {
   totalCount: number
   successCount: number
   failedCount: number
+  cancelledCount?: number
   timeoutCount: number
   successRate: number | null
   errorRate: number | null
@@ -63,11 +64,17 @@ export interface NetworkApiEndpointItem {
 
 export interface NetworkApisSummary {
   totalRequests: number
+  sampledCount?: number
+  completedCount?: number
   successCount: number
   failedCount: number
+  cancelledCount?: number
   timeoutCount: number
   successRate: number | null
   errorRate: number | null
+  isSampled?: boolean
+  effectiveSampleRate?: number
+  rateBasis?: 'sampled_events_only' | 'full_capture'
   uniqueHosts: number
   uniqueEndpoints: number
   uniqueWorkflows: number
@@ -95,6 +102,7 @@ export interface NetworkApisResponse {
   limit: number
   offset: number
   truncated?: boolean
+  backfillIncomplete?: boolean
   sampledRowCount?: number
   maxScanRows?: number
   items: NetworkApiEndpointItem[]

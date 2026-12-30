@@ -132,6 +132,13 @@ export function buildWaterfallLayout(records: readonly SpanRecord[]): WaterfallL
   }
 
   // 1. Deduplicate by event_id while keeping duplicate counts transparent.
+  const startedSpanIds = new Set<string>()
+  for (const raw of records) {
+    if (raw.span_id && raw.event_type.endsWith('.started')) {
+      startedSpanIds.add(raw.span_id)
+    }
+  }
+
   const seen = new Map<string, InternalEntry>()
   let duplicateEventsDropped = 0
 
@@ -142,14 +149,43 @@ export function buildWaterfallLayout(records: readonly SpanRecord[]): WaterfallL
       duplicateEventsDropped += 1
       continue
     }
-    const startMs = parseMs(raw.occurred_at)
-    const hasExplicitDuration = raw.duration_ms !== null && raw.duration_ms !== undefined && Number.isFinite(raw.duration_ms) && raw.duration_ms >= 0
+    const occurredMs = parseMs(raw.occurred_at)
+    const attrs = parseAttributesJson(raw.attributes_json)
+    const hasExplicitDuration =
+      raw.duration_ms !== null &&
+      raw.duration_ms !== undefined &&
+      Number.isFinite(raw.duration_ms) &&
+      raw.duration_ms >= 0
+    const durationNum = hasExplicitDuration ? Number(raw.duration_ms) : null
+
+    // CR-09: Reconstruct true request start timestamp without mutating occurred_at.
+    // Never subtract duration if an explicit started event exists for the same spanId.
+    let startMs = occurredMs
+    const explicitStart =
+      typeof attrs?.requestStartedAtMs === 'number' &&
+      Number.isFinite(attrs.requestStartedAtMs) &&
+      attrs.requestStartedAtMs > 0
+        ? attrs.requestStartedAtMs
+        : null
+    if (explicitStart !== null) {
+      startMs = explicitStart
+    } else if (
+      isNetworkRecord(raw) &&
+      !raw.event_type.endsWith('.started') &&
+      durationNum !== null &&
+      occurredMs > 0 &&
+      attrs?.timestampBasis !== 'started' &&
+      !(raw.span_id && startedSpanIds.has(raw.span_id))
+    ) {
+      startMs = Math.max(0, occurredMs - durationNum)
+    }
+
     const isStartedOnly = raw.event_type.endsWith('.started') && !hasExplicitDuration
     const isPointEvent = !hasExplicitDuration && !isStartedOnly
     seen.set(raw.event_id, {
       raw,
       startMs,
-      durationMs: hasExplicitDuration ? Number(raw.duration_ms) : null,
+      durationMs: durationNum,
       hasExplicitDuration,
       isPointEvent,
       isMissingEnd: isStartedOnly,

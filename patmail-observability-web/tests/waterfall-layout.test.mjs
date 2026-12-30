@@ -183,3 +183,77 @@ test('events without span_id render in events_only mode', () => {
   assert.equal(layout.mode, 'events_only')
   assert.equal(layout.pointEventCount, 1)
 })
+
+test('CR-09: network terminal events place bar at true startMs (requestStartedAtMs or occurred_at - duration_ms)', () => {
+  const layout = buildWaterfallLayout([
+    {
+      event_id: 'wf-s',
+      event_type: 'workflow.started',
+      severity: 'info',
+      occurred_at: '2026-12-30T01:00:00.000Z',
+      span_id: 'sp-wf',
+      parent_span_id: null,
+      step_id: null,
+      capability_id: null,
+      outcome_status: 'started',
+      duration_ms: null,
+      error_code: null,
+      side_effect_state: null,
+    },
+    {
+      event_id: 'net-legacy',
+      event_type: 'api.request.completed',
+      severity: 'info',
+      occurred_at: '2026-12-30T01:00:04.000Z',
+      span_id: 'sp-net-1',
+      parent_span_id: 'sp-wf',
+      step_id: null,
+      capability_id: null,
+      outcome_status: 'success',
+      duration_ms: 3000,
+      error_code: null,
+      side_effect_state: null,
+      api_host: 'demo.test',
+      api_path: '/slow',
+      http_method: 'POST',
+      http_status: 200,
+      transport: 'ext-fetch',
+    },
+    {
+      event_id: 'net-explicit',
+      event_type: 'api.request.completed',
+      severity: 'info',
+      occurred_at: '2026-12-30T01:00:04.000Z',
+      span_id: 'sp-net-2',
+      parent_span_id: 'sp-wf',
+      step_id: null,
+      capability_id: null,
+      outcome_status: 'success',
+      duration_ms: 2000,
+      error_code: null,
+      side_effect_state: null,
+      attributes_json: JSON.stringify({ requestStartedAtMs: Date.parse('2026-12-30T01:00:01.500Z'), timestampBasis: 'completed' }),
+    },
+    {
+      event_id: 'wf-c',
+      event_type: 'workflow.completed',
+      severity: 'info',
+      occurred_at: '2026-12-30T01:00:04.100Z',
+      span_id: 'sp-wf-c',
+      parent_span_id: null,
+      step_id: null,
+      capability_id: null,
+      outcome_status: 'success',
+      duration_ms: null,
+      error_code: null,
+      side_effect_state: null,
+    },
+  ])
+  const nLegacy = layout.nodes.find(n => n.eventId === 'net-legacy')
+  const nExplicit = layout.nodes.find(n => n.eventId === 'net-explicit')
+  assert.equal(nLegacy.startMs, 1000)
+  assert.equal(nLegacy.endMs, 4000)
+  assert.equal(nExplicit.startMs, 1500)
+  assert.equal(nExplicit.endMs, 3500)
+  assert.equal(layout.totalDurationMs, 4100)
+})
