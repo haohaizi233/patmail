@@ -757,12 +757,18 @@ export function resolveCanonicalWorkflowId(rawId?: string): string | undefined {
   const workflows = getRuntimeWorkflowRegistry().getSnapshot().workflows
   const trimmed = rawId.trim()
   if (!trimmed) return undefined
+  const readMetricWorkflowId = (item: unknown): string | undefined => {
+    if (!item || typeof item !== 'object') return undefined
+    const val = (item as { workflowId?: unknown }).workflowId
+    return typeof val === 'string' && val.trim() ? val.trim() : undefined
+  }
   for (const wf of workflows) {
     if (wf.metadata.id === trimmed) return wf.metadata.id
-    const metrics = wf.metadata.measurement?.metrics
+    const metrics = wf.metadata.measurement?.metrics as unknown
     if (Array.isArray(metrics)) {
       for (const m of metrics) {
-        if (m.workflowId === trimmed) return m.workflowId
+        const mwId = readMetricWorkflowId(m)
+        if (mwId === trimmed) return mwId
       }
     }
   }
@@ -772,11 +778,12 @@ export function resolveCanonicalWorkflowId(rawId?: string): string | undefined {
     if (String(wf.metadata.id).toLowerCase().replace(/[^a-z0-9]/g, '') === norm) {
       return wf.metadata.id
     }
-    const metrics = wf.metadata.measurement?.metrics
+    const metrics = wf.metadata.measurement?.metrics as unknown
     if (Array.isArray(metrics)) {
       for (const m of metrics) {
-        if (m.workflowId && String(m.workflowId).toLowerCase().replace(/[^a-z0-9]/g, '') === norm) {
-          return m.workflowId
+        const mwId = readMetricWorkflowId(m)
+        if (mwId && mwId.toLowerCase().replace(/[^a-z0-9]/g, '') === norm) {
+          return mwId
         }
       }
     }

@@ -38,9 +38,11 @@ it('claims a tab before the first asynchronous check and retains ownership after
 },1000)
 it('serializes the production inspect injection without an undefined optional reference',async()=>{
  const h=host(),injections:unknown[][]=[]
- vi.stubGlobal('chrome',{runtime:{id:'ext'},tabs:{get:h.getTab},webNavigation:{getFrame:async()=>({documentId:'doc-1'})},scripting:{executeScript:async(injection:{args:unknown[]})=>{
-  injections.push(injection.args)
-  if(injection.args.some(v=>v===undefined))throw new Error('Value is unserializable')
+ vi.stubGlobal('chrome',{runtime:{id:'ext'},tabs:{get:h.getTab},webNavigation:{getFrame:async()=>({documentId:'doc-1'})},scripting:{executeScript:async(injection:{func?:{name?:string};args?:unknown[]})=>{
+  if(injection.args!==undefined){
+   if(injection.args.some(v=>v===undefined))throw new Error('Value is unserializable')
+   if(injection.func?.name==='executeDraftPage')injections.push(injection.args)
+  }
   return[{documentId:'doc-1',result:{ok:true,page:'portfolio'}}]
  }}})
  try{
