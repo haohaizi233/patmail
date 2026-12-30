@@ -51,8 +51,22 @@
           "pathTemplate": { "type": "string" },
           "action": { "type": "string" },
           "transport": { "type": "string" },
+          "transports": { "type": "array", "items": { "type": "string" } },
           "callsiteCount": { "type": "integer", "minimum": 1 },
-          "boundaryId": { "type": "string" }
+          "boundaryId": { "type": "string" },
+          "legacyMigrations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["legacyWorkflowId", "canonicalMetricId", "unit"],
+              "properties": {
+                "legacyWorkflowId": { "type": "string" },
+                "canonicalMetricId": { "type": "string" },
+                "unit": { "type": "string" }
+              },
+              "additionalProperties": false
+            }
+          }
         },
         "additionalProperties": false
       }
@@ -90,6 +104,7 @@
           "evidenceIds": { "type": "array", "minItems": 1, "items": { "type": "string" } },
           "branch": { "type": "string" },
           "lazy": { "type": "boolean" },
+          "transport": { "type": "string" },
           "qualifier": { "type": "string" },
           "callsiteCount": { "type": "integer", "minimum": 1 }
         },

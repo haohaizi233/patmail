@@ -18,8 +18,55 @@
     "sampled": { "type": "boolean" },
     "truncated": { "type": "boolean" },
     "accessState": { "type": "string" },
-    "coverage": { "type": "object" },
-    "runs": { "type": "array" },
+    "coverage": {
+      "type": "object",
+      "required": [
+        "inputEvents",
+        "dedupedEvents",
+        "duplicateEventsDropped",
+        "orphanSpanCount",
+        "mappedCount",
+        "ambiguousCount",
+        "unmappedCount"
+      ],
+      "properties": {
+        "inputEvents": { "type": "integer", "minimum": 0 },
+        "dedupedEvents": { "type": "integer", "minimum": 0 },
+        "duplicateEventsDropped": { "type": "integer", "minimum": 0 },
+        "crossScopeEventIdConflicts": { "type": "integer", "minimum": 0 },
+        "visitEventCount": { "type": "integer", "minimum": 0 },
+        "orphanSpanCount": { "type": "integer", "minimum": 0 },
+        "mappedCount": { "type": "integer", "minimum": 0 },
+        "ambiguousCount": { "type": "integer", "minimum": 0 },
+        "unmappedCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "visits": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["scopeVisitKey", "workflowId", "occurredAt"],
+        "properties": {
+          "scopeVisitKey": { "type": "string" },
+          "workflowId": { "type": "string" },
+          "occurredAt": { "type": "string" }
+        }
+      }
+    },
+    "runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["scopeRunKey", "workflowId", "eventCount", "durationSpanMs"],
+        "properties": {
+          "scopeRunKey": { "type": "string" },
+          "workflowId": { "type": "string" },
+          "eventCount": { "type": "integer", "minimum": 0 },
+          "durationSpanMs": { "type": "number", "minimum": 0 },
+          "incomplete": { "type": "boolean" }
+        }
+      }
+    },
     "bindings": { "type": "array" }
   }
 }
