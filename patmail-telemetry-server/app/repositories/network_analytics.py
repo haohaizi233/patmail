@@ -30,8 +30,8 @@ NETWORK_TERMINAL_EVENT_TYPES: tuple[str, ...] = (
 )
 
 _ERROR_SQL_PREDICATE = (
-    "(te.event_type LIKE '%.failed' OR te.event_type LIKE '%.timeout' "
-    "OR te.event_type LIKE '%.interrupted' OR te.outcome_status = 'failed' "
+    "(te.event_type IN ('api.request.failed', 'api.request.timeout', 'agent.request.failed', "
+    "'download.failed', 'download.interrupted') OR te.outcome_status = 'failed' "
     "OR (te.http_status IS NOT NULL AND te.http_status >= 400))"
 )
 
