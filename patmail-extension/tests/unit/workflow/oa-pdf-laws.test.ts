@@ -1,4 +1,16 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+const getDocumentMock = vi.fn()
+const MOCK_OPS = { save: 10, restore: 11, transform: 12, constructPath: 91 } as const
+
+vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
+  GlobalWorkerOptions: { workerSrc: '' },
+  OPS: MOCK_OPS,
+  getDocument: (...args: unknown[]): unknown => getDocumentMock(...args),
+}))
+
+vi.mock('../../../src/workflow/qihu360-pdf.worker?worker&url', () => ({ default: 'mock-worker-url' }))
+
 import {
   isLawRemarkPdfLaws,
   isLawRemarkPdfRef,
@@ -6,6 +18,7 @@ import {
 } from '../../../src/shared/law-remarks'
 import {
   extractCheckedConclusionLaws,
+  extractCheckedOaLawsFromPdfBytes,
   extractPatentLawCitations,
 } from '../../../src/workflow/oa-pdf-laws'
 
@@ -80,5 +93,199 @@ describe('oa-pdf-laws citation normalization and section-6 filtering', () => {
       fileNo: 'A001;BAD',
       fileName: 'x.pdf',
     })).toBe(false)
+  })
+})
+
+function makeTextItem(str: string, x: number, y: number) {
+  return { str, transform: [1, 0, 0, 1, x, y] }
+}
+
+describe('extractCheckedOaLawsFromPdfBytes', () => {
+  afterEach(() => {
+    getDocumentMock.mockReset()
+    vi.unstubAllGlobals()
+  })
+
+  it('parses vector checkboxes, CTM transforms, deduplication, and caps scanning at 3 pages', async () => {
+    const page1 = {
+      getTextContent: async () => ({
+        items: [
+          { type: 'markedContent' },
+          makeTextItem('   ', 10, 600),
+          makeTextItem('6.审查的结论性意见：', 60, 500),
+          // Intentionally out-of-order on the same row to exercise sorting and minX update.
+          makeTextItem('专利法第 22 条第 3 款规定的创造性。', 140, 460),
+          makeTextItem('权利要求 1-5 不具备', 80, 461),
+          makeTextItem('说明书不符合专利法第 33 条的规定。', 80, 420),
+          makeTextItem('本申请不符合专利法第9条1款的规定。', 80, 380),
+        ],
+      }),
+      getOperatorList: async () => ({
+        fnArray: [
+          MOCK_OPS.constructPath,
+          MOCK_OPS.constructPath,
+          MOCK_OPS.save,
+          MOCK_OPS.transform,
+          MOCK_OPS.constructPath,
+          MOCK_OPS.restore,
+          MOCK_OPS.restore,
+          MOCK_OPS.constructPath,
+          MOCK_OPS.constructPath,
+        ],
+        argsArray: [
+          // Checked 10x10 box at [60, 455]..[70, 465] with cross diagonals.
+          [
+            0,
+            [
+              new Float32Array([0, 60, 455, 1, 70, 455, 1, 70, 465, 1, 60, 465, 4]),
+              new Float32Array([0, 61, 456, 1, 69, 464]),
+              new Float32Array([0, 61, 464, 1, 69, 456]),
+            ],
+          ],
+          // Unchecked 10x10 box at [60, 415]..[70, 425] with outside + too-short interior segments.
+          [
+            0,
+            [
+              new Float32Array([0, 60, 415, 1, 70, 415, 1, 70, 425, 1, 60, 425, 4]),
+              new Float32Array([0, 0, 0, 1, 5, 5]),
+              new Float32Array([0, 62, 417, 1, 64, 419]),
+            ],
+          ],
+          [],
+          [1, 0, 0, 1, 50, 360],
+          // Transformed checked box + near-duplicate box for dedupeBoxes.
+          [
+            0,
+            [
+              new Float32Array([0, 10, 15, 1, 20, 15, 1, 20, 25, 1, 10, 25, 4]),
+              new Float32Array([0, 10.5, 15.5, 1, 20.5, 15.5, 1, 20.5, 25.5, 1, 10.5, 25.5, 4]),
+              new Float32Array([0, 11, 16, 1, 19, 24]),
+              new Float32Array([0, 11, 24, 1, 19, 16]),
+            ],
+          ],
+          [],
+          // Extra restore on empty stack uses fallback identity matrix.
+          [],
+          // Non-array args[1].
+          [0, null],
+          // Edge-case constructPath payloads.
+          [
+            0,
+            [
+              null,
+              [],
+              [0, 10, 10, 0, 20, 20],
+              [2, 1, 2, 3, 4, 5, 6],
+              [3, 1, 2, 3, 4],
+              [99],
+              [0, 0, 0, 1, 40, 0, 1, 40, 40, 1, 0, 40, 4],
+            ],
+          ],
+        ],
+      }),
+    }
+
+    const page2 = {
+      getTextContent: async () => ({
+        items: [
+          makeTextItem('7.基于上述结论性意见，审查员认为：', 60, 700),
+          makeTextItem('专利法第 37 条的规定逾期不答复视为撤回', 80, 660),
+        ],
+      }),
+      getOperatorList: async () => ({
+        fnArray: [MOCK_OPS.constructPath],
+        argsArray: [
+          [
+            0,
+            [
+              new Float32Array([0, 60, 655, 1, 70, 655, 1, 70, 665, 1, 60, 665, 4]),
+              new Float32Array([0, 61, 656, 1, 69, 664]),
+              new Float32Array([0, 61, 664, 1, 69, 656]),
+            ],
+          ],
+        ],
+      }),
+    }
+
+    const page3 = {
+      getTextContent: async () => ({ items: [] }),
+      getOperatorList: async () => ({ fnArray: [], argsArray: [] }),
+    }
+
+    const pages = [page1, page2, page3]
+    const getPage = vi.fn(async (pageNo: number) => pages[pageNo - 1])
+    const destroy = vi.fn(async () => {})
+    getDocumentMock.mockReturnValue({
+      promise: Promise.resolve({ numPages: 4, getPage }),
+      destroy,
+    })
+
+    const bytes = new Uint8Array([37, 80, 68, 70])
+    const laws = await extractCheckedOaLawsFromPdfBytes(bytes)
+
+    expect(laws).toEqual(['专利法第22条第3款', '专利法第9条第1款'])
+    expect(getPage.mock.calls).toEqual([[1], [2], [3]])
+    expect(destroy).toHaveBeenCalledOnce()
+    expect(Array.from(bytes)).toEqual([37, 80, 68, 70])
+  })
+
+  it('resolves WASM URL from chrome.runtime.getURL when available', async () => {
+    vi.stubGlobal('chrome', {
+      runtime: {
+        getURL: (path: string) => `chrome-extension://test-id/${path}`,
+      },
+    })
+    getDocumentMock.mockReturnValue({
+      promise: Promise.resolve({ numPages: 0, getPage: vi.fn() }),
+      destroy: vi.fn(async () => {}),
+    })
+
+    await extractCheckedOaLawsFromPdfBytes(new Uint8Array([1]))
+    const args = getDocumentMock.mock.calls[0]?.[0] as { wasmUrl?: string } | undefined
+    expect(args?.wasmUrl).toBe('chrome-extension://test-id/pdfjs-wasm/')
+  })
+
+  it('resolves WASM URL from valid window.location.href when chrome is absent', async () => {
+    vi.stubGlobal('chrome', undefined)
+    vi.stubGlobal('window', { location: { href: 'https://example.test/app/index.html' } })
+    getDocumentMock.mockReturnValue({
+      promise: Promise.resolve({ numPages: 0, getPage: vi.fn() }),
+      destroy: vi.fn(async () => {}),
+    })
+
+    await extractCheckedOaLawsFromPdfBytes(new Uint8Array([1]))
+    const args = getDocumentMock.mock.calls[0]?.[0] as { wasmUrl?: string } | undefined
+    expect(args?.wasmUrl).toBe('https://example.test/app/pdfjs-wasm/')
+  })
+
+  it('omits WASM URL when window.location.href is invalid', async () => {
+    vi.stubGlobal('chrome', undefined)
+    vi.stubGlobal('window', { location: { href: 'not-a-valid-url' } })
+    getDocumentMock.mockReturnValue({
+      promise: Promise.resolve({ numPages: 0, getPage: vi.fn() }),
+      destroy: vi.fn(async () => {}),
+    })
+
+    await extractCheckedOaLawsFromPdfBytes(new Uint8Array([1]))
+    const args = getDocumentMock.mock.calls[0]?.[0] as { wasmUrl?: string } | undefined
+    expect(args?.wasmUrl).toBeUndefined()
+  })
+
+  it('omits WASM URL without chrome/window and swallows destroy errors', async () => {
+    vi.stubGlobal('chrome', undefined)
+    vi.stubGlobal('window', undefined)
+    const destroy = vi.fn(async () => {
+      throw new Error('destroy failed')
+    })
+    getDocumentMock.mockReturnValue({
+      promise: Promise.resolve({ numPages: 0, getPage: vi.fn() }),
+      destroy,
+    })
+
+    const laws = await extractCheckedOaLawsFromPdfBytes(new Uint8Array([1]))
+    const args = getDocumentMock.mock.calls[0]?.[0] as { wasmUrl?: string } | undefined
+    expect(laws).toEqual([])
+    expect(args?.wasmUrl).toBeUndefined()
+    expect(destroy).toHaveBeenCalledOnce()
   })
 })
