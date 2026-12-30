@@ -40,16 +40,24 @@ export interface RuntimeOverlayResult {
     inputEvents: number
     dedupedEvents: number
     duplicateEventsDropped: number
+    crossScopeEventIdConflicts: number
+    visitEventCount: number
     orphanSpanCount: number
     mappedCount: number
     ambiguousCount: number
     unmappedCount: number
   }
+  visits: Array<{
+    scopeVisitKey: string
+    workflowId: string
+    occurredAt: string
+  }>
   runs: Array<{
     scopeRunKey: string
     workflowId: string
     eventCount: number
     durationSpanMs: number
+    incomplete: boolean
   }>
   bindings: RuntimeOverlayBinding[]
 }

@@ -7,6 +7,8 @@ import { buildKnowledgeOceanSnapshot, writeKnowledgeOceanSnapshot } from './ocea
 import { validateKnowledgeOceanSnapshot } from './ocean-validator.mjs'
 import { createOceanSelectors } from './ocean-selectors.mjs'
 import { diffKnowledgeOceanSnapshots } from './ocean-diff.mjs'
+import { renderInventoryCsv, renderMarkdownReport } from './ocean-report.mjs'
+import { scanTextForSensitivePatterns } from './ocean-privacy.mjs'
 
 const DEFAULT_OUT_DIR = join(REPO_ROOT, 'artifacts', 'knowledge-ocean')
 
@@ -17,6 +19,38 @@ export function resolveWorkflowQueryId(graph, query) {
   const workflows = graph.nodes.filter(n => n.kind === 'workflow')
   const exact = workflows.find(w => w.id === exactId)
   if (exact) return { ok: true, id: exact.id }
+
+  const migrationMatches = []
+  for (const wf of workflows) {
+    for (const mig of Array.isArray(wf.legacyMigrations) ? wf.legacyMigrations : []) {
+      if (mig && mig.legacyWorkflowId === trimmed) {
+        migrationMatches.push({
+          id: wf.id,
+          legacyWorkflowId: mig.legacyWorkflowId,
+          canonicalMetricId: mig.canonicalMetricId,
+          unit: mig.unit,
+        })
+      }
+    }
+  }
+  if (migrationMatches.length === 1) {
+    const hit = migrationMatches[0]
+    return {
+      ok: true,
+      id: hit.id,
+      matchKind: 'legacyMigration',
+      legacyWorkflowId: hit.legacyWorkflowId,
+      canonicalMetricId: hit.canonicalMetricId,
+      unit: hit.unit,
+    }
+  }
+  if (migrationMatches.length > 1) {
+    return {
+      ok: false,
+      code: 'AMBIGUOUS_QUERY',
+      candidates: [...new Set(migrationMatches.map(m => m.id))].sort(),
+    }
+  }
 
   const aliasMatches = workflows.filter(w => Array.isArray(w.aliases) && w.aliases.includes(trimmed))
   if (aliasMatches.length === 1) return { ok: true, id: aliasMatches[0].id }
@@ -124,13 +158,24 @@ async function main() {
     const outDir = resolve(getFlag(args, '--out', DEFAULT_OUT_DIR))
     const snapshot = await buildKnowledgeOceanSnapshot({ repoRoot: REPO_ROOT, extensionRoot: EXTENSION_ROOT })
     const validation = validateKnowledgeOceanSnapshot(snapshot)
-    writeKnowledgeOceanSnapshot(snapshot, outDir)
-    if (!validation.ok) {
-      process.stderr.write(`Validation failed with ${validation.errors.length} error(s)\n`)
-      process.stdout.write(`${JSON.stringify(validation, null, 2)}\n`)
+    const errors = [...validation.errors]
+    const csvText = renderInventoryCsv(snapshot)
+    const mdText = renderMarkdownReport(snapshot)
+    const renderedHits = scanTextForSensitivePatterns(`${csvText}\n${mdText}`)
+    for (const hit of renderedHits) {
+      errors.push({
+        code: 'SENSITIVE_CONTENT_DETECTED',
+        reason: `Detected sensitive pattern in rendered report: ${hit.code}`,
+        safeLocation: 'rendered-output',
+      })
+    }
+    if (errors.length > 0) {
+      process.stderr.write(`Validation failed with ${errors.length} error(s); snapshot was not published.\n`)
+      process.stdout.write(`${JSON.stringify({ ok: false, errors }, null, 2)}\n`)
       process.exitCode = 1
       return
     }
+    writeKnowledgeOceanSnapshot(snapshot, outDir)
     if (asJson) {
       process.stdout.write(`${JSON.stringify({ ok: true, outDir, manifest: snapshot.manifest }, null, 2)}\n`)
     } else {

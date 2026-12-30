@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   DEFAULT_EXCLUDED_DIRS,
@@ -29,22 +29,44 @@ function listGitTrackedFiles(repoRoot) {
   }
 }
 
-function walkDirectorySafe(rootDir, currentDir, out, skipped) {
+function walkDirectorySafe(rootDir, currentDir, out, skipped, rejectedBoundaryPaths) {
   for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
     if (DEFAULT_EXCLUDED_DIRS.has(entry.name)) {
       skipped.push({ reason: 'excluded_dir', category: entry.name })
       continue
     }
     const abs = join(currentDir, entry.name)
+    let st
+    try {
+      st = lstatSync(abs)
+    } catch {
+      skipped.push({ reason: 'missing_on_disk', category: 'unreadable' })
+      continue
+    }
+    if (st.isSymbolicLink()) {
+      try {
+        assertWithinRoot(rootDir, abs)
+      } catch {
+        skipped.push({ reason: 'symlink_escape', category: 'outside_root' })
+        rejectedBoundaryPaths.push({ path: normalizeRelPath(rootDir, abs), reason: 'symlink_escape' })
+        continue
+      }
+      if (!existsSync(abs)) {
+        skipped.push({ reason: 'symlink_escape', category: 'broken_symlink' })
+        rejectedBoundaryPaths.push({ path: normalizeRelPath(rootDir, abs), reason: 'broken_symlink' })
+        continue
+      }
+    }
     try {
       assertWithinRoot(rootDir, abs)
     } catch {
       skipped.push({ reason: 'symlink_escape', category: 'outside_root' })
+      rejectedBoundaryPaths.push({ path: normalizeRelPath(rootDir, abs), reason: 'symlink_escape' })
       continue
     }
-    if (entry.isDirectory()) {
-      walkDirectorySafe(rootDir, abs, out, skipped)
-    } else if (entry.isFile()) {
+    if (entry.isDirectory() || (st.isSymbolicLink() && lstatSync(abs).isDirectory())) {
+      walkDirectorySafe(rootDir, abs, out, skipped, rejectedBoundaryPaths)
+    } else if (entry.isFile() || st.isSymbolicLink()) {
       const rel = normalizeRelPath(rootDir, abs)
       if (rel) out.push(rel)
     }
@@ -72,20 +94,46 @@ export function scanRepositoryInventory(repoRoot, _options = {}) {
   }
 
   const gitFiles = listGitTrackedFiles(repoRoot)
-  let files = []
+  const files = []
   let rootMode = 'git-ls-files'
+  const rejectedBoundaryPaths = []
   if (gitFiles) {
-    files = gitFiles
+    for (const rel of gitFiles) {
+      const abs = join(repoRoot, rel)
+      let st
+      try {
+        st = lstatSync(abs)
+      } catch {
+        bumpSkip('missing_on_disk')
+        continue
+      }
+      if (st.isSymbolicLink() && !existsSync(abs)) {
+        bumpSkip('symlink_escape')
+        rejectedBoundaryPaths.push({ path: rel, reason: 'broken_symlink' })
+        continue
+      }
+      try {
+        assertWithinRoot(repoRoot, abs)
+      } catch {
+        bumpSkip('symlink_escape')
+        rejectedBoundaryPaths.push({ path: rel, reason: 'symlink_escape' })
+        continue
+      }
+      files.push(rel)
+    }
   } else {
     rootMode = 'fs-walk'
     const skipped = []
-    walkDirectorySafe(repoRoot, repoRoot, files, skipped)
+    walkDirectorySafe(repoRoot, repoRoot, files, skipped, rejectedBoundaryPaths)
     for (const s of skipped) bumpSkip(s.reason)
   }
   files.sort()
 
   const topLevel = {}
   const excludedCategoryCounts = {}
+  if (rejectedBoundaryPaths.length > 0) {
+    excludedCategoryCounts.symlinkEscape = rejectedBoundaryPaths.length
+  }
   const extensionSrc = {
     runtimeModules: 0,
     declarationFiles: 0,
@@ -95,6 +143,7 @@ export function scanRepositoryInventory(repoRoot, _options = {}) {
   }
   const seenLower = new Map()
   const runtimeModulePaths = []
+  const runtimeModuleRelPaths = []
 
   for (const rel of files) {
     const lower = rel.toLowerCase()
@@ -134,6 +183,7 @@ export function scanRepositoryInventory(repoRoot, _options = {}) {
       if (/\.(?:[cm]?[tj]s|[tj]sx|vue)$/.test(rel)) {
         extensionSrc.runtimeModules += 1
         runtimeModulePaths.push(rel)
+        runtimeModuleRelPaths.push(rel.slice('patmail-extension/src/'.length))
       } else {
         extensionSrc.excludedFiles += 1
         bumpSkip('non_code_src_file')
@@ -153,6 +203,8 @@ export function scanRepositoryInventory(repoRoot, _options = {}) {
     topLevel,
     extensionSrc,
     runtimeModulePaths,
+    runtimeModuleRelPaths,
+    rejectedBoundaryPaths,
     boundaryOnlyRoots,
     excludedCategoryCounts,
     stages: [

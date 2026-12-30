@@ -1,7 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { createServer } from 'vite'
 import { sha256Hex, canonicalJson } from './ocean-privacy.mjs'
+
+const require = createRequire(import.meta.url)
+const ts = require('typescript')
 
 function extractWorkflowMetrics(wfRecord, plan) {
   const rawMetrics = plan?.metrics ?? wfRecord?.metadata?.measurement?.metrics ?? []
@@ -22,6 +26,118 @@ function extractWorkflowMetrics(wfRecord, plan) {
     ]
   }
   return []
+}
+
+function extractLegacyWorkflowMigrations(measurementCatalog) {
+  const rawLegacy = measurementCatalog?.compatibility?.legacyWorkflows
+  if (!rawLegacy || typeof rawLegacy !== 'object') return []
+  const migrations = []
+  for (const [key, entry] of Object.entries(rawLegacy)) {
+    if (!entry || typeof entry !== 'object') continue
+    migrations.push({
+      legacyWorkflowId: String(entry.workflowId ?? key),
+      canonicalWorkflowId: String(entry.canonicalWorkflowId ?? ''),
+      canonicalMetricId: String(entry.canonicalMetricId ?? ''),
+      unit: String(entry.unit ?? ''),
+      ...(entry.unitLabel ? { unitLabel: String(entry.unitLabel) } : {}),
+      ...(entry.sinceVersion ? { sinceVersion: String(entry.sinceVersion) } : {}),
+    })
+  }
+  migrations.sort((a, b) => a.legacyWorkflowId.localeCompare(b.legacyWorkflowId))
+  return migrations
+}
+
+function locateWorkflowDefinitions(extensionRoot, workflowIds) {
+  const locators = {}
+  const candidates = [
+    {
+      repoRelativePath: 'patmail-extension/src/workflow/registry/metadata.ts',
+      abs: join(extensionRoot, 'src', 'workflow', 'registry', 'metadata.ts'),
+      objectName: 'SYSTEM_METADATA',
+    },
+    {
+      repoRelativePath: 'patmail-extension/src/workflow/registry/presentation.ts',
+      abs: join(extensionRoot, 'src', 'workflow', 'registry', 'presentation.ts'),
+      objectName: null,
+    },
+    {
+      repoRelativePath: 'patmail-extension/src/workflow/catalog.ts',
+      abs: join(extensionRoot, 'src', 'workflow', 'catalog.ts'),
+      objectName: null,
+    },
+    {
+      repoRelativePath: 'patmail-extension/src/workflow/registry/registry.ts',
+      abs: join(extensionRoot, 'src', 'workflow', 'registry', 'registry.ts'),
+      objectName: null,
+    },
+  ]
+
+  const remaining = new Set(workflowIds)
+  for (const cand of candidates) {
+    if (remaining.size === 0 || !existsSync(cand.abs)) continue
+    const text = readFileSync(cand.abs, 'utf8')
+    const sf = ts.createSourceFile(cand.repoRelativePath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+    const walk = node => {
+      if (cand.objectName) {
+        if (
+          ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.name.text === cand.objectName &&
+          node.initializer &&
+          ts.isObjectLiteralExpression(node.initializer)
+        ) {
+          for (const prop of node.initializer.properties) {
+            if (!ts.isPropertyAssignment(prop)) continue
+            const key = ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name) ? prop.name.text : null
+            if (key && remaining.has(key)) {
+              const line = sf.getLineAndCharacterOfPosition(prop.name.getStart(sf)).line + 1
+              locators[key] = { repoRelativePath: cand.repoRelativePath, lineStart: line, lineEnd: line }
+              remaining.delete(key)
+            }
+          }
+        }
+      } else if (
+        ts.isPropertyAssignment(node) &&
+        ts.isIdentifier(node.name) &&
+        node.name.text === 'id' &&
+        ts.isStringLiteralLike(node.initializer) &&
+        remaining.has(node.initializer.text)
+      ) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+        locators[node.initializer.text] = { repoRelativePath: cand.repoRelativePath, lineStart: line, lineEnd: line }
+        remaining.delete(node.initializer.text)
+      }
+      ts.forEachChild(node, walk)
+    }
+    walk(sf)
+  }
+  return locators
+}
+
+function locateCapabilityDefinitions(extensionRoot, capabilityIds) {
+  const locators = {}
+  const repoRelativePath = 'patmail-extension/src/workflow/capabilities/registry.ts'
+  const abs = join(extensionRoot, 'src', 'workflow', 'capabilities', 'registry.ts')
+  if (!existsSync(abs)) return locators
+  const remaining = new Set(capabilityIds)
+  const text = readFileSync(abs, 'utf8')
+  const sf = ts.createSourceFile(repoRelativePath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const walk = node => {
+    if (
+      ts.isPropertyAssignment(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'id' &&
+      ts.isStringLiteralLike(node.initializer) &&
+      remaining.has(node.initializer.text)
+    ) {
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+      locators[node.initializer.text] = { repoRelativePath, lineStart: line, lineEnd: line }
+      remaining.delete(node.initializer.text)
+    }
+    ts.forEachChild(node, walk)
+  }
+  walk(sf)
+  return locators
 }
 
 function buildReconciliation(workflows, capabilities, measurementCatalog) {
@@ -53,6 +169,7 @@ function buildReconciliation(workflows, capabilities, measurementCatalog) {
   const capabilityIds = capabilities.map(c => c.id).sort()
   const declaredCapabilitiesUsed = [...usedCaps].sort()
   const unusedCapabilities = capabilityIds.filter(id => !usedCaps.has(id))
+  const legacyWorkflowMigrations = extractLegacyWorkflowMigrations(measurementCatalog)
 
   return {
     registryWorkflowIds,
@@ -66,6 +183,7 @@ function buildReconciliation(workflows, capabilities, measurementCatalog) {
     entryCount,
     unresolvedEntryWorkflowIds: unresolvedEntryWorkflowIds.sort(),
     legacyAliases: legacyAliases.sort((a, b) => a.workflowId.localeCompare(b.workflowId) || a.alias.localeCompare(b.alias)),
+    legacyWorkflowMigrations,
   }
 }
 
@@ -87,21 +205,25 @@ export async function loadExtensionMetadata(extensionRoot, repoRoot, options = {
       }
       duplicateCheck.add(wf.id)
     }
+    const reconciliation = buildReconciliation(workflows, capabilities, catalog)
     return {
       workflows,
       capabilities,
       measurementCatalog: catalog,
+      measurementCatalogRaw: catalog ? JSON.stringify(catalog, null, 2) : '',
       catalogDigest: catalog?.contentDigest ?? sha256Hex(canonicalJson(workflows)),
       toolPageMap: fx.toolPageMap ?? {},
-      reconciliation: buildReconciliation(workflows, capabilities, catalog),
+      workflowLocators: {},
+      capabilityLocators: {},
+      legacyWorkflowMigrations: reconciliation.legacyWorkflowMigrations,
+      reconciliation,
       metadataSource: 'fixture',
     }
   }
 
   const catalogPath = join(repoRoot, 'patmail-telemetry-server', 'app', 'catalog', 'measurement-catalog.json')
-  const measurementCatalog = existsSync(catalogPath)
-    ? JSON.parse(readFileSync(catalogPath, 'utf8'))
-    : null
+  const measurementCatalogRaw = existsSync(catalogPath) ? readFileSync(catalogPath, 'utf8') : ''
+  const measurementCatalog = measurementCatalogRaw ? JSON.parse(measurementCatalogRaw) : null
 
   const server = await createServer({
     root: extensionRoot,
@@ -141,13 +263,21 @@ export async function loadExtensionMetadata(extensionRoot, repoRoot, options = {
       }
     })
 
+    const workflowLocators = locateWorkflowDefinitions(extensionRoot, workflows.map(w => w.id))
+    const capabilityLocators = locateCapabilityDefinitions(extensionRoot, capabilities.map(c => c.id))
+    const reconciliation = buildReconciliation(workflows, capabilities, measurementCatalog)
+
     return {
       workflows,
       capabilities,
       measurementCatalog,
+      measurementCatalogRaw,
       catalogDigest: measurementCatalog?.contentDigest ?? sha256Hex(canonicalJson(workflows)),
       toolPageMap: {},
-      reconciliation: buildReconciliation(workflows, capabilities, measurementCatalog),
+      workflowLocators,
+      capabilityLocators,
+      legacyWorkflowMigrations: reconciliation.legacyWorkflowMigrations,
+      reconciliation,
       metadataSource: 'vite-ssr',
     }
   } finally {

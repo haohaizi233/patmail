@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { canonicalJson } from './ocean-privacy.mjs'
 import {
@@ -29,6 +29,49 @@ function normalizeForMatch(value) {
   return String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
 }
 
+function findCatalogMetricPointer(measurementCatalog, wfId, metric) {
+  const workflows = measurementCatalog?.workflows
+  if (!Array.isArray(workflows)) return null
+  const wfIdx = workflows.findIndex(w => w && String(w.workflowId) === wfId)
+  if (wfIdx < 0) return null
+  const metrics = workflows[wfIdx]?.metrics
+  if (!Array.isArray(metrics)) return null
+  let mIdx = metrics.findIndex(
+    m =>
+      m &&
+      String(m.metricId) === metric.metricId &&
+      Number(m.measurementVersion ?? workflows[wfIdx].measurementVersion ?? 1) === metric.measurementVersion &&
+      String(m.unit ?? '') === metric.unit,
+  )
+  if (mIdx < 0) {
+    mIdx = metrics.findIndex(
+      m =>
+        m &&
+        String(m.metricId) === metric.metricId &&
+        Number(m.measurementVersion ?? workflows[wfIdx].measurementVersion ?? 1) === metric.measurementVersion,
+    )
+  }
+  if (mIdx < 0) return null
+  return `/workflows/${wfIdx}/metrics/${mIdx}`
+}
+
+function findCatalogMetricLine(rawText, wfId, metricId) {
+  if (!rawText) return 1
+  const lines = rawText.split(/\r?\n/)
+  const wfNeedle = `"workflowId": "${wfId}"`
+  const metricNeedle = `"metricId": "${metricId}"`
+  let lastMetricLine = -1
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (line.includes(metricNeedle)) {
+      lastMetricLine = i + 1
+    } else if (line.includes(wfNeedle) && lastMetricLine > 0) {
+      return lastMetricLine
+    }
+  }
+  return 1
+}
+
 export async function buildKnowledgeOceanSnapshot(options = {}) {
   const startedAtMs = performance.now()
   const extRoot = resolve(options.extensionRoot ?? join(options.repoRoot ?? process.cwd(), 'patmail-extension'))
@@ -36,7 +79,10 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
 
   const inventory = scanRepositoryInventory(repoRoot, options)
   const metadata = await loadExtensionMetadata(extRoot, repoRoot, options)
-  const semantics = extractStaticSemantics(extRoot)
+  const semantics = extractStaticSemantics(extRoot, {
+    repoRoot,
+    allowedRelFiles: inventory.runtimeModuleRelPaths,
+  })
 
   const nodes = new Map()
   const edges = new Map()
@@ -74,6 +120,11 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
     if (node.roles) {
       existing.roles = [...new Set([...(existing.roles ?? []), ...node.roles])].sort()
     }
+    if (node.transports) {
+      const mergedTransports = [...new Set([...(existing.transports ?? []), ...node.transports])].sort()
+      existing.transports = mergedTransports
+      existing.transport = mergedTransports.join(',')
+    }
     if (node.callsiteCount) {
       existing.callsiteCount = (existing.callsiteCount ?? 1) + node.callsiteCount
     }
@@ -94,6 +145,7 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
         evidenceIds: [...new Set(edge.evidenceIds ?? [])].sort(),
         ...(edge.branch ? { branch: edge.branch } : {}),
         ...(edge.lazy ? { lazy: true } : {}),
+        ...(edge.transport ? { transport: edge.transport } : {}),
         ...(edge.qualifier ? { qualifier: edge.qualifier } : {}),
         ...(edge.callsiteCount ? { callsiteCount: edge.callsiteCount } : {}),
       })
@@ -102,6 +154,9 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
     existing.evidenceIds = [...new Set([...existing.evidenceIds, ...(edge.evidenceIds ?? [])])].sort()
     if (existing.resolution !== 'confirmed' && edge.resolution === 'confirmed') {
       existing.resolution = 'confirmed'
+    }
+    if (edge.transport && !existing.transport) {
+      existing.transport = edge.transport
     }
   }
 
@@ -207,12 +262,13 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
 
   // 4) Capabilities
   for (const cap of metadata.capabilities) {
+    const capLoc = metadata.capabilityLocators?.[cap.id]
     const evId = addEvidence({
       sourceKind: 'capability-registry',
-      repoRelativePath: 'patmail-extension/src/workflow/capabilities/registry.ts',
+      repoRelativePath: capLoc?.repoRelativePath ?? 'patmail-extension/src/workflow/capabilities/registry.ts',
       symbol: cap.id,
-      lineStart: 1,
-      lineEnd: 1,
+      lineStart: capLoc?.lineStart ?? 1,
+      lineEnd: capLoc?.lineEnd ?? 1,
       extractor: metadata.metadataSource,
     })
     upsertNode({
@@ -230,17 +286,32 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
   const workflowByExactId = new Map()
   const workflowByAlias = new Map()
   const workflowByNorm = new Map()
+  const migrationsByCanonical = new Map()
+  for (const mig of metadata.legacyWorkflowMigrations ?? []) {
+    if (!mig.canonicalWorkflowId) continue
+    const list = migrationsByCanonical.get(mig.canonicalWorkflowId) ?? []
+    list.push({
+      legacyWorkflowId: mig.legacyWorkflowId,
+      canonicalMetricId: mig.canonicalMetricId,
+      unit: mig.unit,
+    })
+    migrationsByCanonical.set(mig.canonicalWorkflowId, list)
+  }
 
   for (const wf of metadata.workflows) {
     const wfId = workflowNodeId(wf.id)
+    const wfLoc = metadata.workflowLocators?.[wf.id]
     const regEv = addEvidence({
       sourceKind: 'workflow-registry',
-      repoRelativePath: 'patmail-extension/src/workflow/registry/registry.ts',
+      repoRelativePath: wfLoc?.repoRelativePath ?? 'patmail-extension/src/workflow/registry/registry.ts',
       symbol: wf.id,
-      lineStart: 1,
-      lineEnd: 1,
+      lineStart: wfLoc?.lineStart ?? 1,
+      lineEnd: wfLoc?.lineEnd ?? 1,
       extractor: metadata.metadataSource,
     })
+    const wfMigrations = (migrationsByCanonical.get(wf.id) ?? []).sort((a, b) =>
+      a.legacyWorkflowId.localeCompare(b.legacyWorkflowId),
+    )
     upsertNode({
       id: wfId,
       kind: 'workflow',
@@ -250,6 +321,7 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
       categoryId: wf.categoryId,
       source: wf.source,
       aliases: wf.aliases ?? [],
+      ...(wfMigrations.length > 0 ? { legacyMigrations: wfMigrations } : {}),
       evidenceIds: [regEv],
     })
 
@@ -359,17 +431,33 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
       })
     }
 
-    // Metrics
+    // Metrics (with RFC 6901 array-index JSON Pointers and conflict detection)
+    const seenMetricUnits = new Map()
     for (const m of wf.metrics ?? []) {
       const mId = metricNodeId(wf.id, m.metricId, m.measurementVersion)
+      const prevUnit = seenMetricUnits.get(mId)
+      if (prevUnit !== undefined && prevUnit !== m.unit) {
+        diagnostics.push({
+          code: 'METRIC_DECLARATION_CONFLICT',
+          severity: 'error',
+          reason: `Conflicting metric units ("${prevUnit}" vs "${m.unit}") for ${wf.id}:${m.metricId}@v${m.measurementVersion}`,
+          safeLocation: `workflow:${wf.id}`,
+          candidateCount: 2,
+        })
+        continue
+      }
+      seenMetricUnits.set(mId, m.unit)
+
+      const pointer = findCatalogMetricPointer(metadata.measurementCatalog, wf.id, m)
+      const metricLine = findCatalogMetricLine(metadata.measurementCatalogRaw, wf.id, m.metricId)
       const mEv = addEvidence({
         sourceKind: 'measurement-catalog',
         repoRelativePath: 'patmail-telemetry-server/app/catalog/measurement-catalog.json',
         symbol: `${wf.id}:${m.metricId}@v${m.measurementVersion}`,
-        lineStart: 1,
-        lineEnd: 1,
+        lineStart: metricLine,
+        lineEnd: metricLine,
         extractor: metadata.metadataSource,
-        jsonPointer: `/workflows/${wf.id}/metrics/${m.metricId}`,
+        ...(pointer ? { jsonPointer: pointer } : {}),
       })
       upsertNode({
         id: mId,
@@ -512,7 +600,7 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
     })
   }
 
-  // 8b) Bridge MessageType handledBy links in background/message-registry.ts
+  // 8b) Bridge MessageType handledBy links (pointing to concrete module or isolated handler symbol)
   for (const mh of semantics.messageHandlers ?? []) {
     const bId = bridgeNodeId(mh.messageType)
     const handlerModId = moduleNodeId(`src/${mh.file}`)
@@ -520,14 +608,36 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
     const evId = addEvidence({
       sourceKind: 'bridge-handler',
       repoRelativePath: `${srcRelPrefix}${mh.file}`,
-      symbol: `MessageType.${mh.messageType}`,
+      symbol: mh.handlerSymbol ?? `MessageType.${mh.messageType}`,
       lineStart: mh.line,
       lineEnd: mh.line,
       extractor: 'ocean-static-extractor',
     })
+    let targetId = handlerModId
+    if (mh.handlerSymbol) {
+      targetId = `symbol:src/${mh.file}#${mh.handlerSymbol}`
+      upsertNode({
+        id: targetId,
+        kind: 'symbol',
+        label: `${mh.handlerSymbol} (${mh.file})`,
+        provenance: 'static-ast',
+        roles: ['symbol', 'handler'],
+        repoRelativePath: `${srcRelPrefix}${mh.file}`,
+        symbol: mh.handlerSymbol,
+        evidenceIds: [evId],
+      })
+      upsertEdge({
+        from: handlerModId,
+        to: targetId,
+        kind: 'contains',
+        basis: 'static-ast',
+        resolution: 'confirmed',
+        evidenceIds: [evId],
+      })
+    }
     upsertEdge({
       from: bId,
-      to: handlerModId,
+      to: targetId,
       kind: 'handledBy',
       basis: 'static-ast',
       resolution: 'confirmed',
@@ -582,14 +692,36 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
     const evId = addEvidence({
       sourceKind: 'channel-handler',
       repoRelativePath: `${srcRelPrefix}${ch.file}`,
-      symbol: ch.channelConst,
+      symbol: ch.handlerSymbol ?? ch.channelConst,
       lineStart: ch.line,
       lineEnd: ch.line,
       extractor: 'ocean-static-extractor',
     })
+    let targetId = handlerModId
+    if (ch.handlerSymbol) {
+      targetId = `symbol:src/${ch.file}#${ch.handlerSymbol}`
+      upsertNode({
+        id: targetId,
+        kind: 'symbol',
+        label: `${ch.handlerSymbol} (${ch.file})`,
+        provenance: 'static-ast',
+        roles: ['symbol', 'handler'],
+        repoRelativePath: `${srcRelPrefix}${ch.file}`,
+        symbol: ch.handlerSymbol,
+        evidenceIds: [evId],
+      })
+      upsertEdge({
+        from: handlerModId,
+        to: targetId,
+        kind: 'contains',
+        basis: 'static-ast',
+        resolution: 'confirmed',
+        evidenceIds: [evId],
+      })
+    }
     upsertEdge({
       from: bId,
-      to: handlerModId,
+      to: targetId,
       kind: 'handledBy',
       basis: 'static-ast',
       resolution: 'confirmed',
@@ -641,6 +773,7 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
       pathTemplate: op.pathTemplate,
       ...(op.action ? { action: op.action } : {}),
       transport: op.transport,
+      transports: [op.transport],
       callsiteCount: 1,
       evidenceIds: [evId],
     })
@@ -659,11 +792,30 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
       basis: 'static-ast',
       resolution: op.conditional ? 'conditional' : 'confirmed',
       branch: op.branch,
+      transport: op.transport,
       evidenceIds: [evId],
     })
   }
 
-  // 10) Unresolved diagnostics & cycle diagnostics
+  // 10) Parse failures, rejected boundary paths, unresolved diagnostics & cycle diagnostics
+  for (const pf of semantics.parseFailures ?? []) {
+    diagnostics.push({
+      code: pf.code ?? 'SYNTAX_PARSE_ERROR',
+      severity: 'error',
+      reason: pf.reason,
+      safeLocation: `${srcRelPrefix}${pf.file}:${pf.line ?? 1}`,
+      candidateCount: 0,
+    })
+  }
+  for (const rej of inventory.rejectedBoundaryPaths ?? []) {
+    diagnostics.push({
+      code: 'BOUNDARY_PATH_REJECTED',
+      severity: 'warning',
+      reason: `Rejected path outside repository root (${rej.reason})`,
+      safeLocation: rej.path,
+      candidateCount: 0,
+    })
+  }
   for (const u of semantics.unresolved) {
     diagnostics.push({
       code: u.code,
@@ -708,7 +860,7 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
     sourceCommit: getGitCommit(repoRoot),
     catalogDigest: metadata.catalogDigest,
     scope: {
-      rootMode: metadata.metadataSource === 'fixture' ? 'fixture' : inventory.rootMode,
+      rootMode: inventory.rootMode,
       moduleScanRoots: ['patmail-extension/src'],
       boundaryOnlyRoots: inventory.boundaryOnlyRoots,
     },
@@ -716,7 +868,7 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
     coverage: {
       scannedFiles: semantics.baseInventory.fileCount,
       skippedFiles: inventory.stages[0]?.skipped ?? 0,
-      failedFiles: semantics.parseFailures.length,
+      failedFiles: semantics.failedFileCount ?? semantics.parseFailures.length,
       unresolvedCount: semantics.unresolved.length,
     },
   }
@@ -759,12 +911,30 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
 export function writeKnowledgeOceanSnapshot(snapshot, outDir) {
   const resolvedOut = resolve(outDir)
   mkdirSync(resolvedOut, { recursive: true })
-  writeFileSync(join(resolvedOut, 'manifest.json'), canonicalJson(snapshot.manifest, 2), 'utf8')
-  writeFileSync(join(resolvedOut, 'graph.json'), canonicalJson(snapshot.graph, 2), 'utf8')
-  writeFileSync(join(resolvedOut, 'evidence.json'), canonicalJson(snapshot.evidence, 2), 'utf8')
-  writeFileSync(join(resolvedOut, 'diagnostics.json'), canonicalJson(snapshot.diagnostics, 2), 'utf8')
-  writeFileSync(join(resolvedOut, 'reconciliation.json'), canonicalJson(snapshot.reconciliation, 2), 'utf8')
-  writeFileSync(join(resolvedOut, 'run-report.json'), canonicalJson(snapshot.runReport, 2), 'utf8')
-  writeFileSync(join(resolvedOut, 'inventory.csv'), renderInventoryCsv(snapshot), 'utf8')
-  writeFileSync(join(resolvedOut, 'report.md'), renderMarkdownReport(snapshot), 'utf8')
+  const payloadFiles = [
+    ['manifest.json', canonicalJson(snapshot.manifest, 2)],
+    ['graph.json', canonicalJson(snapshot.graph, 2)],
+    ['evidence.json', canonicalJson(snapshot.evidence, 2)],
+    ['diagnostics.json', canonicalJson(snapshot.diagnostics, 2)],
+    ['reconciliation.json', canonicalJson(snapshot.reconciliation, 2)],
+    ['run-report.json', canonicalJson(snapshot.runReport, 2)],
+    ['inventory.csv', renderInventoryCsv(snapshot)],
+    ['report.md', renderMarkdownReport(snapshot)],
+  ]
+  const tmpPaths = []
+  try {
+    for (const [name, content] of payloadFiles) {
+      const tmpPath = join(resolvedOut, `${name}.tmp.${process.pid}`)
+      writeFileSync(tmpPath, content, 'utf8')
+      tmpPaths.push([tmpPath, join(resolvedOut, name)])
+    }
+    for (const [tmpPath, destPath] of tmpPaths) {
+      renameSync(tmpPath, destPath)
+    }
+  } catch (err) {
+    for (const [tmpPath] of tmpPaths) {
+      rmSync(tmpPath, { force: true })
+    }
+    throw err
+  }
 }

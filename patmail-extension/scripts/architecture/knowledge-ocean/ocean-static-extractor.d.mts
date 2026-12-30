@@ -45,13 +45,17 @@ export interface StaticSemanticsResult {
   catalogDefaultEntry: { file: string; line: number; sourceFile: string } | null
   catalogBranchBindings: Map<string, { file: string; line: number; sourceFile: string; branch: string }>
   messageTypesDispatched: Array<{ fromFile: string; messageType: string; line: number; boundary: string }>
-  messageHandlers: Array<{ file: string; messageType: string; line: number }>
+  messageHandlers: Array<{ file: string; handlerSymbol?: string; messageType: string; line: number }>
   channelDispatches: Array<{ fromFile: string; channelConst: string; channelValue: string; line: number; boundary: string }>
-  channelHandlers: Array<{ file: string; channelConst: string; channelValue: string; line: number; usesPageWorld: boolean }>
+  channelHandlers: Array<{ file: string; handlerSymbol?: string; channelConst: string; channelValue: string; line: number; usesPageWorld: boolean }>
   backgroundHandlers: Array<{ file: string; handler: string; line: number }>
   walUsages: Array<{ file: string; symbol: string; line: number }>
-  parseFailures: Array<{ file: string; reason: string }>
+  parseFailures: Array<{ file: string; line?: number; code?: string; reason: string }>
+  failedFileCount: number
   durationMs: number
 }
 
-export function extractStaticSemantics(extensionRoot: string): StaticSemanticsResult
+export function extractStaticSemantics(
+  extensionRoot: string,
+  options?: { repoRoot?: string; allowedRelFiles?: readonly string[] },
+): StaticSemanticsResult

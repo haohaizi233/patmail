@@ -12,6 +12,77 @@ const FORBIDDEN_RAW_KEYS = new Set(['attributes', 'headers', 'cookies', 'body', 
 const VALID_RESOLUTIONS = new Set(['confirmed', 'conditional', 'candidate', 'unresolved'])
 const VALID_BINDING_STATUSES = new Set(['mapped', 'ambiguous', 'unmapped'])
 
+const ALLOWED_NODE_KEYS = new Set([
+  'id',
+  'kind',
+  'label',
+  'provenance',
+  'evidenceIds',
+  'workflowId',
+  'categoryId',
+  'source',
+  'aliases',
+  'legacyMigrations',
+  'entryType',
+  'capabilityId',
+  'layer',
+  'repoRelativePath',
+  'symbol',
+  'roles',
+  'metricId',
+  'unit',
+  'measurementVersion',
+  'systemId',
+  'httpMethod',
+  'pathTemplate',
+  'action',
+  'transport',
+  'transports',
+  'callsiteCount',
+  'boundaryId',
+])
+
+const ALLOWED_EDGE_KEYS = new Set([
+  'id',
+  'from',
+  'to',
+  'kind',
+  'basis',
+  'resolution',
+  'evidenceIds',
+  'branch',
+  'lazy',
+  'transport',
+  'qualifier',
+  'callsiteCount',
+])
+
+const ALLOWED_EVIDENCE_KEYS = new Set([
+  'id',
+  'sourceKind',
+  'repoRelativePath',
+  'symbol',
+  'lineStart',
+  'lineEnd',
+  'extractor',
+  'jsonPointer',
+])
+
+const EVIDENCE_ID_RE = /^ev:[a-f0-9]{12}$/
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isNonNegativeInt(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0
+}
+
+function isPositiveInt(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1
+}
+
 function isSafeRepoRelativePath(p) {
   if (typeof p !== 'string' || !p) return false
   if (p.startsWith('/') || p.startsWith('\\')) return false
@@ -27,13 +98,13 @@ export function validateKnowledgeOceanSnapshot(snapshot, options = {}) {
     errors.push({ code, reason, safeLocation })
   }
 
-  if (!snapshot || typeof snapshot !== 'object') {
+  if (!isPlainObject(snapshot)) {
     push('INVALID_SNAPSHOT', 'Snapshot must be an object')
     return { ok: false, errors }
   }
 
   const { manifest, graph, evidence, diagnostics } = snapshot
-  if (!manifest || typeof manifest !== 'object') {
+  if (!isPlainObject(manifest)) {
     push('MISSING_MANIFEST', 'Snapshot is missing manifest')
     return { ok: false, errors }
   }
@@ -44,17 +115,52 @@ export function validateKnowledgeOceanSnapshot(snapshot, options = {}) {
       'manifest.schemaVersion',
     )
   }
-  for (const field of ['generatorVersion', 'sourceCommit', 'catalogDigest', 'counts', 'coverage']) {
-    if (manifest[field] === undefined || manifest[field] === null) {
-      push('MISSING_MANIFEST_FIELD', `Manifest missing required field: ${field}`, `manifest.${field}`)
+  for (const field of ['generatorVersion', 'sourceCommit', 'catalogDigest']) {
+    if (typeof manifest[field] !== 'string' || !manifest[field].trim()) {
+      push('MISSING_MANIFEST_FIELD', `Manifest missing required non-empty string field: ${field}`, `manifest.${field}`)
     }
   }
-  if (manifest.counts && typeof manifest.counts === 'object') {
+  if (!isPlainObject(manifest.counts)) {
+    push('MISSING_MANIFEST_FIELD', 'Manifest missing required object field: counts', 'manifest.counts')
+  }
+  if (!isPlainObject(manifest.coverage)) {
+    push('MISSING_MANIFEST_FIELD', 'Manifest missing required object field: coverage', 'manifest.coverage')
+  } else if (typeof manifest.coverage.failedFiles === 'number' && manifest.coverage.failedFiles > 0) {
+    push(
+      'PARSE_FAILURES_PRESENT',
+      `Snapshot recorded ${manifest.coverage.failedFiles} failed file(s)`,
+      'manifest.coverage.failedFiles',
+    )
+  }
+  if (!isPlainObject(graph) || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
+    push('INVALID_GRAPH', 'graph must be an object containing nodes and edges arrays', 'graph')
+    return { ok: false, errors }
+  }
+  if (!Array.isArray(evidence)) {
+    push('INVALID_EVIDENCE_LIST', 'evidence must be an array', 'evidence')
+    return { ok: false, errors }
+  }
+  if (!Array.isArray(diagnostics)) {
+    push('INVALID_DIAGNOSTICS_LIST', 'diagnostics must be an array', 'diagnostics')
+    return { ok: false, errors }
+  }
+
+  for (const diag of diagnostics) {
+    if (diag && diag.severity === 'error') {
+      push(
+        String(diag.code ?? 'DIAGNOSTIC_ERROR'),
+        String(diag.reason ?? 'Snapshot contains error diagnostic'),
+        String(diag.safeLocation ?? 'diagnostics'),
+      )
+    }
+  }
+
+  if (isPlainObject(manifest.counts)) {
     const actualCounts = {
-      nodes: graph?.nodes?.length ?? 0,
-      edges: graph?.edges?.length ?? 0,
-      evidence: evidence?.length ?? 0,
-      diagnostics: diagnostics?.length ?? 0,
+      nodes: graph.nodes.length,
+      edges: graph.edges.length,
+      evidence: evidence.length,
+      diagnostics: diagnostics.length,
     }
     for (const [k, actual] of Object.entries(actualCounts)) {
       if (manifest.counts[k] !== actual) {
@@ -69,8 +175,9 @@ export function validateKnowledgeOceanSnapshot(snapshot, options = {}) {
 
   const nodeIds = new Set()
   const nodeKinds = new Map()
-  for (const node of graph?.nodes ?? []) {
-    if (!node?.id || typeof node.id !== 'string') {
+  const seenMetricKeys = new Map()
+  for (const node of graph.nodes) {
+    if (!isPlainObject(node) || !node.id || typeof node.id !== 'string') {
       push('INVALID_NODE_ID', 'Node missing string id', 'graph.nodes')
       continue
     }
@@ -86,12 +193,26 @@ export function validateKnowledgeOceanSnapshot(snapshot, options = {}) {
     if (typeof node.provenance !== 'string') {
       push('INVALID_NODE_PROVENANCE', 'Node provenance must be a string', node.id)
     }
-    if (!Array.isArray(node.evidenceIds) || node.evidenceIds.length === 0) {
-      push('MISSING_EVIDENCE_IDS', 'Node must reference at least one evidence entry', node.id)
+    if (!Array.isArray(node.evidenceIds) || node.evidenceIds.length === 0 || !node.evidenceIds.every(x => typeof x === 'string')) {
+      push('MISSING_EVIDENCE_IDS', 'Node must reference at least one string evidence entry', node.id)
     }
     for (const key of Object.keys(node)) {
       if (FORBIDDEN_RAW_KEYS.has(key)) {
         push('FORBIDDEN_RAW_ATTRIBUTE', `Forbidden raw field "${key}" on node`, node.id)
+      } else if (!ALLOWED_NODE_KEYS.has(key)) {
+        push('UNKNOWN_NODE_FIELD', `Unexpected field "${key}" on node`, node.id)
+      }
+    }
+    if (node.transports !== undefined && (!Array.isArray(node.transports) || !node.transports.every(t => typeof t === 'string'))) {
+      push('INVALID_NODE_TRANSPORTS', 'Node transports must be an array of strings', node.id)
+    }
+    if (node.kind === 'metric' && node.workflowId && node.metricId && node.measurementVersion !== undefined) {
+      const mKey = `${node.workflowId}|${node.metricId}|v${node.measurementVersion}`
+      const prevUnit = seenMetricKeys.get(mKey)
+      if (prevUnit !== undefined && prevUnit !== node.unit) {
+        push('METRIC_DECLARATION_CONFLICT', `Conflicting units for metric ${mKey}`, node.id)
+      } else {
+        seenMetricKeys.set(mKey, node.unit)
       }
     }
     nodeIds.add(node.id)
@@ -99,27 +220,47 @@ export function validateKnowledgeOceanSnapshot(snapshot, options = {}) {
   }
 
   const evidenceIds = new Set()
-  for (const ev of evidence ?? []) {
-    if (!ev?.id || typeof ev.id !== 'string') {
+  for (const ev of evidence) {
+    if (!isPlainObject(ev) || !ev.id || typeof ev.id !== 'string') {
       push('INVALID_EVIDENCE_ID', 'Evidence missing string id', 'evidence')
       continue
     }
     if (evidenceIds.has(ev.id)) {
       push('DUPLICATE_EVIDENCE_ID', `Duplicate evidence id: ${ev.id}`, ev.id)
     }
-    if (typeof ev.lineStart !== 'number' || ev.lineStart < 1) {
-      push('INVALID_EVIDENCE_LINE', 'Evidence lineStart must be >= 1', ev.id)
+    if (!EVIDENCE_ID_RE.test(ev.id)) {
+      push('INVALID_EVIDENCE_ID_FORMAT', `Evidence id does not match ^ev:[a-f0-9]{12}$: ${ev.id}`, ev.id)
     }
-    if (typeof ev.lineEnd !== 'number' || ev.lineEnd < ev.lineStart) {
-      push('INVALID_EVIDENCE_LINE', 'Evidence lineEnd must be >= lineStart', ev.id)
+    if (typeof ev.sourceKind !== 'string' || !ev.sourceKind.trim()) {
+      push('MISSING_EVIDENCE_FIELD', 'Evidence missing required non-empty string field: sourceKind', ev.id)
+    }
+    if (typeof ev.symbol !== 'string') {
+      push('MISSING_EVIDENCE_FIELD', 'Evidence missing required string field: symbol', ev.id)
+    }
+    if (typeof ev.extractor !== 'string' || !ev.extractor.trim()) {
+      push('MISSING_EVIDENCE_FIELD', 'Evidence missing required non-empty string field: extractor', ev.id)
+    }
+    if (!isPositiveInt(ev.lineStart)) {
+      push('INVALID_EVIDENCE_LINE', 'Evidence lineStart must be an integer >= 1', ev.id)
+    }
+    if (!isPositiveInt(ev.lineEnd) || (typeof ev.lineStart === 'number' && ev.lineEnd < ev.lineStart)) {
+      push('INVALID_EVIDENCE_LINE', 'Evidence lineEnd must be an integer >= lineStart', ev.id)
     }
     if (!isSafeRepoRelativePath(ev.repoRelativePath)) {
       push('INVALID_EVIDENCE_PATH', `Unsafe or non-relative evidence path: ${String(ev.repoRelativePath)}`, ev.id)
     }
+    if (ev.jsonPointer !== undefined && (typeof ev.jsonPointer !== 'string' || !ev.jsonPointer.startsWith('/'))) {
+      push('INVALID_JSON_POINTER', `Invalid jsonPointer: ${String(ev.jsonPointer)}`, ev.id)
+    }
+    for (const key of Object.keys(ev)) {
+      if (!ALLOWED_EVIDENCE_KEYS.has(key)) {
+        push('UNKNOWN_EVIDENCE_FIELD', `Unexpected field "${key}" on evidence`, ev.id)
+      }
+    }
     evidenceIds.add(ev.id)
   }
 
-  for (const node of graph?.nodes ?? []) {
+  for (const node of graph.nodes) {
     for (const evId of node.evidenceIds ?? []) {
       if (!evidenceIds.has(evId)) {
         push('DANGLING_EVIDENCE_REF', `Node references missing evidence ${evId}`, node.id)
@@ -128,8 +269,8 @@ export function validateKnowledgeOceanSnapshot(snapshot, options = {}) {
   }
 
   const edgeIds = new Set()
-  for (const edge of graph?.edges ?? []) {
-    if (!edge?.id || typeof edge.id !== 'string') {
+  for (const edge of graph.edges) {
+    if (!isPlainObject(edge) || !edge.id || typeof edge.id !== 'string') {
       push('INVALID_EDGE_ID', 'Edge missing string id', 'graph.edges')
       continue
     }
@@ -147,12 +288,14 @@ export function validateKnowledgeOceanSnapshot(snapshot, options = {}) {
     if (!VALID_RESOLUTIONS.has(edge.resolution)) {
       push('INVALID_EDGE_RESOLUTION', `Invalid edge resolution: ${String(edge.resolution)}`, edge.id)
     }
-    if (!Array.isArray(edge.evidenceIds) || edge.evidenceIds.length === 0) {
-      push('MISSING_EVIDENCE_IDS', 'Edge must reference at least one evidence entry', edge.id)
+    if (!Array.isArray(edge.evidenceIds) || edge.evidenceIds.length === 0 || !edge.evidenceIds.every(x => typeof x === 'string')) {
+      push('MISSING_EVIDENCE_IDS', 'Edge must reference at least one string evidence entry', edge.id)
     }
     for (const key of Object.keys(edge)) {
       if (FORBIDDEN_RAW_KEYS.has(key)) {
         push('FORBIDDEN_RAW_ATTRIBUTE', `Forbidden raw field "${key}" on edge`, edge.id)
+      } else if (!ALLOWED_EDGE_KEYS.has(key)) {
+        push('UNKNOWN_EDGE_FIELD', `Unexpected field "${key}" on edge`, edge.id)
       }
     }
     if (edge.from === edge.to) {
@@ -210,7 +353,7 @@ export function validateRuntimeOverlay(overlay, options = {}) {
     errors.push({ code, reason, safeLocation })
   }
 
-  if (!overlay || typeof overlay !== 'object') {
+  if (!isPlainObject(overlay)) {
     push('INVALID_OVERLAY', 'Overlay must be an object')
     return { ok: false, errors }
   }
@@ -221,17 +364,43 @@ export function validateRuntimeOverlay(overlay, options = {}) {
       'overlay.schemaVersion',
     )
   }
-  if (typeof overlay.staticGraphDigest !== 'string' || !/^[a-f0-9]{64}$/.test(overlay.staticGraphDigest)) {
+  if (typeof overlay.staticGraphDigest !== 'string' || !SHA256_HEX_RE.test(overlay.staticGraphDigest)) {
     push('INVALID_STATIC_DIGEST', 'staticGraphDigest must be a 64-char hex sha256 digest', 'overlay.staticGraphDigest')
   }
-  if (!overlay.timeRange || typeof overlay.timeRange !== 'object' || !('from' in overlay.timeRange) || !('to' in overlay.timeRange)) {
+  if (!isPlainObject(overlay.timeRange) || !('from' in overlay.timeRange) || !('to' in overlay.timeRange)) {
     push('INVALID_TIME_RANGE', 'timeRange must have from and to fields', 'overlay.timeRange')
   }
   if (typeof overlay.sampled !== 'boolean' || typeof overlay.truncated !== 'boolean') {
     push('INVALID_SAMPLING_FLAGS', 'sampled and truncated must be booleans', 'overlay')
   }
+  if (!isPlainObject(overlay.coverage)) {
+    push('MISSING_OVERLAY_COVERAGE', 'coverage must be an object', 'overlay.coverage')
+  } else {
+    for (const field of [
+      'inputEvents',
+      'dedupedEvents',
+      'duplicateEventsDropped',
+      'orphanSpanCount',
+      'mappedCount',
+      'ambiguousCount',
+      'unmappedCount',
+    ]) {
+      if (!isNonNegativeInt(overlay.coverage[field])) {
+        push('INVALID_OVERLAY_COVERAGE_FIELD', `coverage.${field} must be a non-negative integer`, `overlay.coverage.${field}`)
+      }
+    }
+  }
+  if (overlay.visits !== undefined && !Array.isArray(overlay.visits)) {
+    push('INVALID_VISITS', 'visits must be an array when present', 'overlay.visits')
+  }
   if (!Array.isArray(overlay.runs)) {
     push('INVALID_RUNS', 'runs must be an array', 'overlay.runs')
+  } else {
+    for (const [idx, r] of overlay.runs.entries()) {
+      if (!isPlainObject(r) || typeof r.scopeRunKey !== 'string' || typeof r.workflowId !== 'string' || !isNonNegativeInt(r.eventCount) || typeof r.durationSpanMs !== 'number' || r.durationSpanMs < 0) {
+        push('INVALID_RUN_ENTRY', 'Run entry missing required valid fields', `overlay.runs[${idx}]`)
+      }
+    }
   }
   if (!Array.isArray(overlay.bindings)) {
     push('INVALID_BINDINGS', 'bindings must be an array', 'overlay.bindings')

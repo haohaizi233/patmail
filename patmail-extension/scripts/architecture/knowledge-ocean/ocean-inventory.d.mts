@@ -19,6 +19,8 @@ export interface RepositoryInventory {
     caseConflicts: string[][]
   }
   runtimeModulePaths: string[]
+  runtimeModuleRelPaths: string[]
+  rejectedBoundaryPaths: Array<{ path: string; reason: string }>
   boundaryOnlyRoots: string[]
   excludedCategoryCounts: Record<string, number>
   stages: InventoryStageReport[]

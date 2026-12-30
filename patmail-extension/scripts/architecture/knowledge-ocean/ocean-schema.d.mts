@@ -52,6 +52,7 @@ export interface OceanNode {
   pathTemplate?: string
   action?: string
   transport?: string
+  transports?: string[]
   boundaryId?: string
   source?: string
   layer?: string
@@ -59,6 +60,11 @@ export interface OceanNode {
   symbol?: string
   callsiteCount?: number
   aliases?: string[]
+  legacyMigrations?: Array<{
+    legacyWorkflowId: string
+    canonicalMetricId: string
+    unit: string
+  }>
 }
 
 export interface OceanEdge {
@@ -71,6 +77,7 @@ export interface OceanEdge {
   evidenceIds: string[]
   branch?: string
   lazy?: boolean
+  transport?: string
   callsiteCount?: number
   qualifier?: string
 }
@@ -122,6 +129,8 @@ export function boundaryNodeId(boundaryId: string): string
 export function httpOpNodeId(systemId: string, method: string, pathTemplate: string, action?: string): string
 export function makeEdgeId(from: string, kind: OceanEdgeKind, to: string, qualifier?: string): string
 export function makeEvidenceId(sourceKind: string, repoRelativePath: string, lineStart: number, symbol?: string): string
+export function normalizePathTemplate(rawPathname: string): string
+export function classifySystemFromHost(rawHost: string, port?: string): string
 export function computeSnapshotDigest(input: {
   manifestCore: unknown
   graph: OceanGraph

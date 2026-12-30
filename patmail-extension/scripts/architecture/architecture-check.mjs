@@ -10,9 +10,9 @@ import { EXTENSION_ROOT, REPO_ROOT } from '../shared/paths.mjs'
  *
  * 检查十一项核心架构规则（A-K，支持历史例外棘轮控制，严禁新增违规、未解析内部依赖与新增循环依赖）。
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const require = createRequire(import.meta.url)
@@ -132,14 +132,35 @@ function loadTsconfigPathAliases(extensionRoot) {
   return rules.sort((a, b) => Number(a.wildcard) - Number(b.wildcard) || b.prefix.length - a.prefix.length)
 }
 
-function walkSourceFiles(dir, out = []) {
+function isPathWithinBoundary(boundaryRoot, targetPath) {
+  try {
+    const realRoot = realpathSync(boundaryRoot)
+    const realTarget = realpathSync(targetPath)
+    const rel = relative(realRoot, realTarget)
+    if (rel.startsWith('..') || isAbsolute(rel)) return false
+    return realTarget === realRoot || realTarget.startsWith(realRoot + sep)
+  } catch {
+    return false
+  }
+}
+
+function walkSourceFiles(dir, boundaryRoot, out = []) {
   if (!existsSync(dir)) return out
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name)
+    let st
+    try {
+      st = lstatSync(full)
+    } catch {
+      continue
+    }
+    if (st.isSymbolicLink() && !isPathWithinBoundary(boundaryRoot, full)) continue
     if (entry.isDirectory()) {
       if (entry.name === 'assets' || entry.name === 'node_modules') continue
-      walkSourceFiles(full, out)
+      if (!isPathWithinBoundary(boundaryRoot, full)) continue
+      walkSourceFiles(full, boundaryRoot, out)
     } else if (/\.(?:[cm]?[tj]s|[tj]sx|vue)$/.test(entry.name) && !/\.d\.[cm]?ts$/.test(entry.name)) {
+      if (!isPathWithinBoundary(boundaryRoot, full)) continue
       out.push(full)
     }
   }
@@ -150,7 +171,7 @@ function stripViteImportSuffix(specifier) {
   return specifier.split(/[?#]/, 1)[0]
 }
 
-function resolveCandidateFile(base, srcRoot) {
+function resolveCandidateFile(base, srcRoot, boundaryRoot, allowedRelSet = null) {
   const substitutions = [
     base.replace(/\.js$/, '.ts'),
     base.replace(/\.jsx$/, '.tsx'),
@@ -182,16 +203,27 @@ function resolveCandidateFile(base, srcRoot) {
   ]
   for (const candidate of candidates) {
     if (existsSync(candidate) && statSync(candidate).isFile()) {
-      return relative(srcRoot, candidate).replaceAll('\\', '/')
+      if (boundaryRoot && !isPathWithinBoundary(boundaryRoot, candidate)) continue
+      const relPath = relative(srcRoot, candidate).replaceAll('\\', '/')
+      const isCodeInSrc =
+        !relPath.startsWith('..') &&
+        !relPath.startsWith('assets/') &&
+        /\.(?:[cm]?[tj]s|[tj]sx|vue)$/.test(relPath) &&
+        !/\.d\.[cm]?ts$/.test(relPath)
+      if (allowedRelSet && isCodeInSrc && !allowedRelSet.has(relPath)) continue
+      return relPath
     }
   }
   return null
 }
 
-function resolveImportTarget(fromFile, specifier, srcRoot, tsAliases = []) {
+function resolveImportTarget(fromFile, specifier, srcRoot, tsAliases = [], boundaryRoot = null, allowedRelSet = null) {
   const clean = stripViteImportSuffix(specifier)
   if (clean.startsWith('.')) {
-    return { internalSpecifier: true, target: resolveCandidateFile(resolve(dirname(fromFile), clean), srcRoot) }
+    return {
+      internalSpecifier: true,
+      target: resolveCandidateFile(resolve(dirname(fromFile), clean), srcRoot, boundaryRoot, allowedRelSet),
+    }
   }
   for (const rule of tsAliases) {
     if (rule.wildcard) {
@@ -204,14 +236,14 @@ function resolveImportTarget(fromFile, specifier, srcRoot, tsAliases = []) {
       const matched = clean.slice(rule.prefix.length, clean.length - rule.suffix.length)
       for (const entry of rule.targets) {
         const replaced = entry.target.includes('*') ? entry.target.replace('*', matched) : entry.target
-        const resolved = resolveCandidateFile(resolve(entry.baseUrl, replaced), srcRoot)
+        const resolved = resolveCandidateFile(resolve(entry.baseUrl, replaced), srcRoot, boundaryRoot, allowedRelSet)
         if (resolved) return { internalSpecifier: true, target: resolved }
       }
       return { internalSpecifier: true, target: null }
     }
     if (clean === rule.prefix) {
       for (const entry of rule.targets) {
-        const resolved = resolveCandidateFile(resolve(entry.baseUrl, entry.target), srcRoot)
+        const resolved = resolveCandidateFile(resolve(entry.baseUrl, entry.target), srcRoot, boundaryRoot, allowedRelSet)
         if (resolved) return { internalSpecifier: true, target: resolved }
       }
       return { internalSpecifier: true, target: null }
@@ -281,6 +313,8 @@ function scanScriptAst(
   unresolvedImports,
   tsAliases,
   scriptLang,
+  boundaryRoot = null,
+  allowedRelSet = null,
 ) {
   const scriptFile = scriptLang ? `${file}.${scriptLang}` : file
   const sf = ts.createSourceFile(scriptFile, code, ts.ScriptTarget.Latest, true)
@@ -304,7 +338,7 @@ function scanScriptAst(
   }
 
   const addEdge = (specifier, kind, isTypeOnly, node) => {
-    const { internalSpecifier, target } = resolveImportTarget(file, specifier, srcRoot, tsAliases)
+    const { internalSpecifier, target } = resolveImportTarget(file, specifier, srcRoot, tsAliases, boundaryRoot, allowedRelSet)
     const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf))
     const resolvedLine = line + 1 + lineOffset
     if (internalSpecifier && !target) {
@@ -457,10 +491,29 @@ function findRuntimeCycles(nodes, runtimeEdges) {
   return cycles
 }
 
-export function scanProjectDependencies(extensionRoot = scriptRoot) {
+export function scanProjectDependencies(extensionRoot = scriptRoot, options = {}) {
   const srcRoot = join(extensionRoot, 'src')
+  const boundaryRoot = resolve(options.repoRoot ?? resolve(extensionRoot, '..'))
   const tsAliases = loadTsconfigPathAliases(extensionRoot)
-  const files = walkSourceFiles(srcRoot).sort()
+  let files
+  let allowedRelSet = null
+  if (Array.isArray(options.allowedRelFiles)) {
+    const seen = new Set()
+    files = []
+    for (const rawRel of options.allowedRelFiles) {
+      const normalizedRel = String(rawRel).replaceAll('\\', '/')
+      if (!normalizedRel || normalizedRel.split('/').includes('..') || isAbsolute(normalizedRel)) continue
+      if (seen.has(normalizedRel)) continue
+      const full = join(srcRoot, normalizedRel)
+      if (!existsSync(full) || !isPathWithinBoundary(boundaryRoot, full)) continue
+      seen.add(normalizedRel)
+      files.push(full)
+    }
+    files.sort()
+    allowedRelSet = seen
+  } else {
+    files = walkSourceFiles(srcRoot, boundaryRoot).sort()
+  }
   const relFiles = files.map(f => relative(srcRoot, f).replaceAll('\\', '/'))
 
   const edges = []
@@ -468,6 +521,7 @@ export function scanProjectDependencies(extensionRoot = scriptRoot) {
   const unresolvedImports = []
 
   for (const file of files) {
+    if (!isPathWithinBoundary(boundaryRoot, file)) continue
     const source = readFileSync(file, 'utf8')
     if (file.endsWith('.vue')) {
       const { descriptor } = parseSfc(source)
@@ -476,7 +530,14 @@ export function scanProjectDependencies(extensionRoot = scriptRoot) {
         const lineOffset = block.loc.start.line - 1
         if (block.src) {
           const from = relative(srcRoot, file).replaceAll('\\', '/')
-          const { internalSpecifier, target } = resolveImportTarget(file, block.src, srcRoot, tsAliases)
+          const { internalSpecifier, target } = resolveImportTarget(
+            file,
+            block.src,
+            srcRoot,
+            tsAliases,
+            boundaryRoot,
+            allowedRelSet,
+          )
           if (internalSpecifier && !target) {
             unresolvedImports.push({ from, specifier: block.src, kind: 'sfc-script', line: lineOffset + 1 })
           }
@@ -501,10 +562,24 @@ export function scanProjectDependencies(extensionRoot = scriptRoot) {
           unresolvedImports,
           tsAliases,
           block.lang ?? 'js',
+          boundaryRoot,
+          allowedRelSet,
         )
       }
     } else {
-      scanScriptAst(file, srcRoot, source, 0, edges, runtimeSignals, unresolvedImports, tsAliases)
+      scanScriptAst(
+        file,
+        srcRoot,
+        source,
+        0,
+        edges,
+        runtimeSignals,
+        unresolvedImports,
+        tsAliases,
+        undefined,
+        boundaryRoot,
+        allowedRelSet,
+      )
     }
   }
 

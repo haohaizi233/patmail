@@ -44,6 +44,21 @@ export interface FixtureMetadataInput {
   toolPageMap?: Record<string, string>
 }
 
+export interface LegacyWorkflowMigration {
+  legacyWorkflowId: string
+  canonicalWorkflowId: string
+  canonicalMetricId: string
+  unit: string
+  unitLabel?: string
+  sinceVersion?: string
+}
+
+export interface SourceLocator {
+  repoRelativePath: string
+  lineStart: number
+  lineEnd: number
+}
+
 export interface ReconciliationSummary {
   registryWorkflowIds: string[]
   catalogWorkflowIds: string[]
@@ -56,14 +71,19 @@ export interface ReconciliationSummary {
   entryCount: number
   unresolvedEntryWorkflowIds: string[]
   legacyAliases: Array<{ workflowId: string; alias: string }>
+  legacyWorkflowMigrations: LegacyWorkflowMigration[]
 }
 
 export interface LoadedExtensionMetadata {
   workflows: FixtureWorkflowInput[]
   capabilities: FixtureCapabilityInput[]
   measurementCatalog: FixtureMeasurementCatalog | null
+  measurementCatalogRaw: string
   catalogDigest: string
   toolPageMap: Record<string, string>
+  workflowLocators: Record<string, SourceLocator>
+  capabilityLocators: Record<string, SourceLocator>
+  legacyWorkflowMigrations: LegacyWorkflowMigration[]
   reconciliation: ReconciliationSummary
   metadataSource: string
 }

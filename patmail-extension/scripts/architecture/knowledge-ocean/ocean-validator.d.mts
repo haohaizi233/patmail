@@ -1,5 +1,5 @@
 import type { KnowledgeOceanSnapshot } from './ocean-graph-builder.mjs'
-import type { RuntimeOverlay } from './ocean-runtime-adapter.mjs'
+import type { RuntimeOverlayResult } from './ocean-runtime-adapter.mjs'
 
 export interface ValidationError {
   code: string
@@ -18,6 +18,6 @@ export function validateKnowledgeOceanSnapshot(
 ): ValidationResult
 
 export function validateRuntimeOverlay(
-  overlay: RuntimeOverlay,
+  overlay: RuntimeOverlayResult,
   options?: { extraSentinels?: readonly string[] },
 ): ValidationResult

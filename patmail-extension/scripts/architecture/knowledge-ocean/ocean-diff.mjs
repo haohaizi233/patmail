@@ -1,3 +1,30 @@
+const EDGE_SEMANTIC_FIELDS = ['resolution', 'basis', 'branch', 'lazy', 'transport', 'qualifier']
+const NODE_SEMANTIC_FIELDS = [
+  'kind',
+  'provenance',
+  'categoryId',
+  'source',
+  'entryType',
+  'layer',
+  'metricId',
+  'unit',
+  'measurementVersion',
+  'systemId',
+  'httpMethod',
+  'pathTemplate',
+  'action',
+  'transport',
+  'transports',
+  'boundaryId',
+  'aliases',
+  'legacyMigrations',
+  'roles',
+]
+
+function stableEqual(a, b) {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+}
+
 export function diffKnowledgeOceanSnapshots(baseSnapshot, headSnapshot) {
   const baseNodes = new Map(baseSnapshot.graph.nodes.map(n => [n.id, n]))
   const headNodes = new Map(headSnapshot.graph.nodes.map(n => [n.id, n]))
@@ -11,6 +38,38 @@ export function diffKnowledgeOceanSnapshots(baseSnapshot, headSnapshot) {
   const addedEdges = [...headEdges.keys()].filter(id => !baseEdges.has(id)).sort()
   const removedEdges = [...baseEdges.keys()].filter(id => !headEdges.has(id)).sort()
 
+  const updatedNodes = []
+  for (const [id, headNode] of headNodes.entries()) {
+    const baseNode = baseNodes.get(id)
+    if (!baseNode) continue
+    const changes = {}
+    for (const field of NODE_SEMANTIC_FIELDS) {
+      if (!stableEqual(baseNode[field], headNode[field])) {
+        changes[field] = { from: baseNode[field] ?? null, to: headNode[field] ?? null }
+      }
+    }
+    if (Object.keys(changes).length > 0) {
+      updatedNodes.push({ nodeId: id, changes })
+    }
+  }
+  updatedNodes.sort((a, b) => a.nodeId.localeCompare(b.nodeId))
+
+  const updatedEdges = []
+  for (const [id, headEdge] of headEdges.entries()) {
+    const baseEdge = baseEdges.get(id)
+    if (!baseEdge) continue
+    const changes = {}
+    for (const field of EDGE_SEMANTIC_FIELDS) {
+      if (!stableEqual(baseEdge[field], headEdge[field])) {
+        changes[field] = { from: baseEdge[field] ?? null, to: headEdge[field] ?? null }
+      }
+    }
+    if (Object.keys(changes).length > 0) {
+      updatedEdges.push({ edgeId: id, from: headEdge.from, to: headEdge.to, changes })
+    }
+  }
+  updatedEdges.sort((a, b) => a.edgeId.localeCompare(b.edgeId))
+
   const displayChanges = []
   for (const [id, headNode] of headNodes.entries()) {
     const baseNode = baseNodes.get(id)
@@ -22,7 +81,7 @@ export function diffKnowledgeOceanSnapshots(baseSnapshot, headSnapshot) {
 
   // Location changes: same (sourceKind, repoRelativePath, symbol) but different lineStart set
   const locKey = ev => `${ev.sourceKind}|${ev.repoRelativePath}|${ev.symbol}`
-  const collectLocLines = (evMap) => {
+  const collectLocLines = evMap => {
     const map = new Map()
     for (const ev of evMap.values()) {
       const k = locKey(ev)
@@ -53,8 +112,10 @@ export function diffKnowledgeOceanSnapshots(baseSnapshot, headSnapshot) {
     semanticChanges: {
       addedNodes,
       removedNodes,
+      updatedNodes,
       addedEdges,
       removedEdges,
+      updatedEdges,
     },
     displayChanges,
     locationChanges,

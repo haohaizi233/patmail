@@ -38,6 +38,13 @@ export function createOceanSelectors(graph, evidence = []) {
     for (const candidate of prefixed) {
       if (nodesById.has(candidate)) return candidate
     }
+    const bare = String(rawId ?? '').replace(/^workflow:/, '')
+    for (const node of graph.nodes) {
+      if (node.kind !== 'workflow' || !Array.isArray(node.legacyMigrations)) continue
+      if (node.legacyMigrations.some(m => m && m.legacyWorkflowId === bare)) {
+        return node.id
+      }
+    }
     return rawId
   }
 
@@ -79,30 +86,34 @@ export function createOceanSelectors(graph, evidence = []) {
       for (const edge of adj) {
         if (allowedKinds && !allowedKinds.has(edge.kind)) continue
         if (!includeTypeOnly && edge.kind === 'importsType') continue
-        foundEdges.set(edge.id, edge)
         const nextId = edge.from === current.id ? edge.to : edge.from
-        if (visited.has(nextId)) continue
+        if (visited.has(nextId)) {
+          foundEdges.set(edge.id, edge)
+          continue
+        }
         if (foundNodes.length >= limit) {
           truncated = true
-          break
+          continue
         }
         visited.add(nextId)
         foundNodes.push({ id: nextId, distance: current.dist + 1 })
+        foundEdges.set(edge.id, edge)
         queue.push({ id: nextId, dist: current.dist + 1 })
       }
-      if (truncated) break
     }
 
+    const closedEdges = [...foundEdges.values()].filter(e => visited.has(e.from) && visited.has(e.to))
     return {
       rootId,
       nodes: foundNodes,
-      edges: [...foundEdges.values()],
+      edges: closedEdges,
       truncated,
     }
   }
 
   function getWorkflowFocus(workflowId, options = {}) {
-    const rootId = workflowId.startsWith('workflow:') ? workflowId : `workflow:${workflowId}`
+    const resolvedWf = resolveAssetId(workflowId)
+    const rootId = resolvedWf.startsWith('workflow:') ? resolvedWf : `workflow:${workflowId}`
     const view = options.view ?? 'business'
     const depth = Math.max(1, options.depth ?? 5)
     const limit = Math.max(1, options.limit ?? 300)
@@ -141,22 +152,28 @@ export function createOceanSelectors(graph, evidence = []) {
         if (edge.kind === 'contains' && nodesById.get(edge.to)?.kind !== 'parser' && nodesById.get(edge.to)?.kind !== 'rule' && nodesById.get(edge.to)?.kind !== 'symbol') {
           continue
         }
-        collectedEdges.set(edge.id, edge)
-        if (visited.has(edge.to)) continue
+        if (visited.has(edge.to)) {
+          collectedEdges.set(edge.id, edge)
+          continue
+        }
         if (visited.size >= limit) {
           truncated = true
-          break
+          continue
         }
         visited.add(edge.to)
         parentEdge.set(edge.to, edge)
         distances[edge.to] = current.dist + 1
+        collectedEdges.set(edge.id, edge)
         queue.push({ id: edge.to, dist: current.dist + 1 })
       }
-      if (truncated) break
     }
 
     let nodeIds = [...visited]
-    let edgeIds = [...collectedEdges.keys()]
+    // Closure invariant: never emit an edge unless both endpoints are in the admitted node set.
+    let edgeIds = [...collectedEdges.keys()].filter(eid => {
+      const e = collectedEdges.get(eid)
+      return Boolean(e && visited.has(e.from) && visited.has(e.to))
+    })
     const collapsedEdgePaths = {}
     let collapsedCount = 0
     let outDistances = distances

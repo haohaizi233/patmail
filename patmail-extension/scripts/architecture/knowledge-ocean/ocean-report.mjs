@@ -12,10 +12,11 @@ function sampleEvidenceLocation(node, evidenceById) {
 function computeReuseRankings(snapshot, selectors, evidenceById) {
   const businessAssets = []
   const infraAssets = []
+  const queryParams = { includeTypeOnly: false, maxDepth: 12, limit: 500 }
 
   for (const node of snapshot.graph.nodes) {
     if (node.kind === 'parser' || node.kind === 'rule' || node.kind === 'capability') {
-      const impact = selectors.getImpact(node.id, { includeTypeOnly: false })
+      const impact = selectors.getImpact(node.id, queryParams)
       if (impact.transitiveWorkflowCount > 0) {
         businessAssets.push({
           id: node.id,
@@ -23,12 +24,13 @@ function computeReuseRankings(snapshot, selectors, evidenceById) {
           label: node.label,
           directCount: impact.directCount,
           transitiveWorkflowCount: impact.transitiveWorkflowCount,
+          truncated: impact.truncated,
           workflows: impact.workflows,
           sampleEvidence: sampleEvidenceLocation(node, evidenceById),
         })
       }
     } else if (node.kind === 'externalPackage') {
-      const impact = selectors.getImpact(node.id, { includeTypeOnly: false })
+      const impact = selectors.getImpact(node.id, queryParams)
       if (impact.transitiveWorkflowCount > 0) {
         infraAssets.push({
           id: node.id,
@@ -36,6 +38,7 @@ function computeReuseRankings(snapshot, selectors, evidenceById) {
           label: node.label,
           directCount: impact.directCount,
           transitiveWorkflowCount: impact.transitiveWorkflowCount,
+          truncated: impact.truncated,
           workflows: impact.workflows,
           sampleEvidence: sampleEvidenceLocation(node, evidenceById),
         })
@@ -99,6 +102,7 @@ function computeWorkflowRowStats(snapshot, wf, selectors, nodesById) {
     metricUnits,
     parsers,
     httpOps,
+    focusTruncated: focus.truncated,
     unresolvedCount,
     evidenceIds,
   }
@@ -116,6 +120,7 @@ export function renderInventoryCsv(snapshot) {
     'metricUnits',
     'reachableParsers',
     'verifiedHttpOps',
+    'focusTruncated',
     'unresolvedDiagnostics',
     'evidenceIds',
   ]
@@ -138,6 +143,7 @@ export function renderInventoryCsv(snapshot) {
         r.metricUnits.join(';'),
         r.parsers,
         r.httpOps,
+        r.focusTruncated ? 'true' : 'false',
         r.unresolvedCount,
         r.evidenceIds.join(';'),
       ]
@@ -219,37 +225,37 @@ export function renderMarkdownReport(snapshot) {
     `- 目录有而注册表缺：${rec.missingInRegistry.length === 0 ? '无' : rec.missingInRegistry.join(', ')}`,
     `- 显式能力总数 / 默认目录已声明引用：\`${rec.capabilityIds.length}\` / \`${rec.declaredCapabilitiesUsed.length}\``,
     '',
-    '## 3. 业务资产复用 Top 10（按规范工作流去重）',
+    '## 3. 业务资产复用 Top 10（按规范工作流去重，`maxDepth=12, limit=500, includeTypeOnly=false`）',
     '',
-    '| 资产 | 类型 | 直接引用 | 可达工作流数 | 证据路径样例 |',
-    '| --- | --- | ---: | ---: | --- |',
+    '| 资产 | 类型 | 直接引用 | 可达工作流数 | 截断 | 证据路径样例 |',
+    '| --- | --- | ---: | ---: | --- | --- |',
     ...businessTop10.map(
       item =>
-        `| ${escapeMarkdownCell(item.id)} | ${item.kind} | ${item.directCount} | ${item.transitiveWorkflowCount} | \`${escapeMarkdownCell(item.sampleEvidence)}\` |`,
+        `| ${escapeMarkdownCell(item.id)} | ${item.kind} | ${item.directCount} | ${item.transitiveWorkflowCount} | ${item.truncated ? '是' : '否'} | \`${escapeMarkdownCell(item.sampleEvidence)}\` |`,
     ),
-    ...(businessTop10.length === 0 ? ['| （暂无） | — | 0 | 0 | — |'] : []),
+    ...(businessTop10.length === 0 ? ['| （暂无） | — | 0 | 0 | 否 | — |'] : []),
     '',
-    '## 4. 基础设施依赖复用 Top 10（按规范工作流去重）',
+    '## 4. 基础设施依赖复用 Top 10（按规范工作流去重，`maxDepth=12, limit=500, includeTypeOnly=false`）',
     '',
-    '| 外部依赖 | 直接引用 | 可达工作流数 | 证据路径样例 |',
-    '| --- | ---: | ---: | --- |',
+    '| 外部依赖 | 直接引用 | 可达工作流数 | 截断 | 证据路径样例 |',
+    '| --- | ---: | ---: | --- | --- |',
     ...infraTop10.map(
       item =>
-        `| ${escapeMarkdownCell(item.id)} | ${item.directCount} | ${item.transitiveWorkflowCount} | \`${escapeMarkdownCell(item.sampleEvidence)}\` |`,
+        `| ${escapeMarkdownCell(item.id)} | ${item.directCount} | ${item.transitiveWorkflowCount} | ${item.truncated ? '是' : '否'} | \`${escapeMarkdownCell(item.sampleEvidence)}\` |`,
     ),
-    ...(infraTop10.length === 0 ? ['| （暂无） | 0 | 0 | — |'] : []),
+    ...(infraTop10.length === 0 ? ['| （暂无） | 0 | 0 | 否 | — |'] : []),
     '',
-    '## 5. 工作流摘要',
+    '## 5. 工作流摘要（`view=engineering, depth=6, limit=500`）',
     '',
-    '| 工作流 ID | 中文名 | 分类 | 入口 | 声明能力 | 计量单位 | 可达解析器 | 可证实 HTTP 操作 | 未解析项 | 证据索引 |',
-    '| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |',
+    '| 工作流 ID | 中文名 | 分类 | 入口 | 声明能力 | 计量单位 | 可达解析器 | 可证实 HTTP 操作 | 聚焦截断 | 未解析项 | 证据索引 |',
+    '| --- | --- | --- | --- | --- | --- | ---: | ---: | --- | ---: | --- |',
   ]
 
   const workflows = snapshot.graph.nodes.filter(n => n.kind === 'workflow').sort((a, b) => a.id.localeCompare(b.id))
   for (const wf of workflows) {
     const r = computeWorkflowRowStats(snapshot, wf, selectors, nodesById)
     lines.push(
-      `| ${escapeMarkdownCell(r.rawId)} | ${escapeMarkdownCell(r.title)} | ${escapeMarkdownCell(r.categoryId)} | \`${escapeMarkdownCell(r.entryTarget || '—')}\` | ${escapeMarkdownCell(r.caps.join(', ') || '—')} | ${escapeMarkdownCell(r.metricUnits.join(', ') || '—')} | ${r.parsers} | ${r.httpOps} | ${r.unresolvedCount} | \`${escapeMarkdownCell(r.evidenceIds[0] ?? '—')}\` |`,
+      `| ${escapeMarkdownCell(r.rawId)} | ${escapeMarkdownCell(r.title)} | ${escapeMarkdownCell(r.categoryId)} | \`${escapeMarkdownCell(r.entryTarget || '—')}\` | ${escapeMarkdownCell(r.caps.join(', ') || '—')} | ${escapeMarkdownCell(r.metricUnits.join(', ') || '—')} | ${r.parsers} | ${r.httpOps} | ${r.focusTruncated ? '是' : '否'} | ${r.unresolvedCount} | \`${escapeMarkdownCell(r.evidenceIds[0] ?? '—')}\` |`,
     )
   }
 
