@@ -10,7 +10,7 @@ import { useTableSort } from '../../composables/useTableSort'
 import type { NetworkApiEndpointItem, NetworkApisResponse } from '../../models/diagnostics'
 import { workflowLabel } from '../../services/api'
 import { fetchNetworkApis } from '../../services/diagnostics-api'
-import { CHART_COLORS } from '../../utils/chart-format'
+import { categoryColor, CHART_COLORS } from '../../utils/chart-format'
 import { exportRowsToCsv } from '../../utils/csv-export'
 import { formatDateTimeInTz, formatDuration } from '../../utils/duration-format'
 import { formatPercent } from '../../utils/number-format'
@@ -20,6 +20,7 @@ import DetailDrawer from '../../components/common/DetailDrawer.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
+import Pagination from '../../components/common/Pagination.vue'
 import SortableTh from '../../components/common/SortableTh.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
 import TruncatedText from '../../components/common/TruncatedText.vue'
@@ -38,18 +39,89 @@ const data = ref<NetworkApisResponse | null>(null)
 const loading = ref(false)
 const error = ref('')
 
-const apiHostFilter = ref('')
-const transportFilter = ref('')
+const workflowFilter = ref(String(route.query.workflowId || ''))
+const apiHostFilter = ref(String(route.query.apiHost || ''))
+const transportFilter = ref(String(route.query.transport || ''))
 const statusClassFilter = ref('')
 const searchInput = ref('')
 const onlyErrors = ref(false)
 const includeUnscoped = ref(true)
 const includeBridgeRpc = ref(false)
 const selected = ref<NetworkApiEndpointItem | null>(null)
+const pageSize = 50
+const offset = ref(0)
+
+const hasActiveLocalFilter = computed(() =>
+  Boolean(
+    workflowFilter.value ||
+    apiHostFilter.value ||
+    transportFilter.value ||
+    statusClassFilter.value ||
+    searchInput.value.trim() ||
+    onlyErrors.value ||
+    includeBridgeRpc.value ||
+    !includeUnscoped.value,
+  ),
+)
+
+function resetLocalFilters(): void {
+  workflowFilter.value = ''
+  apiHostFilter.value = ''
+  transportFilter.value = ''
+  statusClassFilter.value = ''
+  searchInput.value = ''
+  onlyErrors.value = false
+  includeUnscoped.value = true
+  includeBridgeRpc.value = false
+  offset.value = 0
+  const nextQuery = { ...route.query }
+  delete nextQuery.workflowId
+  delete nextQuery.apiHost
+  delete nextQuery.transport
+  void router.replace({ query: nextQuery })
+}
 
 const activeWorkflowFilter = computed(() =>
-  String(route.query.workflowId || filters.value.workflowId || ''),
+  workflowFilter.value || filters.value.workflowId || '',
 )
+
+const workflowFacetOptions = computed(() => {
+  const list = data.value?.facets.workflows ?? []
+  if (workflowFilter.value && !list.some(w => w.workflowId === workflowFilter.value)) {
+    return [{ workflowId: workflowFilter.value, count: 0, errorCount: 0 }, ...list]
+  }
+  return list
+})
+
+watch(
+  () => [route.query.workflowId, route.query.apiHost, route.query.transport],
+  ([wf, host, tr]) => {
+    const nextWf = typeof wf === 'string' ? wf : ''
+    const nextHost = typeof host === 'string' ? host : ''
+    const nextTr = typeof tr === 'string' ? tr : ''
+    if (nextWf !== workflowFilter.value) workflowFilter.value = nextWf
+    if (nextHost !== apiHostFilter.value) apiHostFilter.value = nextHost
+    if (nextTr !== transportFilter.value) transportFilter.value = nextTr
+  },
+)
+
+function onWorkflowFilterChange(): void {
+  offset.value = 0
+  const nextQuery = { ...route.query }
+  if (workflowFilter.value) nextQuery.workflowId = workflowFilter.value
+  else delete nextQuery.workflowId
+  void router.replace({ query: nextQuery })
+}
+
+function toggleHostSlice(host: string): void {
+  apiHostFilter.value = apiHostFilter.value === host ? '' : host
+  offset.value = 0
+}
+
+function toggleTransportSlice(transport: string): void {
+  transportFilter.value = transportFilter.value === transport ? '' : transport
+  offset.value = 0
+}
 
 type NetworkSortKey = 'apiPath' | 'apiHost' | 'totalCount' | 'failedCount' | 'successRate' | 'p95DurationMs'
 
@@ -73,11 +145,21 @@ function onSortHeader(key: string): void {
 }
 
 const hostChartSlices = computed(() =>
-  (data.value?.facets.hosts ?? []).slice(0, 8).map(h => ({ key: h.host, value: h.count })),
+  (data.value?.facets.hosts ?? []).slice(0, 8).map((h, idx) => ({
+    key: h.host,
+    label: h.host,
+    value: h.count,
+    color: categoryColor(idx),
+  })),
 )
 
 const transportChartSlices = computed(() =>
-  (data.value?.facets.transports ?? []).slice(0, 8).map(t => ({ key: t.transport, value: t.count })),
+  (data.value?.facets.transports ?? []).slice(0, 8).map((t, idx) => ({
+    key: t.transport,
+    label: t.transport,
+    value: t.count,
+    color: categoryColor(idx + 2),
+  })),
 )
 
 function wfDisplayName(id: string): string {
@@ -136,6 +218,7 @@ async function load(): Promise<void> {
         to: filters.value.to || undefined,
         departmentId: filters.value.departmentId || undefined,
         workflowId: activeWorkflowFilter.value || undefined,
+        extensionVersion: filters.value.extensionVersion || undefined,
         apiHost: apiHostFilter.value || undefined,
         transport: transportFilter.value || undefined,
         statusClass: statusClassFilter.value || undefined,
@@ -144,7 +227,8 @@ async function load(): Promise<void> {
         includeUnscoped: includeUnscoped.value,
         includeBridgeRpc: includeBridgeRpc.value,
         sortBy: 'errors',
-        limit: 200,
+        limit: pageSize,
+        offset: offset.value,
       },
       req.signal,
     )
@@ -170,9 +254,15 @@ watch(
     includeBridgeRpc,
   ],
   () => {
+    offset.value = 0
     void load()
   },
 )
+
+function onPageChange(nextOffset: number): void {
+  offset.value = nextOffset
+  void load()
+}
 
 onMounted(() => load())
 </script>
@@ -202,7 +292,7 @@ onMounted(() => load())
         :subtext="`P95: ${formatDuration(data?.summary.p95DurationMs ?? null)}`"
       />
       <MetricCard
-        title="慢请求数 (≥3s)"
+        :title="`慢请求数 (≥${formatDuration(data?.summary.slowThresholdMs ?? 3000)})`"
         :value="data?.summary.slowCount ?? 0"
         :subtext="data?.dataAsOf ? `最新上报 ${formatDateTimeInTz(data.dataAsOf, data.reportTimezone)}` : '等待终端上报'"
         :accent-color="(data?.summary.slowCount ?? 0) > 0 ? CHART_COLORS.error : CHART_COLORS.slate"
@@ -214,25 +304,51 @@ onMounted(() => load())
         <div class="card-head">
           <div class="card-title-group">
             <h3 class="card-title">目标域名分布</h3>
-            <span class="card-sub">自动从终端上报流量中发现，无硬编码清单</span>
+            <span class="card-sub">点击扇区或图例可联动筛选目标域名</span>
           </div>
         </div>
-        <DistributionChart :slices="hostChartSlices" :center-value="data?.summary.uniqueHosts ?? 0" center-label="域名" height="190px" />
+        <DistributionChart
+          :slices="hostChartSlices"
+          :center-value="data?.summary.uniqueHosts ?? 0"
+          center-label="域名"
+          height="190px"
+          @slice-click="toggleHostSlice"
+        />
       </section>
       <section class="card col-span-6">
         <div class="card-head">
           <div class="card-title-group">
             <h3 class="card-title">传输通道分布</h3>
-            <span class="card-sub">涵盖扩展页 / 后台 / 内容脚本 / 页内注入 / 模型调用</span>
+            <span class="card-sub">点击扇区或图例可联动筛选传输通道</span>
           </div>
         </div>
-        <DistributionChart :slices="transportChartSlices" :center-value="data?.summary.totalRequests ?? 0" center-label="请求" height="190px" />
+        <DistributionChart
+          :slices="transportChartSlices"
+          :center-value="data?.summary.totalRequests ?? 0"
+          center-label="请求"
+          height="190px"
+          @slice-click="toggleTransportSlice"
+        />
       </section>
     </div>
 
     <section class="card">
+      <div v-if="data?.truncated" class="alert-banner warn" role="status" style="margin-bottom: 12px">
+        当前时间范围原始记录超过 {{ data.maxScanRows ?? 20000 }} 条，已基于最新 {{ data.sampledRowCount ?? 20000 }} 条聚合并提示缩短时间范围以查看完整分布。
+      </div>
       <div class="na-toolbar">
         <form class="na-filters" @submit.prevent="load">
+          <select
+            v-model="workflowFilter"
+            class="field-select compact"
+            aria-label="工作流筛选"
+            @change="onWorkflowFilterChange"
+          >
+            <option value="">全部工作流 ({{ workflowFacetOptions.length }})</option>
+            <option v-for="w in workflowFacetOptions" :key="w.workflowId" :value="w.workflowId">
+              {{ wfDisplayName(w.workflowId) }} ({{ w.count }})
+            </option>
+          </select>
           <select v-model="apiHostFilter" class="field-select compact" aria-label="目标域名筛选">
             <option value="">全部域名 ({{ data?.facets.hosts.length ?? 0 }})</option>
             <option v-for="h in data?.facets.hosts ?? []" :key="h.host" :value="h.host">
@@ -261,6 +377,9 @@ onMounted(() => load())
             style="width: 210px"
           />
           <button type="submit" class="btn sm primary">筛选</button>
+          <button v-if="hasActiveLocalFilter" type="button" class="btn sm ghost" @click="resetLocalFilters">
+            重置筛选
+          </button>
         </form>
 
         <div class="na-toggles">
@@ -273,7 +392,8 @@ onMounted(() => load())
 
       <LoadingSkeleton v-if="loading && !data" :rows="6" />
       <ErrorState v-else-if="error && !data" :message="error" @retry="load" />
-      <div v-else-if="sortedRows.length" class="table-wrap">
+      <div v-else-if="sortedRows.length">
+        <div class="table-wrap">
         <table>
           <thead>
             <tr>
@@ -343,6 +463,13 @@ onMounted(() => load())
             </tr>
           </tbody>
         </table>
+        </div>
+        <Pagination
+          :total="data?.total ?? sortedRows.length"
+          :limit="pageSize"
+          :offset="offset"
+          @change="onPageChange"
+        />
       </div>
       <EmptyState
         v-else

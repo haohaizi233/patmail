@@ -74,6 +74,7 @@ export interface NetworkApisSummary {
   p50DurationMs: number | null
   p95DurationMs: number | null
   slowCount: number
+  slowThresholdMs?: number
 }
 
 export interface NetworkApisFacets {
@@ -93,6 +94,9 @@ export interface NetworkApisResponse {
   total: number
   limit: number
   offset: number
+  truncated?: boolean
+  sampledRowCount?: number
+  maxScanRows?: number
   items: NetworkApiEndpointItem[]
 }
 

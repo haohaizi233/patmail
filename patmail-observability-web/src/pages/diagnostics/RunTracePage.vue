@@ -233,7 +233,7 @@ onMounted(() => loadTrace())
               </thead>
               <tbody>
                 <tr v-for="n in networkSpans" :key="n.raw.event_id">
-                  <td class="mono nowrap">{{ n.raw.occurred_at }}</td>
+                  <td class="mono nowrap">{{ formatDateTimeInTz(n.raw.occurred_at) }}</td>
                   <td><span class="badge neutral mono">{{ n.httpMethod }}</span></td>
                   <td class="mono">{{ n.apiHost }}</td>
                   <td class="mono">
@@ -260,7 +260,7 @@ onMounted(() => loadTrace())
               <thead><tr><th>发生时间</th><th>事件类型</th><th>步骤 / 接口</th><th>结果</th><th>耗时</th><th>错误码</th></tr></thead>
               <tbody>
                 <tr v-for="s in spans" :key="s.event_id">
-                  <td class="mono nowrap">{{ s.occurred_at }}</td>
+                  <td class="mono nowrap">{{ formatDateTimeInTz(s.occurred_at) }}</td>
                   <td class="mono">{{ s.event_type }}</td>
                   <td class="mono">{{ s.step_id || s.capability_id || (s.api_path ? `${s.http_method || ''} ${s.api_path}${s.api_action ? ' · ' + s.api_action : ''}` : '—') }}</td>
                   <td><StatusBadge v-if="s.outcome_status" :status="s.outcome_status" /><span v-else class="muted">—</span></td>

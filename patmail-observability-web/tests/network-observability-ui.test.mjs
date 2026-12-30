@@ -55,8 +55,73 @@ test('NetworkApisPage stays dynamic with zero hardcoded workflow/endpoint lists 
   const src = readFileSync(resolve(webRoot, 'src/pages/diagnostics/NetworkApisPage.vue'), 'utf8')
   assert.match(src, /useRefreshBus/)
   assert.match(src, /fetchNetworkApis/)
+  assert.match(src, /workflowFacetOptions/)
+  assert.match(src, /extensionVersion/)
+  assert.match(src, /data\?\.truncated/)
+  assert.match(src, /categoryColor/)
+  assert.match(src, /@slice-click/)
+  assert.match(src, /<Pagination\b/)
+  assert.match(src, /slowThresholdMs/)
+  assert.match(src, /resetLocalFilters/)
   assert.doesNotMatch(src, /<RefreshingBar\b/)
   assert.doesNotMatch(src, /const endpoints\s*=\s*\[/)
   assert.doesNotMatch(src, /const hosts\s*=\s*\[/)
   assert.doesNotMatch(src, /AjaxServers/)
+
+  const traceSrc = readFileSync(resolve(webRoot, 'src/pages/diagnostics/RunTracePage.vue'), 'utf8')
+  assert.match(traceSrc, /formatDateTimeInTz\(n\.raw\.occurred_at\)/)
+  assert.match(traceSrc, /formatDateTimeInTz\(s\.occurred_at\)/)
+
+  const wfSrc = readFileSync(resolve(webRoot, 'src/pages/management/WorkflowDetailPage.vue'), 'utf8')
+  assert.match(wfSrc, /<TruncatedText[^>]*:text="api\.apiPath"/)
+  assert.match(wfSrc, /<TruncatedText[^>]*:text="api\.apiHost"/)
+})
+
+test('policy-draft-mapper previews diffs for all 5 networkRequests policy fields', async () => {
+  const { computePolicyChangeSummary } = await loadTsModule('src/components/policy/policy-draft-mapper.ts')
+  const base = {
+    collection: {
+      enabled: true,
+      networkRequests: {
+        enabled: true,
+        sampleRate: 1.0,
+        recordUnscoped: true,
+        slowThresholdMs: 3000,
+        excludeHosts: ['a.local'],
+      },
+    },
+    sync: { enabled: true, windowStart: '12:00', windowEnd: '14:00', maxBatchEvents: 250 },
+    retention: { acknowledgedDays: 7 },
+    remoteSync: { enabled: false },
+    workflowOverrides: {},
+  }
+  const col = {
+    enabled: true,
+    workflowLifecycle: true,
+    stepLifecycle: true,
+    businessOutcomes: true,
+    errors: true,
+    wal: true,
+    sampleRate: 0.25,
+    slowThresholdMs: 3000,
+    networkEnabled: false,
+    networkSampleRate: 0.5,
+    networkRecordUnscoped: false,
+    networkSlowThresholdMs: 5000,
+    networkExcludeHosts: 'b.local, a.local',
+  }
+  const sync = {
+    syncEnabled: true,
+    windowStart: '12:00',
+    windowEnd: '14:00',
+    maxBatchEvents: 250,
+    acknowledgedDays: 7,
+    remoteSyncEnabled: false,
+  }
+  const diffs = computePolicyChangeSummary(base, col, sync, {})
+  assert.ok(diffs.some(d => d.includes('网络接口采集')))
+  assert.ok(diffs.some(d => d.includes('接口采样率')))
+  assert.ok(diffs.some(d => d.includes('含未绑定请求')))
+  assert.ok(diffs.some(d => d.includes('慢接口阈值')))
+  assert.ok(diffs.some(d => d.includes('接口排除域名')))
 })

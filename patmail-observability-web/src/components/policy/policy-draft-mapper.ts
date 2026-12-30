@@ -136,6 +136,25 @@ export function computePolicyChangeSummary(
   if ((typeof baseNet.sampleRate === 'number' ? baseNet.sampleRate : 1) !== Number(collectionDraft.networkSampleRate)) {
     diffs.push(`接口采样率: ${String(baseNet.sampleRate ?? 1)} → ${collectionDraft.networkSampleRate}`)
   }
+  if ((typeof baseNet.recordUnscoped === 'boolean' ? baseNet.recordUnscoped : true) !== Boolean(collectionDraft.networkRecordUnscoped)) {
+    diffs.push(`含未绑定请求: ${String(baseNet.recordUnscoped ?? true)} → ${collectionDraft.networkRecordUnscoped}`)
+  }
+  if ((typeof baseNet.slowThresholdMs === 'number' ? baseNet.slowThresholdMs : 3000) !== Number(collectionDraft.networkSlowThresholdMs)) {
+    diffs.push(`慢接口阈值: ${String(baseNet.slowThresholdMs ?? 3000)}ms → ${collectionDraft.networkSlowThresholdMs}ms`)
+  }
+  const baseExclude = Array.isArray(baseNet.excludeHosts)
+    ? [...baseNet.excludeHosts].map(s => String(s).trim().toLowerCase()).filter(Boolean).sort().join(',')
+    : ''
+  const nextExclude = collectionDraft.networkExcludeHosts
+    .split(/[\s,;]+/)
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean)
+    .slice(0, 64)
+    .sort()
+    .join(',')
+  if (baseExclude !== nextExclude) {
+    diffs.push(`接口排除域名: ${baseExclude || '无'} → ${nextExclude || '无'}`)
+  }
   if (sync.enabled !== syncDraft.syncEnabled) {
     diffs.push(`上传开关: ${String(sync.enabled)} → ${syncDraft.syncEnabled}`)
   }

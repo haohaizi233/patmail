@@ -86,6 +86,7 @@ export interface NetworkApisQueryParams {
   timezone?: string
   departmentId?: string
   workflowId?: string
+  extensionVersion?: string
   apiHost?: string
   transport?: string
   statusClass?: string
@@ -109,6 +110,7 @@ export function fetchNetworkApis(
     timezone: params.timezone,
     departmentId: params.departmentId,
     workflowId: params.workflowId,
+    extensionVersion: params.extensionVersion,
     apiHost: params.apiHost,
     transport: params.transport,
     statusClass: params.statusClass,

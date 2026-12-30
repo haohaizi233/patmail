@@ -18,6 +18,7 @@ import TimeSeriesChart from '../../components/charts/TimeSeriesChart.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import LoadingSkeleton from '../../components/common/LoadingSkeleton.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
+import TruncatedText from '../../components/common/TruncatedText.vue'
 import KpiGrid from '../../components/dashboard/KpiGrid.vue'
 import MetricCard from '../../components/dashboard/MetricCard.vue'
 
@@ -180,6 +181,7 @@ const wf = computed(() => detail.value?.workflow ?? null)
                 <th>失败</th>
                 <th>成功率</th>
                 <th>P95 耗时</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -187,19 +189,30 @@ const wf = computed(() => detail.value?.workflow ?? null)
                 v-for="api in detail.networkApis"
                 :key="api.endpointKey"
                 class="row-clickable"
-                @click="api.sampleRun && goToTrace(api.sampleRun.installationId, api.sampleRun.runId)"
+                @click="api.sampleRun ? goToTrace(api.sampleRun.installationId, api.sampleRun.runId) : router.push({ path: '/network-apis', query: { workflowId: wf.workflowId, apiHost: api.apiHost } })"
               >
                 <td class="mono">
-                  <span class="badge neutral">{{ api.httpMethod }}</span>
-                  {{ api.apiPath }}
-                  <span v-if="api.apiAction" class="muted"> · {{ api.apiAction }}</span>
+                  <div style="display:flex;align-items:center;gap:6px;min-width:0">
+                    <span class="badge neutral">{{ api.httpMethod }}</span>
+                    <TruncatedText class="mono" :text="api.apiPath" max-width="260px" />
+                  </div>
+                  <div v-if="api.apiAction" class="muted" style="font-size:11px">{{ api.apiAction }}</div>
                 </td>
-                <td class="mono">{{ api.apiHost }}</td>
+                <td><TruncatedText class="mono" :text="api.apiHost" max-width="180px" /></td>
                 <td class="mono muted">{{ api.transport }}</td>
                 <td class="tabular">{{ api.totalCount }}</td>
                 <td class="tabular" :class="api.failedCount > 0 ? 'text-error' : 'muted'">{{ api.failedCount }}</td>
                 <td class="tabular">{{ formatPercent(api.successRate) }}</td>
                 <td class="tabular mono">{{ formatDuration(api.p95DurationMs) }}</td>
+                <td>
+                  <button
+                    type="button"
+                    class="btn sm ghost"
+                    @click.stop="api.sampleRun ? goToTrace(api.sampleRun.installationId, api.sampleRun.runId) : router.push({ path: '/network-apis', query: { workflowId: wf.workflowId, apiHost: api.apiHost } })"
+                  >
+                    {{ api.sampleRun ? '链路 →' : '查看 →' }}
+                  </button>
+                </td>
               </tr>
             </tbody>
           </table>
