@@ -20,6 +20,7 @@ import {
 import { TelemetryOutboxStore } from '../persistence/indexed-db'
 import { buildErrorFingerprint, extractStackSignature, sanitizeTelemetryEvent } from '../redaction/sanitizer'
 import type { CollectionGate, CollectionGateStats } from './collection-gate'
+import { getCurrentOrgSwitchEpoch, registerInitiationSnapshotProvider } from './initiation-snapshot'
 
 function genId(prefix: string): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
@@ -193,6 +194,37 @@ export class TelemetryClient {
     this.collectionGate = options.collectionGate
     this.getCatalogBinding = options.getCatalogBinding
     this.getDefaultActor = options.getDefaultActor
+    registerInitiationSnapshotProvider(this, () => {
+      let actor: TelemetryActorInfo | undefined
+      let actorUnresolved = false
+      if (this.getDefaultActor) {
+        try {
+          const snap = this.getDefaultActor()
+          if (snap) actor = { ...snap }
+          else actorUnresolved = true
+        } catch {
+          actorUnresolved = true
+        }
+      }
+      const rawScope =
+        typeof (
+          this.store as {
+            getActiveEnrollmentScope?: () => EnrollmentScopeSnapshot | null
+          }
+        ).getActiveEnrollmentScope === 'function'
+          ? (
+              this.store as {
+                getActiveEnrollmentScope: () => EnrollmentScopeSnapshot | null
+              }
+            ).getActiveEnrollmentScope() ?? undefined
+          : undefined
+      return {
+        ...(actor ? { actor } : {}),
+        ...(actorUnresolved && !actor ? { actorUnresolved: true } : {}),
+        ...(rawScope ? { enrollmentScope: { ...rawScope } } : {}),
+        orgSwitchEpoch: getCurrentOrgSwitchEpoch(),
+      }
+    })
   }
 
   setCollectionGate(gate: CollectionGate | undefined): void {
@@ -234,15 +266,27 @@ export class TelemetryClient {
       eventId: input.eventId || genId('ev'),
       occurredAt: input.occurredAt || new Date(this.now()).toISOString(),
     }
+    const initSnap = eventToQueue.initiationSnapshots?.get(this)
+    if (eventToQueue.initiationSnapshots) {
+      const { initiationSnapshots: _omitInit, ...rest } = eventToQueue
+      void _omitInit
+      eventToQueue = rest
+    }
     const runId = eventToQueue.workflow?.runId
     const activeRun = runId ? this.runs.get(runId) : undefined
     if (!eventToQueue.actor) {
-      if (runId) {
-        const frozenActor = activeRun?.actor ?? this.runActors.get(runId)
-        if (frozenActor) {
-          eventToQueue = { ...eventToQueue, actor: { ...frozenActor } }
+      const frozenRunActor = runId ? (activeRun?.actor ?? this.runActors.get(runId)) : undefined
+      if (frozenRunActor) {
+        eventToQueue = { ...eventToQueue, actor: { ...frozenRunActor } }
+      } else if (initSnap) {
+        if (initSnap.actor) {
+          eventToQueue = { ...eventToQueue, actor: { ...initSnap.actor } }
+        } else if (initSnap.actorUnresolved) {
+          eventToQueue = { ...eventToQueue, suppressDefaultActor: true }
         }
       } else if (
+        !runId &&
+        !eventToQueue.suppressDefaultActor &&
         this.getDefaultActor &&
         (eventToQueue.eventType === 'workflow.opened' ||
           eventToQueue.eventType.startsWith('api.request.') ||
@@ -259,13 +303,16 @@ export class TelemetryClient {
         }
       }
     }
-    const frozenScope =
+    const epochSwitched = initSnap !== undefined && initSnap.orgSwitchEpoch !== getCurrentOrgSwitchEpoch()
+    const baseScope =
       eventToQueue.enrollmentScope ??
+      initSnap?.enrollmentScope ??
       (runId ? this.runScopes.get(runId) : undefined) ??
       activeRun?.enrollmentScope ??
       (typeof (this.store as { getActiveEnrollmentScope?: () => { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } | null }).getActiveEnrollmentScope === 'function'
         ? (this.store as { getActiveEnrollmentScope: () => { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } | null }).getActiveEnrollmentScope() ?? undefined
         : undefined)
+    const frozenScope = epochSwitched ? { ...(baseScope ?? {}), switching: true } : baseScope
     if (frozenScope) {
       eventToQueue = { ...eventToQueue, enrollmentScope: { ...frozenScope } }
       if (runId && !this.runScopes.has(runId)) {
@@ -302,12 +349,14 @@ export class TelemetryClient {
         }
         return
       }
-      if (decision.diagnosticSessionId) {
+      if (decision.diagnosticSessionId || decision.sampleRate !== undefined || decision.samplingMode !== undefined) {
         eventToQueue = {
           ...eventToQueue,
           attributes: {
             ...(eventToQueue.attributes ?? {}),
-            diagnosticSessionId: decision.diagnosticSessionId,
+            ...(decision.diagnosticSessionId ? { diagnosticSessionId: decision.diagnosticSessionId } : {}),
+            ...(decision.sampleRate !== undefined ? { sampleRate: decision.sampleRate } : {}),
+            ...(decision.samplingMode !== undefined ? { samplingMode: decision.samplingMode } : {}),
           },
         }
       }

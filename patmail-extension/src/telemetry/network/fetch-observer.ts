@@ -3,6 +3,7 @@ import {
   type NetworkCorrelationContext,
   type RawNetworkObservation,
 } from './normalizer'
+import { captureInitiationSnapshots, type InitiationSnapshotsMap } from '../core/initiation-snapshot'
 import { recordNetworkObserverStat } from './stats'
 
 const OBSERVER_INSTALLED_KEY = '__patmailNetFetchObsInstalledV1'
@@ -116,6 +117,7 @@ export function installNetworkTelemetryObserver(options: NetworkObserverOptions)
       const method = readFetchMethod(input, init)
       const bodyAction = extractSafeActionFromBody(init?.body)
       const startedAtMs = Date.now()
+      const initiationSnapshots = captureInitiationSnapshots()
       let ctx: NetworkCorrelationContext | undefined
       try {
         ctx = options.getContext?.()
@@ -138,6 +140,7 @@ export function installNetworkTelemetryObserver(options: NetworkObserverOptions)
               startedAtMs,
               transport: fetchTransport,
               ...(Number.isFinite(contentLen) && contentLen > 0 ? { responseBytes: contentLen } : {}),
+              ...(initiationSnapshots ? { initiationSnapshots } : {}),
             },
             ctx,
           )
@@ -155,6 +158,7 @@ export function installNetworkTelemetryObserver(options: NetworkObserverOptions)
               startedAtMs,
               errorKind: classifyFetchError(error, init),
               transport: fetchTransport,
+              ...(initiationSnapshots ? { initiationSnapshots } : {}),
             },
             ctx,
           )
@@ -167,7 +171,14 @@ export function installNetworkTelemetryObserver(options: NetworkObserverOptions)
   if (options.transportPrefix !== 'sw' && typeof globalThis.XMLHttpRequest === 'function') {
     const xhrTransport: 'ext-xhr' | 'content-xhr' = options.transportPrefix === 'content' ? 'content-xhr' : 'ext-xhr'
     const XhrProto = globalThis.XMLHttpRequest.prototype as XMLHttpRequest & {
-      __pmNetMeta?: { method: string; url: string; bodyAction?: string; startedAtMs: number; ctx?: NetworkCorrelationContext }
+      __pmNetMeta?: {
+        method: string
+        url: string
+        bodyAction?: string
+        startedAtMs: number
+        ctx?: NetworkCorrelationContext
+        initiationSnapshots?: InitiationSnapshotsMap
+      }
     }
     const origOpen = Object.getOwnPropertyDescriptor(XhrProto, 'open')?.value as
       | ((this: XMLHttpRequest, ...args: unknown[]) => void)
@@ -203,6 +214,7 @@ export function installNetworkTelemetryObserver(options: NetworkObserverOptions)
             meta.startedAtMs = Date.now()
             meta.bodyAction = extractSafeActionFromBody(body)
             meta.ctx = options.getContext?.()
+            meta.initiationSnapshots = captureInitiationSnapshots()
             let xhrErrKind: 'aborted' | 'timeout' | null = null
             this.addEventListener('abort', () => { xhrErrKind = 'aborted' }, { once: true })
             this.addEventListener('timeout', () => { xhrErrKind = 'timeout' }, { once: true })
@@ -223,6 +235,7 @@ export function installNetworkTelemetryObserver(options: NetworkObserverOptions)
                       startedAtMs: meta.startedAtMs,
                       errorKind: status === 0 ? (xhrErrKind ?? 'network') : null,
                       transport: xhrTransport,
+                      ...(meta.initiationSnapshots ? { initiationSnapshots: meta.initiationSnapshots } : {}),
                     },
                     meta.ctx,
                   )

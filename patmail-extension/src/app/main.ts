@@ -6,6 +6,7 @@ import { recallRecovery, rememberRecovery } from '../recovery/wal-ledger'
 import {
   bootstrapTelemetryRuntime,
   buildNetworkTelemetryEvent,
+  captureNetworkObservationSnapshot,
   createExcludedTelemetryOriginsTracker,
   emitTelemetryEvent,
   getUnambiguousActiveRunContext,
@@ -42,15 +43,17 @@ installNetworkTelemetryObserver({
   getExcludedOrigins: () => excludedTelemetryTracker.getOrigins(),
   getContext: () => {
     const active = getUnambiguousActiveRunContext()
-    return active
-      ? {
-          workflowId: active.workflowId,
-          runId: active.runId,
-          traceId: active.traceId,
-          attemptId: active.attemptId,
-          contextSource: 'active',
-        }
-      : undefined
+    return captureNetworkObservationSnapshot(
+      active
+        ? {
+            workflowId: active.workflowId,
+            runId: active.runId,
+            traceId: active.traceId,
+            attemptId: active.attemptId,
+            contextSource: 'active',
+          }
+        : undefined,
+    )
   },
   onRecord: (obs, ctx) => {
     const normalized = normalizeNetworkObservation(obs, excludedTelemetryTracker.getOrigins())

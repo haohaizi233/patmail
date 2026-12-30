@@ -121,15 +121,20 @@ export function getActiveRunContext(workflowId?: string): RunContext | undefined
 }
 
 /**
- * Returns the active RunContext ONLY when exactly one workflow is currently executing.
- * Prevents cross-contamination when multiple workflows run concurrently.
+ * Returns the active RunContext ONLY when exactly one distinct runId is currently executing
+ * across all workflows (including concurrent runs of the SAME workflow).
+ * Prevents cross-contamination when multiple runs execute concurrently (CR-02).
  */
 export function getUnambiguousActiveRunContext(): RunContext | undefined {
   let found: RunContext | undefined
   for (const stack of activeStacksByWorkflow.values()) {
-    if (stack.length === 0) continue
-    if (found) return undefined
-    found = stack[stack.length - 1]
+    for (const ctx of stack) {
+      if (!found) {
+        found = ctx
+      } else if (ctx.runId !== found.runId) {
+        return undefined
+      }
+    }
   }
   return found
 }

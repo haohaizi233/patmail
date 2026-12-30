@@ -221,6 +221,18 @@ export type TelemetryEventInput = Omit<
   catalogBinding?: EventCatalogBinding
   /** Internal immutable enrollment scope captured at run/event creation (stripped before wire serialization). */
   enrollmentScope?: EnrollmentScopeSnapshot
+  /** Internal marker preventing SDK from backfilling the current default actor onto an unresolved pre-existing event. */
+  suppressDefaultActor?: boolean
+  /** Internal non-wire map of per-client initiation snapshots captured when a request began. */
+  initiationSnapshots?: ReadonlyMap<
+    object,
+    {
+      actor?: TelemetryActorInfo
+      actorUnresolved?: boolean
+      enrollmentScope?: EnrollmentScopeSnapshot
+      orgSwitchEpoch: number
+    }
+  >
 }
 
 export type CatalogIdentityState =

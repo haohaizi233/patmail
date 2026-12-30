@@ -86,6 +86,10 @@ export const ALLOWED_ATTRIBUTE_KEYS = new Set<string>([
   'operationSemantic',
   'businessPeriod',
   'sourceSystemId',
+  'requestStartedAtMs',
+  'timestampBasis',
+  'sampleRate',
+  'samplingMode',
 ])
 
 const FORBIDDEN_KEY_RE =
@@ -102,6 +106,7 @@ const BASE_SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
   /(?<![0-9A-Za-z])1[3-9]\d{9}(?![0-9A-Za-z])/g,
   /\b(?:CN|PCT\/CN|US|EP)\d{6,14}(?:\.\d|[A-Z]\d?)?\b/gi,
+  /(?<![0-9A-Za-z])(?:19|20)\d{10}\.[\dX](?![0-9A-Za-z])/gi,
 ]
 
 const UNIX_LOCAL_PATH_RE = /(?:\/(?:Users|home|var|etc|tmp|opt|srv|root)\/[^\s"'<>]+)/g

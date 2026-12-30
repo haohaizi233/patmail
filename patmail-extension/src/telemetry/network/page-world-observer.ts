@@ -1,4 +1,5 @@
 import type { NetworkCorrelationContext, NetworkErrorKind, RawNetworkObservation } from './normalizer'
+import { captureInitiationSnapshots } from '../core/initiation-snapshot'
 import { recordNetworkObserverStat } from './stats'
 
 export interface PageWorldNetRecord {
@@ -11,12 +12,19 @@ export interface PageWorldNetRecord {
   status: number | null
   errorKind: NetworkErrorKind
   transport: 'page-world-fetch' | 'page-world-xhr'
+  ownerToken?: string
 }
 
 interface CollectorState {
   instanceId: string
   seq: number
   records: PageWorldNetRecord[]
+  origFetch?: typeof globalThis.fetch
+  installedFetch?: typeof globalThis.fetch
+  origXhrOpen?: (...args: unknown[]) => void
+  installedXhrOpen?: (...args: unknown[]) => void
+  origXhrSend?: (body?: Document | XMLHttpRequestBodyInit | null) => void
+  installedXhrSend?: (body?: Document | XMLHttpRequestBodyInit | null) => void
 }
 
 /**
@@ -24,12 +32,16 @@ interface CollectorState {
  * MUST NOT reference any outer module symbols, eval, or new Function.
  * Compatible with Chrome 108+ and CSP-restricted sites (WIPO, Exmail, CNIPA, Jihua).
  * Wraps fetch and XMLHttpRequest passively without modifying headers, body, or RuiShu hooks.
+ *
+ * CR-03 guarantees:
+ * - Zero active windows => instant fast-bypass without reading URL, body, or touching state.seq/records.
+ * - Requests initiated during a single active window are bound to that window's ownerToken.
+ * - Requests initiated during overlapping windows are marked `__ambiguous__` so siblings never steal each other's events.
  */
 export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor: number; activeToken: string } {
   const g = globalThis as unknown as Record<string, unknown>
   const now = Date.now()
   const activeToken = `tok_${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`
-  // Self-pruning per-invocation token map so concurrent or abandoned windows never leak or corrupt siblings.
   const rawTokens = g.__patmailPageNetActiveTokens
   const tokens: Record<string, number> =
     rawTokens && typeof rawTokens === 'object' ? (rawTokens as Record<string, number>) : {}
@@ -65,7 +77,40 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
   const TTL_MS = 120_000
   const SAFE_ACTION_RE = /^[A-Za-z0-9_.:-]{1,80}$/
   const PURE_NUMBER_RE = /^\d+(?:\.\d+)?$/
-  const SAFE_KEYS = ['Call', 'call', 'funcCode', 'FuncCode', 'action', 's', 'flag', 't', 'javax.faces.source']
+  const RPC_QUERY_KEYS = ['Call', 'call', 'funcCode', 'FuncCode']
+  const BODY_KEYS = ['Call', 'call', 'funcCode', 'FuncCode', 'action', 'javax.faces.source']
+  const EXMAIL_READ_VALS: Record<string, true> = { readmail: true, readmail_group: true, attach: true }
+  const EXMAIL_LIST_VALS: Record<string, true> = { search: true, list: true, inbox: true, sent: true, draft: true }
+  const ASHX_FLAG_VALS: Record<string, true> = { file: true, upload: true, download: true, image: true, attach: true }
+
+  const getLiveTokens = (): string[] => {
+    const ts = Date.now()
+    const mapObj = g.__patmailPageNetActiveTokens
+    if (!mapObj || typeof mapObj !== 'object') {
+      g.__patmailPageNetActiveCount = 0
+      g.__patmailPageNetActiveUntil = 0
+      if (state.records.length > 0) state.records.length = 0
+      return []
+    }
+    const map = mapObj as Record<string, number>
+    const live: string[] = []
+    let maxExp = 0
+    for (const key of Object.keys(map)) {
+      const exp = Number(map[key]) || 0
+      if (exp <= ts) {
+        delete map[key]
+      } else {
+        live.push(key)
+        if (exp > maxExp) maxExp = exp
+      }
+    }
+    g.__patmailPageNetActiveCount = live.length
+    g.__patmailPageNetActiveUntil = maxExp
+    if (live.length === 0 && state.records.length > 0) {
+      state.records.length = 0
+    }
+    return live
+  }
 
   const isSafeAction = (v: string | null): v is string => {
     if (!v) return false
@@ -78,12 +123,24 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
       const u = new URL(rawUrl, location.href)
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
       const safeParams = new URLSearchParams()
-      for (let i = 0; i < SAFE_KEYS.length; i += 1) {
-        const k = SAFE_KEYS[i]
+      for (let i = 0; i < RPC_QUERY_KEYS.length; i += 1) {
+        const k = RPC_QUERY_KEYS[i]
         const v = u.searchParams.get(k)
         if (isSafeAction(v)) {
           safeParams.set(k, v.trim())
         }
+      }
+      const host = u.hostname.toLowerCase().replace(/\.+$/, '')
+      const p = u.pathname.toLowerCase()
+      if (host === 'exmail.qq.com' && p === '/cgi-bin/readmail') {
+        const tv = u.searchParams.get('t')
+        if (isSafeAction(tv) && EXMAIL_READ_VALS[tv.trim().toLowerCase()]) safeParams.set('t', tv.trim())
+      } else if (host === 'exmail.qq.com' && p === '/cgi-bin/mail_list') {
+        const sv = u.searchParams.get('s')
+        if (isSafeAction(sv) && EXMAIL_LIST_VALS[sv.trim().toLowerCase()]) safeParams.set('s', sv.trim())
+      } else if (p.endsWith('.ashx')) {
+        const fv = u.searchParams.get('flag')
+        if (isSafeAction(fv) && ASHX_FLAG_VALS[fv.trim().toLowerCase()]) safeParams.set('flag', fv.trim())
       }
       const qs = safeParams.toString()
       return qs ? `${u.origin}${u.pathname}?${qs}` : `${u.origin}${u.pathname}`
@@ -95,16 +152,16 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
   const readBodyAction = (body: unknown): string | undefined => {
     try {
       if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
-        for (let i = 0; i < SAFE_KEYS.length; i += 1) {
-          const v = body.get(SAFE_KEYS[i])
+        for (let i = 0; i < BODY_KEYS.length; i += 1) {
+          const v = body.get(BODY_KEYS[i])
           if (isSafeAction(v)) return v.trim()
         }
       } else if (typeof body === 'string' && body.length > 0 && body.length <= 65536) {
         const lead = body.trimStart()
         if (!lead.startsWith('{') && !lead.startsWith('[') && !lead.startsWith('<')) {
           const sp = new URLSearchParams(body)
-          for (let i = 0; i < SAFE_KEYS.length; i += 1) {
-            const v = sp.get(SAFE_KEYS[i])
+          for (let i = 0; i < BODY_KEYS.length; i += 1) {
+            const v = sp.get(BODY_KEYS[i])
             if (isSafeAction(v)) return v.trim()
           }
         }
@@ -117,11 +174,11 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
 
   const pushRecord = (rec: Omit<PageWorldNetRecord, 'seq'>): void => {
     try {
-      const now = Date.now()
+      const ts = Date.now()
       state.seq += 1
       state.records.push({ seq: state.seq, ...rec })
       while (state.records.length > MAX_RECORDS) state.records.shift()
-      while (state.records.length > 0 && now - state.records[0].startedAtMs > TTL_MS) state.records.shift()
+      while (state.records.length > 0 && ts - state.records[0].startedAtMs > TTL_MS) state.records.shift()
     } catch {
       // Ignore
     }
@@ -130,7 +187,12 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
   try {
     if (typeof globalThis.fetch === 'function') {
       const origFetch = globalThis.fetch
-      globalThis.fetch = function pmObservedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+      const installedFetch = function pmObservedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+        const liveTokens = getLiveTokens()
+        if (liveTokens.length === 0) {
+          return origFetch.call(globalThis, input, init)
+        }
+        const ownerToken = liveTokens.length === 1 ? liveTokens[0] : '__ambiguous__'
         let rawUrl = ''
         let method = 'GET'
         try {
@@ -154,6 +216,7 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
               status: res.status,
               errorKind: null,
               transport: 'page-world-fetch',
+              ownerToken,
             })
             return res
           },
@@ -176,11 +239,15 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
               status: null,
               errorKind: kind,
               transport: 'page-world-fetch',
+              ownerToken,
             })
             throw err
           },
         )
       }
+      state.origFetch = origFetch
+      state.installedFetch = installedFetch
+      globalThis.fetch = installedFetch
     }
   } catch {
     // Host page may lock fetch
@@ -189,7 +256,7 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
   try {
     if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
       const proto = XMLHttpRequest.prototype as XMLHttpRequest & {
-        __pmObsMeta?: { method: string; url: string; bodyAction?: string; startedAtMs: number }
+        __pmObsMeta?: { method: string; url: string; bodyAction?: string; startedAtMs: number; ownerToken?: string }
       }
       const origOpen = Object.getOwnPropertyDescriptor(proto, 'open')?.value as
         | ((this: XMLHttpRequest, ...args: unknown[]) => void)
@@ -198,20 +265,30 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
         | ((this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null) => void)
         | undefined
       if (typeof origOpen === 'function' && typeof origSend === 'function') {
-        proto.open = function pmObservedXhrOpen(this: typeof proto, ...args: unknown[]): void {
+        const installedXhrOpen = function pmObservedXhrOpen(this: typeof proto, ...args: unknown[]): void {
           try {
-            const method = typeof args[0] === 'string' && args[0] ? args[0] : 'GET'
-            const rawUrl = typeof args[1] === 'string' ? args[1] : args[1] instanceof URL ? args[1].href : ''
-            this.__pmObsMeta = { method, url: sanitizeUrl(rawUrl), startedAtMs: 0 }
+            const liveTokens = getLiveTokens()
+            if (liveTokens.length === 0) {
+              this.__pmObsMeta = undefined
+            } else {
+              const method = typeof args[0] === 'string' && args[0] ? args[0] : 'GET'
+              const rawUrl = typeof args[1] === 'string' ? args[1] : args[1] instanceof URL ? args[1].href : ''
+              this.__pmObsMeta = { method, url: sanitizeUrl(rawUrl), startedAtMs: 0 }
+            }
           } catch {
             // Ignore
           }
           return origOpen.apply(this, args)
         }
-        proto.send = function pmObservedXhrSend(this: typeof proto, body?: Document | XMLHttpRequestBodyInit | null): void {
+        const installedXhrSend = function pmObservedXhrSend(
+          this: typeof proto,
+          body?: Document | XMLHttpRequestBodyInit | null,
+        ): void {
           try {
             const meta = this.__pmObsMeta
-            if (meta && meta.url) {
+            const liveTokens = getLiveTokens()
+            if (liveTokens.length > 0 && meta && meta.url) {
+              meta.ownerToken = liveTokens.length === 1 ? liveTokens[0] : '__ambiguous__'
               meta.startedAtMs = Date.now()
               meta.bodyAction = readBodyAction(body)
               let xhrErrKind: 'aborted' | 'timeout' | null = null
@@ -230,6 +307,7 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
                     status: status > 0 ? status : null,
                     errorKind: status === 0 ? (xhrErrKind ?? 'network') : null,
                     transport: 'page-world-xhr',
+                    ownerToken: meta.ownerToken,
                   })
                 },
                 { once: true },
@@ -240,6 +318,12 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
           }
           return origSend.call(this, body)
         }
+        state.origXhrOpen = origOpen
+        state.installedXhrOpen = installedXhrOpen
+        state.origXhrSend = origSend
+        state.installedXhrSend = installedXhrSend
+        proto.open = installedXhrOpen
+        proto.send = installedXhrSend
       }
     }
   } catch {
@@ -251,7 +335,8 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
 
 /**
  * Self-contained drain function for chrome.scripting.executeScript.
- * Returns only records with seq > sinceCursor and releases the caller's activeToken.
+ * Returns only records belonging to the caller's activeToken (or ambiguous/legacy untokened),
+ * removes exclusively owned records, and clears buffer when activeCount reaches zero.
  */
 export function drainPageWorldNetworkCollector(
   sinceCursor: number | Record<string, number>,
@@ -267,13 +352,13 @@ export function drainPageWorldNetworkCollector(
         ? activeToken[instId]
         : undefined
   const now = Date.now()
+  let activeCount = 0
   const rawTokens = g.__patmailPageNetActiveTokens
   if (rawTokens && typeof rawTokens === 'object') {
     const tokens = rawTokens as Record<string, number>
     if (typeof tokenToDelete === 'string' && tokenToDelete) {
       delete tokens[tokenToDelete]
     }
-    let activeCount = 0
     let maxExpiry = 0
     for (const key of Object.keys(tokens)) {
       const exp = Number(tokens[key]) || 0
@@ -287,9 +372,9 @@ export function drainPageWorldNetworkCollector(
     g.__patmailPageNetActiveCount = activeCount
     g.__patmailPageNetActiveUntil = maxExpiry
   } else {
-    const nextActive = Math.max(0, (Number(g.__patmailPageNetActiveCount) || 0) - 1)
-    g.__patmailPageNetActiveCount = nextActive
-    if (nextActive === 0) g.__patmailPageNetActiveUntil = 0
+    activeCount = Math.max(0, (Number(g.__patmailPageNetActiveCount) || 0) - 1)
+    g.__patmailPageNetActiveCount = activeCount
+    if (activeCount === 0) g.__patmailPageNetActiveUntil = 0
   }
   if (!state || !Array.isArray(state.records)) {
     return { instanceId: '', records: [] }
@@ -302,10 +387,65 @@ export function drainPageWorldNetworkCollector(
       : sinceCursor && typeof sinceCursor === 'object' && instId
         ? Number(sinceCursor[instId]) || 0
         : 0
+
+  let records: PageWorldNetRecord[]
+  if (typeof tokenToDelete === 'string' && tokenToDelete) {
+    records = state.records.filter(
+      r => r.seq > threshold && (r.ownerToken === tokenToDelete || r.ownerToken === '__ambiguous__' || !r.ownerToken),
+    )
+    state.records = state.records.filter(
+      r => r.ownerToken !== tokenToDelete && !(r.seq > threshold && r.ownerToken === '__ambiguous__'),
+    )
+  } else {
+    records = state.records.filter(r => r.seq > threshold)
+  }
+
+  if (activeCount === 0) {
+    state.records = []
+  }
+
   return {
     instanceId: state.instanceId,
-    records: state.records.filter(r => r.seq > threshold),
+    records,
   }
+}
+
+/**
+ * Self-contained teardown helper that clears cached records and restores wrapped fetch/XHR
+ * ONLY if the current globals still reference this collector's installed wrappers.
+ */
+export function teardownPageWorldNetworkCollector(): void {
+  const g = globalThis as unknown as Record<string, unknown>
+  const state = g.__patmailPageNetObsV1 as CollectorState | undefined
+  if (state) {
+    state.records = []
+    try {
+      if (state.origFetch && state.installedFetch && globalThis.fetch === state.installedFetch) {
+        globalThis.fetch = state.origFetch
+      }
+    } catch {
+      // Ignore
+    }
+    try {
+      if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
+        const proto = XMLHttpRequest.prototype
+        const curOpen = Object.getOwnPropertyDescriptor(proto, 'open')?.value as unknown
+        const curSend = Object.getOwnPropertyDescriptor(proto, 'send')?.value as unknown
+        if (state.origXhrOpen && state.installedXhrOpen && curOpen === state.installedXhrOpen) {
+          proto.open = state.origXhrOpen
+        }
+        if (state.origXhrSend && state.installedXhrSend && curSend === state.installedXhrSend) {
+          proto.send = state.origXhrSend
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+  delete g.__patmailPageNetObsV1
+  delete g.__patmailPageNetActiveTokens
+  g.__patmailPageNetActiveCount = 0
+  g.__patmailPageNetActiveUntil = 0
 }
 
 export type ExecuteScriptFn = <Args extends unknown[], Result>(
@@ -363,6 +503,7 @@ export function createObservedExecuteScript<TExec extends (injection: never) => 
     const target = injection.target
     const world = injection.world ?? 'ISOLATED'
     const tabId = target?.tabId
+    const initiationSnapshots = captureInitiationSnapshots()
     let ctx: NetworkCorrelationContext | undefined
     try {
       ctx = options.getContext?.()
@@ -430,7 +571,8 @@ export function createObservedExecuteScript<TExec extends (injection: never) => 
           if (drained === null) {
             recordNetworkObserverStat('pageWorldDrainTimeouts')
           } else if (Array.isArray(drained)) {
-            const fresh: RawNetworkObservation[] = []
+            const owned: RawNetworkObservation[] = []
+            const ambiguous: RawNetworkObservation[] = []
             for (const entry of drained) {
               const rawRes = (entry as RawInjectionResult | undefined)?.result
               const res = rawRes && typeof rawRes === 'object'
@@ -450,7 +592,7 @@ export function createObservedExecuteScript<TExec extends (injection: never) => 
                   const oldest = seenPageWorldKeys.values().next().value
                   if (oldest !== undefined) seenPageWorldKeys.delete(oldest)
                 }
-                fresh.push({
+                const obs: RawNetworkObservation = {
                   method: rec.method,
                   url: rec.url,
                   bodyAction: rec.bodyAction,
@@ -459,12 +601,29 @@ export function createObservedExecuteScript<TExec extends (injection: never) => 
                   startedAtMs: rec.startedAtMs,
                   errorKind: rec.errorKind,
                   transport: rec.transport,
-                })
+                  ...(initiationSnapshots ? { initiationSnapshots } : {}),
+                }
+                if (rec.ownerToken === '__ambiguous__') {
+                  ambiguous.push(obs)
+                } else {
+                  owned.push(obs)
+                }
               }
             }
-            if (fresh.length > 0) {
-              recordNetworkObserverStat('pageWorldRecordsDrained', fresh.length)
-              options.onRecords(fresh, ctx)
+            if (owned.length > 0) {
+              recordNetworkObserverStat('pageWorldRecordsDrained', owned.length)
+              options.onRecords(owned, ctx)
+            }
+            if (ambiguous.length > 0) {
+              recordNetworkObserverStat('pageWorldRecordsDrained', ambiguous.length)
+              const unscopedCtx: NetworkCorrelationContext = {
+                ...(ctx?.actor ? { actor: ctx.actor } : {}),
+                ...(ctx?.actorUnresolved && !ctx?.actor ? { actorUnresolved: true } : {}),
+                ...(ctx?.enrollmentScope ? { enrollmentScope: ctx.enrollmentScope } : {}),
+                ...(ctx?.policyRevision !== undefined ? { policyRevision: ctx.policyRevision } : {}),
+                contextSource: 'unscoped',
+              }
+              options.onRecords(ambiguous, unscopedCtx)
             }
           }
         } catch {

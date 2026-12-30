@@ -6,6 +6,7 @@ import {
   TELEMETRY_CONFIG_STORAGE_KEY,
 } from '../configuration/config-store'
 import type { TelemetrySource } from '../contracts/events'
+import type { NetworkCorrelationContext } from '../network/normalizer'
 import { TelemetryNativeMirror, type NativeBridgeSender } from '../health/native-mirror'
 import { TelemetryOutboxStore } from '../persistence/indexed-db'
 import { TelemetryPolicyManager } from '../policy/manager'
@@ -45,6 +46,8 @@ let sharedIdentityManager: TelemetryIdentityManager | null = null
 let cachedOrganizationId: string | null = null
 let cachedEasyOrigin: string | null = null
 let lastSyncedConnectionContext: EasyConnectionContext | null = null
+let lastActorIdentityKey: string | null = null
+let lastActorSwitchAtMs = 0
 let identityFlushInflight: Promise<void> | null = null
 let lifecycleObserverUnsub: (() => void) | null = null
 let localPermissions: LocalTelemetryPermissions = {
@@ -229,6 +232,7 @@ export function bootstrapTelemetryRuntime(): Promise<TelemetryRuntimeReadiness> 
         return getTelemetryReadiness()
       }
       policyLoaded = true
+      void getTelemetryStore().getOrCreateInstallation().catch(() => undefined)
       await getRuntimeWorkflowRegistry().hydrate()
       initializedAt = Date.now()
       initState = localPermissions.enabled ? 'ready' : 'disabled'
@@ -336,6 +340,8 @@ export function resetTelemetrySingletonsForTests(): void {
   configWatchRegistered = false
   lastReportedCatalogRevision = ''
   lastSyncedConnectionContext = null
+  lastActorIdentityKey = null
+  lastActorSwitchAtMs = 0
   identityFlushInflight = null
   cachedOrganizationId = null
   cachedEasyOrigin = null
@@ -444,6 +450,13 @@ export function flushPendingTelemetryIdentity(): Promise<void> {
 
 export async function syncTelemetryIdentityFromConnection(ctx: EasyConnectionContext): Promise<void> {
   try {
+    const nextKey = ctx.sessionStatus === 'authenticated' && ctx.operatorId
+      ? `${ctx.easyOrigin || ''}|${ctx.operatorId}`
+      : `status:${ctx.sessionStatus}`
+    if (lastActorIdentityKey !== null && lastActorIdentityKey !== nextKey) {
+      lastActorSwitchAtMs = Date.now()
+    }
+    lastActorIdentityKey = nextKey
     lastSyncedConnectionContext = ctx
     if (ctx.easyOrigin) cachedEasyOrigin = ctx.easyOrigin
     if (ctx.sessionStatus !== 'authenticated') {
@@ -474,6 +487,8 @@ export function stopTelemetryForOrgSwitch(): void {
   }
   sharedIdentityManager?.resetForTests()
   lastSyncedConnectionContext = null
+  lastActorIdentityKey = null
+  lastActorSwitchAtMs = 0
   identityFlushInflight = null
   cachedOrganizationId = null
 }
@@ -793,6 +808,51 @@ export async function getTelemetryHealthSnapshot(): Promise<TelemetryRuntimeHeal
 export function isNetworkTelemetryEnabled(): boolean {
   const policy = getTelemetryPolicyManager().current()
   return Boolean(policy.collection.enabled && policy.collection.networkRequests?.enabled !== false)
+}
+
+/**
+ * Synchronously captures immutable org/generation/actor/policy context at request initiation.
+ * Prevents in-flight requests from leaking into a new organization or account after a switch (CR-01).
+ */
+export function captureNetworkObservationSnapshot(
+  baseCtx?: NetworkCorrelationContext,
+): NetworkCorrelationContext {
+  const scope = baseCtx?.enrollmentScope ?? (sharedStore?.getActiveEnrollmentScope() ?? undefined)
+  const policyRevision = baseCtx?.policyRevision ?? (sharedPolicyManager ? sharedPolicyManager.current().revision : undefined)
+  let actor = baseCtx?.actor
+  let actorUnresolved = Boolean(baseCtx?.actorUnresolved)
+  if (!actor && !actorUnresolved) {
+    const snap = sharedIdentityManager?.captureRunIdentitySnapshot()
+    if (snap && (snap.subjectRef || snap.sourceSystemId || snap.state === 'resolved' || snap.state === 'pending_mapping' || snap.state === 'confirmed_local')) {
+      actor = {
+        ...(snap.sourceSystemId ? { sourceSystemId: snap.sourceSystemId } : {}),
+        ...(snap.subjectRef ? { subjectRef: snap.subjectRef } : {}),
+        ...(snap.bindingVersion !== undefined ? { bindingVersion: snap.bindingVersion } : {}),
+        ...(snap.departmentObservationRef ? { departmentObservationRef: snap.departmentObservationRef } : {}),
+        attributionState: snap.state,
+      }
+    } else if (!baseCtx?.runId) {
+      actorUnresolved = true
+    }
+  }
+  return {
+    ...(baseCtx ?? {}),
+    ...(actor ? { actor: { ...actor } } : {}),
+    ...(actorUnresolved && !actor ? { actorUnresolved: true } : {}),
+    ...(scope ? { enrollmentScope: { ...scope } } : {}),
+    ...(policyRevision !== undefined ? { policyRevision } : {}),
+  }
+}
+
+export function isBeforeLastOrgSwitch(startedAtMs?: number): boolean {
+  if (!sharedStore || startedAtMs === undefined || !Number.isFinite(startedAtMs)) return false
+  const switchedAt = sharedStore.getLastOrgSwitchAtMs()
+  return switchedAt > 0 && startedAtMs < switchedAt
+}
+
+export function isBeforeLastActorSwitch(startedAtMs?: number): boolean {
+  if (lastActorSwitchAtMs <= 0 || startedAtMs === undefined || !Number.isFinite(startedAtMs)) return false
+  return startedAtMs < lastActorSwitchAtMs
 }
 
 export function resolveCanonicalWorkflowId(rawId?: string): string | undefined {

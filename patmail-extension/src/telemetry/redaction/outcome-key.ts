@@ -4,6 +4,7 @@
  */
 
 export const OUTCOME_KEY_RE = /^ok_v[1-9]\d*_[0-9a-f]{16,64}$/
+export const OPAQUE_BUSINESS_ITEM_ID_RE = /^bi_v1_[0-9a-f]{32}$/
 export const BUSINESS_PERIOD_RE = /^(?:all|\d{4}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)$/
 export const OPERATION_SEMANTIC_RE = /^[a-z][a-z0-9_]{1,63}$/
 export const SOURCE_SYSTEM_ID_RE = /^[a-z][a-z0-9_-]{1,31}$/
@@ -128,4 +129,16 @@ export function deriveStableOutcomeKey(input: StableOutcomeKeyInput): string | n
   if (!wf || !metric || !unit) return null
   const canonical = `ok_v1\u0000${src}\u0000${wf}\u0000${metric}\u0000${unit}\u0000${ver}\u0000${sem}\u0000${period}\u0000${bizId}`
   return `ok_v1_${sha256HexSync(canonical).slice(0, 32)}`
+}
+
+/**
+ * Derives an opaque, non-reversible business item identifier (`bi_v1_<hex32>`)
+ * so raw patent/application numbers never collide under `[REDACTED]` masking.
+ */
+export function deriveOpaqueBusinessItemId(workflowId: string, rawBusinessId: string): string {
+  const cleaned = String(rawBusinessId ?? '').trim()
+  if (!cleaned) return ''
+  if (OPAQUE_BUSINESS_ITEM_ID_RE.test(cleaned)) return cleaned
+  const wf = String(workflowId ?? '').trim()
+  return `bi_v1_${sha256HexSync(`bi_v1\u0000${wf}\u0000${cleaned}`).slice(0, 32)}`
 }

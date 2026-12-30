@@ -4,12 +4,14 @@ import { describe, expect, it, vi, beforeEach } from 'vitest'
 import {
   BackgroundNetworkContextTracker,
   buildNetworkTelemetryEvent,
+  captureNetworkObservationSnapshot,
   clearActiveRunContextsForTests,
   createExcludedTelemetryOriginsTracker,
   createObservedExecuteScript,
   createSwObservedExecuteScript,
   DEFAULT_RUNTIME_POLICY,
   DefaultCollectionGate,
+  deriveOpaqueBusinessItemId,
   drainPageWorldNetworkCollector,
   ensurePageWorldNetworkCollector,
   extractAndStripTelemetryContext,
@@ -17,20 +19,26 @@ import {
   getActiveRunContext,
   getNetworkObserverStats,
   getUnambiguousActiveRunContext,
+  installExtensionMessageContextBridge,
   installNetworkTelemetryObserver,
   installSwExecuteScriptObserver,
+  matchesExcludedHost,
   normalizeApiPath,
   normalizeNetworkObservation,
+  OPAQUE_BUSINESS_ITEM_ID_RE,
   popActiveRunContext,
   pushActiveRunContext,
   resetNetworkObserverStatsForTests,
   resolveCanonicalWorkflowId,
   runWithBypassedNetworkObserver,
   sanitizeAttributes,
+  teardownPageWorldNetworkCollector,
   TelemetryClient,
   TelemetryOutboxStore,
 } from '../../../src/telemetry'
+import { createTelemetryWorkflowObserver } from '../../../src/telemetry/lifecycle/observer'
 import { installContentNetworkRelay } from '../../../src/telemetry/network/fetch-observer-content'
+import { bumpOrgSwitchEpoch } from '../../../src/telemetry/core/initiation-snapshot'
 
 describe('network observability normalizer', () => {
   it('replaces UUIDs, hex IDs, patent numbers, and long digits with :id', () => {
@@ -322,7 +330,7 @@ describe('fetch observer bypass & page-world collector deduplication', () => {
       vi.useFakeTimers()
       installContentNetworkRelay('patmail-telemetry')
 
-      // Activate page-world collector window: content observer must yield
+      // Active page-world collector window: content observer must yield
       const before = ensurePageWorldNetworkCollector()
       await globalThis.fetch('https://easy.local/during-page-world')
       vi.advanceTimersByTime(200)
@@ -786,5 +794,394 @@ describe('fetch observer bypass & page-world collector deduplication', () => {
     tracker.addOrigin('https://telemetry.example.com/api/v1/events')
     tracker.addOrigin('not-a-valid-url')
     expect(origins.has('https://telemetry.example.com')).toBe(true)
+  })
+})
+
+describe('Phase 13 CR regression suite (CR-01..CR-05, CR-09, L-01)', () => {
+  beforeEach(() => {
+    clearActiveRunContextsForTests()
+  })
+
+  it('CR-01: suppressDefaultActor prevents SDK from backfilling a new account onto an unresolved pre-switch event', async () => {
+    const persisted: Array<{ eventType: string; actor?: { subjectRef?: string } }> = []
+    const fakeStore = {
+      isAvailable: true,
+      getInstallationId: async () => 'inst_cr01',
+      getActiveEnrollmentScope: () => ({ organizationId: 'O2', enrollmentGeneration: 2 }),
+      appendEventsBatch: async (events: Array<{ eventId?: string; eventType: string; actor?: { subjectRef?: string } }>) => {
+        persisted.push(...events)
+        return events.map(e => ({ eventId: e.eventId ?? 'ev', installationId: 'inst_cr01' }))
+      },
+      appendEvent: async (ev: { eventId?: string; eventType: string; actor?: { subjectRef?: string } }) => {
+        persisted.push(ev)
+        return { eventId: ev.eventId ?? 'ev', installationId: 'inst_cr01' }
+      },
+    }
+    const client = new TelemetryClient({
+      store: fakeStore as unknown as TelemetryOutboxStore,
+      source: 'extension',
+      getDefaultActor: () => ({ sourceSystemId: 'large', subjectRef: 'subj_B', attributionState: 'resolved' }),
+    })
+    const norm = normalizeNetworkObservation({
+      method: 'GET',
+      url: 'https://demo.test/pending-org-one',
+      status: 200,
+      durationMs: 120,
+      startedAtMs: 1_700_000_000_000,
+      transport: 'ext-fetch',
+    })!
+    client.emit(
+      buildNetworkTelemetryEvent(norm, 'extension', {
+        actorUnresolved: true,
+        enrollmentScope: { organizationId: 'O2', enrollmentGeneration: 2 },
+      }),
+    )
+    // Same-org A -> B keeps A's frozen subjectRef even after default actor changes to B
+    client.emit(
+      buildNetworkTelemetryEvent(norm, 'extension', {
+        actor: { sourceSystemId: 'large', subjectRef: 'subj_A', attributionState: 'resolved' },
+        enrollmentScope: { organizationId: 'O2', enrollmentGeneration: 2 },
+      }),
+    )
+    await client.flush()
+    expect(persisted).toHaveLength(2)
+    expect(persisted[0].actor).toBeUndefined()
+    expect(persisted[1].actor?.subjectRef).toBe('subj_A')
+  })
+
+  it('CR-02: same-workflow concurrent runs return undefined, explicit WORKSPACE.forward wins over auto bridge, and terminal cleanup runs when disabled', () => {
+    pushActiveRunContext({ schemaVersion: 1, workflowId: 'publicationIntake', runId: 'run_A', traceId: 'tr_A', attemptId: 'att_A', startedAt: new Date().toISOString() })
+    pushActiveRunContext({ schemaVersion: 1, workflowId: 'publicationIntake', runId: 'run_B', traceId: 'tr_B', attemptId: 'att_B', startedAt: new Date().toISOString() })
+    expect(getUnambiguousActiveRunContext()).toBeUndefined()
+
+    // Explicit WORKSPACE.forward must keep run_A / tr_A / parent-A even after sendMessage bridge + strip
+    const g = globalThis as Record<string, unknown>
+    const origChrome = g.chrome
+    let capturedMsg: unknown
+    g.chrome = {
+      runtime: {
+        sendMessage: (msg: unknown) => {
+          capturedMsg = msg
+        },
+      },
+    }
+    try {
+      delete g.__patmailMsgCtxBridgeInstalledV1
+      installExtensionMessageContextBridge()
+      const explicitMsg = {
+        channel: 'patmail-call',
+        message: {
+          type: 'WORKSPACE',
+          payload: {
+            action: 'forward',
+            workflowId: 'publicationIntake',
+            telemetryContext: { runId: 'run_A', traceId: 'tr_A', spanId: 'parent-A' },
+          },
+        },
+      }
+      ;(g.chrome as { runtime: { sendMessage: (m: unknown) => void } }).runtime.sendMessage(explicitMsg)
+      const parsed = extractAndStripTelemetryContext(capturedMsg)
+      expect(parsed.context?.runId).toBe('run_A')
+      expect(parsed.context?.traceId).toBe('tr_A')
+      expect(parsed.context?.parentSpanId).toBe('parent-A')
+      expect(parsed.context?.contextSource).toBe('explicit')
+    } finally {
+      g.chrome = origChrome
+      delete g.__patmailMsgCtxBridgeInstalledV1
+    }
+
+    // Explicit unscoped marker is preserved
+    const unscoped = extractAndStripTelemetryContext({
+      channel: 'patmail-call',
+      _telemetryContext: { unscoped: true },
+    })
+    expect(unscoped.context?.contextSource).toBe('unscoped')
+
+    // Channel concurrency ambiguity returns undefined
+    const tracker = new BackgroundNetworkContextTracker()
+    const endA = tracker.trackChannelMessage('CH_CONC', { workflowId: 'wf', runId: 'r1', traceId: 't1' })
+    const endB = tracker.trackChannelMessage('CH_CONC', { workflowId: 'wf', runId: 'r2', traceId: 't2' })
+    expect(tracker.resolveChannelContext('CH_CONC')).toBeUndefined()
+    endA()
+    endB()
+    expect(tracker.resolveChannelContext('CH_CONC')).toBeUndefined()
+
+    // Terminal cleanup still pops active run context even when collection is disabled mid-run
+    clearActiveRunContextsForTests()
+    let enabled = true
+    const obs = createTelemetryWorkflowObserver({
+      emit: () => undefined,
+      isWorkflowEnabled: () => enabled,
+    })
+    const ctx = {
+      workflowId: 'wf-cleanup',
+      runId: 'run_cleanup_1',
+      traceId: 'tr_cleanup_1',
+      attemptId: 'att_1',
+      rootRunId: 'run_cleanup_1',
+      startedAt: new Date().toISOString(),
+      startedAtMs: Date.now(),
+      trigger: 'manual' as const,
+    }
+    void obs.onWorkflowEvent({ type: 'workflow.started', context: ctx })
+    expect(getUnambiguousActiveRunContext()?.runId).toBe('run_cleanup_1')
+    enabled = false
+    void obs.onWorkflowEvent({ type: 'workflow.completed', context: ctx, status: 'success' })
+    expect(getUnambiguousActiveRunContext()).toBeUndefined()
+  })
+
+  it('CR-03: page-world collector bypasses zero-window requests and isolates concurrent windows strictly', async () => {
+    const g = globalThis as Record<string, unknown>
+    const origFetch = globalThis.fetch
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
+    try {
+      teardownPageWorldNetworkCollector()
+      const wA = ensurePageWorldNetworkCollector()
+      const wB = ensurePageWorldNetworkCollector()
+      await globalThis.fetch('https://demo.test/overlap')
+      const drainedB = drainPageWorldNetworkCollector(wB.cursor, wB.activeToken)
+      const drainedA = drainPageWorldNetworkCollector(wA.cursor, wA.activeToken)
+      expect(drainedB.records).toHaveLength(1)
+      expect(drainedB.records[0].ownerToken).toBe('__ambiguous__')
+      expect(drainedA.records).toHaveLength(0)
+
+      // Zero active window: fetch MUST bypass without incrementing seq or buffering
+      const state = g.__patmailPageNetObsV1 as { seq: number; records: unknown[] }
+      const seqBefore = state.seq
+      await globalThis.fetch('https://demo.test/disabled-secret-file.pdf')
+      expect(state.seq).toBe(seqBefore)
+      expect(state.records).toHaveLength(0)
+
+      // Deferred fetch started during zero-window resolving inside window C MUST NOT be drained by C
+      let resolveDeferred!: () => void
+      teardownPageWorldNetworkCollector()
+      globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+        const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (u.includes('deferred-while-disabled')) {
+          return new Promise<Response>(r => {
+            resolveDeferred = () => r(new Response('ok', { status: 200 }))
+          })
+        }
+        return Promise.resolve(new Response('ok', { status: 200 }))
+      })
+      const initC = ensurePageWorldNetworkCollector()
+      drainPageWorldNetworkCollector(initC.cursor, initC.activeToken)
+      // activeCount is now 0, collector is installed wrapping the deferred-aware mock fetch
+      const deferredPromise = globalThis.fetch('https://demo.test/deferred-while-disabled')
+      const wC = ensurePageWorldNetworkCollector()
+      resolveDeferred()
+      await deferredPromise
+      await globalThis.fetch('https://demo.test/inside-C')
+      const drainedC = drainPageWorldNetworkCollector(wC.cursor, wC.activeToken)
+      expect(drainedC.records.map(r => r.url)).toEqual(['https://demo.test/inside-C'])
+
+      // Safe teardown restores original fetch
+      teardownPageWorldNetworkCollector()
+      expect(g.__patmailPageNetObsV1).toBeUndefined()
+    } finally {
+      teardownPageWorldNetworkCollector()
+      globalThis.fetch = origFetch
+    }
+  })
+
+  it('CR-04: matchesExcludedHost handles ports, trailing dots, and subdomain boundaries; generic query s= is dropped', () => {
+    expect(matchesExcludedHost('api.example.test:8443', 'api.example.test')).toBe(true)
+    expect(matchesExcludedHost('api.example.test:8443', '*.example.test')).toBe(true)
+    expect(matchesExcludedHost('api.example.test.', 'api.example.test')).toBe(true)
+    expect(matchesExcludedHost('notexample.test', '*.example.test')).toBe(false)
+    expect(matchesExcludedHost('api.example.test:9443', 'api.example.test:8443')).toBe(false)
+    expect(matchesExcludedHost('api.example.test:8443', 'api.example.test:8443')).toBe(true)
+
+    const generic = normalizeNetworkObservation({
+      method: 'GET',
+      url: 'https://demo.test/get?s=ProjectLotAlpha9',
+      status: 200,
+      durationMs: 25,
+      transport: 'ext-fetch',
+    })
+    expect(generic?.apiAction).toBeUndefined()
+    expect(generic?.apiPath).toBe('/get')
+  })
+
+  it('CR-05 & CR-09: gate emits sampleRate/samplingMode metadata and normalizer preserves requestStartedAtMs', () => {
+    const gate = new DefaultCollectionGate({
+      getPolicy: () => ({
+        ...DEFAULT_RUNTIME_POLICY,
+        collection: {
+          ...DEFAULT_RUNTIME_POLICY.collection,
+          networkRequests: {
+            enabled: true,
+            sampleRate: 0,
+            recordUnscoped: true,
+            slowThresholdMs: 3000,
+            excludeHosts: [],
+          },
+        },
+      }),
+    })
+    const errDecision = gate.evaluate({
+      eventType: 'api.request.failed',
+      eventClass: 'diagnostic',
+      severity: 'error',
+      source: 'extension',
+      outcome: { status: 'failed', durationMs: 120 },
+      attributes: { apiHost: 'demo.test', apiPath: '/fail' },
+    })
+    expect(errDecision.allowed).toBe(true)
+    expect(errDecision.sampleRate).toBe(0)
+    expect(errDecision.samplingMode).toBe('forced_error')
+
+    const norm = normalizeNetworkObservation({
+      method: 'POST',
+      url: 'https://demo.test/submit',
+      status: 200,
+      durationMs: 3000,
+      startedAtMs: 1_700_000_001_000,
+      transport: 'ext-fetch',
+    })!
+    const ev = buildNetworkTelemetryEvent(norm, 'extension')
+    expect(ev.attributes?.requestStartedAtMs).toBe(1_700_000_001_000)
+    expect(ev.attributes?.timestampBasis).toBe('completed')
+  })
+
+  it('L-01: deriveOpaqueBusinessItemId prevents raw patent numbers and [REDACTED] collisions', () => {
+    const a = deriveOpaqueBusinessItemId('publicationIntake', 'CN|CN202610123456.7')
+    const b = deriveOpaqueBusinessItemId('publicationIntake', 'CN|CN202610123457.5')
+    expect(a).toMatch(OPAQUE_BUSINESS_ITEM_ID_RE)
+    expect(b).toMatch(OPAQUE_BUSINESS_ITEM_ID_RE)
+    expect(a).not.toBe(b)
+    expect(deriveOpaqueBusinessItemId('publicationIntake', a)).toBe(a)
+  })
+
+  it('GAP-1: standalone fetch observer + TelemetryClient freezes actor and org scope at request initiation (A->B and O1->O2->O1)', async () => {
+    const persisted: Array<{ actor?: { subjectRef?: string }; enrollmentScope?: { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } }> = []
+    let liveOrg = 'O1'
+    let liveGen = 1
+    let liveActor: { sourceSystemId: string; subjectRef: string; attributionState: 'resolved' } = {
+      sourceSystemId: 'large',
+      subjectRef: 'subj_A',
+      attributionState: 'resolved',
+    }
+    const fakeStore = {
+      isAvailable: true,
+      getInstallationId: async () => 'inst_gap1',
+      getActiveEnrollmentScope: () => ({ organizationId: liveOrg, enrollmentGeneration: liveGen }),
+      appendEventsBatch: async (events: Array<{ eventId?: string; actor?: { subjectRef?: string }; enrollmentScope?: { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } }>) => {
+        persisted.push(...events)
+        return events.map(e => ({ eventId: e.eventId ?? 'ev', installationId: 'inst_gap1' }))
+      },
+      appendEvent: async (ev: { eventId?: string; actor?: { subjectRef?: string }; enrollmentScope?: { organizationId?: string; enrollmentGeneration?: number; switching?: boolean } }) => {
+        persisted.push(ev)
+        return { eventId: ev.eventId ?? 'ev', installationId: 'inst_gap1' }
+      },
+    }
+    const client = new TelemetryClient({
+      store: fakeStore as unknown as TelemetryOutboxStore,
+      source: 'extension',
+      getDefaultActor: () => liveActor,
+    })
+
+    const origFetch = globalThis.fetch
+    let resolveAtoB!: () => void
+    let resolveOrgSwitch!: () => void
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (u.includes('a-to-b')) {
+        return new Promise<Response>(r => { resolveAtoB = () => r(new Response('ok', { status: 200 })) })
+      }
+      return new Promise<Response>(r => { resolveOrgSwitch = () => r(new Response('ok', { status: 200 })) })
+    })
+    const g = globalThis as Record<string, unknown>
+    delete g.__patmailNetFetchObsInstalledV1
+    try {
+      installNetworkTelemetryObserver({
+        transportPrefix: 'ext',
+        getContext: () => undefined,
+        onRecord: (obs, ctx) => {
+          const norm = normalizeNetworkObservation(obs)
+          if (norm) client.emit(buildNetworkTelemetryEvent(norm, 'extension', ctx))
+        },
+      })
+      const p1 = globalThis.fetch('https://demo.test/a-to-b')
+      // Same-org actor switch A -> B while p1 is in flight
+      liveActor = { sourceSystemId: 'large', subjectRef: 'subj_B', attributionState: 'resolved' }
+      resolveAtoB()
+      await p1
+      await client.flush()
+
+      const p2 = globalThis.fetch('https://demo.test/o1-to-o2-to-o1')
+      // Same-ms org switch O1 -> O2 -> O1 while p2 is in flight
+      liveOrg = 'O2'
+      liveGen = 2
+      bumpOrgSwitchEpoch()
+      liveOrg = 'O1'
+      liveGen = 3
+      bumpOrgSwitchEpoch()
+      resolveOrgSwitch()
+      await p2
+      await client.flush()
+
+      expect(persisted).toHaveLength(2)
+      expect(persisted[0].actor?.subjectRef).toBe('subj_A')
+      expect(persisted[1].actor?.subjectRef).toBe('subj_B')
+      expect(persisted[1].enrollmentScope?.organizationId).toBe('O1')
+      expect(persisted[1].enrollmentScope?.enrollmentGeneration).toBe(1)
+      expect(persisted[1].enrollmentScope?.switching).toBe(true)
+    } finally {
+      globalThis.fetch = origFetch
+      delete g.__patmailNetFetchObsInstalledV1
+    }
+  })
+
+  it('GAP-2: BackgroundNetworkContextTracker.getActiveOrRecentContext returns undefined during concurrent runs', () => {
+    const tracker = new BackgroundNetworkContextTracker()
+    const endA = tracker.trackChannelMessage('CH_A', { workflowId: 'wfA', runId: 'run_a', traceId: 'tr_a' })
+    const endB = tracker.trackChannelMessage('CH_B', { workflowId: 'wfB', runId: 'run_b', traceId: 'tr_b' })
+    expect(tracker.getActiveOrRecentContext()).toBeUndefined()
+    endA()
+    endB()
+    expect(tracker.getActiveOrRecentContext()).toBeUndefined()
+  })
+
+  it('GAP-3: drainPageWorldNetworkCollector removes drained __ambiguous__ records while another window stays open', () => {
+    const g = globalThis as Record<string, unknown>
+    g.__patmailPageNetObsV1 = {
+      instanceId: 'inst_gap3',
+      seq: 3,
+      records: [
+        { seq: 2, startedAtMs: 1, durationMs: 5, method: 'GET', url: 'https://demo.test/ambig', status: 200, errorKind: null, transport: 'page-world-fetch', ownerToken: '__ambiguous__' },
+        { seq: 3, startedAtMs: 2, durationMs: 5, method: 'GET', url: 'https://demo.test/b-only', status: 200, errorKind: null, transport: 'page-world-fetch', ownerToken: 'tok_b' },
+      ],
+    }
+    g.__patmailPageNetActiveTokens = {
+      tok_a: Date.now() + 60_000,
+      tok_b: Date.now() + 60_000,
+    }
+    try {
+      const drainedA = drainPageWorldNetworkCollector(1, 'tok_a')
+      expect(drainedA.records.map(r => r.url)).toEqual(['https://demo.test/ambig'])
+      const state = g.__patmailPageNetObsV1 as { records: Array<{ url: string }> }
+      expect(state.records.map(r => r.url)).toEqual(['https://demo.test/b-only'])
+    } finally {
+      delete g.__patmailPageNetObsV1
+      delete g.__patmailPageNetActiveTokens
+      delete g.__patmailPageNetActiveCount
+      delete g.__patmailPageNetActiveUntil
+    }
+  })
+
+  it('GAP-6: sanitizeAttributes redacts unprefixed CN patent application numbers', () => {
+    const out = sanitizeAttributes({ businessItemId: 'CN|202610123456.7' })
+    expect(out?.businessItemId).toBe('CN|[REDACTED]')
+  })
+
+  it('GAP-1b: captureNetworkObservationSnapshot preserves actorUnresolved and pre-frozen enrollmentScope', () => {
+    const snap = captureNetworkObservationSnapshot({
+      actorUnresolved: true,
+      enrollmentScope: { organizationId: 'O1', enrollmentGeneration: 1 },
+    })
+    expect(snap.actorUnresolved).toBe(true)
+    expect(snap.actor).toBeUndefined()
+    expect(snap.enrollmentScope).toEqual({ organizationId: 'O1', enrollmentGeneration: 1 })
   })
 })

@@ -30,7 +30,7 @@ import { LAW_REMARKS_WORKFLOW_ID } from '../shared/law-remarks'
 import { runWorkflowWrite, workflowWriteStep } from './workflow-write'
 import { pctNoticeWal, readPctPendingDownloadIds, readPctReplayBaseline, readPctReplayListSuccesses, readPctReplayReceipts, verifyPctNoticeDeletion } from './pct-notice-write'
 import { withFeeReduceCheckpoint } from './fee-reduce-checkpoint'
-import { bgNetContext, createRunContext, resolveCanonicalWorkflowId, type NetworkCorrelationContext, type RunContext } from '../telemetry'
+import { bgNetContext, captureNetworkObservationSnapshot, createRunContext, resolveCanonicalWorkflowId, type NetworkCorrelationContext, type RunContext } from '../telemetry'
 
 function extractForwardedRunContext(
   workflowId: string | undefined,
@@ -1132,7 +1132,10 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
         : action.workflowId
           ? { workflowId: resolveCanonicalWorkflowId(action.workflowId), contextSource: 'explicit' }
           : undefined
-      const endTabNet = bgNetContext.trackTabForward(target.tabId, forwardNetCtx)
+      const endTabNet = bgNetContext.trackTabForward(
+        target.tabId,
+        forwardNetCtx ? captureNetworkObservationSnapshot(forwardNetCtx) : undefined,
+      )
       try {
         const request = outbound
         const send = () => request.type === MessageType.SubmitLimitMail && initialMailAccount

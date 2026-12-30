@@ -22,6 +22,7 @@ import {
   BUSINESS_PERIOD_RE,
   OPERATION_SEMANTIC_RE,
   OUTCOME_KEY_RE,
+  deriveOpaqueBusinessItemId,
   deriveStableOutcomeKey,
 } from '../redaction/outcome-key'
 
@@ -87,7 +88,22 @@ export function createTelemetryWorkflowObserver(options: {
       }
 
       const ctx = event.context
-      if (options?.isWorkflowEnabled && !options.isWorkflowEnabled(ctx.workflowId)) return
+      const isTerminalWorkflowEvent =
+        event.type === 'workflow.completed' ||
+        event.type === 'workflow.failed' ||
+        event.type === 'workflow.cancelled' ||
+        event.type === 'workflow.blocked' ||
+        event.type === 'workflow.interrupted' ||
+        event.type === 'workflow.partially_completed'
+      const workflowEnabled = !options?.isWorkflowEnabled || options.isWorkflowEnabled(ctx.workflowId)
+      if (!workflowEnabled) {
+        // CR-02: Always clean up run context & measurement snapshot on terminal events even if collection was disabled mid-run.
+        if (isTerminalWorkflowEvent) {
+          snapshots.release(ctx.runId)
+          popActiveRunContext(ctx.workflowId, ctx.runId)
+        }
+        return
+      }
       const snapshot = snapshots.get(ctx.runId)
       const discoverySnap = snapshot ? undefined : getDiscoverySnapshot()
       const plan = snapshot?.plan ?? discoverySnap?.plans.get(ctx.workflowId)
@@ -377,6 +393,9 @@ export function createTelemetryWorkflowObserver(options: {
                     stableBusinessId: fact.businessItemId,
                   })
                 : null
+          const opaqueBusinessItemId = fact.businessItemId
+            ? deriveOpaqueBusinessItemId(ctx.workflowId, fact.businessItemId)
+            : undefined
           emitTelemetryEvent({
             eventType: isPending ? 'business.item.pending' : `business.item.${fact.outcome}`,
             eventClass: 'audit',
@@ -412,7 +431,7 @@ export function createTelemetryWorkflowObserver(options: {
               measurementAggregation: def.aggregation,
               measurementConfirmation: def.confirmation,
               ...(fact.operationId ? { operationId: fact.operationId } : {}),
-              ...(fact.businessItemId ? { businessItemId: fact.businessItemId } : {}),
+              ...(opaqueBusinessItemId ? { businessItemId: opaqueBusinessItemId } : {}),
               ...(actor?.sourceSystemId ? { sourceSystemId: actor.sourceSystemId } : {}),
               operationSemantic,
               businessPeriod,

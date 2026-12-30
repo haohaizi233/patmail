@@ -28,6 +28,7 @@ import type {
   RetainedEventRef,
 } from '../remote/contracts'
 import { sanitizeTelemetryEvent, validateEventSize } from '../redaction/sanitizer'
+import { bumpOrgSwitchEpoch } from '../core/initiation-snapshot'
 
 const RECOVERABLE_COMPAT_ERROR_CODES = new Set([
   'WORKFLOW_UNKNOWN',
@@ -277,6 +278,7 @@ export class TelemetryOutboxStore {
   private lastExcludedScanSeq = 0
   private cachedEnrollmentScope: { organizationId?: string; enrollmentGeneration?: number } | null = null
   private orgSwitchInProgress = false
+  private lastOrgSwitchAtMs = 0
 
   constructor(options: OutboxStoreOptions = {}) {
     this.factory = options.indexedDB ?? (typeof globalThis.indexedDB !== 'undefined' ? globalThis.indexedDB : undefined)
@@ -378,6 +380,12 @@ export class TelemetryOutboxStore {
 
   beginOrgSwitch(): void {
     this.orgSwitchInProgress = true
+    this.lastOrgSwitchAtMs = this.now()
+    bumpOrgSwitchEpoch()
+  }
+
+  getLastOrgSwitchAtMs(): number {
+    return this.lastOrgSwitchAtMs
   }
 
   getActiveEnrollmentScope(): EnrollmentScopeSnapshot | null {
@@ -2289,6 +2297,8 @@ export class TelemetryOutboxStore {
 
   async quarantineForOrgChange(newOrganizationId: string): Promise<{ quarantinedEvents: number; clearedBindings: number }> {
     this.orgSwitchInProgress = true
+    this.lastOrgSwitchAtMs = this.now()
+    bumpOrgSwitchEpoch()
     const db = await this.open()
     const tx = db.transaction(
       [

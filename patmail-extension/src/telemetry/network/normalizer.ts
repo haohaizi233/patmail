@@ -1,4 +1,6 @@
 import type {
+  EnrollmentScopeSnapshot,
+  TelemetryActorInfo,
   TelemetryErrorCategory,
   TelemetryEventInput,
   TelemetryEventType,
@@ -6,6 +8,7 @@ import type {
   TelemetrySeverity,
 } from '../contracts/events'
 import { generateTelemetryId } from '../core/run-context'
+import type { InitiationSnapshotsMap } from '../core/initiation-snapshot'
 import { detectContainsSensitiveContent } from '../redaction/sanitizer'
 
 export type NetworkTransport =
@@ -29,6 +32,10 @@ export interface NetworkCorrelationContext {
   attemptId?: string
   parentSpanId?: string
   contextSource?: 'explicit' | 'active' | 'fallback' | 'tab-window' | 'channel-window' | 'unscoped'
+  actor?: TelemetryActorInfo
+  actorUnresolved?: boolean
+  enrollmentScope?: EnrollmentScopeSnapshot
+  policyRevision?: number
 }
 
 export interface RawNetworkObservation {
@@ -46,6 +53,7 @@ export interface RawNetworkObservation {
   responseBytes?: number
   model?: string
   provider?: string
+  initiationSnapshots?: InitiationSnapshotsMap
 }
 
 export interface NormalizedNetworkObservation {
@@ -57,6 +65,7 @@ export interface NormalizedNetworkObservation {
   transport: NetworkTransport
   requestKind?: string
   durationMs: number
+  requestStartedAtMs?: number
   eventType: TelemetryEventType
   severity: TelemetrySeverity
   outcomeStatus: TelemetryOutcome
@@ -65,10 +74,57 @@ export interface NormalizedNetworkObservation {
   responseBytes?: number
   model?: string
   provider?: string
+  initiationSnapshots?: InitiationSnapshotsMap
 }
 
 const SAFE_ACTION_KEYS = new Set(['Call', 'call', 'funcCode', 'FuncCode', 'action', 'javax.faces.source'])
-const SAFE_QUERY_ACTION_KEYS = ['Call', 'call', 'funcCode', 'FuncCode', 'action', 's', 'flag', 't']
+const SAFE_QUERY_ACTION_KEYS = ['Call', 'call', 'funcCode', 'FuncCode']
+const ROUTE_QUERY_ACTION_DICT: ReadonlyArray<{
+  host?: string
+  pathExact?: string
+  pathSuffix?: string
+  key: string
+  values: ReadonlySet<string>
+}> = [
+  {
+    host: 'exmail.qq.com',
+    pathExact: '/cgi-bin/readmail',
+    key: 't',
+    values: new Set(['readmail', 'readmail_group', 'attach']),
+  },
+  {
+    host: 'exmail.qq.com',
+    pathExact: '/cgi-bin/mail_list',
+    key: 's',
+    values: new Set(['search', 'list', 'inbox', 'sent', 'draft']),
+  },
+  {
+    pathSuffix: '.ashx',
+    key: 'flag',
+    values: new Set(['file', 'upload', 'download', 'image', 'attach']),
+  },
+]
+
+function extractRouteScopedQueryAction(parsed: URL): string | undefined {
+  for (const key of SAFE_QUERY_ACTION_KEYS) {
+    const val = parsed.searchParams.get(key)
+    if (isSafeActionValue(val)) {
+      return val.trim()
+    }
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, '')
+  const pathname = parsed.pathname.toLowerCase()
+  for (const rule of ROUTE_QUERY_ACTION_DICT) {
+    if (rule.host && hostname !== rule.host) continue
+    if (rule.pathExact && pathname !== rule.pathExact) continue
+    if (rule.pathSuffix && !pathname.endsWith(rule.pathSuffix)) continue
+    const val = parsed.searchParams.get(rule.key)
+    if (isSafeActionValue(val) && rule.values.has(val.trim().toLowerCase())) {
+      return val.trim()
+    }
+  }
+  return undefined
+}
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,80}$/
 const PURE_NUMBER_RE = /^\d+(?:\.\d+)?$/
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -194,13 +250,7 @@ export function normalizeNetworkObservation(
   if (isSafeActionValue(raw.bodyAction)) {
     apiAction = raw.bodyAction.trim()
   } else {
-    for (const key of SAFE_QUERY_ACTION_KEYS) {
-      const val = parsed.searchParams.get(key)
-      if (isSafeActionValue(val)) {
-        apiAction = val.trim()
-        break
-      }
-    }
+    apiAction = extractRouteScopedQueryAction(parsed)
   }
 
   const httpMethod = (raw.method || 'GET').trim().toUpperCase().slice(0, 16)
@@ -298,6 +348,9 @@ export function normalizeNetworkObservation(
     transport: raw.transport,
     ...(raw.requestKind ? { requestKind: raw.requestKind.slice(0, 40) } : {}),
     durationMs,
+    ...(typeof raw.startedAtMs === 'number' && Number.isFinite(raw.startedAtMs) && raw.startedAtMs > 0
+      ? { requestStartedAtMs: Math.round(raw.startedAtMs) }
+      : {}),
     eventType,
     severity,
     outcomeStatus,
@@ -308,6 +361,7 @@ export function normalizeNetworkObservation(
       : {}),
     ...(raw.model ? { model: raw.model.slice(0, 120) } : {}),
     ...(raw.provider ? { provider: raw.provider.slice(0, 120) } : {}),
+    ...(raw.initiationSnapshots ? { initiationSnapshots: raw.initiationSnapshots } : {}),
   }
 }
 
@@ -330,12 +384,19 @@ export function buildNetworkTelemetryEvent(
   if (normalized.requestKind) attrs.requestKind = normalized.requestKind
   if (normalized.model) attrs.model = normalized.model
   if (normalized.provider) attrs.provider = normalized.provider
+  if (context?.policyRevision !== undefined) attrs.policyRevision = context.policyRevision
+  if (normalized.requestStartedAtMs !== undefined) attrs.requestStartedAtMs = normalized.requestStartedAtMs
+  attrs.timestampBasis = 'completed'
 
   return {
     eventType: normalized.eventType,
     eventClass: normalized.severity === 'error' ? 'diagnostic' : 'performance',
     severity: normalized.severity,
     source,
+    ...(context?.actor ? { actor: { ...context.actor } } : {}),
+    ...(context?.actorUnresolved && !context?.actor ? { suppressDefaultActor: true } : {}),
+    ...(context?.enrollmentScope ? { enrollmentScope: { ...context.enrollmentScope } } : {}),
+    ...(normalized.initiationSnapshots ? { initiationSnapshots: normalized.initiationSnapshots } : {}),
     ...(context?.workflowId
       ? {
           workflow: {

@@ -17,9 +17,15 @@ export interface ContentNetRecord {
 }
 
 const INSTALLED_KEY = '__patmailContentNetObsV1'
+const CONFIG_KEY = 'patmail_telemetry_config_v1'
+const POLICY_KEY = 'patmail_telemetry_policy_cache_v1'
 const SAFE_ACTION_KEYS = new Set(['Call', 'call', 'funcCode', 'FuncCode', 'action', 'javax.faces.source'])
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,80}$/
 const PURE_NUMBER_RE = /^\d+(?:\.\d+)?$/
+const RPC_QUERY_KEYS = ['Call', 'call', 'funcCode', 'FuncCode']
+const EXMAIL_READ_VALS = new Set(['readmail', 'readmail_group', 'attach'])
+const EXMAIL_LIST_VALS = new Set(['search', 'list', 'inbox', 'sent', 'draft'])
+const ASHX_FLAG_VALS = new Set(['file', 'upload', 'download', 'image', 'attach'])
 
 function isSafeAction(v: string | null): v is string {
   if (!v) return false
@@ -55,9 +61,21 @@ function sanitizeContentUrl(rawUrl: string): string {
     const u = new URL(rawUrl, location.href)
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
     const safe = new URLSearchParams()
-    for (const k of ['Call', 'call', 'funcCode', 'FuncCode', 'action', 's', 'flag', 't']) {
+    for (const k of RPC_QUERY_KEYS) {
       const v = u.searchParams.get(k)
       if (isSafeAction(v)) safe.set(k, v.trim())
+    }
+    const host = u.hostname.toLowerCase().replace(/\.+$/, '')
+    const p = u.pathname.toLowerCase()
+    if (host === 'exmail.qq.com' && p === '/cgi-bin/readmail') {
+      const tv = u.searchParams.get('t')
+      if (isSafeAction(tv) && EXMAIL_READ_VALS.has(tv.trim().toLowerCase())) safe.set('t', tv.trim())
+    } else if (host === 'exmail.qq.com' && p === '/cgi-bin/mail_list') {
+      const sv = u.searchParams.get('s')
+      if (isSafeAction(sv) && EXMAIL_LIST_VALS.has(sv.trim().toLowerCase())) safe.set('s', sv.trim())
+    } else if (p.endsWith('.ashx')) {
+      const fv = u.searchParams.get('flag')
+      if (isSafeAction(fv) && ASHX_FLAG_VALS.has(fv.trim().toLowerCase())) safe.set('flag', fv.trim())
     }
     const qs = safe.toString()
     return qs ? `${u.origin}${u.pathname}?${qs}` : `${u.origin}${u.pathname}`
@@ -73,11 +91,63 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
 
   const buffer: ContentNetRecord[] = []
   let flushTimer: ReturnType<typeof setTimeout> | null = null
+  let localEnabled = true
+  let remoteEnabled = true
+
+  const clearBuffer = (): void => {
+    buffer.length = 0
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer)
+      flushTimer = null
+    }
+  }
+
+  const isRelayEnabled = (): boolean => localEnabled && remoteEnabled
+
+  const applyConfigVal = (cfg: unknown): void => {
+    if (!cfg || typeof cfg !== 'object') return
+    const c = cfg as { enabled?: unknown; collectionEnabled?: unknown }
+    localEnabled = c.enabled !== false && c.collectionEnabled !== false
+    if (!isRelayEnabled()) clearBuffer()
+  }
+
+  const applyPolicyVal = (pol: unknown): void => {
+    if (!pol || typeof pol !== 'object') return
+    const root = pol as { policy?: { collection?: { enabled?: unknown; networkRequests?: { enabled?: unknown } } }; collection?: { enabled?: unknown; networkRequests?: { enabled?: unknown } } }
+    const col = root.collection ?? root.policy?.collection
+    if (!col) return
+    remoteEnabled = col.enabled !== false && col.networkRequests?.enabled !== false
+    if (!isRelayEnabled()) clearBuffer()
+  }
+
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
+      chrome.storage.local.get([CONFIG_KEY, POLICY_KEY], items => {
+        if (items && typeof items === 'object') {
+          applyConfigVal((items as Record<string, unknown>)[CONFIG_KEY])
+          applyPolicyVal((items as Record<string, unknown>)[POLICY_KEY])
+        }
+      })
+    }
+    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged?.addListener) {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local') return
+        if (CONFIG_KEY in changes) applyConfigVal(changes[CONFIG_KEY]?.newValue)
+        if (POLICY_KEY in changes) applyPolicyVal(changes[POLICY_KEY]?.newValue)
+      })
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
 
   const flush = (): void => {
     if (flushTimer !== null) {
       clearTimeout(flushTimer)
       flushTimer = null
+    }
+    if (!isRelayEnabled()) {
+      buffer.length = 0
+      return
     }
     if (buffer.length === 0) return
     const batch = buffer.splice(0, 50)
@@ -95,6 +165,7 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
 
   const enqueue = (rec: ContentNetRecord): void => {
     try {
+      if (!isRelayEnabled()) return
       if (buffer.length >= 200) buffer.shift()
       buffer.push(rec)
       if (buffer.length >= 10) {
@@ -107,13 +178,33 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
     }
   }
 
-  const isSuppressedByPageWorld = (): boolean =>
-    Number(g.__patmailPageNetActiveCount) > 0 && Date.now() < Number(g.__patmailPageNetActiveUntil || 0)
+  const isSuppressedByPageWorld = (): boolean => {
+    const rawTokens = g.__patmailPageNetActiveTokens
+    const now = Date.now()
+    if (rawTokens && typeof rawTokens === 'object') {
+      const tokens = rawTokens as Record<string, number>
+      let active = 0
+      let maxExp = 0
+      for (const k of Object.keys(tokens)) {
+        const exp = Number(tokens[k]) || 0
+        if (exp <= now) {
+          delete tokens[k]
+        } else {
+          active += 1
+          if (exp > maxExp) maxExp = exp
+        }
+      }
+      g.__patmailPageNetActiveCount = active
+      g.__patmailPageNetActiveUntil = maxExp
+      return active > 0
+    }
+    return Number(g.__patmailPageNetActiveCount) > 0 && now < Number(g.__patmailPageNetActiveUntil || 0)
+  }
 
   if (typeof globalThis.fetch === 'function') {
     const origFetch = globalThis.fetch
     globalThis.fetch = function contentObservedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-      if (isSuppressedByPageWorld()) {
+      if (!isRelayEnabled() || isSuppressedByPageWorld()) {
         return origFetch.call(globalThis, input, init)
       }
       let rawUrl = ''
@@ -178,9 +269,13 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
       try {
         xhrProto.open = function contentObservedXhrOpen(this: typeof xhrProto, ...args: unknown[]): void {
           try {
-            const method = typeof args[0] === 'string' && args[0] ? args[0] : 'GET'
-            const rawUrl = typeof args[1] === 'string' ? args[1] : args[1] instanceof URL ? args[1].href : ''
-            this.__pmContentNetMeta = { method, url: sanitizeContentUrl(rawUrl), startedAtMs: 0 }
+            if (!isRelayEnabled() || isSuppressedByPageWorld()) {
+              this.__pmContentNetMeta = undefined
+            } else {
+              const method = typeof args[0] === 'string' && args[0] ? args[0] : 'GET'
+              const rawUrl = typeof args[1] === 'string' ? args[1] : args[1] instanceof URL ? args[1].href : ''
+              this.__pmContentNetMeta = { method, url: sanitizeContentUrl(rawUrl), startedAtMs: 0 }
+            }
           } catch {
             // Ignore
           }
@@ -192,7 +287,7 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
         ): void {
           try {
             const meta = this.__pmContentNetMeta
-            if (!isSuppressedByPageWorld() && meta && meta.url) {
+            if (isRelayEnabled() && !isSuppressedByPageWorld() && meta && meta.url) {
               meta.startedAtMs = Date.now()
               meta.bodyAction = readBodyAction(body)
               let xhrErrKind: 'aborted' | 'timeout' | null = null

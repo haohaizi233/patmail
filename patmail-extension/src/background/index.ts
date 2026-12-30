@@ -72,6 +72,7 @@ import {
   bgNetContext,
   bootstrapTelemetryRuntime,
   buildNetworkTelemetryEvent,
+  captureNetworkObservationSnapshot,
   createExcludedTelemetryOriginsTracker,
   createSwObservedExecuteScript,
   createTelemetryAlarmCoordinator,
@@ -89,6 +90,8 @@ import {
   getTelemetryStore,
   installNetworkTelemetryObserver,
   installSwExecuteScriptObserver,
+  isBeforeLastActorSwitch,
+  isBeforeLastOrgSwitch,
   isNetworkTelemetryEnabled,
   isWithinSyncWindow,
   loadTelemetryConfig,
@@ -182,7 +185,7 @@ installNetworkTelemetryObserver({
   transportPrefix: 'sw',
   isEnabled: isNetworkTelemetryEnabled,
   getExcludedOrigins: () => swExcludedTelemetryTracker.getOrigins(),
-  getContext: () => bgNetContext.getUnambiguousSwContext(),
+  getContext: () => captureNetworkObservationSnapshot(bgNetContext.getUnambiguousSwContext()),
   onRecord: (obs, ctx) => emitSwNetworkObservations([obs], ctx),
 })
 installSwExecuteScriptObserver()
@@ -376,7 +379,11 @@ const reinjected = new Map<number,Promise<void>>()
 
 async function sendToTab(tabId: number, message: AppMessage): Promise<unknown> {
   const version=connection.context.connectionVersion
-  const endTabWindow = bgNetContext.trackTabForward(tabId, bgNetContext.getUnambiguousSwContext())
+  const rawSwCtx = bgNetContext.getUnambiguousSwContext()
+  const endTabWindow = bgNetContext.trackTabForward(
+    tabId,
+    rawSwCtx ? captureNetworkObservationSnapshot(rawSwCtx) : undefined,
+  )
   try {
     return await chrome.tabs.sendMessage(tabId, message)
   } catch (error) {
@@ -413,7 +420,11 @@ async function openReplayRetryTab(origin: string) {
           const documentId = frame.documentId
           return {
             send: async (message: AppMessage): Promise<unknown> => {
-              const endTabWindow = bgNetContext.trackTabForward(id, bgNetContext.getUnambiguousSwContext())
+              const rawSwCtx = bgNetContext.getUnambiguousSwContext()
+              const endTabWindow = bgNetContext.trackTabForward(
+                id,
+                rawSwCtx ? captureNetworkObservationSnapshot(rawSwCtx) : undefined,
+              )
               try {
                 const reply: unknown = await chrome.tabs.sendMessage(id, message, { documentId })
                 return reply
@@ -593,15 +604,16 @@ const downloadReceiptCoordinator = new DownloadReceiptCoordinator({
     void chrome.alarms.create(TELEMETRY_RECEIPT_CHECK_ALARM, { when })
   },
 })
-const trackedDownloads = new Map<number, { url: string; startedAtMs: number; ctx?: ReturnType<typeof bgNetContext.getUnambiguousSwContext> }>()
+const trackedDownloads = new Map<number, { url: string; startedAtMs: number; ctx?: ReturnType<typeof captureNetworkObservationSnapshot> }>()
 if (typeof chrome !== 'undefined' && chrome.downloads?.onCreated) {
   chrome.downloads.onCreated.addListener(item => {
     try {
       const url = typeof item.finalUrl === 'string' && item.finalUrl ? item.finalUrl : typeof item.url === 'string' ? item.url : ''
       if (!url || !/^https?:\/\//i.test(url)) return
       const initiatedBySelf = item.byExtensionId === chrome.runtime.id
-      const ctx = bgNetContext.getUnambiguousSwContext()
-      if (!initiatedBySelf && !ctx) return
+      const rawCtx = bgNetContext.getUnambiguousSwContext()
+      if (!initiatedBySelf && !rawCtx) return
+      const ctx = captureNetworkObservationSnapshot(rawCtx)
       if (trackedDownloads.size >= 500) {
         const oldest = trackedDownloads.keys().next().value
         if (oldest !== undefined) trackedDownloads.delete(oldest)
@@ -625,6 +637,7 @@ if (typeof chrome !== 'undefined' && chrome.downloads?.onChanged) {
             url: info.url,
             status: nextState === 'complete' ? 200 : null,
             durationMs: Math.max(0, Date.now() - info.startedAtMs),
+            startedAtMs: info.startedAtMs,
             errorKind: nextState === 'interrupted' ? 'aborted' : null,
             errorCode: nextState === 'interrupted' ? delta.error?.current || 'DOWNLOAD_INTERRUPTED' : undefined,
             transport: 'chrome-download',
@@ -951,8 +964,15 @@ const messageRegistry = createBackgroundMessageRegistry({
         if (!isRecord(item) || typeof item.url !== 'string') continue
         recordNetworkObserverStat('contentRecordsReceived')
         const startedAtMs = typeof item.startedAtMs === 'number' ? item.startedAtMs : undefined
+        // CR-01: Never attribute content-script requests initiated before an org switch to the new organization.
+        if (isBeforeLastOrgSwitch(startedAtMs)) continue
         const rawCtx = bgNetContext.matchTabContext(tabId, startedAtMs)
-        const ctx = rawCtx?.workflowId ? { ...rawCtx, workflowId: resolveCanonicalWorkflowId(rawCtx.workflowId) } : rawCtx
+        const scopedCtx = rawCtx?.workflowId ? { ...rawCtx, workflowId: resolveCanonicalWorkflowId(rawCtx.workflowId) } : rawCtx
+        const preSwitchUnscoped =
+          !scopedCtx?.runId && !scopedCtx?.actor && isBeforeLastActorSwitch(startedAtMs)
+        const ctx = captureNetworkObservationSnapshot(
+          preSwitchUnscoped ? { ...(scopedCtx ?? {}), actorUnresolved: true } : scopedCtx,
+        )
         const obs: RawNetworkObservation = {
           method: typeof item.method === 'string' ? item.method : 'GET',
           url: item.url,

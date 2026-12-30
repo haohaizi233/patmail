@@ -1,6 +1,7 @@
 import type { TelemetryEventInput } from '../contracts/events'
 import type { ActiveDiagnosticPolicy, TelemetryPolicyV1 } from '../policy/contracts'
 import { DEFAULT_NETWORK_REQUESTS_POLICY, DEFAULT_RUNTIME_POLICY } from '../policy/contracts'
+import { matchesExcludedHost } from '../network/host-match'
 import { detectContainsSensitiveContent } from '../redaction/sanitizer'
 
 export type CollectionDecisionReason =
@@ -19,6 +20,8 @@ export interface CollectionDecision {
   readonly reason: CollectionDecisionReason
   readonly policyRevision: number
   readonly diagnosticSessionId?: string
+  readonly sampleRate?: number
+  readonly samplingMode?: 'full' | 'sampled' | 'forced_error' | 'forced_slow' | 'diagnostic'
 }
 
 export interface CollectionContext {
@@ -244,12 +247,7 @@ export class DefaultCollectionGate implements CollectionGate {
       }
       const apiHost = typeof event.attributes?.apiHost === 'string' ? event.attributes.apiHost.toLowerCase() : ''
       if (apiHost && netPolicy.excludeHosts.length > 0) {
-        const excluded = netPolicy.excludeHosts.some(pattern => {
-          const p = pattern.trim().toLowerCase()
-          if (!p) return false
-          if (p.startsWith('*.')) return apiHost === p.slice(2) || apiHost.endsWith(p.slice(1))
-          return apiHost === p
-        })
+        const excluded = netPolicy.excludeHosts.some(pattern => matchesExcludedHost(apiHost, pattern))
         if (excluded) {
           this.blockedByEventCount += 1
           return { allowed: false, reason: 'event-disabled', policyRevision: revision }
@@ -264,9 +262,18 @@ export class DefaultCollectionGate implements CollectionGate {
         event.eventType.endsWith('.failed') ||
         event.eventType.endsWith('.timeout') ||
         event.eventType.endsWith('.interrupted')
-      if (!isSlow && !isError && !(diag.state === 'active' && diag.policy?.httpStatus)) {
-        const rate = wfOverride?.sampleRate ?? netPolicy.sampleRate
-        if (rate < 1) {
+      const rate = wfOverride?.sampleRate ?? netPolicy.sampleRate
+      const diagActive = diag.state === 'active' && Boolean(diag.policy?.httpStatus)
+      let samplingMode: CollectionDecision['samplingMode'] = 'full'
+      if (rate < 1) {
+        if (isError) {
+          samplingMode = 'forced_error'
+        } else if (isSlow) {
+          samplingMode = 'forced_slow'
+        } else if (diagActive) {
+          samplingMode = 'diagnostic'
+        } else {
+          samplingMode = 'sampled'
           const roll = context.sampleRoll ?? deterministicRoll(event, this.random)
           if (rate <= 0 || roll >= rate) {
             this.blockedBySamplingCount += 1
@@ -279,6 +286,8 @@ export class DefaultCollectionGate implements CollectionGate {
         allowed: true,
         reason: 'allowed',
         policyRevision: revision,
+        sampleRate: rate,
+        samplingMode,
         ...(diag.state === 'active' && diag.policy ? { diagnosticSessionId: diag.policy.sessionId } : {}),
       }
     }
