@@ -10,7 +10,7 @@ import { createOceanSelectors } from '../../../scripts/architecture/knowledge-oc
 import { buildRuntimeOverlay } from '../../../scripts/architecture/knowledge-ocean/ocean-runtime-adapter.mjs'
 import { diffKnowledgeOceanSnapshots } from '../../../scripts/architecture/knowledge-ocean/ocean-diff.mjs'
 import { computeSnapshotDigest } from '../../../scripts/architecture/knowledge-ocean/ocean-schema.mjs'
-import { resolveWorkflowQueryId } from '../../../scripts/architecture/knowledge-ocean/ocean-cli.mjs'
+import { publishValidatedSnapshot, resolveWorkflowQueryId } from '../../../scripts/architecture/knowledge-ocean/ocean-cli.mjs'
 import { renderInventoryCsv, renderMarkdownReport } from '../../../scripts/architecture/knowledge-ocean/ocean-report.mjs'
 import type { FixtureMetadataInput } from '../../../scripts/architecture/knowledge-ocean/ocean-metadata-loader.mjs'
 
@@ -93,6 +93,20 @@ describe('Phase 14.0-R Knowledge Ocean Regressions (R1–R7)', () => {
     ).toEqual([])
     const hagueImpact = selectors.getImpact('parser:src/background/hague-offline-pdf.ts#printOfflineHague')
     expect(hagueImpact.workflows).toEqual(['workflow:hague'])
+    expect(
+      realSnap.graph.edges.some(
+        e => e.kind === 'handledBy' && e.from === 'bridge:channel:patmail-telemetry' && e.to === 'module:src/shared/guards.ts',
+      ),
+    ).toBe(false)
+    const lawPaths = selectors.explainPath('workflow:lawArticleRemarks', 'parser:src/customer/xlsx-table.ts#readXlsxSheets', {
+      maxDepth: 6,
+      maxPaths: 5,
+    })
+    expect(lawPaths.paths.length).toBeGreaterThan(0)
+    for (const p of lawPaths.paths) {
+      expect(p.edges.every(e => e.kind !== 'contains')).toBe(true)
+      expect(p.edges[p.edges.length - 1]?.kind).toBe('calls')
+    }
     expect(selectors.explainPath('workflow:publicationIntake', 'bridge:ReadHagueCase', { maxDepth: 4, maxPaths: 2 }).paths).toEqual([])
   })
 
@@ -377,5 +391,96 @@ describe('Phase 14.0-R Knowledge Ocean Regressions (R1–R7)', () => {
     const overlayRes = validateRuntimeOverlay(badOverlay)
     expect(overlayRes.ok).toBe(false)
     expect(overlayRes.errors.some(e => e.code === 'MISSING_OVERLAY_COVERAGE')).toBe(true)
+  })
+
+  it('CR follow-up: covers fs-walk symlink dir/cycle, failed publish preservation, CLI migration output, destructured exports, JSON AST lines, and strict schema types', async () => {
+    // 1) fs-walk symlinked directory and circular directory symlink safety
+    const fsTmp = makeTempDir('ocean-fswalk-')
+    const fsExt = join(fsTmp, 'patmail-extension')
+    put(join(fsExt, 'package.json'), '{"name":"fx","version":"1.0.0"}')
+    put(join(fsExt, 'tsconfig.json'), '{"compilerOptions":{"baseUrl":"."}}')
+    put(join(fsExt, 'src/page.ts'), "import { fromDir } from './real/dir'\nfromDir()\n")
+    put(join(fsExt, 'src/real/dir/index.ts'), 'export function fromDir() { return 1 }\n')
+    let dirLinkCreated = false
+    try {
+      symlinkSync(join(fsExt, 'src/real'), join(fsExt, 'src/linked-real'), 'junction')
+      symlinkSync(join(fsExt, 'src'), join(fsExt, 'src/real/cycle'), 'junction')
+      dirLinkCreated = true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (code !== 'EPERM' && code !== 'EACCES') throw error
+    }
+    const fsSnap = await buildKnowledgeOceanSnapshot({
+      repoRoot: fsTmp,
+      extensionRoot: fsExt,
+      fixtureMetadata: makeFixtureMeta(),
+    })
+    expect(fsSnap.manifest.scope.rootMode).toBe('fs-walk')
+    if (dirLinkCreated) {
+      expect(fsSnap.graph.nodes.some(n => n.id === 'module:src/linked-real/dir/index.ts')).toBe(true)
+    }
+
+    // 2) Failed publish preserves previously valid snapshot byte-for-byte
+    const pubDir = join(fsTmp, 'published')
+    put(join(fsExt, 'src/a.ts'), 'export const { foo } = { foo: 1 }\n')
+    put(join(fsExt, 'src/barrel.ts'), "export * from './a'\n")
+    put(join(fsExt, 'src/page.ts'), "import { foo } from './barrel'\nfoo()\n")
+    const validSnap = await buildKnowledgeOceanSnapshot({
+      repoRoot: fsTmp,
+      extensionRoot: fsExt,
+      fixtureMetadata: makeFixtureMeta(),
+    })
+    expect(validSnap.graph.edges.some(e => e.kind === 'calls' && e.to === 'symbol:src/a.ts#foo')).toBe(true)
+    // Verify JSON AST line index works when workflowId appears before metrics
+    const validMetricEv = validSnap.evidence.find(e => e.sourceKind === 'measurement-catalog')
+    expect(validMetricEv?.jsonPointer).toBe('/workflows/0/metrics/0')
+    expect(validMetricEv?.lineStart).toBeGreaterThan(1)
+
+    const okPub = publishValidatedSnapshot(validSnap, pubDir)
+    expect(okPub.ok).toBe(true)
+    const beforeManifest = readFileSync(join(pubDir, 'manifest.json'), 'utf8')
+
+    const brokenPublishSnap = structuredClone(validSnap)
+    brokenPublishSnap.manifest.coverage.failedFiles = 1
+    const failPub = publishValidatedSnapshot(brokenPublishSnap, pubDir)
+    expect(failPub.ok).toBe(false)
+    expect(readFileSync(join(pubDir, 'manifest.json'), 'utf8')).toBe(beforeManifest)
+
+    // 3) CLI query workflow qihu360Proposal returns resolvedMigration and report separates aliases vs migrations
+    const realDir = join(fsTmp, 'real-snap')
+    writeKnowledgeOceanSnapshot(realSnap, realDir)
+    const qRes = runCli('query', 'workflow', 'qihu360Proposal', '--in', realDir, '--json')
+    expect(qRes.status).toBe(0)
+    const parsedQuery = JSON.parse(qRes.stdout) as {
+      workflowId: string
+      resolvedMigration?: { legacyWorkflowId: string; canonicalWorkflowId: string; canonicalMetricId: string; unit: string }
+    }
+    expect(parsedQuery.workflowId).toBe('workflow:qihu360Workspace')
+    expect(parsedQuery.resolvedMigration?.legacyWorkflowId).toBe('qihu360Proposal')
+    expect(parsedQuery.resolvedMigration?.canonicalWorkflowId).toBe('qihu360Workspace')
+    expect(parsedQuery.resolvedMigration?.canonicalMetricId).toBeTruthy()
+    expect(parsedQuery.resolvedMigration?.unit).toBeTruthy()
+
+    const md = renderMarkdownReport(realSnap)
+    expect(md).toContain('展示别名（legacyAliases）')
+    expect(md).toContain('历史迁移映射（legacyWorkflowMigrations）')
+
+    // 4) Strict schema field-type rejections
+    const badNodeTypes = structuredClone(validSnap)
+    ;(badNodeTypes.graph.nodes[0] as unknown as Record<string, unknown>).measurementVersion = '1'
+    ;(badNodeTypes.graph.nodes[0] as unknown as Record<string, unknown>).legacyMigrations = [{ legacyWorkflowId: 'old', extra: true }]
+    const badEdgeTypes = structuredClone(badNodeTypes)
+    ;(badEdgeTypes.graph.edges[0] as unknown as Record<string, unknown>).lazy = 'yes'
+    const nodeTypeRes = validateKnowledgeOceanSnapshot(badEdgeTypes)
+    expect(nodeTypeRes.errors.some(e => e.code === 'INVALID_NODE_FIELD_TYPE')).toBe(true)
+    expect(nodeTypeRes.errors.some(e => e.code === 'INVALID_LEGACY_MIGRATION')).toBe(true)
+    expect(nodeTypeRes.errors.some(e => e.code === 'INVALID_EDGE_FIELD_TYPE')).toBe(true)
+
+    const badOverlayTypes = buildRuntimeOverlay(validSnap, [])
+    ;(badOverlayTypes as unknown as Record<string, unknown>).visits = [{ scopeVisitKey: 123 }]
+    ;(badOverlayTypes as unknown as Record<string, unknown>).bindings = [{ bindingStatus: 'mapped', offsetStartMs: 0, offsetEndMs: 1 }]
+    const overlayTypeRes = validateRuntimeOverlay(badOverlayTypes)
+    expect(overlayTypeRes.errors.some(e => e.code === 'INVALID_VISIT_ENTRY')).toBe(true)
+    expect(overlayTypeRes.errors.some(e => e.code === 'INVALID_BINDING_ENTRY')).toBe(true)
   })
 })
