@@ -197,7 +197,7 @@ def query_network_apis(
             ),
             tuple([scope.organization_id, *NETWORK_TERMINAL_EVENT_TYPES, *dept_params, *facet_params, *time_params]),
         )
-        wf_facets = [
+        wf_facets: list[dict[str, Any]] = [
             {
                 "workflowId": str(_row_to_dict(rw).get("wf_key") or "__unscoped__"),
                 "count": int(_row_to_dict(rw).get("cnt") or 0),
@@ -218,7 +218,7 @@ def query_network_apis(
             ),
             tuple([scope.organization_id, *NETWORK_TERMINAL_EVENT_TYPES, *dept_params, *base_params, *time_params]),
         )
-        host_facets_sql = [
+        host_facets_sql: list[dict[str, Any]] = [
             {
                 "host": str(_row_to_dict(rw).get("host_key") or "unknown"),
                 "count": int(_row_to_dict(rw).get("cnt") or 0),
@@ -238,7 +238,7 @@ def query_network_apis(
             ),
             tuple([scope.organization_id, *NETWORK_TERMINAL_EVENT_TYPES, *dept_params, *base_params, *time_params]),
         )
-        transport_facets_sql = [
+        transport_facets_sql: list[dict[str, Any]] = [
             {
                 "transport": str(_row_to_dict(rw).get("tr_key") or "unknown"),
                 "count": int(_row_to_dict(rw).get("cnt") or 0),
