@@ -1851,9 +1851,7 @@ class Database:
                     continue
                 if not isinstance(attrs, dict):
                     continue
-                api_host, api_path, api_action, http_method, http_status, transport = extract_network_columns(
-                    ev_type, attrs
-                )
+                api_host, api_path, api_action, http_method, http_status, transport = extract_network_columns(ev_type, attrs)
                 if any(v is not None for v in (api_host, api_path, api_action, http_method, http_status, transport)):
                     cur.execute(
                         self.adapt_sql(
@@ -1912,9 +1910,7 @@ def extract_network_columns(
         api_action = None
 
     raw_method = attrs.get("httpMethod")
-    http_method: str | None = (
-        raw_method.strip().upper()[:16] if isinstance(raw_method, str) and raw_method.strip() else None
-    )
+    http_method: str | None = raw_method.strip().upper()[:16] if isinstance(raw_method, str) and raw_method.strip() else None
 
     raw_status = attrs.get("httpStatus")
     http_status: int | None = None

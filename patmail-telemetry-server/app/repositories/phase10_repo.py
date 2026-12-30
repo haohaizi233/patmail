@@ -61,6 +61,21 @@ def _default_policy_body(policy_id: str = "enterprise-default") -> dict[str, Any
     }
 
 
+def _normalize_policy_collection(policy: dict[str, Any]) -> dict[str, Any]:
+    col = policy.get("collection")
+    if not isinstance(col, dict):
+        col = {}
+        policy["collection"] = col
+    default_net = _default_policy_body()["collection"]["networkRequests"]
+    raw_net = col.get("networkRequests")
+    if not isinstance(raw_net, dict):
+        col["networkRequests"] = dict(default_net)
+    else:
+        for k, v in default_net.items():
+            raw_net.setdefault(k, list(v) if isinstance(v, list) else v)
+    return policy
+
+
 def _parse_window_minutes(hhmm: str) -> int:
     h, m = hhmm.split(":")
     return int(h) * 60 + int(m)
@@ -332,7 +347,7 @@ class Phase10Repository:
             versions = []
             for r in cur.fetchall():
                 d = _row_to_dict(r)
-                d["policy"] = json.loads(str(d.pop("policy_json")))
+                d["policy"] = _normalize_policy_collection(json.loads(str(d.pop("policy_json"))))
                 versions.append(d)
         return {"policies": policies, "versions": versions}
 
@@ -352,7 +367,7 @@ class Phase10Repository:
             row = cur.fetchone()
             if row:
                 rec = _row_to_dict(row)
-                policy: dict[str, Any] = json.loads(str(rec["policy_json"]))
+                policy: dict[str, Any] = _normalize_policy_collection(json.loads(str(rec["policy_json"])))
                 target_rev = int(rec["revision"])
             else:
                 policy = _default_policy_body()

@@ -2677,6 +2677,7 @@ class AnalyticsRepository:
             date_to=date_to,
             timezone=timezone,
             workflow_id=workflow_id,
+            extension_version=extension_version,
             include_unscoped=False,
             include_bridge_rpc=False,
             limit=30,
@@ -2716,6 +2717,7 @@ class AnalyticsRepository:
         date_to: str | None = None,
         timezone: str | None = None,
         workflow_id: str | None = None,
+        extension_version: str | None = None,
         api_host: str | None = None,
         transport: str | None = None,
         status_class: str | None = None,
@@ -2759,7 +2761,35 @@ class AnalyticsRepository:
                     extra_params.append(workflow_id)
             elif not include_unscoped:
                 extra_sql += " AND te.workflow_id IS NOT NULL AND TRIM(te.workflow_id) != ''"
+            if extension_version and extension_version.strip():
+                extra_sql += " AND te.extension_version = ?"
+                extra_params.append(extension_version.strip())
 
+            max_scan_rows = 20000
+            ea_join = (
+                "LEFT JOIN event_attributions ea ON ea.organization_id = te.organization_id AND ea.event_id = te.event_id "
+                if scope.restrict_departments
+                else ""
+            )
+            slow_threshold_ms = 3000
+            cur.execute(
+                self.db.adapt_sql(
+                    "SELECT policy_json FROM telemetry_policy_versions "
+                    "WHERE organization_id = ? AND policy_id = 'enterprise-default' AND status = 'published' "
+                    "ORDER BY revision DESC LIMIT 1"
+                ),
+                (scope.organization_id,),
+            )
+            pol_row = cur.fetchone()
+            if pol_row is not None:
+                try:
+                    pol_raw = pol_row["policy_json"] if hasattr(pol_row, "keys") else pol_row[0]
+                    pol_obj = _json.loads(str(pol_raw)) if pol_raw else {}
+                    raw_slow = (pol_obj.get("collection") or {}).get("networkRequests", {}).get("slowThresholdMs")
+                    if isinstance(raw_slow, (int, float)) and not isinstance(raw_slow, bool):
+                        slow_threshold_ms = max(100, min(300000, int(raw_slow)))
+                except Exception:
+                    slow_threshold_ms = 3000
             cur.execute(
                 self.db.adapt_sql(
                     "SELECT te.event_id, te.event_type, te.severity, te.occurred_at, te.installation_id, "
@@ -2767,13 +2797,15 @@ class AnalyticsRepository:
                     "te.api_host, te.api_path, te.api_action, te.http_method, te.http_status, te.transport, "
                     "te.attributes_json "
                     "FROM telemetry_events te "
-                    "LEFT JOIN event_attributions ea ON ea.organization_id = te.organization_id AND ea.event_id = te.event_id "
+                    f"{ea_join}"
                     f"WHERE te.organization_id = ? AND te.event_type IN ({ph}){dept_sql}{extra_sql}{time_sql} "
-                    "ORDER BY te.occurred_at_us DESC LIMIT 20000"
+                    f"ORDER BY te.occurred_at_us DESC LIMIT {max_scan_rows + 1}"
                 ),
                 tuple([scope.organization_id, *NETWORK_TERMINAL_EVENT_TYPES, *dept_params, *extra_params, *time_params]),
             )
-            raw_rows = [_row_to_dict(r) for r in cur.fetchall()]
+            fetched_rows = [_row_to_dict(r) for r in cur.fetchall()]
+            truncated = len(fetched_rows) > max_scan_rows
+            raw_rows = fetched_rows[:max_scan_rows]
 
         norm_host_filter = api_host.strip().lower() if api_host and api_host.strip() else None
         norm_transport_filter = transport.strip().lower() if transport and transport.strip() else None
@@ -2814,9 +2846,7 @@ class AnalyticsRepository:
             status_val = r.get("http_status")
             transport_val = r.get("transport")
             if host_val is None and path_val is None and transport_val is None:
-                host_val, path_val, action_val, method_val, status_val, transport_val = extract_network_columns(
-                    ev_type, attrs
-                )
+                host_val, path_val, action_val, method_val, status_val, transport_val = extract_network_columns(ev_type, attrs)
 
             eff_transport = str(transport_val or "unknown").strip()
             if not include_bridge_rpc and eff_transport == "extension-bridge":
@@ -2826,7 +2856,9 @@ class AnalyticsRepository:
             eff_path = str(path_val or "/").strip()
             eff_action = str(action_val or "").strip()
             eff_method = str(method_val or ("GET" if eff_transport == "chrome-download" else "POST")).upper()
-            eff_status: int | None = int(status_val) if isinstance(status_val, (int, float)) and not isinstance(status_val, bool) else None
+            eff_status: int | None = (
+                int(status_val) if isinstance(status_val, (int, float)) and not isinstance(status_val, bool) else None
+            )
             eff_req_kind = str(attrs.get("requestKind") or "").strip() or None
 
             wf_raw = str(r.get("workflow_id") or "").strip()
@@ -2884,7 +2916,7 @@ class AnalyticsRepository:
             dur_val: float | None = float(dur_raw) if dur_raw is not None else None
             if dur_val is not None:
                 all_durations.append(dur_val)
-                if dur_val >= 3000:
+                if dur_val >= slow_threshold_ms:
                     total_slow += 1
 
             total_requests += 1
@@ -3004,7 +3036,7 @@ class AnalyticsRepository:
         elif sort_key == "p95":
             items.sort(key=lambda x: (-(x["p95DurationMs"] or -1.0), -x["totalCount"]))
         elif sort_key == "lastseen":
-            items.sort(key=lambda x: (x["lastSeenAt"] or ""), reverse=True)
+            items.sort(key=lambda x: x["lastSeenAt"] or "", reverse=True)
         else:
             items.sort(key=lambda x: (-x["failedCount"], -x["totalCount"], x["apiHost"], x["apiPath"]))
 
@@ -3020,6 +3052,7 @@ class AnalyticsRepository:
                 "from": date_from,
                 "to": date_to,
                 "workflowId": workflow_id,
+                "extensionVersion": extension_version,
                 "apiHost": norm_host_filter,
                 "transport": norm_transport_filter,
                 "statusClass": norm_status_class,
@@ -3028,6 +3061,9 @@ class AnalyticsRepository:
                 "includeUnscoped": bool(include_unscoped),
                 "includeBridgeRpc": bool(include_bridge_rpc),
             },
+            "truncated": truncated,
+            "sampledRowCount": len(raw_rows),
+            "maxScanRows": max_scan_rows,
             "summary": {
                 "totalRequests": total_requests,
                 "successCount": total_success,
@@ -3041,12 +3077,12 @@ class AnalyticsRepository:
                 "p50DurationMs": round(percentile(all_durations, 50), 1) if all_durations else None,
                 "p95DurationMs": round(percentile(all_durations, 95), 1) if all_durations else None,
                 "slowCount": total_slow,
+                "slowThresholdMs": slow_threshold_ms,
             },
             "facets": {
                 "hosts": sorted(host_facets.values(), key=lambda x: (-x["count"], x["host"]))[:100],
                 "transports": [
-                    {"transport": k, "count": v}
-                    for k, v in sorted(transport_facets.items(), key=lambda kv: (-kv[1], kv[0]))
+                    {"transport": k, "count": v} for k, v in sorted(transport_facets.items(), key=lambda kv: (-kv[1], kv[0]))
                 ],
                 "workflows": sorted(workflow_facets.values(), key=lambda x: (-x["count"], x["workflowId"]))[:100],
             },

@@ -1287,6 +1287,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         principal: AuthPrincipal = Depends(require_permission("runs:read")),
         department_id: str | None = Query(default=None, alias="departmentId"),
         workflow_id: str | None = Query(default=None, alias="workflowId"),
+        extension_version: str | None = Query(default=None, alias="extensionVersion"),
         api_host: str | None = Query(default=None, alias="apiHost"),
         transport: str | None = Query(default=None),
         status_class: str | None = Query(default=None, alias="statusClass"),
@@ -1307,6 +1308,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {
                     "departmentId",
                     "workflowId",
+                    "extensionVersion",
                     "apiHost",
                     "transport",
                     "statusClass",
@@ -1330,6 +1332,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 scope,
                 {
                     "workflowId": workflow_id,
+                    "extensionVersion": extension_version,
                     "apiHost": api_host,
                     "transport": transport,
                     "statusClass": status_class,
@@ -1350,6 +1353,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     date_to=date_to,
                     timezone=timezone,
                     workflow_id=workflow_id,
+                    extension_version=extension_version,
                     api_host=api_host,
                     transport=transport,
                     status_class=status_class,

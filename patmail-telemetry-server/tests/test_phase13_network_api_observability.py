@@ -328,11 +328,69 @@ def test_dynamic_network_api_discovery_filtering_and_rbac(tmp_path: Path) -> Non
         res = client.get("/api/v1/analytics/network-apis", headers=admin_headers)
         assert res.status_code == 200, res.text
         body = res.json()
+        assert body["truncated"] is False
+        assert body["sampledRowCount"] == 5
+        assert body["maxScanRows"] == 20000
+        assert body["summary"]["slowThresholdMs"] == 3000
+        assert body["summary"]["slowCount"] == 1
         assert body["summary"]["totalRequests"] == 4
+
+        # Dynamic slowThresholdMs from active published policy (e.g. 500ms -> 850ms + 4200ms are slow)
+        pd = client.post(
+            "/api/v1/policies/draft",
+            headers=admin_headers,
+            json={
+                "policyId": "enterprise-default",
+                "collection": {
+                    "enabled": True,
+                    "networkRequests": {"enabled": True, "sampleRate": 1.0, "recordUnscoped": True, "slowThresholdMs": 500},
+                },
+            },
+        )
+        assert pd.status_code == 200, pd.text
+        pub_res = client.post(
+            "/api/v1/policies/enterprise-default/publish",
+            headers=admin_headers,
+            json={"revision": pd.json()["revision"]},
+        )
+        assert pub_res.status_code == 200, pub_res.text
+        app.state.analytics_cache.clear()
+        res_slow = client.get("/api/v1/analytics/network-apis", headers=admin_headers)
+        assert res_slow.status_code == 200
+        assert res_slow.json()["summary"]["slowThresholdMs"] == 500
+        assert res_slow.json()["summary"]["slowCount"] == 2
+
+        # Legacy policy revision without networkRequests still normalizes defaults on read
+        with app.state.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO telemetry_policy_versions "
+                "(organization_id, policy_id, revision, status, etag, policy_json, created_by, created_at, published_at) "
+                "VALUES ('org-test', 'enterprise-default', 99, 'published', '\"legacy-99\"', "
+                "'{\"schemaVersion\":1,\"policyId\":\"enterprise-default\",\"revision\":99,\"collection\":{\"enabled\":true}}', "
+                "'admin', ?, ?)",
+                (t1, t1),
+            )
+        eff = client.get("/api/v1/telemetry/policies/effective", headers=inst_headers)
+        assert eff.status_code == 200, eff.text
+        assert eff.json()["collection"]["networkRequests"]["enabled"] is True
+        assert eff.json()["collection"]["networkRequests"]["slowThresholdMs"] == 3000
+        pol_list = client.get("/api/v1/policies", headers=admin_headers)
+        assert pol_list.status_code == 200
+        rev99 = next(v for v in pol_list.json()["versions"] if v["revision"] == 99)
+        assert rev99["policy"]["collection"]["networkRequests"]["slowThresholdMs"] == 3000
         assert body["summary"]["failedCount"] == 1
         assert body["summary"]["uniqueHosts"] == 3
         hosts = {h["host"] for h in body["facets"]["hosts"]}
         assert hosts == {"new-vendor.example.com", "www.pbc.gov.cn", "api.xiaomimimo.com"}
+
+        # extensionVersion filter works dynamically
+        res_ver_hit = client.get("/api/v1/analytics/network-apis?extensionVersion=2.0.0", headers=admin_headers)
+        assert res_ver_hit.status_code == 200
+        assert res_ver_hit.json()["summary"]["totalRequests"] == 4
+        res_ver_miss = client.get("/api/v1/analytics/network-apis?extensionVersion=9.9.9", headers=admin_headers)
+        assert res_ver_miss.status_code == 200
+        assert res_ver_miss.json()["summary"]["totalRequests"] == 0
 
         # First item sorted by errors DESC is the failing vendor endpoint
         top = body["items"][0]
@@ -344,16 +402,12 @@ def test_dynamic_network_api_discovery_filtering_and_rbac(tmp_path: Path) -> Non
         assert top["sampleRun"]["runId"] == "run_s99"
 
         # includeUnscoped=false drops www.pbc.gov.cn
-        res_scoped = client.get(
-            "/api/v1/analytics/network-apis?includeUnscoped=false", headers=admin_headers
-        )
+        res_scoped = client.get("/api/v1/analytics/network-apis?includeUnscoped=false", headers=admin_headers)
         assert res_scoped.status_code == 200
         assert all(i["apiHost"] != "www.pbc.gov.cn" for i in res_scoped.json()["items"])
 
         # includeBridgeRpc=true surfaces extension-bridge
-        res_bridge = client.get(
-            "/api/v1/analytics/network-apis?includeBridgeRpc=true", headers=admin_headers
-        )
+        res_bridge = client.get("/api/v1/analytics/network-apis?includeBridgeRpc=true", headers=admin_headers)
         assert res_bridge.status_code == 200
         assert any(i["transport"] == "extension-bridge" for i in res_bridge.json()["items"])
 
