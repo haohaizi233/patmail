@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://patmail.local/schemas/knowledge-ocean/evidence.schema.json",
+  "title": "PatMail Knowledge Ocean Evidence v1",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "required": ["id", "sourceKind", "repoRelativePath", "symbol", "lineStart", "lineEnd", "extractor"],
+    "properties": {
+      "id": { "type": "string", "pattern": "^ev:[a-f0-9]{12}$" },
+      "sourceKind": { "type": "string" },
+      "repoRelativePath": { "type": "string" },
+      "symbol": { "type": "string" },
+      "lineStart": { "type": "integer", "minimum": 1 },
+      "lineEnd": { "type": "integer", "minimum": 1 },
+      "extractor": { "type": "string" },
+      "jsonPointer": { "type": "string" }
+    },
+    "additionalProperties": false
+  }
+}

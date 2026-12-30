@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://patmail.local/schemas/knowledge-ocean/runtime-overlay.schema.json",
+  "title": "PatMail Knowledge Ocean Runtime Overlay v1",
+  "type": "object",
+  "required": ["schemaVersion", "staticGraphDigest", "timeRange", "sampled", "truncated", "coverage", "runs", "bindings"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "staticGraphDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "timeRange": {
+      "type": "object",
+      "required": ["from", "to"],
+      "properties": {
+        "from": { "type": ["string", "null"] },
+        "to": { "type": ["string", "null"] }
+      }
+    },
+    "sampled": { "type": "boolean" },
+    "truncated": { "type": "boolean" },
+    "accessState": { "type": "string" },
+    "coverage": { "type": "object" },
+    "runs": { "type": "array" },
+    "bindings": { "type": "array" }
+  }
+}

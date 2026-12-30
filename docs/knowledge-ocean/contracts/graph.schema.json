@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://patmail.local/schemas/knowledge-ocean/graph.schema.json",
+  "title": "PatMail Knowledge Ocean Graph v1",
+  "type": "object",
+  "required": ["nodes", "edges"],
+  "properties": {
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "label", "provenance", "evidenceIds"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "workflow",
+              "entry",
+              "capability",
+              "module",
+              "symbol",
+              "parser",
+              "rule",
+              "bridgeMessage",
+              "system",
+              "httpOperation",
+              "metric",
+              "externalPackage",
+              "runtimeBoundary"
+            ]
+          },
+          "label": { "type": "string" },
+          "provenance": { "type": "string" },
+          "evidenceIds": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+          "workflowId": { "type": "string" },
+          "categoryId": { "type": "string" },
+          "source": { "type": "string" },
+          "aliases": { "type": "array", "items": { "type": "string" } },
+          "entryType": { "type": "string" },
+          "capabilityId": { "type": "string" },
+          "layer": { "type": "string" },
+          "repoRelativePath": { "type": "string" },
+          "symbol": { "type": "string" },
+          "roles": { "type": "array", "items": { "type": "string" } },
+          "metricId": { "type": "string" },
+          "unit": { "type": "string" },
+          "measurementVersion": { "type": "integer", "minimum": 1 },
+          "systemId": { "type": "string" },
+          "httpMethod": { "type": "string" },
+          "pathTemplate": { "type": "string" },
+          "action": { "type": "string" },
+          "transport": { "type": "string" },
+          "callsiteCount": { "type": "integer", "minimum": 1 },
+          "boundaryId": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "from", "to", "kind", "basis", "resolution", "evidenceIds"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "from": { "type": "string", "minLength": 1 },
+          "to": { "type": "string", "minLength": 1 },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "opensEntry",
+              "requires",
+              "loads",
+              "imports",
+              "importsType",
+              "reExports",
+              "calls",
+              "dispatches",
+              "handledBy",
+              "requests",
+              "measuredBy",
+              "contains",
+              "observed",
+              "crossesBoundary"
+            ]
+          },
+          "basis": { "type": "string" },
+          "resolution": { "type": "string", "enum": ["confirmed", "conditional", "candidate", "unresolved"] },
+          "evidenceIds": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+          "branch": { "type": "string" },
+          "lazy": { "type": "boolean" },
+          "qualifier": { "type": "string" },
+          "callsiteCount": { "type": "integer", "minimum": 1 }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

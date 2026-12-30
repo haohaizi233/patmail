@@ -1,0 +1,32 @@
+{
+  "nodes": [
+    {
+      "id": "workflow:alphaFlow",
+      "kind": "workflow",
+      "label": "Alpha 工作流",
+      "provenance": "registry",
+      "evidenceIds": ["ev:0123456789ab"],
+      "workflowId": "alphaFlow"
+    },
+    {
+      "id": "entry:alphaFlow",
+      "kind": "entry",
+      "label": "Alpha 入口",
+      "provenance": "registry",
+      "evidenceIds": ["ev:0123456789ab"],
+      "workflowId": "alphaFlow",
+      "entryType": "tool"
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge:opensEntry:workflow:alphaFlow->entry:alphaFlow",
+      "from": "workflow:alphaFlow",
+      "to": "entry:alphaFlow",
+      "kind": "opensEntry",
+      "basis": "registry",
+      "resolution": "confirmed",
+      "evidenceIds": ["ev:0123456789ab"]
+    }
+  ]
+}

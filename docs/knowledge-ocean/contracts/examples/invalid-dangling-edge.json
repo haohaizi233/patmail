@@ -1,0 +1,22 @@
+{
+  "nodes": [
+    {
+      "id": "workflow:alphaFlow",
+      "kind": "workflow",
+      "label": "Alpha 工作流",
+      "provenance": "registry",
+      "evidenceIds": ["ev:0123456789ab"]
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge:dangling",
+      "from": "workflow:alphaFlow",
+      "to": "module:src/missing.ts",
+      "kind": "imports",
+      "basis": "static-ast",
+      "resolution": "confirmed",
+      "evidenceIds": ["ev:missing00000"]
+    }
+  ]
+}

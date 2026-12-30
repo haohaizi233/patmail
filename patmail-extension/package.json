@@ -78,7 +78,12 @@
     "docs:audit": "node scripts/docs/docs-audit.mjs",
     "observability:catalog:generate": "node scripts/ci/generate-measurement-catalog.mjs",
     "observability:catalog:check": "node scripts/ci/generate-measurement-catalog.mjs --check",
-    "observability:catalog:diff": "node scripts/ci/generate-measurement-catalog.mjs --diff"
+    "observability:catalog:diff": "node scripts/ci/generate-measurement-catalog.mjs --diff",
+    "ocean:scan": "node scripts/architecture/knowledge-ocean/ocean-cli.mjs scan",
+    "ocean:check": "node scripts/architecture/knowledge-ocean/ocean-cli.mjs check",
+    "ocean:test": "vitest run tests/architecture/knowledge-ocean",
+    "ocean:query": "node scripts/architecture/knowledge-ocean/ocean-cli.mjs query",
+    "ocean:diff": "node scripts/architecture/knowledge-ocean/ocean-cli.mjs diff"
   },
   "dependencies": {
     "@babel/parser": "^8.1.6",

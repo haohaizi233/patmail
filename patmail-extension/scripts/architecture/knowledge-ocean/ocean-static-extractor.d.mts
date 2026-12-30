@@ -1,0 +1,57 @@
+export interface ExtractedCall {
+  fromFile: string
+  toFile: string
+  symbol: string
+  line: number
+  conditional: boolean
+  branch?: string
+}
+
+export interface ExtractedBridgeCall {
+  fromFile: string
+  rawWorkflowId: string
+  targetMode?: string
+  line: number
+}
+
+export interface ExtractedHttpOp {
+  fromFile: string
+  line: number
+  systemId: string
+  method: string
+  pathTemplate: string
+  action: string
+  transport: string
+  conditional: boolean
+  branch?: string
+}
+
+export interface ExtractedUnresolved {
+  code: string
+  file: string
+  line: number
+  reason: string
+}
+
+export interface StaticSemanticsResult {
+  baseInventory: unknown
+  moduleMeta: Map<string, unknown>
+  calls: ExtractedCall[]
+  bridgeCalls: ExtractedBridgeCall[]
+  httpOps: ExtractedHttpOp[]
+  unresolved: ExtractedUnresolved[]
+  toolPageBindings: Map<string, { file: string; line: number }>
+  workflowEntryBindings: Map<string, { file: string; line: number; component: string }>
+  catalogDefaultEntry: { file: string; line: number; sourceFile: string } | null
+  catalogBranchBindings: Map<string, { file: string; line: number; sourceFile: string; branch: string }>
+  messageTypesDispatched: Array<{ fromFile: string; messageType: string; line: number; boundary: string }>
+  messageHandlers: Array<{ file: string; messageType: string; line: number }>
+  channelDispatches: Array<{ fromFile: string; channelConst: string; channelValue: string; line: number; boundary: string }>
+  channelHandlers: Array<{ file: string; channelConst: string; channelValue: string; line: number; usesPageWorld: boolean }>
+  backgroundHandlers: Array<{ file: string; handler: string; line: number }>
+  walUsages: Array<{ file: string; symbol: string; line: number }>
+  parseFailures: Array<{ file: string; reason: string }>
+  durationMs: number
+}
+
+export function extractStaticSemantics(extensionRoot: string): StaticSemanticsResult
