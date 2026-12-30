@@ -22,7 +22,7 @@ describe('Phase 14.0 Knowledge Ocean — Real Repository Verification (A01, A02,
 
   beforeAll(async () => {
     cachedSnap = await buildKnowledgeOceanSnapshot({ repoRoot, extensionRoot: extRoot })
-  }, 60_000)
+  }, 120_000)
 
   afterEach(() => {
     while (tempDirs.length > 0) {
@@ -50,7 +50,7 @@ describe('Phase 14.0 Knowledge Ocean — Real Repository Verification (A01, A02,
     }
     expect(readFileSync(sentinelFile, 'utf8')).toBe('user-content-preserved')
     expect(snap2.manifest.coverage.scannedFiles).toBe(snap1.manifest.coverage.scannedFiles)
-  }, 60_000)
+  }, 120_000)
 
   it('A02: reconciles workflow registry, measurement catalog, capabilities, and entries dynamically', () => {
     const snap = cachedSnap

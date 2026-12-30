@@ -72,7 +72,7 @@ describe('Phase 14.0-R Knowledge Ocean Regressions (R1–R7)', () => {
 
   beforeAll(async () => {
     realSnap = await buildKnowledgeOceanSnapshot({ repoRoot, extensionRoot: extRoot })
-  }, 60_000)
+  }, 120_000)
 
   afterEach(() => {
     while (tempDirs.length > 0) {

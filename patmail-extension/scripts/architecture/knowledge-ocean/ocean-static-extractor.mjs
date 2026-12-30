@@ -536,7 +536,7 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
         })
         continue
       }
-      merged.blocks.push(block)
+      merged.blocks.push({ ...block, sf })
       const info = collectExportInfo(rel, sf, rel.endsWith('.vue'))
       if (info.hasDefaultExport) merged.hasDefaultExport = true
       for (const s of info.exportedSymbols) merged.exportedSymbols.add(s)
@@ -655,13 +655,7 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
   const regMeta = moduleMeta.get('background/message-registry.ts')
   if (regMeta) {
     for (const block of regMeta.blocks) {
-      const sf = ts.createSourceFile(
-        `background/message-registry.ts.${block.lang}`,
-        block.content,
-        ts.ScriptTarget.Latest,
-        true,
-        scriptKindForLang(block.lang),
-      )
+      const sf = block.sf
 
       const walkRegistry = node => {
         // Channel entries inside createChannelHandlers: { channel: X_CHANNEL, handle(...) { ... deps.handleY(...) } }
@@ -789,13 +783,7 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
     }
 
     for (const block of bgIndexMeta.blocks) {
-      const sf = ts.createSourceFile(
-        `background/index.ts.${block.lang}`,
-        block.content,
-        ts.ScriptTarget.Latest,
-        true,
-        scriptKindForLang(block.lang),
-      )
+      const sf = block.sf
 
       // First pass: local factory bindings: const handleX = createXHandler(...)
       for (const stmt of sf.statements) {
@@ -905,13 +893,7 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
     const processBoundary = inferProcessBoundary(rel)
 
     for (const block of meta.blocks) {
-      const sf = ts.createSourceFile(
-        `${rel}.${block.lang}`,
-        block.content,
-        ts.ScriptTarget.Latest,
-        true,
-        scriptKindForLang(block.lang),
-      )
+      const sf = block.sf
       const bridgeVarNames = new Set()
       const localSendWrappers = findLocalSenderWrappers(sf)
       const objectConstBindings = collectObjectConstBindings(sf)

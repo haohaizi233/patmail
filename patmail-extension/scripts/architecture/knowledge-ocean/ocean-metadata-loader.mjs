@@ -227,8 +227,10 @@ export async function loadExtensionMetadata(extensionRoot, repoRoot, options = {
 
   const server = await createServer({
     root: extensionRoot,
+    configFile: false,
     logLevel: 'silent',
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, watch: null, hmr: false },
+    optimizeDeps: { noDiscovery: true },
     appType: 'custom',
   })
   try {
