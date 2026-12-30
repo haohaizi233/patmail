@@ -232,6 +232,33 @@ class ReportOutputTest(unittest.TestCase):
             )
             self.assertEqual(set(result["by_suite"]), {"telemetry-server", "observability-web"})
 
+    def test_excludes_artifacts_docs_evidence_and_generated_catalog_without_skipping_src_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ignored_files = (
+                root / "artifacts" / "knowledge-ocean" / "graph.json",
+                root / "artifacts" / "observability" / "benchmark-results.json",
+                root / "patmail-desktop-manager" / "docs" / "evidence" / "phase3b-install-flow.json",
+                root / "patmail-telemetry-server" / "app" / "catalog" / "measurement-catalog.json",
+                root / "data" / "runtime.json",
+            )
+            for path in ignored_files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('{"generated": true}\n', encoding="utf-8")
+
+            kept_files = (
+                root / "patmail-extension" / "src" / "hague" / "diagnostics" / "evidence" / "model.ts",
+                root / "patmail-extension" / "scripts" / "ci" / "evidence" / "verify.mjs",
+                root / "patmail-extension" / "scripts" / "data" / "helper.mjs",
+            )
+            for path in kept_files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("export const ok = true\n", encoding="utf-8")
+
+            result = scan_project(root, analyze_complexity=False)
+            self.assertEqual(result["code_files"], len(kept_files))
+            self.assertEqual(result["totals"]["prod"]["files"], len(kept_files))
+
 
 class LiveRefreshServerTest(unittest.TestCase):
     def test_live_snapshot_contains_expected_sections(self):

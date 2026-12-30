@@ -79,8 +79,8 @@ EXCLUDE_DIRS = {
     "_diag",
 }
 
-# 构建输出与日志目录只在源码树（src / tests / scripts）之外排除，
-# 避免误跳过 tests/unit/build/ 等真实业务或测试子目录。
+# 构建输出、产物、运行期数据与日志目录只在源码树（src / tests / scripts）之外排除，
+# 避免误跳过 tests/unit/build/、scripts/data/ 等真实业务或测试子目录。
 OUTPUT_ONLY_EXCLUDE_DIRS = {
     "dist",
     "dist-chrome108",
@@ -89,6 +89,8 @@ OUTPUT_ONLY_EXCLUDE_DIRS = {
     "target",
     "out",
     "coverage",
+    "artifacts",
+    "data",
     "logs",
     "log",
 }
@@ -108,6 +110,7 @@ EXCLUDE_FILE_NAMES = {
     "sme-customers.json",
     "file-search-form.snapshot.json",
     "dependency-inventory.json",
+    "measurement-catalog.json",
     "code_report.json",
     "code_report.html",
     "count_code.py",
@@ -606,8 +609,8 @@ def should_skip_dir(path: Path, root: Path | None = None) -> bool:
             return True
     except OSError:
         pass
-    # docs/js 为原站参考脚本归档，docs/governance 为生成的文档治理清单，不计入业务源码
-    if name in {"js", "governance"} and path.parent.name == "docs":
+    # docs/js 为原站参考脚本归档，docs/governance 与 docs/evidence 为生成的文档治理清单与验收证据，不计入业务源码
+    if name in {"js", "governance", "evidence"} and path.parent.name == "docs":
         return True
     # patmail-telemetry-server/static 与 data 为拷贝产物和运行期数据库目录，不计入源码
     if name in {"static", "data"} and path.parent.name == "patmail-telemetry-server":
