@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, readdirSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   DEFAULT_EXCLUDED_DIRS,
@@ -29,7 +29,19 @@ function listGitTrackedFiles(repoRoot) {
   }
 }
 
-function walkDirectorySafe(rootDir, currentDir, out, skipped, rejectedBoundaryPaths) {
+function walkDirectorySafe(rootDir, currentDir, out, skipped, rejectedBoundaryPaths, visitedDirs = new Set()) {
+  let realCurrent
+  try {
+    realCurrent = realpathSync(currentDir)
+  } catch {
+    skipped.push({ reason: 'missing_on_disk', category: 'unreadable' })
+    return
+  }
+  if (visitedDirs.has(realCurrent)) {
+    return
+  }
+  visitedDirs.add(realCurrent)
+
   for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
     if (DEFAULT_EXCLUDED_DIRS.has(entry.name)) {
       skipped.push({ reason: 'excluded_dir', category: entry.name })
@@ -64,8 +76,18 @@ function walkDirectorySafe(rootDir, currentDir, out, skipped, rejectedBoundaryPa
       rejectedBoundaryPaths.push({ path: normalizeRelPath(rootDir, abs), reason: 'symlink_escape' })
       continue
     }
-    if (entry.isDirectory() || (st.isSymbolicLink() && lstatSync(abs).isDirectory())) {
-      walkDirectorySafe(rootDir, abs, out, skipped, rejectedBoundaryPaths)
+    let targetIsDir = false
+    if (st.isSymbolicLink()) {
+      try {
+        targetIsDir = statSync(abs).isDirectory()
+      } catch {
+        skipped.push({ reason: 'symlink_escape', category: 'broken_symlink' })
+        rejectedBoundaryPaths.push({ path: normalizeRelPath(rootDir, abs), reason: 'broken_symlink' })
+        continue
+      }
+    }
+    if (entry.isDirectory() || targetIsDir) {
+      walkDirectorySafe(rootDir, abs, out, skipped, rejectedBoundaryPaths, visitedDirs)
     } else if (entry.isFile() || st.isSymbolicLink()) {
       const rel = normalizeRelPath(rootDir, abs)
       if (rel) out.push(rel)

@@ -1,6 +1,10 @@
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { canonicalJson } from './ocean-privacy.mjs'
+
+const require = createRequire(import.meta.url)
+const ts = require('typescript')
 import {
   GENERATOR_VERSION,
   GRAPH_SCHEMA_VERSION,
@@ -55,21 +59,71 @@ function findCatalogMetricPointer(measurementCatalog, wfId, metric) {
   return `/workflows/${wfIdx}/metrics/${mIdx}`
 }
 
-function findCatalogMetricLine(rawText, wfId, metricId) {
-  if (!rawText) return 1
-  const lines = rawText.split(/\r?\n/)
-  const wfNeedle = `"workflowId": "${wfId}"`
-  const metricNeedle = `"metricId": "${metricId}"`
-  let lastMetricLine = -1
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]
-    if (line.includes(metricNeedle)) {
-      lastMetricLine = i + 1
-    } else if (line.includes(wfNeedle) && lastMetricLine > 0) {
-      return lastMetricLine
+function resolveJsonPointer(doc, pointer) {
+  if (!doc || typeof doc !== 'object' || typeof pointer !== 'string' || !pointer.startsWith('/')) {
+    return { found: false, value: undefined }
+  }
+  let cursor = doc
+  for (const rawToken of pointer.split('/').slice(1)) {
+    const token = rawToken.replaceAll('~1', '/').replaceAll('~0', '~')
+    if (Array.isArray(cursor)) {
+      if (!/^(?:0|[1-9]\d*)$/.test(token)) return { found: false, value: undefined }
+      const idx = Number(token)
+      if (idx < 0 || idx >= cursor.length) return { found: false, value: undefined }
+      cursor = cursor[idx]
+    } else if (cursor && typeof cursor === 'object' && Object.hasOwn(cursor, token)) {
+      cursor = cursor[token]
+    } else {
+      return { found: false, value: undefined }
     }
   }
-  return 1
+  return { found: true, value: cursor }
+}
+
+function getJsonProperty(objLit, keyName) {
+  if (!objLit || !ts.isObjectLiteralExpression(objLit)) return null
+  for (const prop of objLit.properties) {
+    if (!ts.isPropertyAssignment(prop)) continue
+    const name = ts.isStringLiteralLike(prop.name) || ts.isIdentifier(prop.name) ? prop.name.text : null
+    if (name === keyName) return prop
+  }
+  return null
+}
+
+function indexCatalogMetricLines(rawText) {
+  const index = new Map()
+  if (!rawText) return index
+  let sf
+  try {
+    sf = ts.parseJsonText('measurement-catalog.json', rawText)
+  } catch {
+    return index
+  }
+  const rootStmt = sf.statements?.[0]
+  if (!rootStmt || !ts.isExpressionStatement(rootStmt) || !ts.isObjectLiteralExpression(rootStmt.expression)) {
+    return index
+  }
+  const workflowsProp = getJsonProperty(rootStmt.expression, 'workflows')
+  if (!workflowsProp || !ts.isArrayLiteralExpression(workflowsProp.initializer)) {
+    return index
+  }
+  workflowsProp.initializer.elements.forEach((wfNode, wfIdx) => {
+    if (!ts.isObjectLiteralExpression(wfNode)) return
+    const metricsProp = getJsonProperty(wfNode, 'metrics')
+    if (!metricsProp || !ts.isArrayLiteralExpression(metricsProp.initializer)) return
+    metricsProp.initializer.elements.forEach((metricNode, mIdx) => {
+      if (!ts.isObjectLiteralExpression(metricNode)) return
+      const metricIdProp = getJsonProperty(metricNode, 'metricId')
+      const targetNode = metricIdProp ?? metricNode
+      const startLine = sf.getLineAndCharacterOfPosition(targetNode.getStart(sf)).line + 1
+      const endLine = sf.getLineAndCharacterOfPosition(targetNode.getEnd()).line + 1
+      index.set(`/workflows/${wfIdx}/metrics/${mIdx}`, {
+        lineStart: Math.max(1, startLine),
+        lineEnd: Math.max(startLine, endLine),
+      })
+    })
+  })
+  return index
 }
 
 export async function buildKnowledgeOceanSnapshot(options = {}) {
@@ -79,6 +133,7 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
 
   const inventory = scanRepositoryInventory(repoRoot, options)
   const metadata = await loadExtensionMetadata(extRoot, repoRoot, options)
+  const catalogMetricLines = indexCatalogMetricLines(metadata.measurementCatalogRaw)
   const semantics = extractStaticSemantics(extRoot, {
     repoRoot,
     allowedRelFiles: inventory.runtimeModuleRelPaths,
@@ -449,13 +504,39 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
       seenMetricUnits.set(mId, m.unit)
 
       const pointer = findCatalogMetricPointer(metadata.measurementCatalog, wf.id, m)
-      const metricLine = findCatalogMetricLine(metadata.measurementCatalogRaw, wf.id, m.metricId)
+      if (pointer && metadata.measurementCatalog) {
+        const wfPtr = pointer.split('/').slice(0, 3).join('/')
+        const wfRes = resolveJsonPointer(metadata.measurementCatalog, wfPtr)
+        const mRes = resolveJsonPointer(metadata.measurementCatalog, pointer)
+        const wfObj = wfRes.found && wfRes.value && typeof wfRes.value === 'object' ? wfRes.value : null
+        const mObj = mRes.found && mRes.value && typeof mRes.value === 'object' ? mRes.value : null
+        const validReadback = Boolean(
+          wfObj &&
+          mObj &&
+          String(wfObj.workflowId ?? '') === wf.id &&
+          String(mObj.metricId ?? '') === m.metricId &&
+          String(mObj.unit ?? '') === m.unit &&
+          Number(mObj.measurementVersion ?? wfObj.measurementVersion ?? 1) === m.measurementVersion,
+        )
+        if (!validReadback) {
+          diagnostics.push({
+            code: 'CATALOG_POINTER_MISMATCH',
+            severity: 'error',
+            reason: `Catalog JSON Pointer ${pointer} failed readback verification for ${wf.id}:${m.metricId}@v${m.measurementVersion}`,
+            safeLocation: `workflow:${wf.id}`,
+            candidateCount: 0,
+          })
+        }
+      }
+      const metricLoc = pointer ? catalogMetricLines.get(pointer) : null
+      const metricLineStart = metricLoc?.lineStart ?? 1
+      const metricLineEnd = metricLoc?.lineEnd ?? metricLineStart
       const mEv = addEvidence({
         sourceKind: 'measurement-catalog',
         repoRelativePath: 'patmail-telemetry-server/app/catalog/measurement-catalog.json',
         symbol: `${wf.id}:${m.metricId}@v${m.measurementVersion}`,
-        lineStart: metricLine,
-        lineEnd: metricLine,
+        lineStart: metricLineStart,
+        lineEnd: metricLineEnd,
         extractor: metadata.metadataSource,
         ...(pointer ? { jsonPointer: pointer } : {}),
       })

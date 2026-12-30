@@ -38,7 +38,7 @@ function computeEventInterval(ev) {
         : hasOccurred
           ? occurredMs
           : 0
-    const endMs = durationMs !== null ? startMs + durationMs : hasOccurred ? occurredMs : startMs
+    const endMs = durationMs !== null ? startMs + durationMs : hasOccurred ? Math.max(startMs, occurredMs) : startMs
     return { startMs, endMs, durationMs }
   }
 

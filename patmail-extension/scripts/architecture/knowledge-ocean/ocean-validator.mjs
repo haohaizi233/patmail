@@ -120,21 +120,56 @@ export function validateKnowledgeOceanSnapshot(snapshot, options = {}) {
       push('MISSING_MANIFEST_FIELD', `Manifest missing required non-empty string field: ${field}`, `manifest.${field}`)
     }
   }
+  if (!isPlainObject(manifest.scope)) {
+    push('MISSING_MANIFEST_FIELD', 'Manifest missing required object field: scope', 'manifest.scope')
+  } else {
+    if (typeof manifest.scope.rootMode !== 'string' || !manifest.scope.rootMode.trim()) {
+      push('INVALID_MANIFEST_SCOPE', 'manifest.scope.rootMode must be a non-empty string', 'manifest.scope.rootMode')
+    }
+    if (
+      !Array.isArray(manifest.scope.moduleScanRoots) ||
+      !manifest.scope.moduleScanRoots.every(item => typeof item === 'string')
+    ) {
+      push('INVALID_MANIFEST_SCOPE', 'manifest.scope.moduleScanRoots must be an array of strings', 'manifest.scope.moduleScanRoots')
+    }
+    if (
+      !Array.isArray(manifest.scope.boundaryOnlyRoots) ||
+      !manifest.scope.boundaryOnlyRoots.every(item => typeof item === 'string')
+    ) {
+      push('INVALID_MANIFEST_SCOPE', 'manifest.scope.boundaryOnlyRoots must be an array of strings', 'manifest.scope.boundaryOnlyRoots')
+    }
+  }
   if (!isPlainObject(manifest.counts)) {
     push('MISSING_MANIFEST_FIELD', 'Manifest missing required object field: counts', 'manifest.counts')
   }
   if (!isPlainObject(manifest.coverage)) {
     push('MISSING_MANIFEST_FIELD', 'Manifest missing required object field: coverage', 'manifest.coverage')
-  } else if (typeof manifest.coverage.failedFiles === 'number' && manifest.coverage.failedFiles > 0) {
-    push(
-      'PARSE_FAILURES_PRESENT',
-      `Snapshot recorded ${manifest.coverage.failedFiles} failed file(s)`,
-      'manifest.coverage.failedFiles',
-    )
+  } else {
+    for (const field of ['scannedFiles', 'skippedFiles', 'failedFiles', 'unresolvedCount']) {
+      if (!isNonNegativeInt(manifest.coverage[field])) {
+        push(
+          'INVALID_MANIFEST_COVERAGE_FIELD',
+          `manifest.coverage.${field} must be a non-negative integer`,
+          `manifest.coverage.${field}`,
+        )
+      }
+    }
+    if (typeof manifest.coverage.failedFiles === 'number' && manifest.coverage.failedFiles > 0) {
+      push(
+        'PARSE_FAILURES_PRESENT',
+        `Snapshot recorded ${manifest.coverage.failedFiles} failed file(s)`,
+        'manifest.coverage.failedFiles',
+      )
+    }
   }
   if (!isPlainObject(graph) || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
     push('INVALID_GRAPH', 'graph must be an object containing nodes and edges arrays', 'graph')
     return { ok: false, errors }
+  }
+  for (const key of Object.keys(graph)) {
+    if (key !== 'nodes' && key !== 'edges') {
+      push('UNKNOWN_GRAPH_FIELD', `Unexpected top-level field "${key}" on graph`, `graph.${key}`)
+    }
   }
   if (!Array.isArray(evidence)) {
     push('INVALID_EVIDENCE_LIST', 'evidence must be an array', 'evidence')
@@ -203,8 +238,64 @@ export function validateKnowledgeOceanSnapshot(snapshot, options = {}) {
         push('UNKNOWN_NODE_FIELD', `Unexpected field "${key}" on node`, node.id)
       }
     }
-    if (node.transports !== undefined && (!Array.isArray(node.transports) || !node.transports.every(t => typeof t === 'string'))) {
-      push('INVALID_NODE_TRANSPORTS', 'Node transports must be an array of strings', node.id)
+    for (const key of [
+      'workflowId',
+      'categoryId',
+      'source',
+      'entryType',
+      'capabilityId',
+      'layer',
+      'repoRelativePath',
+      'symbol',
+      'metricId',
+      'unit',
+      'systemId',
+      'httpMethod',
+      'pathTemplate',
+      'action',
+      'transport',
+      'boundaryId',
+    ]) {
+      if (node[key] !== undefined && typeof node[key] !== 'string') {
+        push('INVALID_NODE_FIELD_TYPE', `Node field "${key}" must be a string`, node.id)
+      }
+    }
+    for (const key of ['aliases', 'roles', 'transports']) {
+      if (node[key] !== undefined && (!Array.isArray(node[key]) || !node[key].every(t => typeof t === 'string'))) {
+        push(
+          key === 'transports' ? 'INVALID_NODE_TRANSPORTS' : 'INVALID_NODE_FIELD_TYPE',
+          `Node ${key} must be an array of strings`,
+          node.id,
+        )
+      }
+    }
+    for (const key of ['measurementVersion', 'callsiteCount']) {
+      if (node[key] !== undefined && !isPositiveInt(node[key])) {
+        push('INVALID_NODE_FIELD_TYPE', `Node field "${key}" must be an integer >= 1`, node.id)
+      }
+    }
+    if (node.legacyMigrations !== undefined) {
+      if (!Array.isArray(node.legacyMigrations)) {
+        push('INVALID_NODE_FIELD_TYPE', 'Node legacyMigrations must be an array', node.id)
+      } else {
+        for (const [mIdx, mig] of node.legacyMigrations.entries()) {
+          if (!isPlainObject(mig)) {
+            push('INVALID_LEGACY_MIGRATION', `legacyMigrations[${mIdx}] must be an object`, node.id)
+            continue
+          }
+          const reqKeys = ['legacyWorkflowId', 'canonicalMetricId', 'unit']
+          for (const rk of reqKeys) {
+            if (typeof mig[rk] !== 'string') {
+              push('INVALID_LEGACY_MIGRATION', `legacyMigrations[${mIdx}].${rk} must be a string`, node.id)
+            }
+          }
+          for (const mk of Object.keys(mig)) {
+            if (!reqKeys.includes(mk)) {
+              push('INVALID_LEGACY_MIGRATION', `Unexpected field "${mk}" in legacyMigrations[${mIdx}]`, node.id)
+            }
+          }
+        }
+      }
     }
     if (node.kind === 'metric' && node.workflowId && node.metricId && node.measurementVersion !== undefined) {
       const mKey = `${node.workflowId}|${node.metricId}|v${node.measurementVersion}`
@@ -298,6 +389,23 @@ export function validateKnowledgeOceanSnapshot(snapshot, options = {}) {
         push('UNKNOWN_EDGE_FIELD', `Unexpected field "${key}" on edge`, edge.id)
       }
     }
+    if (typeof edge.from !== 'string' || !edge.from) {
+      push('INVALID_EDGE_ENDPOINT', 'Edge from must be a non-empty string', edge.id)
+    }
+    if (typeof edge.to !== 'string' || !edge.to) {
+      push('INVALID_EDGE_ENDPOINT', 'Edge to must be a non-empty string', edge.id)
+    }
+    for (const key of ['branch', 'transport', 'qualifier']) {
+      if (edge[key] !== undefined && typeof edge[key] !== 'string') {
+        push('INVALID_EDGE_FIELD_TYPE', `Edge field "${key}" must be a string`, edge.id)
+      }
+    }
+    if (edge.lazy !== undefined && typeof edge.lazy !== 'boolean') {
+      push('INVALID_EDGE_FIELD_TYPE', 'Edge field "lazy" must be a boolean', edge.id)
+    }
+    if (edge.callsiteCount !== undefined && !isPositiveInt(edge.callsiteCount)) {
+      push('INVALID_EDGE_FIELD_TYPE', 'Edge field "callsiteCount" must be an integer >= 1', edge.id)
+    }
     if (edge.from === edge.to) {
       push('SELF_LOOP_EDGE', `Self-loop edge not allowed: ${edge.from}`, edge.id)
     }
@@ -369,9 +477,19 @@ export function validateRuntimeOverlay(overlay, options = {}) {
   }
   if (!isPlainObject(overlay.timeRange) || !('from' in overlay.timeRange) || !('to' in overlay.timeRange)) {
     push('INVALID_TIME_RANGE', 'timeRange must have from and to fields', 'overlay.timeRange')
+  } else {
+    for (const bound of ['from', 'to']) {
+      const val = overlay.timeRange[bound]
+      if (val !== null && typeof val !== 'string') {
+        push('INVALID_TIME_RANGE', `timeRange.${bound} must be a string or null`, `overlay.timeRange.${bound}`)
+      }
+    }
   }
   if (typeof overlay.sampled !== 'boolean' || typeof overlay.truncated !== 'boolean') {
     push('INVALID_SAMPLING_FLAGS', 'sampled and truncated must be booleans', 'overlay')
+  }
+  if (overlay.accessState !== undefined && typeof overlay.accessState !== 'string') {
+    push('INVALID_ACCESS_STATE', 'accessState must be a string when present', 'overlay.accessState')
   }
   if (!isPlainObject(overlay.coverage)) {
     push('MISSING_OVERLAY_COVERAGE', 'coverage must be an object', 'overlay.coverage')
@@ -389,16 +507,43 @@ export function validateRuntimeOverlay(overlay, options = {}) {
         push('INVALID_OVERLAY_COVERAGE_FIELD', `coverage.${field} must be a non-negative integer`, `overlay.coverage.${field}`)
       }
     }
+    for (const field of ['crossScopeEventIdConflicts', 'visitEventCount']) {
+      if (overlay.coverage[field] !== undefined && !isNonNegativeInt(overlay.coverage[field])) {
+        push('INVALID_OVERLAY_COVERAGE_FIELD', `coverage.${field} must be a non-negative integer when present`, `overlay.coverage.${field}`)
+      }
+    }
   }
-  if (overlay.visits !== undefined && !Array.isArray(overlay.visits)) {
-    push('INVALID_VISITS', 'visits must be an array when present', 'overlay.visits')
+  if (overlay.visits !== undefined) {
+    if (!Array.isArray(overlay.visits)) {
+      push('INVALID_VISITS', 'visits must be an array when present', 'overlay.visits')
+    } else {
+      for (const [idx, v] of overlay.visits.entries()) {
+        if (
+          !isPlainObject(v) ||
+          typeof v.scopeVisitKey !== 'string' ||
+          typeof v.workflowId !== 'string' ||
+          typeof v.occurredAt !== 'string'
+        ) {
+          push('INVALID_VISIT_ENTRY', 'Visit entry missing required string fields', `overlay.visits[${idx}]`)
+        }
+      }
+    }
   }
   if (!Array.isArray(overlay.runs)) {
     push('INVALID_RUNS', 'runs must be an array', 'overlay.runs')
   } else {
     for (const [idx, r] of overlay.runs.entries()) {
-      if (!isPlainObject(r) || typeof r.scopeRunKey !== 'string' || typeof r.workflowId !== 'string' || !isNonNegativeInt(r.eventCount) || typeof r.durationSpanMs !== 'number' || r.durationSpanMs < 0) {
+      if (
+        !isPlainObject(r) ||
+        typeof r.scopeRunKey !== 'string' ||
+        typeof r.workflowId !== 'string' ||
+        !isNonNegativeInt(r.eventCount) ||
+        typeof r.durationSpanMs !== 'number' ||
+        r.durationSpanMs < 0
+      ) {
         push('INVALID_RUN_ENTRY', 'Run entry missing required valid fields', `overlay.runs[${idx}]`)
+      } else if (r.incomplete !== undefined && typeof r.incomplete !== 'boolean') {
+        push('INVALID_RUN_ENTRY', 'Run entry incomplete must be a boolean when present', `overlay.runs[${idx}].incomplete`)
       }
     }
   }
@@ -406,11 +551,40 @@ export function validateRuntimeOverlay(overlay, options = {}) {
     push('INVALID_BINDINGS', 'bindings must be an array', 'overlay.bindings')
   } else {
     for (const [idx, b] of overlay.bindings.entries()) {
-      if (!VALID_BINDING_STATUSES.has(b?.bindingStatus)) {
-        push('INVALID_BINDING_STATUS', `Invalid bindingStatus: ${String(b?.bindingStatus)}`, `overlay.bindings[${idx}]`)
+      if (!isPlainObject(b)) {
+        push('INVALID_BINDING_ENTRY', 'Binding entry must be an object', `overlay.bindings[${idx}]`)
+        continue
       }
-      if (typeof b?.offsetStartMs !== 'number' || typeof b?.offsetEndMs !== 'number' || b.offsetEndMs < b.offsetStartMs) {
-        push('INVALID_BINDING_INTERVAL', 'offsetEndMs must be >= offsetStartMs', `overlay.bindings[${idx}]`)
+      if (
+        typeof b.scopeRunKey !== 'string' ||
+        typeof b.eventIdHash !== 'string' ||
+        typeof b.isOrphan !== 'boolean' ||
+        typeof b.outcomeStatus !== 'string' ||
+        !Array.isArray(b.candidateNodeIds) ||
+        !b.candidateNodeIds.every(item => typeof item === 'string') ||
+        (b.targetNodeId !== null && typeof b.targetNodeId !== 'string')
+      ) {
+        push('INVALID_BINDING_ENTRY', 'Binding entry missing required valid fields', `overlay.bindings[${idx}]`)
+      }
+      for (const optStrOrNull of ['spanId', 'parentSpanId', 'transport']) {
+        if (b[optStrOrNull] !== undefined && b[optStrOrNull] !== null && typeof b[optStrOrNull] !== 'string') {
+          push('INVALID_BINDING_ENTRY', `Binding field "${optStrOrNull}" must be a string or null`, `overlay.bindings[${idx}].${optStrOrNull}`)
+        }
+      }
+      if (b.durationMs !== undefined && b.durationMs !== null && (typeof b.durationMs !== 'number' || b.durationMs < 0)) {
+        push('INVALID_BINDING_ENTRY', 'Binding field "durationMs" must be a non-negative number or null', `overlay.bindings[${idx}].durationMs`)
+      }
+      if (!VALID_BINDING_STATUSES.has(b.bindingStatus)) {
+        push('INVALID_BINDING_STATUS', `Invalid bindingStatus: ${String(b.bindingStatus)}`, `overlay.bindings[${idx}]`)
+      }
+      if (
+        typeof b.offsetStartMs !== 'number' ||
+        b.offsetStartMs < 0 ||
+        typeof b.offsetEndMs !== 'number' ||
+        b.offsetEndMs < 0 ||
+        b.offsetEndMs < b.offsetStartMs
+      ) {
+        push('INVALID_BINDING_INTERVAL', 'offsetStartMs and offsetEndMs must be >= 0 with offsetEndMs >= offsetStartMs', `overlay.bindings[${idx}]`)
       }
     }
   }

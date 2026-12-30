@@ -145,6 +145,26 @@ function printHelp() {
   )
 }
 
+export function publishValidatedSnapshot(snapshot, outDir, options = {}) {
+  const validation = validateKnowledgeOceanSnapshot(snapshot, options)
+  const errors = [...validation.errors]
+  const csvText = renderInventoryCsv(snapshot)
+  const mdText = renderMarkdownReport(snapshot)
+  const renderedHits = scanTextForSensitivePatterns(`${csvText}\n${mdText}`, options.extraSentinels ?? [])
+  for (const hit of renderedHits) {
+    errors.push({
+      code: 'SENSITIVE_CONTENT_DETECTED',
+      reason: `Detected sensitive pattern in rendered report: ${hit.code}`,
+      safeLocation: 'rendered-output',
+    })
+  }
+  if (errors.length > 0) {
+    return { ok: false, errors }
+  }
+  writeKnowledgeOceanSnapshot(snapshot, outDir)
+  return { ok: true, errors: [] }
+}
+
 async function main() {
   const args = process.argv.slice(2)
   if (args.length === 0 || args.includes('--help') || args.includes('-h')) {
@@ -157,25 +177,13 @@ async function main() {
   if (cmd === 'scan') {
     const outDir = resolve(getFlag(args, '--out', DEFAULT_OUT_DIR))
     const snapshot = await buildKnowledgeOceanSnapshot({ repoRoot: REPO_ROOT, extensionRoot: EXTENSION_ROOT })
-    const validation = validateKnowledgeOceanSnapshot(snapshot)
-    const errors = [...validation.errors]
-    const csvText = renderInventoryCsv(snapshot)
-    const mdText = renderMarkdownReport(snapshot)
-    const renderedHits = scanTextForSensitivePatterns(`${csvText}\n${mdText}`)
-    for (const hit of renderedHits) {
-      errors.push({
-        code: 'SENSITIVE_CONTENT_DETECTED',
-        reason: `Detected sensitive pattern in rendered report: ${hit.code}`,
-        safeLocation: 'rendered-output',
-      })
-    }
-    if (errors.length > 0) {
-      process.stderr.write(`Validation failed with ${errors.length} error(s); snapshot was not published.\n`)
-      process.stdout.write(`${JSON.stringify({ ok: false, errors }, null, 2)}\n`)
+    const publish = publishValidatedSnapshot(snapshot, outDir)
+    if (!publish.ok) {
+      process.stderr.write(`Validation failed with ${publish.errors.length} error(s); snapshot was not published.\n`)
+      process.stdout.write(`${JSON.stringify({ ok: false, errors: publish.errors }, null, 2)}\n`)
       process.exitCode = 1
       return
     }
-    writeKnowledgeOceanSnapshot(snapshot, outDir)
     if (asJson) {
       process.stdout.write(`${JSON.stringify({ ok: true, outDir, manifest: snapshot.manifest }, null, 2)}\n`)
     } else {
@@ -230,7 +238,19 @@ async function main() {
         return
       }
       const focus = selectors.getWorkflowFocus(resolved.id, { depth, view, limit: 300 })
-      process.stdout.write(`${JSON.stringify(focus, null, 2)}\n`)
+      const payload =
+        resolved.matchKind === 'legacyMigration'
+          ? {
+              ...focus,
+              resolvedMigration: {
+                legacyWorkflowId: resolved.legacyWorkflowId,
+                canonicalWorkflowId: resolved.id.replace(/^workflow:/, ''),
+                canonicalMetricId: resolved.canonicalMetricId,
+                unit: resolved.unit,
+              },
+            }
+          : focus
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
       return
     }
 

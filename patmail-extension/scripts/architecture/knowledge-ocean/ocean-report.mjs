@@ -224,6 +224,21 @@ export function renderMarkdownReport(snapshot) {
     `- 注册表有而目录缺：${rec.missingInCatalog.length === 0 ? '无' : rec.missingInCatalog.join(', ')}`,
     `- 目录有而注册表缺：${rec.missingInRegistry.length === 0 ? '无' : rec.missingInRegistry.join(', ')}`,
     `- 显式能力总数 / 默认目录已声明引用：\`${rec.capabilityIds.length}\` / \`${rec.declaredCapabilitiesUsed.length}\``,
+    `- 展示别名（legacyAliases）：${
+      (rec.legacyAliases ?? []).length === 0
+        ? '无'
+        : rec.legacyAliases.map(a => `\`${escapeMarkdownCell(a.workflowId)}: ${escapeMarkdownCell(a.alias)}\``).join('、')
+    }`,
+    `- 历史迁移映射（legacyWorkflowMigrations）：${
+      (rec.legacyWorkflowMigrations ?? []).length === 0
+        ? '无'
+        : rec.legacyWorkflowMigrations
+            .map(
+              m =>
+                `\`${escapeMarkdownCell(m.legacyWorkflowId)}\` → \`${escapeMarkdownCell(m.canonicalWorkflowId)}\` (metric: \`${escapeMarkdownCell(m.canonicalMetricId)}\`, unit: \`${escapeMarkdownCell(m.unit)}\`)`,
+            )
+            .join('、')
+    }`,
     '',
     '## 3. 业务资产复用 Top 10（按规范工作流去重，`maxDepth=12, limit=500, includeTypeOnly=false`）',
     '',

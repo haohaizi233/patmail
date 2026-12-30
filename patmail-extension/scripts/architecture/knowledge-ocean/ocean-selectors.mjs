@@ -320,7 +320,7 @@ export function createOceanSelectors(graph, evidence = []) {
       expansions += 1
       const outgoing = outEdges.get(curr) ?? []
       for (const edge of outgoing) {
-        if (edge.kind === 'importsType' && !includeTypeOnly) continue
+        if (!edgeAffectsImpact(edge, includeTypeOnly)) continue
         if (edge.kind === 'reExports') continue
         if (seen.has(edge.to)) continue
         seen.add(edge.to)

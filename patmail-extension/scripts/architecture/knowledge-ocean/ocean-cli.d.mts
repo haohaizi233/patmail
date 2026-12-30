@@ -1,4 +1,6 @@
 import type { OceanGraph } from './ocean-schema.mjs'
+import type { KnowledgeOceanSnapshot } from './ocean-graph-builder.mjs'
+import type { ValidationResult } from './ocean-validator.mjs'
 
 export type ResolveWorkflowQueryResult =
   | {
@@ -14,3 +16,9 @@ export type ResolveWorkflowQueryResult =
 export function resolveWorkflowQueryId(graph: OceanGraph, query: string): ResolveWorkflowQueryResult
 
 export function resolveAssetQueryId(graph: OceanGraph, query: string): ResolveWorkflowQueryResult
+
+export function publishValidatedSnapshot(
+  snapshot: KnowledgeOceanSnapshot,
+  outDir: string,
+  options?: { extraSentinels?: string[] },
+): ValidationResult

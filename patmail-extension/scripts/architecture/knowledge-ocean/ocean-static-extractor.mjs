@@ -183,12 +183,14 @@ function collectExportInfo(file, sf, isVue = false) {
       const isExported = hasExportModifier(stmt)
       for (const decl of stmt.declarationList.declarations) {
         collectBindingNames(decl.name, topLevelDecls)
-        if (ts.isIdentifier(decl.name)) {
-          if (decl.initializer && ts.isStringLiteralLike(decl.initializer)) {
-            stringConsts.set(decl.name.text, decl.initializer.text)
-          }
-          if (isExported) {
-            exportedSymbols.push(decl.name.text)
+        if (ts.isIdentifier(decl.name) && decl.initializer && ts.isStringLiteralLike(decl.initializer)) {
+          stringConsts.set(decl.name.text, decl.initializer.text)
+        }
+        if (isExported) {
+          const boundNames = new Set()
+          collectBindingNames(decl.name, boundNames)
+          for (const boundName of boundNames) {
+            exportedSymbols.push(boundName)
           }
         }
       }
@@ -829,7 +831,11 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
                 for (const m of resolveCalleeToModules(prop.initializer)) mods.add(m)
               } else {
                 const walkInit = inner => {
-                  if (ts.isCallExpression(inner) && ts.isIdentifier(inner.expression)) {
+                  if (
+                    ts.isCallExpression(inner) &&
+                    ts.isIdentifier(inner.expression) &&
+                    (/^handle[A-Z]/.test(inner.expression.text) || localHandlerFactories.has(inner.expression.text))
+                  ) {
                     for (const m of resolveCalleeToModules(inner.expression)) mods.add(m)
                   }
                   ts.forEachChild(inner, walkInit)
