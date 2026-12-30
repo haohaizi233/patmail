@@ -12,7 +12,7 @@ import type { CustomerQueryProfile } from '../customer/types'
 import type { MailRuleBundle } from '../mail/types'
 import { isQueryGuid, isQueryTemplate } from '../query/query-validator'
 import type { QueryTemplate } from '../query/query-types'
-import { isLawDigest, isLawRemarkRow, isLawRemarkTarget, isLawVolume, type LawRemarkRow, type LawRemarkWrite } from './law-remarks'
+import { isLawDigest, isLawRemarkPdfLaws, isLawRemarkRow, isLawRemarkTarget, isLawVolume, type LawRemarkRow, type LawRemarkWrite } from './law-remarks'
 import { isEasyConnection, type EasyConnectionContext, type EasyTabCandidate, type ExpectedAccountScope } from './connection'
 import { isApiResult, isCaseContactResult, isDictionaryResult, isFeeReduceInspectApiResult, isFeeReduceInspectPayload, isFeeReduceReviewersApiResult, isFeeReduceSubmitApiResult, isFeeReduceSubmitPayload, isFeeSearchApiResult, isFeeSearchQuery, isFileSearchApiResult, isFileSearchQuery, isFilingFlowApiResult, isFilingSearchApiResult, isFilingSearchQuery, isFilingUserApiResult, isFileTempNamesResult, isHistoryDeleteResult, isHistoryDetailResult, isHistoryListResult, isHistorySaveResult, isLimitMonitorApiResult, isLimitMonitorQuery, isMailProcessApiResult, isMailProcessQuery, isNoticeActionRequest, isNoticeExcelUploadRequest, isNoticeExportRequest, isNoticeSearchApiResult, isNoticeSearchRequest, isPatentSearchApiResult, isPatentSearchQuery, isSessionResult, isVolumeList, isWriteNoticeAction } from '../api/message-guards'
 import type {
@@ -1188,6 +1188,7 @@ export function isMessage(value: unknown): value is AppMessage {
       return isRecord(value.payload) && isLawVolume(value.payload.volume) && isExpectedScope(value.payload.expectedScope) &&
         (value.payload.verifyOnly === undefined || typeof value.payload.verifyOnly === 'boolean') &&
         (value.payload.verifyReceipt === undefined || (value.type === MessageType.ExecuteLawRemark && isLawDigest(value.payload.verifyReceipt))) &&
+        (value.payload.pdfLaws === undefined || isLawRemarkPdfLaws(value.payload.pdfLaws)) &&
         isLawRemarkTarget(value.payload)
     case MessageType.InspectFeeReduceCases:
       return isFeeReduceInspectPayload(value.payload) &&

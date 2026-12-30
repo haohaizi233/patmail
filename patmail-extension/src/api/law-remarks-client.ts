@@ -1,7 +1,15 @@
 import { isRecord } from './response-guards'
 import type { EasyOperation, EasyTransport } from './transport'
 import { apiError, type ApiResult } from './types'
-import { isLawId, type LawRemarkRow, type LawRemarkWrite } from '../shared/law-remarks'
+import {
+  isLawId,
+  isLawPdfFileName,
+  isLawPdfFileNo,
+  isLawRemarkPdfLaws,
+  type LawRemarkPdfRef,
+  type LawRemarkRow,
+  type LawRemarkWrite,
+} from '../shared/law-remarks'
 import { isWriteSwitchOpen } from '../settings/write-switch'
 import {
   appendMissingLaws,
@@ -15,10 +23,31 @@ import { PATENT_CASE_TYPE_ID } from './notice-params'
 
 const casePage = 'CaseManage.aspx'
 const processPage = 'CaseProcInfo.aspx'
+const noticePage = 'NoticeInfo.aspx'
 const reviewProcess = '处理审查意见'
 const xmlField = (key: string, value = '') => `&lt;${key}&gt;${value}&lt;/${key}&gt;`
 const str = (value: unknown): string => typeof value === 'string' ? value : ''
 const equalId = (left: unknown, right: string) => str(left).toLowerCase() === right.toLowerCase()
+const normalizeDate = (value: unknown): string => {
+  const match = /^\s*(\d{4}-\d{2}-\d{2})/.exec(str(value))
+  return match ? match[1] : ''
+}
+
+interface ImportedNoticeRow {
+  oaId: string
+  caseId: string
+  caseVolume: string
+  oaName: string
+  postDate: string
+  fileNo: string
+  fileName: string
+}
+
+interface ResolvedLaws {
+  laws: string[]
+  source: 'load-notice' | 'notice-hebo' | 'none'
+  pdfRef?: LawRemarkPdfRef
+}
 
 const procSchemaCache = new Map<string, Promise<readonly ProcInfoColumnDef[]>>()
 
@@ -118,11 +147,17 @@ export class LawRemarksClient {
     }
     if (!targets.size) return [{ volume, status: 'no-process', message: '未找到对应的处理审查意见事项。' }]
 
+    let importedCache: Promise<ImportedNoticeRow[]> | null = null
+    const loadImportedNotices = (): Promise<ImportedNoticeRow[]> => {
+      if (!importedCache) importedCache = this.readImportedNotices(volume, caseId)
+      return importedCache
+    }
+
     const results: LawRemarkRow[] = []
     for (const { procId, stage } of targets.values()) {
       const row = { volume, process: reviewProcess, procId, stage }
       try {
-        results.push(await this.previewProcess(row, caseId))
+        results.push(await this.previewProcess(row, caseId, loadImportedNotices))
       } catch (error) {
         results.push({ ...row, status: 'failed', message: error instanceof Error ? error.message : '事项预检失败。' })
       }
@@ -130,19 +165,167 @@ export class LawRemarksClient {
     return results
   }
 
+  private async readImportedNotices(volume: string, caseId: string): Promise<ImportedNoticeRow[]> {
+    const raw = await this.read('noticeImportList', {
+      Call: 'GetImportNoticeList',
+      status: '1',
+      pageIndex: '1',
+      pageSize: '200',
+      case_volume: volume,
+      is_fuzzy_query_case_volume: 'false',
+      post_date_s: '',
+      post_date_e: '',
+      filedesc: '',
+      customer_name: '',
+      customer_code: '',
+      introducer: '',
+      sales_help: '',
+      applicant_name: '',
+      apply_type: '',
+      orderby: 'FaWenRQ',
+      agency_id: '',
+      app_no: '',
+      flow_direction: '',
+      assayer: '',
+      xiazairq_s: '',
+      xiazairq_e: '',
+      app_area_name: '',
+      branch_dept_id: '',
+      is_speed_checkd: '',
+      customer_country: '',
+      apply_tags_id: '',
+      hearing_the_case: '',
+      is_hz_interfice: '',
+      files_is_case: '',
+      update_time_s: '',
+      update_time_e: '',
+      update_time_shmm: '',
+      update_time_ehmm: '',
+      log_pagename: noticePage,
+    })
+    if (raw.TableRows !== null && raw.TableRows !== undefined && !Array.isArray(raw.TableRows)) {
+      throw new Error('已导入来文查询缺少结果列表。')
+    }
+    const rows = Array.isArray(raw.TableRows) ? raw.TableRows : []
+    const parsed: ImportedNoticeRow[] = []
+    for (const item of rows.filter(isRecord)) {
+      if (!equalId(item.case_id, caseId) || !equalId(str(item.case_volume).trim(), volume)) continue
+      const oaId = str(item.oa_id).trim()
+      if (!isLawId(oaId)) continue
+      parsed.push({
+        oaId,
+        caseId: str(item.case_id).trim(),
+        caseVolume: str(item.case_volume).trim(),
+        oaName: str(item.oa_name).trim(),
+        postDate: normalizeDate(item.FaWenRQ),
+        fileNo: str(item.file_no).trim(),
+        fileName: str(item.file_name).trim(),
+      })
+    }
+    return parsed
+  }
+
+  private async readHeboByOaId(oaId: string): Promise<string[]> {
+    const raw = await this.read('noticeDetailHebo', {
+      Call: 'GetNoticehebo',
+      oa_id: oaId,
+      log_pagename: noticePage,
+    })
+    if (raw.TableRows !== null && raw.TableRows !== undefined && !Array.isArray(raw.TableRows)) {
+      throw new Error('来文核驳查询缺少法条列表。')
+    }
+    return (Array.isArray(raw.TableRows) ? raw.TableRows : [])
+      .filter(isRecord)
+      .map(item => str(item.reject_law))
+  }
+
+  private toPdfRef(caseId: string, procId: string, row: ImportedNoticeRow | undefined): LawRemarkPdfRef | undefined {
+    if (!row || !isLawPdfFileNo(row.fileNo)) return undefined
+    const rawName = row.fileName || `${row.caseVolume}-${row.oaName || '审查意见通知书'}.pdf`
+    const fileName = isLawPdfFileName(rawName) ? rawName : '审查意见通知书.pdf'
+    return { caseId, procId, fileNo: row.fileNo, fileName }
+  }
+
+  private async resolveLawsFromNotice(
+    procId: string,
+    caseId: string,
+    notice: Record<string, unknown>,
+    loadImportedNotices: () => Promise<ImportedNoticeRow[]>,
+  ): Promise<ResolvedLaws> {
+    if (notice.HeBoList !== null && !Array.isArray(notice.HeBoList)) throw new Error('来文响应缺少引用法条列表。')
+    const directLaws = (Array.isArray(notice.HeBoList) ? notice.HeBoList : []).filter(isRecord).map(item => str(item.reject_law))
+    if (appendMissingLaws('', directLaws)) {
+      return { laws: directLaws, source: 'load-notice' }
+    }
+
+    const noticeInfo = isRecord(notice.NoticeInfo) ? notice.NoticeInfo : {}
+    const directOaId = str(noticeInfo.oa_id).trim()
+    let matchedRow: ImportedNoticeRow | undefined
+    let targetOaId = ''
+
+    if (isLawId(directOaId)) {
+      targetOaId = directOaId
+      const heboLaws = await this.readHeboByOaId(targetOaId)
+      if (appendMissingLaws('', heboLaws)) {
+        return { laws: heboLaws, source: 'notice-hebo' }
+      }
+      const imported = await loadImportedNotices()
+      matchedRow = imported.find(item => equalId(item.oaId, targetOaId))
+      return { laws: [], source: 'none', pdfRef: this.toPdfRef(caseId, procId, matchedRow) }
+    }
+
+    // LoadNoticeInfo 的 oa_id 断链时（如 PE22121761CN），按发文日 + 文书名称在已导入来文库做唯一匹配。
+    const docDate = normalizeDate(noticeInfo.doc_date)
+    const docName = str(noticeInfo.doc_name).trim()
+    if (!docDate || !docName) {
+      return { laws: [], source: 'none' }
+    }
+    const imported = await loadImportedNotices()
+    const candidates = imported.filter(item => item.postDate === docDate && item.oaName === docName)
+    const uniqueOaIds = new Map<string, ImportedNoticeRow>()
+    for (const item of candidates) {
+      uniqueOaIds.set(item.oaId.toLowerCase(), item)
+    }
+    if (uniqueOaIds.size !== 1) {
+      return { laws: [], source: 'none' }
+    }
+    matchedRow = uniqueOaIds.values().next().value
+    if (!matchedRow) {
+      return { laws: [], source: 'none' }
+    }
+    const heboLaws = await this.readHeboByOaId(matchedRow.oaId)
+    if (appendMissingLaws('', heboLaws)) {
+      return { laws: heboLaws, source: 'notice-hebo' }
+    }
+    return { laws: [], source: 'none', pdfRef: this.toPdfRef(caseId, procId, matchedRow) }
+  }
+
   private async previewProcess(
     row: { volume: string; process: string; procId: string; stage: string },
     caseId: string,
+    loadImportedNotices: () => Promise<ImportedNoticeRow[]>,
   ): Promise<LawRemarkRow> {
     const { procId } = row
     const notice = await this.read('lawLoadNotice', { Call: 'LoadNoticeInfo', proc_id: procId, log_pagename: processPage })
-    if (notice.HeBoList !== null && !Array.isArray(notice.HeBoList)) throw new Error('来文响应缺少引用法条列表。')
-    const laws = (Array.isArray(notice.HeBoList) ? notice.HeBoList : []).filter(isRecord).map(row => str(row.reject_law))
-    if (!appendMissingLaws('', laws)) {
+    const resolved = await this.resolveLawsFromNotice(procId, caseId, notice, loadImportedNotices)
+    if (resolved.source === 'none') {
+      if (resolved.pdfRef) {
+        const { note: original, marketOrder, reviewed } = await this.readProcess(procId, caseId)
+        if (reviewed || marketOrder || original.includes('\\') || original.length > 16_000) {
+          return { ...row, original, status: 'unsupported', message: '事项已审核、关联市场订单或备注格式受限，请在 EASY 核对。' }
+        }
+        return {
+          ...row,
+          original,
+          pdfRef: resolved.pdfRef,
+          status: 'no-laws',
+          message: 'EASY 来文库未解析出引用法条（常见于“关于说明书”或自由填写勾选栏）。',
+        }
+      }
       return { ...row, status: 'no-laws', message: '该事项关联的来文没有引用法条。' }
     }
     const { note: original, marketOrder, reviewed } = await this.readProcess(procId, caseId)
-    const proposed = appendMissingLaws(original, laws)
+    const proposed = appendMissingLaws(original, resolved.laws)
     const preview = { ...row, original, proposed }
     if (proposed === original) return { ...preview, status: 'already-present', message: '引用法条已全部存在。' }
     if (reviewed || marketOrder || proposed.includes('\\') || proposed.length > 16_000) {
@@ -150,7 +333,10 @@ export class LawRemarksClient {
     }
     const snapshot = lawRemarkDigest(original)
     const receipt = lawRemarkDigest(proposed)
-    return { ...preview, target: { caseId, procId, snapshot, receipt }, status: 'ready', message: '待写入引用法条。' }
+    const readyMessage = resolved.source === 'notice-hebo'
+      ? '待写入引用法条（已从来文库补齐）。'
+      : '待写入引用法条。'
+    return { ...preview, target: { caseId, procId, snapshot, receipt }, status: 'ready', message: readyMessage }
   }
 
   async write(input: LawRemarkWrite, canWrite: () => Promise<boolean>, verifyReceipt?: string): Promise<ApiResult<LawRemarkRow>> {
@@ -171,9 +357,26 @@ export class LawRemarksClient {
     const oldUpdateTime = str(version.oldUpdateTime)
     if (!oldUpdateTime.trim()) return result('unsupported', '原站未提供事项更新时间。')
     const [fresh] = await this.preview(input.volume, input.procId)
-    if (fresh.status !== 'ready' || !fresh.target || !equalId(fresh.target.procId, input.procId) ||
-        !equalId(fresh.target.caseId, input.caseId) || fresh.target.snapshot !== input.snapshot ||
-        fresh.target.receipt !== input.receipt || fresh.proposed === undefined) {
+    let proposedText: string | undefined
+    if (fresh.status === 'ready' && fresh.target && equalId(fresh.target.procId, input.procId) &&
+        equalId(fresh.target.caseId, input.caseId) && fresh.target.snapshot === input.snapshot &&
+        fresh.target.receipt === input.receipt && fresh.proposed !== undefined) {
+      proposedText = fresh.proposed
+    } else if (
+      input.pdfLaws && isLawRemarkPdfLaws(input.pdfLaws) &&
+      fresh.status === 'no-laws' && fresh.pdfRef &&
+      equalId(fresh.pdfRef.caseId, input.caseId) && equalId(fresh.pdfRef.procId, input.procId)
+    ) {
+      const { note: original, marketOrder, reviewed } = await this.readProcess(input.procId, input.caseId)
+      const proposed = appendMissingLaws(original, input.pdfLaws)
+      if (reviewed || marketOrder || proposed.includes('\\') || proposed.length > 16_000) {
+        return result('unsupported', '事项已审核、关联市场订单或备注格式受限，请在 EASY 核对。')
+      }
+      if (lawRemarkDigest(original) === input.snapshot && lawRemarkDigest(proposed) === input.receipt) {
+        proposedText = proposed
+      }
+    }
+    if (proposedText === undefined) {
       if (await verify(input.receipt)) return result('verified', 'EASY 备注已包含本次写入结果。')
       return result('stale', '案件事项、引用法条或原备注已变化，请重新预检。')
     }
@@ -205,9 +408,9 @@ export class LawRemarksClient {
       if (!isRecord(fullRow) || !equalId(fullRow.proc_id, input.procId) || !equalId(fullRow.case_id, input.caseId)) {
         throw new Error('无法确认完整事项信息，已停止写入。')
       }
-      element = buildProcSaveElement(input.procId, schema, fullRow, fresh.proposed)
+      element = buildProcSaveElement(input.procId, schema, fullRow, proposedText)
     } else {
-      element = xmlField('p_proc_info', xmlField('proc_id', input.procId) + xmlField('proc_note', escape(fresh.proposed)))
+      element = xmlField('p_proc_info', xmlField('proc_id', input.procId) + xmlField('proc_note', escape(proposedText)))
     }
     const body = new URLSearchParams({
       Call: 'SaveProcInfo', KeyColumn: 'proc_id', is_new: '0', is_notice: '', ctrl_notice: '', order_info: '',

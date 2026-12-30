@@ -200,7 +200,12 @@ export function parseLawRemarkDeskSnapshot(raw: unknown): LawRemarkDeskSnapshot 
     savedAt: raw.savedAt,
     mode: raw.mode,
     text: raw.text,
-    rows: raw.rows.map(row => ({ ...row, target: row.target ? { ...row.target } : undefined })),
+    rows: raw.rows.map(row => ({
+      ...row,
+      target: row.target ? { ...row.target } : undefined,
+      pdfRef: row.pdfRef ? { ...row.pdfRef } : undefined,
+      pdfLaws: row.pdfLaws ? [...row.pdfLaws] : undefined,
+    })),
     selected: [...raw.selected],
     statusFilter: raw.statusFilter as LawRemarkStatusFilter,
     scope,

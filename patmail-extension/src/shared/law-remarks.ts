@@ -17,6 +17,13 @@ export interface LawRemarkTarget {
   receipt: string
 }
 
+export interface LawRemarkPdfRef {
+  caseId: string
+  procId: string
+  fileNo: string
+  fileName: string
+}
+
 export interface LawRemarkRow {
   volume: string
   status: LawRemarkStatus
@@ -27,12 +34,15 @@ export interface LawRemarkRow {
   original?: string
   proposed?: string
   target?: LawRemarkTarget
+  pdfRef?: LawRemarkPdfRef
+  pdfLaws?: string[]
 }
 
 export interface LawRemarkWrite extends LawRemarkTarget {
   volume: string
   expectedScope: ExpectedAccountScope
   verifyOnly?: boolean
+  pdfLaws?: string[]
 }
 
 export const isLawVolume = (value: unknown): value is string =>
@@ -43,6 +53,24 @@ export const isLawId = (value: unknown): value is string =>
 
 export const isLawDigest = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+
+export const isPatentLawCitation = (value: unknown): value is string =>
+  typeof value === 'string' && /^(?:专利法|专利法实施细则)第\d+条(?:第\d+款)?$/u.test(value)
+
+export const isLawPdfFileNo = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= 40 && /^[A-Za-z0-9_-]+$/.test(value)
+
+export const isLawPdfFileName = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= 180 && !/[;<>\r\n]/.test(value)
+
+export function isLawRemarkPdfRef(value: unknown): value is LawRemarkPdfRef {
+  return isRecord(value) && isLawId(value.caseId) && isLawId(value.procId) &&
+    isLawPdfFileNo(value.fileNo) && isLawPdfFileName(value.fileName)
+}
+
+export function isLawRemarkPdfLaws(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.length <= 32 && value.every(isPatentLawCitation)
+}
 
 export function isLawRemarkTarget(value: unknown): value is LawRemarkTarget {
   return isRecord(value) && isLawId(value.caseId) && isLawId(value.procId) &&
@@ -57,5 +85,7 @@ export function isLawRemarkRow(value: unknown): value is LawRemarkRow {
     (value.stage === undefined || typeof value.stage === 'string') &&
     (value.original === undefined || typeof value.original === 'string') &&
     (value.proposed === undefined || typeof value.proposed === 'string') &&
-    (value.target === undefined || isLawRemarkTarget(value.target))
+    (value.target === undefined || isLawRemarkTarget(value.target)) &&
+    (value.pdfRef === undefined || isLawRemarkPdfRef(value.pdfRef)) &&
+    (value.pdfLaws === undefined || isLawRemarkPdfLaws(value.pdfLaws))
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { LawRemarksClient } from '../../../src/api/law-remarks-client'
+import { sha256Hex } from '../../../src/automation/sha256'
 import { EasyTransport } from '../../../src/api/transport'
 import type { LawRemarkWrite } from '../../../src/shared/law-remarks'
 import { lawRemarkVolumesFromSheet } from '../../../src/workflow/law-remarks'
@@ -217,5 +218,162 @@ describe('EASY law remarks workflow', () => {
     } finally {
       timer.mockRestore()
     }
+  })
+
+  it('recovers laws from GetImportNoticeList + GetNoticehebo when LoadNoticeInfo loses oa_id (PE22121761CN case)', async () => {
+    const oaId = '7ABEEA08-3FC4-4195-8EF4-108EE959ACD2'
+    const state = { note: '', writes: 0 }
+    const post = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+      const call = form.get('Call')
+      const reply = (data: object, result = false) =>
+        Response.json({ ClientInfo: { Status: true, IsLogin: true, Result: result }, ...data })
+      switch (call) {
+        case 'ICSearchList':
+          return reply({ TableRowsCount: 1, TableRows: [{ case_id: caseId, case_volume: 'PE22121761CN', case_status: '一通' }] }, true)
+        case 'GetProcList':
+          return reply({ TableRows: [{ case_id: caseId, proc_id: lastProc, ctrl_proc: '处理审查意见', review_stage: '一通' }] })
+        case 'LoadNoticeInfo':
+          return reply({
+            NoticeInfo: { oa_id: '', doc_no: '2026091900036370', doc_date: '2026-09-19', doc_name: '第一次审查意见通知书' },
+            HeBoList: null,
+          })
+        case 'GetImportNoticeList':
+          expect(form.get('status')).toBe('1')
+          expect(form.get('case_volume')).toBe('PE22121761CN')
+          return reply({
+            TableRowsCount: 1,
+            TableRows: [{
+              case_id: caseId,
+              case_volume: 'PE22121761CN',
+              oa_id: oaId,
+              oa_name: '第一次审查意见通知书',
+              FaWenRQ: '2026-09-19',
+              file_no: 'A00111008368',
+              file_name: 'PE22121761CN-第一次审查意见通知书.pdf',
+            }],
+          }, true)
+        case 'GetNoticehebo':
+          expect(form.get('oa_id')).toBe(oaId)
+          return reply({ TableRowsCount: 1, TableRows: [{ reject_law: '专利法第22条第3款' }] }, true)
+        case 'GetPatentData':
+          return reply({ p_proc_info: [{ case_id: caseId, proc_id: lastProc, proc_note: state.note }] })
+        case 'GetOldUpdateTime':
+          return reply({ oldUpdateTime: '2026-12-29 11:19:38' })
+        case 'IsNewInfo':
+          return reply({}, true)
+        case 'SaveProcInfo':
+          state.writes++
+          state.note = '专利法第22条第3款'
+          return reply({}, true)
+        default:
+          throw new Error(`Unexpected Call ${call}`)
+      }
+    })
+    const client = new LawRemarksClient(new EasyTransport(origin, { fetcher: post }))
+    const [row] = await client.preview('PE22121761CN')
+    expect(row).toMatchObject({
+      volume: 'PE22121761CN',
+      status: 'ready',
+      proposed: '专利法第22条第3款',
+      message: '待写入引用法条（已从来文库补齐）。',
+    })
+    if (!row.target) throw new Error('Expected target')
+    const writeRes = await client.write(
+      { ...row.target, volume: 'PE22121761CN', expectedScope: { easyOrigin: origin, easyTabId: 1, operatorId: 'op', connectionVersion: 1 } },
+      async () => true,
+    )
+    expect(writeRes).toMatchObject({ ok: true, data: { status: 'saved' } })
+    expect(state.writes).toBe(1)
+  })
+
+  it('refuses ambiguous notice matches and surfaces pdfRef when GetNoticehebo is also empty', async () => {
+    const oaA = '7ABEEA08-3FC4-4195-8EF4-108EE959ACD2'
+    const oaB = '8ABEEA08-3FC4-4195-8EF4-108EE959ACD3'
+    const state = { ambiguous: true, note: '原有人工备注', writes: 0 }
+    const post = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+      const call = form.get('Call')
+      const reply = (data: object, result = false) =>
+        Response.json({ ClientInfo: { Status: true, IsLogin: true, Result: result }, ...data })
+      switch (call) {
+        case 'ICSearchList':
+          return reply({ TableRowsCount: 1, TableRows: [{ case_id: caseId, case_volume: volume }] }, true)
+        case 'GetProcList':
+          return reply({ TableRows: [{ case_id: caseId, proc_id: lastProc, ctrl_proc: '处理审查意见', review_stage: '一通' }] })
+        case 'LoadNoticeInfo':
+          return reply({
+            NoticeInfo: { oa_id: '', doc_date: '2026-09-01', doc_name: '第一次审查意见通知书' },
+            HeBoList: null,
+          })
+        case 'GetImportNoticeList':
+          return reply({
+            TableRowsCount: state.ambiguous ? 2 : 1,
+            TableRows: [
+              {
+                case_id: caseId, case_volume: volume, oa_id: oaA,
+                oa_name: '第一次审查意见通知书', FaWenRQ: '2026-09-01',
+                file_no: 'A00110943732', file_name: 'PA2313668CN-第一次审查意见通知书.pdf',
+              },
+              ...(state.ambiguous ? [{
+                case_id: caseId, case_volume: volume, oa_id: oaB,
+                oa_name: '第一次审查意见通知书', FaWenRQ: '2026-09-01',
+                file_no: 'A00110943733', file_name: 'dup.pdf',
+              }] : []),
+            ],
+          }, true)
+        case 'GetNoticehebo':
+          return reply({ TableRowsCount: 0, TableRows: null }, true)
+        case 'GetPatentData':
+          return reply({ p_proc_info: [{ case_id: caseId, proc_id: lastProc, proc_note: state.note }] })
+        case 'GetOldUpdateTime':
+          return reply({ oldUpdateTime: '2026-12-29 11:19:38' })
+        case 'IsNewInfo':
+          return reply({}, true)
+        case 'SaveProcInfo':
+          state.writes++
+          state.note = '原有人工备注\n专利法第9条第1款'
+          return reply({}, true)
+        default:
+          throw new Error(`Unexpected Call ${call}`)
+      }
+    })
+    const client = new LawRemarksClient(new EasyTransport(origin, { fetcher: post }))
+    const [ambiguousRow] = await client.preview(volume)
+    expect(ambiguousRow).toMatchObject({ status: 'no-laws' })
+    expect(ambiguousRow.pdfRef).toBeUndefined()
+
+    state.ambiguous = false
+    const [pdfRow] = await client.preview(volume)
+    expect(pdfRow).toMatchObject({
+      status: 'no-laws',
+      original: '原有人工备注',
+      pdfRef: { caseId, procId: lastProc, fileNo: 'A00110943732', fileName: 'PA2313668CN-第一次审查意见通知书.pdf' },
+    })
+
+    const proposed = '原有人工备注\n专利法第9条第1款'
+    const badRes = await client.write({
+      caseId,
+      procId: lastProc,
+      snapshot: sha256Hex('原有人工备注'),
+      receipt: sha256Hex('原有人工备注\n任意伪造内容'),
+      pdfLaws: ['任意伪造内容'],
+      volume,
+      expectedScope: { easyOrigin: origin, easyTabId: 1, operatorId: 'op', connectionVersion: 1 },
+    }, async () => true)
+    expect(badRes).toMatchObject({ ok: true, data: { status: 'stale' } })
+    expect(state.writes).toBe(0)
+
+    const okRes = await client.write({
+      caseId,
+      procId: lastProc,
+      snapshot: sha256Hex('原有人工备注'),
+      receipt: sha256Hex(proposed),
+      pdfLaws: ['专利法第9条第1款'],
+      volume,
+      expectedScope: { easyOrigin: origin, easyTabId: 1, operatorId: 'op', connectionVersion: 1 },
+    }, async () => true)
+    expect(okRes).toMatchObject({ ok: true, data: { status: 'saved' } })
+    expect(state.writes).toBe(1)
   })
 })

@@ -1,20 +1,24 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import DualEasyModeBar from '../components/DualEasyModeBar.vue'
+import { downloadEasyPdfBytes, isPdfBytes } from '../../api/qihu360-easy-pdf'
+import { sha256Hex } from '../../automation/sha256'
 import { readTabularFileSheets, TABULAR_FILE_ACCEPT } from '../../customer/tabular-import'
 import { downloadXlsxRows } from '../../customer/xlsx-table'
 import { createRecoveryClient } from '../../recovery/client'
 import { originsForMode, type CustomerMode } from '../../settings/customer-mode'
 import { useWriteSwitch } from '../../settings/use-write-switch'
 import type { ExpectedAccountScope } from '../../shared/connection'
-import { LAW_REMARKS_MAX_CASES, LAW_REMARKS_WORKFLOW_ID, type LawRemarkRow, type LawRemarkStatus } from '../../shared/law-remarks'
+import { isLawRemarkPdfLaws, LAW_REMARKS_MAX_CASES, LAW_REMARKS_WORKFLOW_ID, type LawRemarkRow, type LawRemarkStatus } from '../../shared/law-remarks'
 import { MessageType } from '../../shared/message'
 import {
+  appendMissingLaws,
   chunkLawRemarkVolumes,
   classifyLawRemarkGuardReason,
   LAW_REMARKS_CONCURRENCY,
   lawRemarksDeskScope,
   lawRemarkVolumesFromSheet,
+  normalizeLawRemark,
   parseLawRemarkDeskSnapshot,
   parseLawRemarkVolumes,
   runLawRemarkPipeline,
@@ -23,6 +27,7 @@ import {
   type LawRemarkGuardCategory,
   type LawRemarkStatusFilter,
 } from '../../workflow/law-remarks'
+import { extractCheckedOaLawsFromPdfBytes } from '../../workflow/oa-pdf-laws'
 import { useDualEasySystems } from '../composables/useDualEasySystems'
 import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import { confirmDialog } from '../dialog'
@@ -80,7 +85,12 @@ const modeStateCache = new Map<CustomerMode, ModeCachedState>()
 function captureModeState(): ModeCachedState {
   return {
     text: text.value,
-    rows: rows.value.map(row => ({ ...row, target: row.target ? { ...row.target } : undefined })),
+    rows: rows.value.map(row => ({
+      ...row,
+      target: row.target ? { ...row.target } : undefined,
+      pdfRef: row.pdfRef ? { ...row.pdfRef } : undefined,
+      pdfLaws: row.pdfLaws ? [...row.pdfLaws] : undefined,
+    })),
     scope: scope.value ? { ...scope.value } : null,
     selected: [...selected.value],
     notice: notice.value,
@@ -415,6 +425,55 @@ async function importSheet(event: Event): Promise<void> {
   }
 }
 
+async function enrichRowsWithPdfFallback(
+  items: LawRemarkRow[],
+  easyOrigin: string,
+): Promise<LawRemarkRow[]> {
+  const enriched: LawRemarkRow[] = []
+  for (const row of items) {
+    if (row.status !== 'no-laws' || !row.pdfRef || stopRequested.value) {
+      enriched.push(row)
+      continue
+    }
+    const { caseId, procId, fileNo, fileName } = row.pdfRef
+    try {
+      progressDetail.value = `正在解析通知书 PDF ${row.volume}`
+      const doc = await downloadEasyPdfBytes(easyOrigin, fileNo, fileName)
+      if (!isPdfBytes(doc.bytes)) {
+        enriched.push({ ...row, message: 'EASY 未返回可解析的通知书 PDF，请人工核对。' })
+        continue
+      }
+      const detected = await extractCheckedOaLawsFromPdfBytes(doc.bytes)
+      if (!isLawRemarkPdfLaws(detected)) {
+        enriched.push({ ...row, message: '来文库与通知书 PDF 均未识别到勾选的引用法条。' })
+        continue
+      }
+      const original = normalizeLawRemark(row.original ?? '')
+      const proposed = appendMissingLaws(original, detected)
+      if (proposed === original) {
+        enriched.push({ ...row, original, proposed, pdfLaws: detected, status: 'already-present', message: 'PDF 识别的引用法条已全部存在。' })
+        continue
+      }
+      if (proposed.includes('\\') || proposed.length > 16_000) {
+        enriched.push({ ...row, original, proposed, pdfLaws: detected, status: 'unsupported', message: '备注格式受限，请在 EASY 核对。' })
+        continue
+      }
+      enriched.push({
+        ...row,
+        original,
+        proposed,
+        pdfLaws: detected,
+        target: { caseId, procId, snapshot: sha256Hex(original), receipt: sha256Hex(proposed) },
+        status: 'ready',
+        message: '待写入引用法条（已从通知书 PDF 识别）。',
+      })
+    } catch (error) {
+      enriched.push({ ...row, message: `EASY 来文库无法条，且通知书 PDF 解析失败：${errorText(error, '未知错误')}` })
+    }
+  }
+  return enriched
+}
+
 async function preflight(retry = false): Promise<void> {
   const mode = dualEasy.selectedMode.value
   const activeBridge = bridges[mode]
@@ -459,7 +518,8 @@ async function preflight(retry = false): Promise<void> {
           try {
             const reply = await activeBridge.request({ type: MessageType.ReadLawRemark, payload: { volume, expectedScope: account } })
             if (reply.type === MessageType.ReadLawRemarkResult && reply.payload.ok) {
-              replacePreview(volume, reply.payload.data)
+              const enriched = await enrichRowsWithPdfFallback(reply.payload.data, account.easyOrigin)
+              replacePreview(volume, enriched)
             } else {
               const message = reply.type === MessageType.ReadLawRemarkResult && !reply.payload.ok ? reply.payload.error.message
                 : reply.type === MessageType.Error ? reply.payload.message : 'EASY 未返回预检结果。'
@@ -514,7 +574,13 @@ async function submitRow(
   try {
     const reply = await activeBridge.request({
       type: MessageType.WriteLawRemark,
-      payload: { ...row.target, volume: row.volume, expectedScope: account, verifyOnly }
+      payload: {
+        ...row.target,
+        volume: row.volume,
+        expectedScope: account,
+        verifyOnly,
+        ...(row.pdfLaws?.length ? { pdfLaws: row.pdfLaws } : {}),
+      }
     })
     if (reply.type === MessageType.WriteLawRemarkResult && reply.payload.ok) return { ...row, ...reply.payload.data }
     const message = reply.type === MessageType.WriteLawRemarkResult && !reply.payload.ok ? reply.payload.error.message

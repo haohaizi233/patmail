@@ -10,6 +10,16 @@ const cases = [
   { volume: 'PA23112906CND-NYS', caseId: guid(1), procId: guid(3), stage: '一通', remark: '原人工备注', writes: 0 },
   { volume: 'PA23112906CND-NYS', caseId: guid(1), procId: guid(4), stage: '二通', remark: '原人工备注', writes: 0 },
 ]
+const peCase = {
+  volume: 'PE22121761CN',
+  caseId: guid(10),
+  procId: guid(11),
+  oaId: guid(12),
+  stage: '一通',
+  remark: '',
+  writes: 0,
+}
+const allCases = [...cases, peCase]
 const context = await launchExtensionContext(distDir, { viewport: { width: 1440, height: 900 } })
 
 await context.route(/^https?:/, route => {
@@ -21,8 +31,9 @@ await context.route(/^https?:/, route => {
   }
   const params = new URLSearchParams(request.postData() ?? url.search)
   const element = params.get('Element') ?? ''
-  const row = cases.find(item => [params.get('case_id'), params.get('proc_id')].includes(item.caseId) ||
-    params.get('proc_id') === item.procId || element.includes(item.procId) || element.includes(item.volume))
+  const row = allCases.find(item => [params.get('case_id'), params.get('proc_id')].includes(item.caseId) ||
+    params.get('proc_id') === item.procId || element.includes(item.procId) || element.includes(item.volume) ||
+    params.get('case_volume') === item.volume || params.get('oa_id') === item.oaId)
   const reply = (data = {}, Result = true) => route.fulfill({
     json: { ClientInfo: { Status: true, IsLogin: true, Result }, ...data }
   })
@@ -32,11 +43,38 @@ await context.route(/^https?:/, route => {
     case 'ICSearchList':
       return reply({ TableRowsCount: row ? 1 : 0, TableRows: row ? [{ case_volume: row.volume, case_id: row.caseId }] : null })
     case 'GetProcList':
-      return reply({ TableRows: cases.filter(item => item.caseId === row.caseId).map(item => ({
+      return reply({ TableRows: allCases.filter(item => item.caseId === row.caseId).map(item => ({
         case_id: item.caseId, proc_id: item.procId, ctrl_proc: '处理审查意见', review_stage: item.stage,
       })) }, false)
     case 'LoadNoticeInfo':
+      if (row === peCase) {
+        return reply({
+          NoticeInfo: { oa_id: '', doc_no: '2026091900036370', doc_date: '2026-09-19', doc_name: '第一次审查意见通知书' },
+          HeBoList: null,
+        }, false)
+      }
       return reply({ HeBoList: [{ reject_law: '第22条' }, { reject_law: '第22条' }, { reject_law: '第26条' }] }, false)
+    case 'GetImportNoticeList':
+      if (row === peCase) {
+        return reply({
+          TableRowsCount: 1,
+          TableRows: [{
+            case_id: peCase.caseId,
+            case_volume: peCase.volume,
+            oa_id: peCase.oaId,
+            oa_name: '第一次审查意见通知书',
+            FaWenRQ: '2026-09-19',
+            file_no: 'A00111008368',
+            file_name: 'PE22121761CN-第一次审查意见通知书.pdf',
+          }],
+        })
+      }
+      return reply({ TableRowsCount: 0, TableRows: null })
+    case 'GetNoticehebo':
+      if (row === peCase) {
+        return reply({ TableRowsCount: 1, TableRows: [{ reject_law: '专利法第22条第3款' }] })
+      }
+      return reply({ TableRowsCount: 0, TableRows: null })
     case 'GetPatentData':
       return reply({ p_proc_info: [{ case_id: row.caseId, proc_id: row.procId, proc_note: row.remark }] }, false)
     case 'GetOldUpdateTime':
@@ -45,6 +83,11 @@ await context.route(/^https?:/, route => {
       return reply()
     case 'SaveProcInfo':
       row.writes++
+      if (row === peCase) {
+        assert.match(element, /&lt;proc_note&gt;专利法第22条第3款&lt;\/proc_note&gt;/)
+        row.remark = '专利法第22条第3款'
+        return reply()
+      }
       assert.match(element, /&lt;proc_note&gt;原人工备注\n第22条\n第26条&lt;\/proc_note&gt;/)
       if (row === cases[0]) return route.fulfill({ status: 503, body: 'lost response' })
       row.remark += '\n第22条\n第26条'
@@ -123,7 +166,17 @@ try {
   assert.equal(await app.getByRole('radio', { name: /中小客户/ }).getAttribute('aria-checked'), 'true')
   await app.getByRole('radio', { name: /大客户/ }).click()
   await first.getByText('回读确认', { exact: true }).waitFor()
-  console.log('Law remarks E2E passed: PA23112906CND-NYS progressbar, WAL reload recovery (preflight + pending), mode persistence across reload, and read-only receipt verification.')
+
+  // 回归点 4：模拟 PE22121761CN（LoadNoticeInfo oa_id 断链 + HeBoList 为空），验证从来文库补齐并成功写入
+  await app.evaluate(() => chrome.storage.local.set({ 'patmail.writeSwitch.v1': true }))
+  await app.getByRole('textbox', { name: '我方文号' }).fill(peCase.volume)
+  await app.getByRole('button', { name: '预检引用法条' }).click()
+  await app.getByText('待写入引用法条（已从来文库补齐）。', { exact: true }).waitFor()
+  await app.getByRole('button', { name: '批量写入（1）' }).click()
+  await app.getByRole('button', { name: '开始写入', exact: true }).click()
+  await app.getByRole('row').filter({ hasText: peCase.volume }).getByText('写入成功', { exact: true }).waitFor()
+  assert.equal(peCase.writes, 1)
+  console.log('Law remarks E2E passed: PA23112906CND-NYS + PE22121761CN notice-library fallback, WAL reload recovery, mode persistence, and read-only receipt verification.')
 } finally {
   await context.close()
 }
