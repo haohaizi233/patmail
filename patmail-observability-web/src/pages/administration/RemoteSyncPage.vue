@@ -22,6 +22,7 @@ import { remoteSyncStatusLabel, remoteSyncTargetKindLabel } from '../../utils/do
 import { formatDateTimeInTz } from '../../utils/duration-format'
 import { offsetDateInTimeZone } from '../../utils/report-date'
 import CreateRemoteSyncModal, { type RemoteSyncPresetInput } from '../../components/CreateRemoteSyncModal.vue'
+import DateInput from '../../components/common/DateInput.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
@@ -334,8 +335,8 @@ onMounted(() => void load())
           <option value="cancelled">已取消</option>
           <option value="expired">已过期</option>
         </select>
-        <input v-model="filterDateFrom" type="date" class="field-input compact" aria-label="开始日期" @change="load" />
-        <input v-model="filterDateTo" type="date" class="field-input compact" aria-label="结束日期" @change="load" />
+        <DateInput v-model="filterDateFrom" :range-start="filterDateFrom" :range-end="filterDateTo" placeholder="开始日期" aria-label="开始日期" @change="load" />
+        <DateInput v-model="filterDateTo" :range-start="filterDateFrom" :range-end="filterDateTo" placeholder="结束日期" aria-label="结束日期" @change="load" />
         <input v-model="filterCreator" class="field-input compact" placeholder="发起人" style="width: 140px" @keyup.enter="load" />
         <button type="button" class="btn sm ghost" @click="load">筛选</button>
       </div>

@@ -114,7 +114,10 @@ const filteredItems = computed(() => {
     if (activeReason.value && cov?.reasonCode !== activeReason.value) return false
     if (activeCategory.value !== 'all' && cov?.category !== activeCategory.value) return false
     if (q) {
-      const hay = `${inst.installation_id} ${inst.device_alias || ''} ${inst.department_id || ''} ${inst.extension_version || ''}`.toLowerCase()
+      const assocText = (inst.associatedAccounts ?? [])
+        .map(a => `${a.displayAlias} ${a.accountId} ${a.businessDepartmentName || ''}`)
+        .join(' ')
+      const hay = `${inst.installation_id} ${inst.device_alias || ''} ${inst.department_id || ''} ${inst.department_name || ''} ${inst.businessDepartmentName || ''} ${inst.latestAccount?.displayAlias || ''} ${assocText} ${inst.extension_version || ''}`.toLowerCase()
       if (!hay.includes(q)) return false
     }
     return true
@@ -125,7 +128,8 @@ const { sortKey, sortDir, toggleSort, sortedItems } = useTableSort(
   filteredItems,
   {
     alias: i => i.device_alias || i.installation_id,
-    department: i => i.department_id || '',
+    account: i => i.latestAccount?.displayAlias || '',
+    department: i => i.businessDepartmentName || i.department_name || i.department_id || '',
     version: i => i.extension_version || '',
     pending: i => i.last_pending_count,
     lastReceived: i => i.last_received_at,
@@ -179,7 +183,9 @@ function onExportCsv(): void {
   exportRowsToCsv('patmail-installations', sortedItems.value, [
     { label: '设备别名', value: r => r.device_alias || '' },
     { label: '终端ID', value: r => r.installation_id },
-    { label: '设备登记部门', value: r => r.department_id || '未分配部门' },
+    { label: '关联知易通账号', value: r => r.latestAccount?.displayAlias || '未绑定账号' },
+    { label: '业务部门（知易通）', value: r => r.businessDepartmentName || '待识别' },
+    { label: '设备登记部门', value: r => r.department_name || r.department_id || '未分配部门' },
     { label: '扩展版本', value: r => r.extension_version },
     { label: '待传量', value: r => r.last_pending_count ?? '未报告' },
     { label: '最近业务上报', value: r => r.last_received_at || '从未上报' },
@@ -325,7 +331,8 @@ const stats = computed(() => {
             <tr>
               <th v-if="canCreateBatchRemoteSync" style="width: 34px">选</th>
               <SortableTh label="设备别名 / ID" sort-key="alias" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
-              <SortableTh label="设备登记部门（非业务部门）" sort-key="department" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
+              <SortableTh label="知易通账号" sort-key="account" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
+              <SortableTh label="所属部门（业务 / 登记）" sort-key="department" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
               <SortableTh class="col-hide-sm" label="扩展版本" sort-key="version" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
               <th class="col-hide-sm">上次报告业务状态</th>
               <SortableTh label="待传量" sort-key="pending" :active-key="sortKey" :active-dir="sortDir" @sort="k => toggleSort(k as any)" />
@@ -346,7 +353,33 @@ const stats = computed(() => {
                   {{ inst.device_alias || maskInstallationId(inst.installation_id) }}
                 </span>
               </td>
-              <td>{{ inst.department_id || '未分配部门' }}</td>
+              <td>
+                <template v-if="inst.latestAccount">
+                  <button
+                    type="button"
+                    class="btn sm ghost"
+                    style="padding: 0 4px; font-weight: 600"
+                    @click.stop="router.push(`/accounts/${encodeURIComponent(inst.latestAccount.accountId)}`)"
+                  >
+                    {{ inst.latestAccount.displayAlias }}
+                  </button>
+                  <span
+                    v-if="inst.associatedAccounts && inst.associatedAccounts.length > 1"
+                    class="badge neutral"
+                    style="margin-left: 4px"
+                    :title="inst.associatedAccounts.map(a => a.displayAlias).join('、')"
+                  >
+                    +{{ inst.associatedAccounts.length - 1 }}
+                  </span>
+                </template>
+                <span v-else class="muted">未绑定账号</span>
+              </td>
+              <td>
+                <span v-if="inst.businessDepartmentName" class="badge ok" :title="inst.businessDepartmentId || undefined">
+                  {{ inst.businessDepartmentName }}
+                </span>
+                <span v-else>{{ inst.department_name || inst.department_id || '未分配部门' }}</span>
+              </td>
               <td class="mono col-hide-sm">{{ inst.extension_version }}</td>
               <td class="col-hide-sm nowrap">{{ formatFreshnessLabel(inst.last_activity_reported_at, inst.last_activity_state) }}</td>
               <td class="tabular">{{ inst.last_pending_count !== null && inst.last_pending_count !== undefined ? inst.last_pending_count : '未报告' }}</td>

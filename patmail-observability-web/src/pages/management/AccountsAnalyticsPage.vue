@@ -208,6 +208,14 @@ onMounted(() => {
       />
     </KpiGrid>
 
+    <div
+      v-if="coverage && coverage.identifiedRuns === 0 && coverage.executions > 0 && (coverage.observedAccountsCount ?? 0) > 0"
+      class="alert-banner warn"
+    >
+      已同步到 <strong>{{ coverage.observedAccountsCount }}</strong> 个知易通账号（可在「终端管理」查看），但当前日期范围内的
+      <strong>{{ coverage.executions }}</strong> 次历史运行均发生在身份归属启用前，未附带运行级账号/部门快照。升级插件并产生新运行同步后，此处识别率与账号明细会自动更新。
+    </div>
+
     <div class="alert-banner info">
       口径说明：知易通账号数不等于自然人数；同一账号可在多台终端使用，业务成果按跨设备去重键聚合；跨部门活跃账号不可直接相加。
     </div>
@@ -311,7 +319,13 @@ onMounted(() => {
                 <strong>{{ row.uniqueOutcomes === null ? '不可确定' : row.uniqueOutcomes }}</strong>
               </td>
               <td><StatusBadge :status="dedupStatus(row.dedupCapability)" :label="dedupLabel(row.dedupCapability)" /></td>
-              <td class="nowrap muted">{{ formatDateTimeInTz(row.lastBusinessAt, reportTimezone, '—') }}</td>
+              <td class="nowrap muted">
+                <span v-if="row.lastBusinessAt">{{ formatDateTimeInTz(row.lastBusinessAt, reportTimezone, '—') }}</span>
+                <span v-else-if="row.lastObservedAt" title="暂无运行级业务记录，显示最近在线观测时间">
+                  最近在线：{{ formatDateTimeInTz(row.lastObservedAt, reportTimezone, '—') }}
+                </span>
+                <span v-else>—</span>
+              </td>
               <td>
                 <button
                   type="button"

@@ -20,7 +20,7 @@ test('Phase 12.5 RemoteSyncDetailPage renders dual account status section and In
   const instHealth = readFileSync(resolve(webRoot, 'src/pages/administration/InstallationHealthPage.vue'), 'utf8')
   assert.ok(detail.includes('account-status-section'))
   assert.ok(detail.includes('按账号聚合状态'))
-  assert.ok(instHealth.includes('设备登记部门（非业务部门）'))
+  assert.ok(instHealth.includes('所属部门（业务 / 登记）'))
 })
 
 test('Phase 12.5-R buildRemoteSyncTargetPayload supports all 8 target kinds and rejects unknown kind', async () => {

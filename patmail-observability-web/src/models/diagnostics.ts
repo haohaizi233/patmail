@@ -173,6 +173,25 @@ export interface InstallationDetailResponse {
   installation: {
     installation_id: string
     department_id: string | null
+    department_name?: string | null
+    businessDepartmentId?: string | null
+    businessDepartmentName?: string | null
+    latestAccount?: {
+      accountId: string
+      displayAlias: string
+      sourceSystemId: string | null
+      businessDepartmentId: string | null
+      businessDepartmentName: string | null
+      lastObservedAt: string | null
+    } | null
+    associatedAccounts?: Array<{
+      accountId: string
+      displayAlias: string
+      sourceSystemId: string | null
+      businessDepartmentId: string | null
+      businessDepartmentName: string | null
+      lastObservedAt: string | null
+    }>
     extension_version: string
     desktop_version: string | null
     browser_major_version: number | null

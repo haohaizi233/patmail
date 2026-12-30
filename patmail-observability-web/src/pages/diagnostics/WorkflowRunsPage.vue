@@ -102,6 +102,8 @@ function onExportCsv(): void {
     { label: '工作流', value: r => workflowLabel(r.workflow_id) },
     { label: 'Run ID', value: r => r.run_id },
     { label: '终端', value: r => maskInstallationId(r.installation_id) },
+    { label: '知易通账号', value: r => r.account_display_alias || (r.installation_account_alias ? `${r.installation_account_alias}(终端关联)` : '未识别') },
+    { label: '所属部门', value: r => r.business_department_name || r.installation_department_name || '未分配部门' },
     { label: '状态', value: r => r.status },
     { label: '开始时间', value: r => r.started_at },
     { label: '耗时(ms)', value: r => r.duration_ms ?? '' },
@@ -203,6 +205,8 @@ onMounted(() => load())
             <th>工作流</th>
             <th>Run ID</th>
             <th>终端</th>
+            <th>知易通账号</th>
+            <th>所属部门</th>
             <th>状态</th>
             <th>完整性</th>
             <th>开始时间</th>
@@ -230,6 +234,40 @@ onMounted(() => load())
               <TruncatedText :text="r.run_id" mono max-width="170px" copyable />
             </td>
             <td class="mono muted">{{ maskInstallationId(r.installation_id) }}</td>
+            <td class="nowrap">
+              <template v-if="r.account_display_alias && r.account_id">
+                <button
+                  type="button"
+                  class="btn sm ghost"
+                  style="padding: 0 4px; font-weight: 600"
+                  @click.stop="$router.push(`/accounts/${encodeURIComponent(r.account_id)}`)"
+                >
+                  {{ r.account_display_alias }}
+                </button>
+              </template>
+              <template v-else-if="r.installation_account_alias && r.installation_account_id">
+                <button
+                  type="button"
+                  class="btn sm ghost"
+                  style="padding: 0 4px; font-weight: 600"
+                  title="该历史运行未记录当时账号，此处显示该终端最近关联的知易通账号"
+                  @click.stop="$router.push(`/accounts/${encodeURIComponent(r.installation_account_id)}`)"
+                >
+                  {{ r.installation_account_alias }}
+                </button>
+                <span class="badge neutral" style="margin-left: 4px; font-size: 10px" title="该历史运行未记录当时账号，此处显示该终端最近关联的知易通账号">终端关联</span>
+              </template>
+              <span v-else class="muted">未识别</span>
+            </td>
+            <td class="nowrap">
+              <span v-if="r.business_department_name" class="badge ok" :title="r.business_department_id || undefined">
+                {{ r.business_department_name }}
+              </span>
+              <span v-else-if="r.installation_department_name" class="badge neutral" :title="r.installation_department_id || undefined">
+                {{ r.installation_department_name }}
+              </span>
+              <span v-else class="muted">—</span>
+            </td>
             <td><StatusBadge :status="r.status" /></td>
             <td>
               <StatusBadge

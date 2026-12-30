@@ -168,6 +168,17 @@ export interface WorkflowRunItem {
   data_complete: number
   completeness_status?: string
   run_group?: string
+  account_id?: string | null
+  account_state?: string | null
+  account_display_alias?: string | null
+  business_department_id?: string | null
+  business_department_name?: string | null
+  department_state?: string | null
+  installation_account_id?: string | null
+  installation_account_alias?: string | null
+  installation_department_id?: string | null
+  installation_department_name?: string | null
+  identity_attribution_source?: 'run' | 'installation_fallback' | 'none'
 }
 
 export interface SpanItem {
@@ -209,10 +220,24 @@ export interface ErrorItem {
   }>
 }
 
+export interface InstallationAssociatedAccount {
+  accountId: string
+  displayAlias: string
+  sourceSystemId: string | null
+  businessDepartmentId: string | null
+  businessDepartmentName: string | null
+  lastObservedAt: string | null
+}
+
 export interface InstallationItem {
   installation_id: string
   device_alias?: string | null
   department_id?: string | null
+  department_name?: string | null
+  latestAccount?: InstallationAssociatedAccount | null
+  associatedAccounts?: InstallationAssociatedAccount[]
+  businessDepartmentId?: string | null
+  businessDepartmentName?: string | null
   extension_version: string
   desktop_version: string | null
   browser_major_version: number | null

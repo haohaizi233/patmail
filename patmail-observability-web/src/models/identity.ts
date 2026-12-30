@@ -2,6 +2,7 @@ export interface AccountCoverageResponse {
   organizationId: string
   timezone: string
   activeAccounts: number
+  observedAccountsCount?: number
   activeInstallations: number
   executions: number
   identifiedRuns: number
@@ -36,6 +37,7 @@ export interface AccountSummaryItem {
   uniqueOutcomes: number | null
   dedupCapability: 'full' | 'partial' | 'unavailable'
   lastBusinessAt: string | null
+  lastObservedAt?: string | null
 }
 
 export interface AccountListResponse {

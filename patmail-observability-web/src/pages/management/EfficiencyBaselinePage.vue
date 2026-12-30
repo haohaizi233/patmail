@@ -21,6 +21,7 @@ import { baselineStatusLabel } from '../../utils/domain-labels'
 import { formatHours, formatPercent } from '../../utils/number-format'
 import { DEFAULT_REPORT_TIMEZONE, formatDateInTimeZone } from '../../utils/report-date'
 import TimeSeriesChart from '../../components/charts/TimeSeriesChart.vue'
+import DateInput from '../../components/common/DateInput.vue'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
 import StatusBadge from '../../components/common/StatusBadge.vue'
@@ -221,7 +222,7 @@ const sum = computed(() => efficiency.value?.summary ?? null)
             </label>
             <label class="field-label" style="flex: 1">
               <span>生效日期</span>
-              <input v-model="form.effectiveFrom" type="date" class="field-input compact" required />
+              <DateInput v-model="form.effectiveFrom" :clearable="false" required placeholder="生效日期" aria-label="生效日期" />
             </label>
             <label class="field-label" style="width: 108px">
               <span>初始状态</span>

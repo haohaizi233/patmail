@@ -24,6 +24,7 @@ import {
 } from '../services/remote-sync-api'
 import { offsetDateInTimeZone } from '../utils/report-date'
 import BaseModal from './common/BaseModal.vue'
+import DateInput from './common/DateInput.vue'
 import RemoteSyncAccountPicker from './remote-sync/RemoteSyncAccountPicker.vue'
 import RemoteSyncDevicePicker from './remote-sync/RemoteSyncDevicePicker.vue'
 import RemoteSyncPreviewStep from './remote-sync/RemoteSyncPreviewStep.vue'
@@ -587,8 +588,8 @@ async function submitCreate(): Promise<void> {
           </div>
         </div>
         <div class="two-col">
-          <input v-model="dateFrom" type="date" class="field-input compact" aria-label="开始日期" />
-          <input v-model="dateTo" type="date" class="field-input compact" aria-label="结束日期" />
+          <DateInput v-model="dateFrom" :range-start="dateFrom" :range-end="dateTo" placeholder="开始日期" aria-label="开始日期" />
+          <DateInput v-model="dateTo" :range-start="dateFrom" :range-end="dateTo" placeholder="结束日期" aria-label="结束日期" />
         </div>
       </div>
 

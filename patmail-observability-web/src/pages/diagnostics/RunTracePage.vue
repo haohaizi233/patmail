@@ -159,7 +159,7 @@ onMounted(() => loadTrace())
         </div>
         <div v-if="recentRuns.length" class="table-wrap">
           <table>
-            <thead><tr><th>工作流</th><th>Run ID</th><th>终端</th><th>状态</th><th>开始时间</th><th>耗时</th></tr></thead>
+            <thead><tr><th>工作流</th><th>Run ID</th><th>终端</th><th>知易通账号</th><th>所属部门</th><th>状态</th><th>开始时间</th><th>耗时</th></tr></thead>
             <tbody>
               <tr
                 v-for="r in recentRuns"
@@ -170,6 +170,40 @@ onMounted(() => loadTrace())
                 <td><strong>{{ workflowLabel(r.workflow_id) }}</strong></td>
                 <td class="mono">{{ r.run_id }}</td>
                 <td class="mono muted">{{ maskInstallationId(r.installation_id) }}</td>
+                <td class="nowrap">
+                  <template v-if="r.account_display_alias && r.account_id">
+                    <button
+                      type="button"
+                      class="btn sm ghost"
+                      style="padding: 0 4px; font-weight: 600"
+                      @click.stop="router.push(`/accounts/${encodeURIComponent(r.account_id)}`)"
+                    >
+                      {{ r.account_display_alias }}
+                    </button>
+                  </template>
+                  <template v-else-if="r.installation_account_alias && r.installation_account_id">
+                    <button
+                      type="button"
+                      class="btn sm ghost"
+                      style="padding: 0 4px; font-weight: 600"
+                      title="该历史运行未记录当时账号，此处显示该终端最近关联的知易通账号"
+                      @click.stop="router.push(`/accounts/${encodeURIComponent(r.installation_account_id)}`)"
+                    >
+                      {{ r.installation_account_alias }}
+                    </button>
+                    <span class="badge neutral" style="margin-left: 4px; font-size: 10px" title="该历史运行未记录当时账号，此处显示该终端最近关联的知易通账号">终端关联</span>
+                  </template>
+                  <span v-else class="muted">未识别</span>
+                </td>
+                <td class="nowrap">
+                  <span v-if="r.business_department_name" class="badge ok" :title="r.business_department_id || undefined">
+                    {{ r.business_department_name }}
+                  </span>
+                  <span v-else-if="r.installation_department_name" class="badge neutral" :title="r.installation_department_id || undefined">
+                    {{ r.installation_department_name }}
+                  </span>
+                  <span v-else class="muted">—</span>
+                </td>
                 <td><StatusBadge :status="r.status" /></td>
                 <td class="mono nowrap">{{ formatDateTimeInTz(r.started_at) }}</td>
                 <td class="tabular mono">{{ formatDuration(r.duration_ms) }}</td>
@@ -194,6 +228,19 @@ onMounted(() => loadTrace())
             <div><span class="muted">完整性</span><StatusBadge :status="runDetail.completeness_status || 'complete'" :label="completenessLabelZh(runDetail.completeness_status)" /></div>
             <div><span class="muted">扩展版本</span><strong class="mono">{{ runDetail.extension_version || '—' }}</strong></div>
             <div><span class="muted">脱敏终端</span><strong class="mono">{{ maskInstallationId(runDetail.installation_id) }}</strong></div>
+            <div>
+              <span class="muted">知易通账号</span>
+              <strong v-if="runDetail.account_display_alias">{{ runDetail.account_display_alias }}</strong>
+              <strong v-else-if="runDetail.installation_account_alias" :title="'该历史运行未记录当时账号，此处显示该终端最近关联的知易通账号'">
+                {{ runDetail.installation_account_alias }}
+                <small class="muted" style="font-weight: 400">（终端关联）</small>
+              </strong>
+              <strong v-else class="muted">未识别</strong>
+            </div>
+            <div>
+              <span class="muted">所属部门</span>
+              <strong>{{ runDetail.business_department_name || runDetail.installation_department_name || '—' }}</strong>
+            </div>
           </div>
         </section>
 

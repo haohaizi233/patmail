@@ -44,6 +44,17 @@ const emit = defineEmits<{
           />
         </div>
         <div><span class="muted">已知队列快照：</span><strong>{{ detail.installation.estimated_queue_size ?? '未知' }}</strong></div>
+        <div v-if="detail.installation.associatedAccounts?.length">
+          <span class="muted">关联知易通账号：</span>
+          <span
+            v-for="acct in detail.installation.associatedAccounts"
+            :key="acct.accountId"
+            class="badge neutral"
+            style="margin-right: 6px"
+          >
+            {{ acct.displayAlias }}<template v-if="acct.businessDepartmentName"> · {{ acct.businessDepartmentName }}</template>
+          </span>
+        </div>
         <template v-if="coverage">
           <div><span class="muted">窗口结论：</span><strong>{{ coverage.reasonLabelZh }}</strong>（<code class="mono">{{ coverage.reasonCode }}</code>）</div>
           <div><span class="muted">会话 ID / 策略：</span><code class="mono">{{ coverage.matchedSessionId || '—' }}</code> · rev {{ coverage.policyRevision ?? '—' }}</div>

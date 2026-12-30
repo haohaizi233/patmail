@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { QuickDatePreset } from '../../utils/report-date'
+import DateInput from '../common/DateInput.vue'
 
 defineProps<{
   from: string
@@ -23,14 +24,20 @@ const PRESETS: Array<{ id: QuickDatePreset; label: string }> = [
   { id: 'last_month', label: '上月' },
 ]
 
-function onFromInput(e: Event, currentTo: string): void {
-  const val = (e.target as HTMLInputElement).value
-  emit('range', val, currentTo)
+function emitOrderedRange(nextFrom: string, nextTo: string): void {
+  if (nextFrom && nextTo && nextFrom > nextTo) {
+    emit('range', nextTo, nextFrom)
+  } else {
+    emit('range', nextFrom, nextTo)
+  }
 }
 
-function onToInput(e: Event, currentFrom: string): void {
-  const val = (e.target as HTMLInputElement).value
-  emit('range', currentFrom, val)
+function onFromChange(val: string, currentTo: string): void {
+  emitOrderedRange(val, currentTo)
+}
+
+function onToChange(val: string, currentFrom: string): void {
+  emitOrderedRange(currentFrom, val)
 }
 </script>
 
@@ -49,20 +56,22 @@ function onToInput(e: Event, currentFrom: string): void {
       </button>
     </div>
     <div class="custom-dates">
-      <input
-        type="date"
-        class="field-input compact"
-        :value="from.slice(0, 10)"
+      <DateInput
+        :model-value="from.slice(0, 10)"
+        :range-start="from.slice(0, 10)"
+        :range-end="to.slice(0, 10)"
+        placeholder="开始日期"
         aria-label="开始日期"
-        @change="onFromInput($event, to.slice(0, 10))"
+        @update:model-value="val => onFromChange(val, to.slice(0, 10))"
       />
       <span class="muted" style="font-size: 12px">至</span>
-      <input
-        type="date"
-        class="field-input compact"
-        :value="to.slice(0, 10)"
+      <DateInput
+        :model-value="to.slice(0, 10)"
+        :range-start="from.slice(0, 10)"
+        :range-end="to.slice(0, 10)"
+        placeholder="截止日期"
         aria-label="截止日期"
-        @change="onToInput($event, from.slice(0, 10))"
+        @update:model-value="val => onToChange(val, from.slice(0, 10))"
       />
       <button v-if="from || to" type="button" class="btn sm ghost" @click="emit('clear')">
         清空
