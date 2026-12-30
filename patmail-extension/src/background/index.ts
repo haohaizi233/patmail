@@ -87,6 +87,7 @@ import {
   getTelemetryHealthSnapshot,
   getTelemetryStore,
   installNetworkTelemetryObserver,
+  installSwExecuteScriptObserver,
   isWithinSyncWindow,
   loadTelemetryConfig,
   loadTelemetryCredential,
@@ -197,6 +198,7 @@ installNetworkTelemetryObserver({
   getContext: () => bgNetContext.getUnambiguousSwContext(),
   onRecord: (obs, ctx) => emitSwNetworkObservations([obs], ctx),
 })
+installSwExecuteScriptObserver()
 
 const geelyExec = createSwObservedExecuteScript(GEELY_AUTOMATION_CHANNEL)
 const cmbExec = createSwObservedExecuteScript(CMB_AUTOMATION_CHANNEL)
@@ -511,6 +513,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   streamDownloads.cancelTab(tabId)
   browserDownloads.cancelTab(tabId); documentDownloads.cancelTab(tabId)
   reinjected.delete(tabId)
+  bgNetContext.forgetTab(tabId)
   connection.detach(tabId)
   persistConnection()
 })

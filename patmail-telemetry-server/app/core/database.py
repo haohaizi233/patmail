@@ -1834,7 +1834,8 @@ class Database:
             cur.execute(
                 self.adapt_sql(
                     f"SELECT event_id, event_type, attributes_json FROM telemetry_events "
-                    f"WHERE event_type IN ({ph}) AND api_host IS NULL AND attributes_json IS NOT NULL"
+                    f"WHERE event_type IN ({ph}) AND api_host IS NULL AND transport IS NULL "
+                    f"AND attributes_json IS NOT NULL LIMIT 5000"
                 ),
                 network_event_types,
             )
@@ -1843,14 +1844,14 @@ class Database:
                 ev_id = str(row["event_id"] if hasattr(row, "keys") else row[0])
                 ev_type = str(row["event_type"] if hasattr(row, "keys") else row[1])
                 raw_attrs = row["attributes_json"] if hasattr(row, "keys") else row[2]
-                if not raw_attrs:
-                    continue
-                try:
-                    attrs = json.loads(str(raw_attrs)) if isinstance(raw_attrs, str) else raw_attrs
-                except Exception:
-                    continue
-                if not isinstance(attrs, dict):
-                    continue
+                attrs: dict[str, Any] = {}
+                if raw_attrs:
+                    try:
+                        parsed = json.loads(str(raw_attrs)) if isinstance(raw_attrs, str) else raw_attrs
+                        if isinstance(parsed, dict):
+                            attrs = parsed
+                    except Exception:
+                        attrs = {}
                 api_host, api_path, api_action, http_method, http_status, transport = extract_network_columns(ev_type, attrs)
                 if any(v is not None for v in (api_host, api_path, api_action, http_method, http_status, transport)):
                     cur.execute(
@@ -1859,6 +1860,11 @@ class Database:
                             "http_method = ?, http_status = ?, transport = ? WHERE event_id = ?"
                         ),
                         (api_host, api_path, api_action, http_method, http_status, transport, ev_id),
+                    )
+                else:
+                    cur.execute(
+                        self.adapt_sql("UPDATE telemetry_events SET transport = 'legacy' WHERE event_id = ?"),
+                        (ev_id,),
                     )
 
     def health_check(self) -> bool:

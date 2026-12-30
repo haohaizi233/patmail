@@ -430,11 +430,36 @@ def test_dynamic_network_api_discovery_filtering_and_rbac(tmp_path: Path) -> Non
         assert vendor_span["http_status"] == 502
         assert vendor_span["transport"] == "page-world-fetch"
 
+        # R3-5: Filtering by workflowId keeps ALL workflows in facets.workflows for one-click switching
+        res_wf = client.get("/api/v1/analytics/network-apis?workflowId=wf-synthetic-99", headers=admin_headers)
+        assert res_wf.status_code == 200
+        wf_facet_ids = {w["workflowId"] for w in res_wf.json()["facets"]["workflows"]}
+        assert "wf-synthetic-99" in wf_facet_ids
+        assert "__unscoped__" in wf_facet_ids
+
+        # R3-4: Unextractable legacy row is stamped transport='legacy' so startup backfill never re-scans it
+        with app.state.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO telemetry_events "
+                "(event_id, organization_id, installation_id, sequence, schema_version, event_type, "
+                "severity, source, occurred_at, received_at, attributes_json) "
+                "VALUES ('ev_legacy_empty', 'org-test', 'inst-syn-01', 999, 1, 'api.request.completed', "
+                "'info', 'extension', ?, ?, '{}')",
+                (t1, t1),
+            )
+        app.state.db.ensure_phase13_network_schema()
+        with app.state.db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT transport FROM telemetry_events WHERE event_id = 'ev_legacy_empty'")
+            row = cur.fetchone()
+            assert (row["transport"] if hasattr(row, "keys") else row[0]) == "legacy"
+
         # Backfill migration idempotency check
         app.state.db.ensure_phase13_network_schema()
         with app.state.db.transaction() as conn:
             cur = conn.cursor()
-            cur.execute("UPDATE telemetry_events SET api_host = NULL WHERE event_id = 'ev_1'")
+            cur.execute("UPDATE telemetry_events SET api_host = NULL, transport = NULL WHERE event_id = 'ev_1'")
         app.state.db.ensure_phase13_network_schema()
         with app.state.db.transaction() as conn:
             cur = conn.cursor()

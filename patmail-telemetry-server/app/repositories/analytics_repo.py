@@ -2807,6 +2807,48 @@ class AnalyticsRepository:
             truncated = len(fetched_rows) > max_scan_rows
             raw_rows = fetched_rows[:max_scan_rows]
 
+            extra_wf_facets: list[dict[str, Any]] | None = None
+            if workflow_id:
+                wf_extra_sql = ""
+                wf_extra_params: list[Any] = []
+                if not include_unscoped:
+                    wf_extra_sql += " AND te.workflow_id IS NOT NULL AND TRIM(te.workflow_id) != ''"
+                if not include_bridge_rpc:
+                    wf_extra_sql += " AND COALESCE(te.transport, '') != 'extension-bridge'"
+                if extension_version and extension_version.strip():
+                    wf_extra_sql += " AND te.extension_version = ?"
+                    wf_extra_params.append(extension_version.strip())
+                cur.execute(
+                    self.db.adapt_sql(
+                        "SELECT COALESCE(NULLIF(TRIM(te.workflow_id), ''), '__unscoped__') AS wf_key, "
+                        "COUNT(*) AS cnt, "
+                        "SUM(CASE WHEN te.event_type LIKE '%.failed' OR te.event_type LIKE '%.timeout' "
+                        "OR te.event_type LIKE '%.interrupted' OR te.outcome_status = 'failed' "
+                        "OR (te.http_status IS NOT NULL AND te.http_status >= 400) THEN 1 ELSE 0 END) AS err_cnt "
+                        "FROM telemetry_events te "
+                        f"{ea_join}"
+                        f"WHERE te.organization_id = ? AND te.event_type IN ({ph}){dept_sql}{wf_extra_sql}{time_sql} "
+                        "GROUP BY wf_key"
+                    ),
+                    tuple(
+                        [
+                            scope.organization_id,
+                            *NETWORK_TERMINAL_EVENT_TYPES,
+                            *dept_params,
+                            *wf_extra_params,
+                            *time_params,
+                        ]
+                    ),
+                )
+                extra_wf_facets = [
+                    {
+                        "workflowId": str(_row_to_dict(rw).get("wf_key") or "__unscoped__"),
+                        "count": int(_row_to_dict(rw).get("cnt") or 0),
+                        "errorCount": int(_row_to_dict(rw).get("err_cnt") or 0),
+                    }
+                    for rw in cur.fetchall()
+                ]
+
         norm_host_filter = api_host.strip().lower() if api_host and api_host.strip() else None
         norm_transport_filter = transport.strip().lower() if transport and transport.strip() else None
         norm_status_class = status_class.strip().lower() if status_class and status_class.strip() else None
@@ -3084,7 +3126,10 @@ class AnalyticsRepository:
                 "transports": [
                     {"transport": k, "count": v} for k, v in sorted(transport_facets.items(), key=lambda kv: (-kv[1], kv[0]))
                 ],
-                "workflows": sorted(workflow_facets.values(), key=lambda x: (-x["count"], x["workflowId"]))[:100],
+                "workflows": sorted(
+                    extra_wf_facets if extra_wf_facets is not None else workflow_facets.values(),
+                    key=lambda x: (-x["count"], x["workflowId"]),
+                )[:100],
             },
             "total": total_endpoints,
             "limit": safe_limit,

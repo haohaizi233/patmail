@@ -98,6 +98,11 @@ function isEventAllowedByCategory(event: TelemetryEventInput, policy: Readonly<T
   if (t.startsWith('step.')) return c.stepLifecycle
   if (t.startsWith('business.item.')) return c.businessOutcomes
   if (t.startsWith('wal.')) return c.wal
+  // Network/agent/download events are governed cohesively by networkRequests policy (step 7b).
+  // Disabling general error events must not selectively drop network failures and skew success rates.
+  if (t.startsWith('api.request.') || t.startsWith('agent.request.') || t.startsWith('download.')) {
+    return true
+  }
   if (event.severity === 'error' || event.severity === 'critical' || t.includes('.failed')) {
     return c.errors
   }

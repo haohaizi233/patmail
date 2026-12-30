@@ -6,6 +6,7 @@ import {
   buildNetworkTelemetryEvent,
   clearActiveRunContextsForTests,
   createObservedExecuteScript,
+  createSwObservedExecuteScript,
   DEFAULT_RUNTIME_POLICY,
   DefaultCollectionGate,
   drainPageWorldNetworkCollector,
@@ -15,6 +16,7 @@ import {
   getActiveRunContext,
   getUnambiguousActiveRunContext,
   installNetworkTelemetryObserver,
+  installSwExecuteScriptObserver,
   normalizeApiPath,
   normalizeNetworkObservation,
   popActiveRunContext,
@@ -581,5 +583,91 @@ describe('fetch observer bypass & page-world collector deduplication', () => {
     expect(resolveCanonicalWorkflowId(undefined)).toBeUndefined()
     expect(resolveCanonicalWorkflowId('')).toBeUndefined()
     expect(resolveCanonicalWorkflowId('new-synthetic-workflow-99')).toBe('new-synthetic-workflow-99')
+  })
+
+  it('R3-1: installSwExecuteScriptObserver wraps bare executeScript without double-wrapping createSwObservedExecuteScript', async () => {
+    const g = globalThis as Record<string, unknown>
+    const origChrome = g.chrome
+    const rawCalls: unknown[] = []
+    const fakeRawExec = async (injection: { func: (...a: unknown[]) => unknown; args?: unknown[] }) => {
+      rawCalls.push(injection.func?.name || 'anon')
+      const result = await injection.func(...(injection.args ?? []))
+      return [{ result }]
+    }
+    g.chrome = { scripting: { executeScript: fakeRawExec } }
+    try {
+      installSwExecuteScriptObserver()
+      const wrappedGlobal = (g.chrome as { scripting: { executeScript: typeof fakeRawExec } }).scripting.executeScript
+      expect(wrappedGlobal).not.toBe(fakeRawExec)
+      // Calling install again is idempotent
+      installSwExecuteScriptObserver()
+      expect((g.chrome as { scripting: { executeScript: typeof fakeRawExec } }).scripting.executeScript).toBe(wrappedGlobal)
+
+      // createSwObservedExecuteScript must call original rawExec directly (3 calls total: ensure, biz, drain — NOT 9!)
+      rawCalls.length = 0
+      const chExec = createSwObservedExecuteScript('PATMAIL_TEST_FUTURE_WF')
+      await chExec({ target: { tabId: 1 }, func: () => 'ok' })
+      expect(rawCalls).toEqual(['ensurePageWorldNetworkCollector', 'func', 'drainPageWorldNetworkCollector'])
+    } finally {
+      g.chrome = origChrome
+    }
+  })
+
+  it('R3-2: BackgroundNetworkContextTracker supports forgetTab and getActiveOrRecentContext', () => {
+    const tracker = new BackgroundNetworkContextTracker()
+    const endCh = tracker.trackChannelMessage('PATMAIL_FUTURE', {
+      workflowId: 'futureWf',
+      runId: 'run_f1',
+      traceId: 'trc_f1',
+    })
+    expect(tracker.getActiveOrRecentContext()?.runId).toBe('run_f1')
+    endCh()
+    // Still unambiguously resolvable within the 2s recent window
+    expect(tracker.getActiveOrRecentContext()?.runId).toBe('run_f1')
+
+    const endTab = tracker.trackTabForward(77, { workflowId: 'futureWf', runId: 'run_f1', traceId: 'trc_f1' })
+    expect(tracker.matchTabContext(77)?.runId).toBe('run_f1')
+    endTab()
+    tracker.forgetTab(77)
+    expect(tracker.matchTabContext(77)).toBeUndefined()
+  })
+
+  it('R3-3: disabling general collection.errors never drops api.request.failed or api.request.timeout', () => {
+    const gate = new DefaultCollectionGate({
+      getPolicy: () => ({
+        ...DEFAULT_RUNTIME_POLICY,
+        collection: {
+          ...DEFAULT_RUNTIME_POLICY.collection,
+          errors: false,
+          networkRequests: {
+            enabled: true,
+            sampleRate: 1.0,
+            recordUnscoped: true,
+            slowThresholdMs: 3000,
+            excludeHosts: [],
+          },
+        },
+      }),
+    })
+    expect(
+      gate.evaluate({
+        eventType: 'api.request.failed',
+        eventClass: 'diagnostic',
+        severity: 'error',
+        source: 'extension',
+        outcome: { status: 'failed', durationMs: 120 },
+        attributes: { apiHost: 'api.example.com', apiPath: '/submit' },
+      }).allowed,
+    ).toBe(true)
+    expect(
+      gate.evaluate({
+        eventType: 'api.request.timeout',
+        eventClass: 'diagnostic',
+        severity: 'error',
+        source: 'extension',
+        outcome: { status: 'failed', durationMs: 30000 },
+        attributes: { apiHost: 'api.example.com', apiPath: '/submit' },
+      }).allowed,
+    ).toBe(true)
   })
 })

@@ -156,6 +156,10 @@ export class BackgroundNetworkContextTracker {
     const list = this.channelActive.get(key) ?? []
     list.push({ ctx, id })
     this.channelActive.set(key, list)
+    if (!this.channelRecent.has(key) && this.channelRecent.size >= 100) {
+      const oldestKey = this.channelRecent.keys().next().value
+      if (oldestKey !== undefined) this.channelRecent.delete(oldestKey)
+    }
     this.channelRecent.set(key, { ctx, startedAtMs: now, endedAtMs: null })
     this.globalActive.push({ ctx, id })
 
@@ -197,8 +201,38 @@ export class BackgroundNetworkContextTracker {
     return this.globalActive[this.globalActive.length - 1].ctx
   }
 
+  getActiveOrRecentContext(): NetworkCorrelationContext | undefined {
+    const active = this.getUnambiguousSwContext()
+    if (active) return active
+    const now = Date.now()
+    let newest: TimedContextEntry | undefined
+    let firstRun: string | undefined
+    for (const entry of this.channelRecent.values()) {
+      const refTime = entry.endedAtMs ?? entry.startedAtMs
+      if (now - refTime > 2000) continue
+      const rId = entry.ctx.runId
+      if (firstRun === undefined) {
+        firstRun = rId
+      } else if (rId !== firstRun) {
+        return undefined
+      }
+      if (!newest || refTime >= (newest.endedAtMs ?? newest.startedAtMs)) {
+        newest = entry
+      }
+    }
+    return newest ? { ...newest.ctx, contextSource: 'channel-window' } : undefined
+  }
+
+  forgetTab(tabId: number): void {
+    this.tabWindows.delete(tabId)
+  }
+
   trackTabForward(tabId: number, ctx: NetworkCorrelationContext | undefined): () => void {
     if (!ctx || !Number.isFinite(tabId)) return () => undefined
+    if (!this.tabWindows.has(tabId) && this.tabWindows.size >= 200) {
+      const oldestTab = this.tabWindows.keys().next().value
+      if (oldestTab !== undefined) this.tabWindows.delete(oldestTab)
+    }
     const entry: TimedContextEntry = { ctx, startedAtMs: Date.now(), endedAtMs: null }
     const list = this.tabWindows.get(tabId) ?? []
     list.push(entry)
