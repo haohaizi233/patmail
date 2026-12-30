@@ -54,6 +54,11 @@ export function createOceanSelectors(graph, evidence = []) {
     return rule ? rule.affectsImpact : true
   }
 
+  function isTraversableDependencyEdge(edge, includeTypeOnly) {
+    if (edge.kind === 'reExports') return false
+    return edgeAffectsImpact(edge, includeTypeOnly)
+  }
+
   function getNode(id) {
     return nodesById.get(resolveAssetId(id)) ?? null
   }
@@ -146,12 +151,8 @@ export function createOceanSelectors(graph, evidence = []) {
       if (current.dist >= depth) continue
       const outgoing = outEdges.get(current.id) ?? []
       for (const edge of outgoing) {
-        if (edge.kind === 'importsType' && !includeTypeOnly) continue
-        // Barrel narrowing: skip raw `reExports` module expansion during workflow focus so one barrel does not fan out into unrelated modules!
-        if (edge.kind === 'reExports') continue
-        if (edge.kind === 'contains' && nodesById.get(edge.to)?.kind !== 'parser' && nodesById.get(edge.to)?.kind !== 'rule' && nodesById.get(edge.to)?.kind !== 'symbol') {
-          continue
-        }
+        const isDirectMetric = edge.kind === 'measuredBy' && current.id === rootId
+        if (!isDirectMetric && !isTraversableDependencyEdge(edge, includeTypeOnly)) continue
         if (visited.has(edge.to)) {
           collectedEdges.set(edge.id, edge)
           continue
@@ -164,7 +165,9 @@ export function createOceanSelectors(graph, evidence = []) {
         parentEdge.set(edge.to, edge)
         distances[edge.to] = current.dist + 1
         collectedEdges.set(edge.id, edge)
-        queue.push({ id: edge.to, dist: current.dist + 1 })
+        if (!isDirectMetric) {
+          queue.push({ id: edge.to, dist: current.dist + 1 })
+        }
       }
     }
 
@@ -265,9 +268,7 @@ export function createOceanSelectors(graph, evidence = []) {
 
       const incoming = inEdges.get(current.id) ?? []
       for (const edge of incoming) {
-        if (!edgeAffectsImpact(edge, includeTypeOnly)) continue
-        // Barrel narrowing: skip traversing upward through raw `reExports` links unless direct caller called through it
-        if (edge.kind === 'reExports') continue
+        if (!isTraversableDependencyEdge(edge, includeTypeOnly)) continue
         if (visited.has(edge.from)) continue
         if (visited.size >= limit) {
           truncated = true
@@ -320,8 +321,7 @@ export function createOceanSelectors(graph, evidence = []) {
       expansions += 1
       const outgoing = outEdges.get(curr) ?? []
       for (const edge of outgoing) {
-        if (!edgeAffectsImpact(edge, includeTypeOnly)) continue
-        if (edge.kind === 'reExports') continue
+        if (!isTraversableDependencyEdge(edge, includeTypeOnly)) continue
         if (seen.has(edge.to)) continue
         seen.add(edge.to)
         pathNodes.push(edge.to)

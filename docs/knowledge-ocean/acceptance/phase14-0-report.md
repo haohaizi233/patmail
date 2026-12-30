@@ -5,10 +5,10 @@
 
 ## 1. 基线与范围
 
-- **源提交**：`ec38b41ca6bdd1c57acf2cf5395b60fcc12a7fbb`（基于 `4dd66451` 之上的本地工作树，业务源码 `patmail-extension/src/**` 零改动）
+- **源提交**：`7c3e458fffb63346bc59eb770b54657ca5ad6cbc`（基于 `7c3e458f` 之上的本地 R8–R11 收口修复，业务源码 `patmail-extension/src/**` 零改动）
 - **运行环境**：Node `v26.13.0`、pnpm `12.16.1`、Windows PowerShell 5.1
 - **Schema 版本**：`v1`（生成器 `14.0.0`）
-- **内容摘要**：`0f26768c76b096a0affad20335ec92d06be644ebfe685c084fdfe74b393babb6`
+- **内容摘要**：`285ae5fbd7ce40b3a17703021d9bf7fcd475f9bb260855ec43936f417d28be7d`
 - **计量目录摘要**：`b08edec0891b096a635698adc5ca31d30fffdebd774f26c4c73007b581fa7364`
 - **扫描范围**：
   - 模块级与 AST 级扫描：`patmail-extension/src`（`git-ls-files` 规范化清单 + `realpathSync` 越界防护）
@@ -25,7 +25,7 @@
 | 显式声明能力（`CAPABILITY_DEFINITIONS`） | 8（默认内置工作流声明引用 0） |
 | 图节点总数 | 2830 |
 | 图边总数 | 9153 |
-| 源码证据条目 | 11291 |
+| 源码证据条目 | 11307 |
 | 诊断与未解析项 | 110（其中 `unresolvedCount`: 90） |
 | 可静态证实 HTTP 操作（下界） | 3 |
 | 桥接消息与命名通道 | 97（无 `handledBy` 仅 4 个广播/页面通道） |
@@ -43,6 +43,10 @@
 | **R5** | 访问事件 `workflow.opened` 分离至 `visits`；`(org, inst, eventId)` 作用域去重并统计 `crossScopeEventIdConflicts`；父子 span 按 `(scopeRunKey, traceId)` 校验；支持真实 `apiHost` 字段，要求 method+path+system 才可 `mapped`；逆序无启动 API 样本保留起点差并标 `incomplete: true` | `visit` → `0 runs`；跨 trace 缺父 → `isOrphan: true`；仅有 `POST` 或错误主机 → `unmapped`；真实 CNIPA `apiHost` → `mapped`；逆序无启动样本 → `[1000,3500]`、`[0,3000]`、`durationSpanMs: 3500` |
 | **R6** | 多星号重导出遍历全部候选并拒绝歧义/未命中猜测；`fetch` 忽略参数/块级/导入/顶层遮蔽；动态 `method` 或对象展开记 `UNRESOLVED_HTTP_METHOD`；`httpOperation` 保留 `transports` 数组；上报 SFC 与 TS 语法解析诊断 | 第二星号导出 `bar` 准确解析至 `b.ts`；局部 `fetch` 与动态方法不误判；共享接口保留 `content-fetch,ext-fetch`；语法错误 `failedFiles: 1, valid: false` |
 | **R7** | `ocean-validator.mjs` 补齐 `manifest`、`evidence`、`graph`、`diagnostics`、`runtime-overlay` 必填字段、类型与 `additionalProperties` 校验；`ocean-diff.mjs` 增加 `semanticChanges.updatedNodes` / `updatedEdges`；同步更新本报告 Top 10 复用榜 | 删除 `evidence.extractor` 并重算摘要后 CLI `check` 拒绝（`MISSING_EVIDENCE_FIELD`）；删除 `overlay.coverage` 拒绝（`MISSING_OVERLAY_COVERAGE`）；无条件→条件调用在 `updatedEdges` 中报 `confirmed -> conditional` |
+| **R8** | `ocean-selectors.mjs` 抽出共享 `isTraversableDependencyEdge`，在 `getWorkflowFocus`、`getImpact`、`explainPath` 中统一排除 `contains`（保留在底图供 `getNeighbors` 工程浏览）；`report.md` 同步口径 | `invariants.mjs`（原始模式）`(5,300)`：`pairs: 78`、`viaContains: 0`、`withoutImpactPath: 0`、`missingInReverse: 0`、`affectedWorkflowCount: 0`；`agentQuota` 不含 `downloadXlsxRows`（含 `downloadXlsxSheets`）；5 项基准反查全部精确未截断 |
+| **R9** | `ocean-static-extractor.mjs` 与 `ocean-graph-builder.mjs` 分离注册证据（`bridge-registration` / `channel-registration`）与处理器声明证据（`bridge-handler` / `channel-handler`），AST 定位 `background/workspace.ts` 分支；`ocean-validator.mjs` 支持 `repoRoot` 实文件行号越界校验，`ocean:scan` 发布前默认校验 | `locators.py`：`11,307` 条引用 `nonexistent locations: 0`、`out of bounds: Counter()`、`bridge-handler` 行号 1 为 **0**；`PATMAIL_HAGUE_HTTP` 同时附着 `message-registry.ts:352` 与 `hague-http.ts:58`；`checkDualSystems` / `openDualLogin` 定位至真实分支行 |
+| **R10** | `ocean-inventory.mjs` 输出 `acceptedRepoPaths` 先验允许清单；`ocean-metadata-loader.mjs` 对 `measurement-catalog.json`、定位器及 Vite SSR 入口/模块（`enforce: 'pre'` 插件）统一执行读取前边界与允许清单核验 | `metadata-scope.mjs`：`Control true valid true`、`PASS rejected before loading external catalog`（`EXIT=0`）；未跟踪目录与越界软链接均在读取前抛 `OCEAN_BOUNDARY_REJECTED` |
+| **R11** | `knowledge-ocean-regressions.test.ts` 移除固定 `29` 断言，改为与 `measurement-catalog.json` 做 `(workflowId, metricId, unit, measurementVersion)` 双向集合差、唯一性与指针内容回读校验 | 双向集合差 `[]`，唯一性通过，指针内容逐项匹配 |
 
 ## 4. Top 复用资产（与当前 `artifacts/knowledge-ocean/report.md` 同步）
 
@@ -90,14 +94,16 @@
 ## 6. 验证矩阵与复验结果
 
 - **独立复验包 `acceptance-extra.mjs`**：**18 passed / 0 failed**（`EXIT=0`）
-- **独立复核脚本 `ocean-cr.mjs`**：`EXIT=0`，`dangling: 0`（`(4,300)` / `(5,300)` / `(6,500)`），`lineOne: 0`，`metric pointers: 29/29`
+- **独立复验脚本 `invariants.mjs`（原始模式）**：全部 PASS（`EXIT=0`），`withoutImpactPath: 0`、`bad evidence: 0`、`First-line handler evidence: []`
+- **独立复验脚本 `metadata-scope.mjs`**：`Control true valid true`、`PASS rejected before loading external catalog`（`EXIT=0`）
+- **独立复验脚本 `locators.py`**：`11,307` 条引用 `nonexistent locations: 0`、`out of bounds: Counter()`（`EXIT=0`）
 - **确定性双扫**：两次独立输出目录 `manifest.json`、`graph.json`、`evidence.json`、`diagnostics.json` SHA-256 逐字节一致
-- **`ocean:check`**：`{"ok": true, "errors": []}`
-- **Node Draft 2020-12 交叉校验**：`graph.json` **0 项错误**、`evidence.json` **0 项错误**、`badPtr: 0`、`badLoc: 0`
-- **`ocean:test`**：5 个测试文件（含 R1–R7 与 CR 复验回归套件 `knowledge-ocean-regressions.test.ts`）
+- **`ocean:check --repo-root .`**：`{"ok": true, "errors": []}`
+- **Node Draft 2020-12 交叉校验**：`graph.json` **0 项错误**、`evidence.json` **0 项错误**
+- **`ocean:test`**：5 个测试文件（含 R1–R11 回归套件 `knowledge-ocean-regressions.test.ts`）
 - **`observability:catalog:check`**：21 workflows / 29 metrics / 2 legacy aliases 通过
 - **工作台兼容测试**：`workflow-ocean.test.ts` + `workflow-ocean-v21.test.ts` 11/11 通过
-- **未运行项说明**：本机 Python 环境未安装 `jsonschema`，未执行 `real-check.py`；已使用等效 Node Draft 2020-12 校验器对 `graph.json` 与 `evidence.json` 完成逐字段交叉校验（均 0 错误），且 `ocean-validator.mjs` 已按最新契约完成全量严格字段校验。
+- **未运行项说明**：本机 Python 环境未安装 `jsonschema`，未执行 `real-check.py`；已使用等效 Node Draft 2020-12 校验器对 `graph.json` 与 `evidence.json` 完成逐字段交叉校验（均 0 错误），且 `ocean-validator.mjs` 已按最新契约完成全量严格字段与实文件行号边界校验。
 
 ## 7. 相关产物与契约
 

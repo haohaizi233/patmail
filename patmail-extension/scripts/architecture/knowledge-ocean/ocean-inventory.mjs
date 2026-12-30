@@ -164,6 +164,7 @@ export function scanRepositoryInventory(repoRoot, _options = {}) {
     caseConflicts: [],
   }
   const seenLower = new Map()
+  const acceptedRepoPaths = []
   const runtimeModulePaths = []
   const runtimeModuleRelPaths = []
 
@@ -190,6 +191,7 @@ export function scanRepositoryInventory(repoRoot, _options = {}) {
       bumpSkip('sensitive_file')
       continue
     }
+    acceptedRepoPaths.push(rel)
 
     if (rel.startsWith('patmail-extension/src/')) {
       if (rel.startsWith('patmail-extension/src/assets/')) {
@@ -224,6 +226,7 @@ export function scanRepositoryInventory(repoRoot, _options = {}) {
     rootMode,
     topLevel,
     extensionSrc,
+    acceptedRepoPaths,
     runtimeModulePaths,
     runtimeModuleRelPaths,
     rejectedBoundaryPaths,

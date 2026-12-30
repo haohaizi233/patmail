@@ -1,11 +1,123 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createServer } from 'vite'
-import { sha256Hex, canonicalJson } from './ocean-privacy.mjs'
+import { scanRepositoryInventory } from './ocean-inventory.mjs'
+import {
+  SENSITIVE_ROOT_DIRS,
+  assertWithinRoot,
+  canonicalJson,
+  isSensitiveFileName,
+  normalizeRelPath,
+  sha256Hex,
+} from './ocean-privacy.mjs'
 
 const require = createRequire(import.meta.url)
 const ts = require('typescript')
+
+function createMetadataBoundaryGuard(repoRoot, inventory) {
+  return {
+    repoRoot: resolve(repoRoot),
+    rootMode: inventory?.rootMode ?? 'unknown',
+    allowedRepoPathSet: new Set(inventory?.acceptedRepoPaths ?? []),
+    rejectedBoundaryMap: new Map((inventory?.rejectedBoundaryPaths ?? []).map(r => [r.path, r.reason])),
+  }
+}
+
+function assertAllowedMetadataPath(guard, absPath, purpose, { required = false, rejectUntracked = false } = {}) {
+  const resolvedAbs = resolve(absPath)
+  const rel = normalizeRelPath(guard.repoRoot, resolvedAbs)
+  if (!rel || rel.startsWith('..')) {
+    throw new Error(`[OCEAN_BOUNDARY_REJECTED] Refusing to read ${purpose}: path outside repository boundary`)
+  }
+  const rejectedReason = guard.rejectedBoundaryMap.get(rel)
+  if (rejectedReason) {
+    throw new Error(
+      `[OCEAN_BOUNDARY_REJECTED] Refusing to read ${purpose} (${rel}): ${rejectedReason} outside repository boundary`,
+    )
+  }
+  const firstSeg = rel.includes('/') ? rel.split('/')[0] : rel
+  const fileName = rel.split('/').pop() ?? rel
+  if (SENSITIVE_ROOT_DIRS.has(firstSeg) || (isSensitiveFileName(fileName) && !rel.startsWith('patmail-extension/src/'))) {
+    throw new Error(`[OCEAN_BOUNDARY_REJECTED] Refusing to read sensitive ${purpose} (${rel}): outside allowed boundary`)
+  }
+  let st
+  try {
+    st = lstatSync(resolvedAbs)
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+      if (required) {
+        throw new Error(`[OCEAN_MISSING_REQUIRED_METADATA] Missing required ${purpose} (${rel})`)
+      }
+      return { status: 'missing', rel, abs: resolvedAbs }
+    }
+    throw err
+  }
+  if (st.isSymbolicLink() && !existsSync(resolvedAbs)) {
+    throw new Error(
+      `[OCEAN_BOUNDARY_REJECTED] Refusing to read ${purpose} (${rel}): broken symlink outside repository boundary`,
+    )
+  }
+  try {
+    assertWithinRoot(guard.repoRoot, resolvedAbs)
+  } catch {
+    throw new Error(
+      `[OCEAN_BOUNDARY_REJECTED] Refusing to read ${purpose} (${rel}): symlink escape outside repository boundary`,
+    )
+  }
+  if (!guard.allowedRepoPathSet.has(rel)) {
+    if (required || rejectUntracked) {
+      throw new Error(
+        `[OCEAN_BOUNDARY_REJECTED] Refusing to read untracked ${purpose} (${rel}): outside allowed ${guard.rootMode} boundary`,
+      )
+    }
+    return { status: 'skipped_untracked', rel, abs: resolvedAbs }
+  }
+  return { status: 'allowed', rel, abs: resolvedAbs }
+}
+
+function readAllowedMetadataFile(guard, absPath, purpose, opts) {
+  const check = assertAllowedMetadataPath(guard, absPath, purpose, opts)
+  if (check.status !== 'allowed') return null
+  return readFileSync(check.abs, 'utf8')
+}
+
+function createSsrBoundaryGuardPlugin(guard) {
+  return {
+    name: 'ocean-ssr-boundary-guard',
+    enforce: 'pre',
+    load(id) {
+      if (!id || id.startsWith('\0') || id.startsWith('virtual:')) return null
+      const cleanId = id.split('?')[0].split('#')[0]
+      if (!cleanId) return null
+      let absPath = cleanId
+      if (cleanId.startsWith('file://')) {
+        try {
+          absPath = fileURLToPath(cleanId)
+        } catch {
+          throw new Error('[OCEAN_BOUNDARY_REJECTED] Refusing to load invalid file URL in SSR metadata loader')
+        }
+      }
+      const rel = normalizeRelPath(guard.repoRoot, resolve(absPath))
+      if (!rel || rel.startsWith('..')) {
+        throw new Error('[OCEAN_BOUNDARY_REJECTED] Refusing to load ssr-module: path outside repository boundary')
+      }
+      if (rel.split('/').includes('node_modules')) {
+        try {
+          assertWithinRoot(guard.repoRoot, absPath)
+        } catch {
+          throw new Error(
+            `[OCEAN_BOUNDARY_REJECTED] Refusing to load ssr-module (${rel}): symlink escape outside repository boundary`,
+          )
+        }
+        return null
+      }
+      assertAllowedMetadataPath(guard, absPath, 'ssr-module', { required: true, rejectUntracked: true })
+      return null
+    },
+  }
+}
 
 function extractWorkflowMetrics(wfRecord, plan) {
   const rawMetrics = plan?.metrics ?? wfRecord?.metadata?.measurement?.metrics ?? []
@@ -47,7 +159,7 @@ function extractLegacyWorkflowMigrations(measurementCatalog) {
   return migrations
 }
 
-function locateWorkflowDefinitions(extensionRoot, workflowIds) {
+function locateWorkflowDefinitions(extensionRoot, workflowIds, guard) {
   const locators = {}
   const candidates = [
     {
@@ -74,8 +186,12 @@ function locateWorkflowDefinitions(extensionRoot, workflowIds) {
 
   const remaining = new Set(workflowIds)
   for (const cand of candidates) {
-    if (remaining.size === 0 || !existsSync(cand.abs)) continue
-    const text = readFileSync(cand.abs, 'utf8')
+    if (remaining.size === 0) continue
+    const text = readAllowedMetadataFile(guard, cand.abs, 'workflow-locator', {
+      required: false,
+      rejectUntracked: false,
+    })
+    if (text === null) continue
     const sf = ts.createSourceFile(cand.repoRelativePath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
     const walk = node => {
       if (cand.objectName) {
@@ -114,13 +230,16 @@ function locateWorkflowDefinitions(extensionRoot, workflowIds) {
   return locators
 }
 
-function locateCapabilityDefinitions(extensionRoot, capabilityIds) {
+function locateCapabilityDefinitions(extensionRoot, capabilityIds, guard) {
   const locators = {}
   const repoRelativePath = 'patmail-extension/src/workflow/capabilities/registry.ts'
   const abs = join(extensionRoot, 'src', 'workflow', 'capabilities', 'registry.ts')
-  if (!existsSync(abs)) return locators
   const remaining = new Set(capabilityIds)
-  const text = readFileSync(abs, 'utf8')
+  const text = readAllowedMetadataFile(guard, abs, 'capability-locator', {
+    required: false,
+    rejectUntracked: false,
+  })
+  if (text === null) return locators
   const sf = ts.createSourceFile(repoRelativePath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
   const walk = node => {
     if (
@@ -221,14 +340,34 @@ export async function loadExtensionMetadata(extensionRoot, repoRoot, options = {
     }
   }
 
+  const inventory = options.inventory ?? scanRepositoryInventory(repoRoot, options)
+  const guard = createMetadataBoundaryGuard(repoRoot, inventory)
+
   const catalogPath = join(repoRoot, 'patmail-telemetry-server', 'app', 'catalog', 'measurement-catalog.json')
-  const measurementCatalogRaw = existsSync(catalogPath) ? readFileSync(catalogPath, 'utf8') : ''
+  const measurementCatalogRaw =
+    readAllowedMetadataFile(guard, catalogPath, 'measurement-catalog', {
+      required: false,
+      rejectUntracked: true,
+    }) ?? ''
   const measurementCatalog = measurementCatalogRaw ? JSON.parse(measurementCatalogRaw) : null
+
+  const ssrEntries = [
+    'src/workflow/registry/registry.ts',
+    'src/workflow/capabilities/registry.ts',
+    'src/telemetry/discovery/plan-builder.ts',
+  ]
+  for (const entry of ssrEntries) {
+    assertAllowedMetadataPath(guard, join(extensionRoot, entry), 'ssr-entry', {
+      required: true,
+      rejectUntracked: true,
+    })
+  }
 
   const server = await createServer({
     root: extensionRoot,
     configFile: false,
     logLevel: 'silent',
+    plugins: [createSsrBoundaryGuardPlugin(guard)],
     server: { middlewareMode: true, watch: null, hmr: false },
     optimizeDeps: { noDiscovery: true },
     appType: 'custom',
@@ -265,8 +404,8 @@ export async function loadExtensionMetadata(extensionRoot, repoRoot, options = {
       }
     })
 
-    const workflowLocators = locateWorkflowDefinitions(extensionRoot, workflows.map(w => w.id))
-    const capabilityLocators = locateCapabilityDefinitions(extensionRoot, capabilities.map(c => c.id))
+    const workflowLocators = locateWorkflowDefinitions(extensionRoot, workflows.map(w => w.id), guard)
+    const capabilityLocators = locateCapabilityDefinitions(extensionRoot, capabilities.map(c => c.id), guard)
     const reconciliation = buildReconciliation(workflows, capabilities, measurementCatalog)
 
     return {

@@ -14,7 +14,7 @@ export interface ValidationResult {
 
 export function validateKnowledgeOceanSnapshot(
   snapshot: KnowledgeOceanSnapshot,
-  options?: { extraSentinels?: readonly string[] },
+  options?: { extraSentinels?: readonly string[]; repoRoot?: string },
 ): ValidationResult
 
 export function validateRuntimeOverlay(

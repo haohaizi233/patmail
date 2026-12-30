@@ -156,13 +156,40 @@ describe('Phase 14.0-R Knowledge Ocean Regressions (R1–R7)', () => {
     }
   })
 
-  it('R3: resolves 29/29 RFC 6901 catalog pointers, real registry lines, legacy workflow migrations, and rejects metric conflicts', async () => {
+  it('R3: resolves RFC 6901 catalog pointers matching dynamic metric set, real registry lines, legacy workflow migrations, and rejects metric conflicts', async () => {
     const cat = JSON.parse(
       readFileSync(join(repoRoot, 'patmail-telemetry-server/app/catalog/measurement-catalog.json'), 'utf8'),
-    ) as { workflows: Array<{ workflowId: string; metrics: Array<{ metricId: string; unit: string; measurementVersion: number }> }> }
+    ) as {
+      workflows: Array<{
+        workflowId: string
+        measurementVersion?: number
+        metrics: Array<{ metricId: string; unit: string; measurementVersion?: number }>
+      }>
+    }
+
+    const expectedKeys = new Set<string>()
+    for (const wf of cat.workflows) {
+      for (const m of wf.metrics) {
+        const version = Number(m.measurementVersion ?? wf.measurementVersion ?? 1)
+        const key = `${wf.workflowId}|${m.metricId}|${m.unit}|v${version}`
+        expect(expectedKeys.has(key)).toBe(false)
+        expectedKeys.add(key)
+      }
+    }
+    expect(expectedKeys.size).toBeGreaterThan(0)
+
+    const actualMetricNodes = realSnap.graph.nodes.filter(n => n.kind === 'metric')
+    const actualKeys = new Set<string>()
+    for (const node of actualMetricNodes) {
+      const key = `${node.workflowId}|${node.metricId}|${node.unit}|v${node.measurementVersion}`
+      expect(actualKeys.has(key)).toBe(false)
+      actualKeys.add(key)
+    }
+    expect([...actualKeys].filter(k => !expectedKeys.has(k))).toEqual([])
+    expect([...expectedKeys].filter(k => !actualKeys.has(k))).toEqual([])
 
     const metricEvs = realSnap.evidence.filter(e => e.sourceKind === 'measurement-catalog')
-    expect(metricEvs.length).toBe(29)
+    expect(metricEvs.length).toBe(expectedKeys.size)
     for (const ev of metricEvs) {
       expect(ev.jsonPointer).toMatch(/^\/workflows\/\d+\/metrics\/\d+$/)
       const parts = ev.jsonPointer!.split('/').slice(1)
@@ -174,6 +201,11 @@ describe('Phase 14.0-R Knowledge Ocean Regressions (R1–R7)', () => {
         else cursor = undefined
       }
       expect(cursor).toBeDefined()
+      const wfParts = parts.slice(0, 2)
+      const wfObj = cat.workflows[Number(wfParts[1])]
+      const mObj = cursor as { metricId?: string; unit?: string; measurementVersion?: number }
+      const expectedVer = Number(mObj.measurementVersion ?? wfObj?.measurementVersion ?? 1)
+      expect(ev.symbol).toBe(`${wfObj?.workflowId}:${mObj.metricId}@v${expectedVer}`)
     }
 
     for (const kind of ['workflow-registry', 'capability-registry']) {
@@ -482,5 +514,165 @@ describe('Phase 14.0-R Knowledge Ocean Regressions (R1–R7)', () => {
     const overlayTypeRes = validateRuntimeOverlay(badOverlayTypes)
     expect(overlayTypeRes.errors.some(e => e.code === 'INVALID_VISIT_ENTRY')).toBe(true)
     expect(overlayTypeRes.errors.some(e => e.code === 'INVALID_BINDING_ENTRY')).toBe(true)
+  })
+
+  it('R8: keeps business focus, reverse impact, and explainPath consistent without contains leakage', () => {
+    const selectors = createOceanSelectors(realSnap.graph, realSnap.evidence)
+    const nodeMap = new Map(realSnap.graph.nodes.map(n => [n.id, n]))
+    const edgeMap = new Map(realSnap.graph.edges.map(e => [e.id, e]))
+    const workflows = realSnap.graph.nodes.filter(n => n.kind === 'workflow').map(n => n.id)
+
+    for (const wfId of workflows) {
+      const focus = selectors.getWorkflowFocus(wfId, { view: 'business', depth: 5, limit: 300 })
+      for (const assetId of focus.nodeIds) {
+        const kind = nodeMap.get(assetId)?.kind
+        if (kind !== 'parser' && kind !== 'rule') continue
+        const chain = (focus.collapsedEdgePaths[assetId] ?? []).map(eid => edgeMap.get(eid)).filter(Boolean)
+        expect(chain.some(e => e!.kind === 'contains')).toBe(false)
+        const impact = selectors.getImpact(assetId, {
+          limit: realSnap.graph.nodes.length + 1,
+          maxDepth: realSnap.graph.nodes.length + 1,
+        })
+        expect(impact.truncated).toBe(false)
+        expect(impact.workflows).toContain(wfId)
+      }
+    }
+
+    const rowsId = 'parser:src/customer/xlsx-table.ts#downloadXlsxRows'
+    const sheetsId = 'parser:src/customer/xlsx-table.ts#downloadXlsxSheets'
+    const aqFocused = selectors.getWorkflowFocus('workflow:agentQuota', { view: 'business', depth: 5, limit: 300 })
+    const aqUncut = selectors.getWorkflowFocus('workflow:agentQuota', {
+      view: 'business',
+      depth: 4,
+      limit: realSnap.graph.nodes.length + 1,
+    })
+    expect(aqFocused.nodeIds).not.toContain(rowsId)
+    expect(aqUncut.nodeIds).not.toContain(rowsId)
+    expect(aqUncut.nodeIds).toContain(sheetsId)
+
+    // Baseline reverse impacts remain intact and untruncated.
+    for (const [asset, expected] of [
+      ['bridge:ReadHagueCase', ['workflow:hague']],
+      ['parser:src/background/hague-offline-pdf.ts#printOfflineHague', ['workflow:hague']],
+      [
+        'external:pdfjs-dist/legacy/build/pdf.mjs',
+        ['workflow:lawArticleRemarks', 'workflow:publicationIntake', 'workflow:qihu360Workspace'],
+      ],
+      ['bridge:channel:PATMAIL_QIHU360_AUTOMATION', ['workflow:qihu360Workspace']],
+      ['bridge:channel:PATMAIL_QIHU360_PROPOSAL_AUTOMATION', ['workflow:qihu360Workspace']],
+    ] as const) {
+      const impact = selectors.getImpact(asset)
+      expect(impact.truncated).toBe(false)
+      expect([...impact.workflows].sort()).toEqual([...expected].sort())
+    }
+
+    // Ownership `contains` edges stay in the base graph for engineering browsing.
+    const contained = selectors.getNeighbors('module:src/customer/xlsx-table.ts', {
+      direction: 'out',
+      kinds: ['contains'],
+    })
+    expect(contained.nodes.some(n => n.id === rowsId)).toBe(true)
+  })
+
+  it('R9: validates all evidence coordinates against repo files and keeps handler declaration/registration evidence separate', () => {
+    const boundCheck = validateKnowledgeOceanSnapshot(realSnap, { repoRoot })
+    expect(boundCheck.ok).toBe(true)
+    expect(boundCheck.errors).toEqual([])
+
+    const handlerKinds = new Set(['bridge-handler', 'bridge-registration', 'channel-handler', 'channel-registration'])
+    const lineCache = new Map<string, string[]>()
+    for (const ev of realSnap.evidence) {
+      if (!handlerKinds.has(ev.sourceKind)) continue
+      expect(ev.lineStart).toBeGreaterThan(1)
+      let lines = lineCache.get(ev.repoRelativePath)
+      if (!lines) {
+        const raw = readFileSync(join(repoRoot, ev.repoRelativePath), 'utf8')
+        lines = raw.length === 0 ? [] : raw.replace(/\r?\n$/, '').split(/\r?\n/)
+        lineCache.set(ev.repoRelativePath, lines)
+      }
+      expect(ev.lineEnd).toBeLessThanOrEqual(lines.length)
+      expect(lines[ev.lineStart - 1]).toContain(ev.symbol)
+    }
+
+    const hagueEdge = realSnap.graph.edges.find(
+      e => e.kind === 'handledBy' && e.from === 'bridge:channel:PATMAIL_HAGUE_HTTP' && e.to === 'module:src/background/hague-http.ts',
+    )
+    expect(hagueEdge).toBeDefined()
+    const hagueEvs = (hagueEdge?.evidenceIds ?? []).map(id => realSnap.evidence.find(e => e.id === id)).filter(Boolean)
+    expect(hagueEvs.some(e => e!.repoRelativePath.endsWith('src/background/message-registry.ts') && e!.sourceKind === 'channel-registration')).toBe(true)
+    expect(hagueEvs.some(e => e!.repoRelativePath.endsWith('src/background/hague-http.ts') && e!.sourceKind === 'channel-handler' && e!.symbol === 'handleHagueHttp')).toBe(true)
+
+    for (const sym of ['checkDualSystems', 'openDualLogin']) {
+      const ev = realSnap.evidence.find(e => e.sourceKind === 'bridge-handler' && e.repoRelativePath.endsWith('src/background/workspace.ts') && e.symbol === sym)
+      expect(ev).toBeDefined()
+      expect(ev!.lineStart).toBeGreaterThan(1)
+    }
+  })
+
+  it('R10: enforces prior repository allowlist before reading measurement catalog or Vite SSR modules', async () => {
+    const tmp = makeTempDir('ocean-r10-')
+    const fxRepo = join(tmp, 'repo')
+    const fxExt = join(fxRepo, 'patmail-extension')
+    const catalog = join(fxRepo, 'patmail-telemetry-server/app/catalog/measurement-catalog.json')
+    const marker = join(tmp, 'outside-catalog.json')
+    const outsideMod = join(tmp, 'outside-helper.ts')
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: fxRepo, stdio: 'pipe' })
+    const makeCatalog = (ch: string) => JSON.stringify({ workflows: [], contentDigest: ch.repeat(64) })
+
+    put(join(fxExt, 'manifest.json'), '{"manifest_version":3,"name":"fx","version":"1.0.0"}')
+    put(join(fxExt, 'package.json'), '{"name":"fx","type":"module"}')
+    put(join(fxExt, 'tsconfig.json'), '{"compilerOptions":{"baseUrl":"."}}')
+    put(join(fxExt, 'src/workflow/registry/helper.ts'), 'export const helperVal = 1\n')
+    put(
+      join(fxExt, 'src/workflow/registry/registry.ts'),
+      "import { helperVal } from './helper'\nexport const buildWorkflowRegistry = () => ({ workflows: [], helperVal })\n",
+    )
+    put(join(fxExt, 'src/workflow/capabilities/registry.ts'), 'export const listCapabilities = () => []\n')
+    put(join(fxExt, 'src/telemetry/discovery/plan-builder.ts'), 'export const placeholder = 1\n')
+    put(catalog, makeCatalog('a'))
+    git('init', '-q')
+    git('add', '.')
+
+    // Control: tracked catalog and tracked SSR modules succeed.
+    const base = await buildKnowledgeOceanSnapshot({ repoRoot: fxRepo, extensionRoot: fxExt })
+    expect(base.manifest.catalogDigest).toBe('a'.repeat(64))
+    expect(validateKnowledgeOceanSnapshot(base, { repoRoot: fxRepo }).ok).toBe(true)
+
+    // Untracked catalog in Git mode must be rejected before reading.
+    git('rm', '--cached', '-q', 'patmail-telemetry-server/app/catalog/measurement-catalog.json')
+    await expect(buildKnowledgeOceanSnapshot({ repoRoot: fxRepo, extensionRoot: fxExt })).rejects.toThrow(
+      /OCEAN_BOUNDARY_REJECTED/,
+    )
+    git('add', 'patmail-telemetry-server/app/catalog/measurement-catalog.json')
+
+    // Symlink escape on catalog must be rejected before reading.
+    rmSync(catalog)
+    put(marker, makeCatalog('b'))
+    let symlinkCreated = false
+    try {
+      symlinkSync(marker, catalog, 'file')
+      symlinkCreated = true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (code !== 'EPERM' && code !== 'EACCES') throw error
+    }
+    if (symlinkCreated) {
+      git('add', 'patmail-telemetry-server/app/catalog/measurement-catalog.json')
+      await expect(buildKnowledgeOceanSnapshot({ repoRoot: fxRepo, extensionRoot: fxExt })).rejects.toThrow(
+        /OCEAN_BOUNDARY_REJECTED/,
+      )
+      // Restore valid catalog, then test symlink escape on a transitive SSR module.
+      rmSync(catalog)
+      put(catalog, makeCatalog('a'))
+      git('add', 'patmail-telemetry-server/app/catalog/measurement-catalog.json')
+
+      rmSync(join(fxExt, 'src/workflow/registry/helper.ts'))
+      put(outsideMod, 'export const helperVal = 999\n')
+      symlinkSync(outsideMod, join(fxExt, 'src/workflow/registry/helper.ts'), 'file')
+      git('add', 'patmail-extension/src/workflow/registry/helper.ts')
+      await expect(buildKnowledgeOceanSnapshot({ repoRoot: fxRepo, extensionRoot: fxExt })).rejects.toThrow(
+        /OCEAN_BOUNDARY_REJECTED/,
+      )
+    }
   })
 })

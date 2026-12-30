@@ -135,7 +135,7 @@ function printHelp() {
       'Knowledge Ocean Phase 14.0 CLI',
       'Usage:',
       '  ocean-cli.mjs scan [--out <dir>] [--json]',
-      '  ocean-cli.mjs check [--in <dir>] [--json]',
+      '  ocean-cli.mjs check [--in <dir>] [--repo-root <dir>] [--json]',
       '  ocean-cli.mjs query workflow <idOrAlias> [--depth <n>] [--view business|engineering] [--in <dir>] [--json]',
       '  ocean-cli.mjs query impact <assetId> [--include-types] [--in <dir>] [--json]',
       '  ocean-cli.mjs query path <fromId> <toId> [--max-depth <n>] [--max-paths <n>] [--in <dir>] [--json]',
@@ -177,7 +177,7 @@ async function main() {
   if (cmd === 'scan') {
     const outDir = resolve(getFlag(args, '--out', DEFAULT_OUT_DIR))
     const snapshot = await buildKnowledgeOceanSnapshot({ repoRoot: REPO_ROOT, extensionRoot: EXTENSION_ROOT })
-    const publish = publishValidatedSnapshot(snapshot, outDir)
+    const publish = publishValidatedSnapshot(snapshot, outDir, { repoRoot: REPO_ROOT })
     if (!publish.ok) {
       process.stderr.write(`Validation failed with ${publish.errors.length} error(s); snapshot was not published.\n`)
       process.stdout.write(`${JSON.stringify({ ok: false, errors: publish.errors }, null, 2)}\n`)
@@ -212,7 +212,11 @@ async function main() {
       return
     }
     const snapshot = readSnapshotFromDir(inDir)
-    const validation = validateKnowledgeOceanSnapshot(snapshot)
+    const repoRootFlag = getFlag(args, '--repo-root', '')
+    const validation = validateKnowledgeOceanSnapshot(
+      snapshot,
+      repoRootFlag ? { repoRoot: resolve(repoRootFlag) } : undefined,
+    )
     process.stdout.write(`${JSON.stringify(validation, null, 2)}\n`)
     if (!validation.ok) process.exitCode = 1
     return

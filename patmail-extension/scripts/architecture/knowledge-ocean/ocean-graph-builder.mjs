@@ -132,7 +132,7 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
   const repoRoot = resolve(options.repoRoot ?? join(extRoot, '..'))
 
   const inventory = scanRepositoryInventory(repoRoot, options)
-  const metadata = await loadExtensionMetadata(extRoot, repoRoot, options)
+  const metadata = await loadExtensionMetadata(extRoot, repoRoot, { ...options, inventory })
   const catalogMetricLines = indexCatalogMetricLines(metadata.measurementCatalogRaw)
   const semantics = extractStaticSemantics(extRoot, {
     repoRoot,
@@ -681,19 +681,48 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
     })
   }
 
-  // 8b) Bridge MessageType handledBy links (pointing to concrete module or isolated handler symbol)
+  // 8b) Bridge MessageType handledBy links (separating registration evidence from declaration evidence)
   for (const mh of semantics.messageHandlers ?? []) {
     const bId = bridgeNodeId(mh.messageType)
     const handlerModId = moduleNodeId(`src/${mh.file}`)
     if (!nodes.has(bId) || !nodes.has(handlerModId)) continue
-    const evId = addEvidence({
-      sourceKind: 'bridge-handler',
-      repoRelativePath: `${srcRelPrefix}${mh.file}`,
-      symbol: mh.handlerSymbol ?? `MessageType.${mh.messageType}`,
-      lineStart: mh.line,
-      lineEnd: mh.line,
-      extractor: 'ocean-static-extractor',
-    })
+    const handlerEvIds = []
+    let declEvId = null
+    if (typeof mh.line === 'number' && mh.line >= 1) {
+      declEvId = addEvidence({
+        sourceKind: 'bridge-handler',
+        repoRelativePath: `${srcRelPrefix}${mh.file}`,
+        symbol: mh.declSymbol ?? mh.handlerSymbol ?? `MessageType.${mh.messageType}`,
+        lineStart: mh.line,
+        lineEnd: mh.line,
+        extractor: 'ocean-static-extractor',
+      })
+      handlerEvIds.push(declEvId)
+    }
+    let regEvId = null
+    if (mh.registrationFile && typeof mh.registrationLine === 'number' && mh.registrationLine >= 1) {
+      regEvId = addEvidence({
+        sourceKind: 'bridge-registration',
+        repoRelativePath: `${srcRelPrefix}${mh.registrationFile}`,
+        symbol: mh.registrationSymbol ?? `MessageType.${mh.messageType}`,
+        lineStart: mh.registrationLine,
+        lineEnd: mh.registrationLine,
+        extractor: 'ocean-static-extractor',
+      })
+      handlerEvIds.push(regEvId)
+    }
+    if (handlerEvIds.length === 0) {
+      diagnostics.push({
+        code: 'UNRESOLVED_HANDLER_DECLARATION',
+        severity: 'warning',
+        reason: `No valid registration or declaration coordinate found for handler ${mh.messageType}`,
+        safeLocation: `${srcRelPrefix}${mh.file}`,
+        candidateCount: 0,
+      })
+      continue
+    }
+    const primaryEvId = declEvId ?? regEvId
+    const isDegraded = declEvId === null && regEvId !== null
     let targetId = handlerModId
     if (mh.handlerSymbol) {
       targetId = `symbol:src/${mh.file}#${mh.handlerSymbol}`
@@ -705,15 +734,15 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
         roles: ['symbol', 'handler'],
         repoRelativePath: `${srcRelPrefix}${mh.file}`,
         symbol: mh.handlerSymbol,
-        evidenceIds: [evId],
+        evidenceIds: handlerEvIds,
       })
       upsertEdge({
         from: handlerModId,
         to: targetId,
         kind: 'contains',
         basis: 'static-ast',
-        resolution: 'confirmed',
-        evidenceIds: [evId],
+        resolution: isDegraded ? 'candidate' : 'confirmed',
+        evidenceIds: [primaryEvId],
       })
     }
     upsertEdge({
@@ -721,8 +750,8 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
       to: targetId,
       kind: 'handledBy',
       basis: 'static-ast',
-      resolution: 'confirmed',
-      evidenceIds: [evId],
+      resolution: isDegraded ? 'candidate' : 'confirmed',
+      evidenceIds: handlerEvIds,
     })
   }
 
@@ -770,14 +799,43 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
     const handlerModId = moduleNodeId(`src/${ch.file}`)
     if (!nodes.has(handlerModId)) continue
     if (!activeChannelIds.has(bId) && !nodes.has(bId)) continue
-    const evId = addEvidence({
-      sourceKind: 'channel-handler',
-      repoRelativePath: `${srcRelPrefix}${ch.file}`,
-      symbol: ch.handlerSymbol ?? ch.channelConst,
-      lineStart: ch.line,
-      lineEnd: ch.line,
-      extractor: 'ocean-static-extractor',
-    })
+    const handlerEvIds = []
+    let declEvId = null
+    if (typeof ch.line === 'number' && ch.line >= 1) {
+      declEvId = addEvidence({
+        sourceKind: 'channel-handler',
+        repoRelativePath: `${srcRelPrefix}${ch.file}`,
+        symbol: ch.declSymbol ?? ch.handlerSymbol ?? ch.channelConst,
+        lineStart: ch.line,
+        lineEnd: ch.line,
+        extractor: 'ocean-static-extractor',
+      })
+      handlerEvIds.push(declEvId)
+    }
+    let regEvId = null
+    if (ch.registrationFile && typeof ch.registrationLine === 'number' && ch.registrationLine >= 1) {
+      regEvId = addEvidence({
+        sourceKind: 'channel-registration',
+        repoRelativePath: `${srcRelPrefix}${ch.registrationFile}`,
+        symbol: ch.registrationSymbol ?? ch.channelConst,
+        lineStart: ch.registrationLine,
+        lineEnd: ch.registrationLine,
+        extractor: 'ocean-static-extractor',
+      })
+      handlerEvIds.push(regEvId)
+    }
+    if (handlerEvIds.length === 0) {
+      diagnostics.push({
+        code: 'UNRESOLVED_HANDLER_DECLARATION',
+        severity: 'warning',
+        reason: `No valid registration or declaration coordinate found for channel handler ${ch.channelValue}`,
+        safeLocation: `${srcRelPrefix}${ch.file}`,
+        candidateCount: 0,
+      })
+      continue
+    }
+    const primaryEvId = declEvId ?? regEvId
+    const isDegraded = declEvId === null && regEvId !== null
     let targetId = handlerModId
     if (ch.handlerSymbol) {
       targetId = `symbol:src/${ch.file}#${ch.handlerSymbol}`
@@ -789,15 +847,15 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
         roles: ['symbol', 'handler'],
         repoRelativePath: `${srcRelPrefix}${ch.file}`,
         symbol: ch.handlerSymbol,
-        evidenceIds: [evId],
+        evidenceIds: handlerEvIds,
       })
       upsertEdge({
         from: handlerModId,
         to: targetId,
         kind: 'contains',
         basis: 'static-ast',
-        resolution: 'confirmed',
-        evidenceIds: [evId],
+        resolution: isDegraded ? 'candidate' : 'confirmed',
+        evidenceIds: [primaryEvId],
       })
     }
     upsertEdge({
@@ -805,8 +863,8 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
       to: targetId,
       kind: 'handledBy',
       basis: 'static-ast',
-      resolution: 'confirmed',
-      evidenceIds: [evId],
+      resolution: isDegraded ? 'candidate' : 'confirmed',
+      evidenceIds: handlerEvIds,
     })
     if (ch.usesPageWorld) {
       upsertEdge({
@@ -815,7 +873,7 @@ export async function buildKnowledgeOceanSnapshot(options = {}) {
         kind: 'crossesBoundary',
         basis: 'static-ast',
         resolution: 'confirmed',
-        evidenceIds: [evId],
+        evidenceIds: [primaryEvId],
       })
     }
   }

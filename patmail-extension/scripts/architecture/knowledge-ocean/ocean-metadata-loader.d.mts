@@ -1,3 +1,5 @@
+import type { RepositoryInventory } from './ocean-inventory.mjs'
+
 export interface FixtureWorkflowMetric {
   metricId: string
   unit: string
@@ -91,5 +93,5 @@ export interface LoadedExtensionMetadata {
 export function loadExtensionMetadata(
   extensionRoot: string,
   repoRoot: string,
-  options?: { fixtureMetadata?: FixtureMetadataInput },
+  options?: { fixtureMetadata?: FixtureMetadataInput; inventory?: RepositoryInventory },
 ): Promise<LoadedExtensionMetadata>

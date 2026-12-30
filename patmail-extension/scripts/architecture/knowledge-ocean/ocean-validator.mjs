@@ -1,4 +1,6 @@
-import { scanTextForSensitivePatterns } from './ocean-privacy.mjs'
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { assertWithinRoot, scanTextForSensitivePatterns } from './ocean-privacy.mjs'
 import {
   EDGE_KINDS,
   EDGE_RULES,
@@ -311,6 +313,25 @@ export function validateKnowledgeOceanSnapshot(snapshot, options = {}) {
   }
 
   const evidenceIds = new Set()
+  const fileLineCounts = new Map()
+  const repoRootOpt = options.repoRoot ? resolve(options.repoRoot) : null
+  const getRepoFileLineCount = relPath => {
+    if (!repoRootOpt) return null
+    if (fileLineCounts.has(relPath)) return fileLineCounts.get(relPath)
+    let count = null
+    try {
+      const abs = assertWithinRoot(repoRootOpt, resolve(repoRootOpt, relPath))
+      if (existsSync(abs)) {
+        const text = readFileSync(abs, 'utf8')
+        count = text.length === 0 ? 0 : text.replace(/\r?\n$/, '').split(/\r?\n/).length
+      }
+    } catch {
+      count = null
+    }
+    fileLineCounts.set(relPath, count)
+    return count
+  }
+
   for (const ev of evidence) {
     if (!isPlainObject(ev) || !ev.id || typeof ev.id !== 'string') {
       push('INVALID_EVIDENCE_ID', 'Evidence missing string id', 'evidence')
@@ -339,6 +360,17 @@ export function validateKnowledgeOceanSnapshot(snapshot, options = {}) {
     }
     if (!isSafeRepoRelativePath(ev.repoRelativePath)) {
       push('INVALID_EVIDENCE_PATH', `Unsafe or non-relative evidence path: ${String(ev.repoRelativePath)}`, ev.id)
+    } else if (repoRootOpt) {
+      const totalLines = getRepoFileLineCount(ev.repoRelativePath)
+      if (totalLines === null) {
+        push('EVIDENCE_FILE_MISSING', `Evidence file does not exist within repoRoot: ${ev.repoRelativePath}`, ev.id)
+      } else if (isPositiveInt(ev.lineEnd) && ev.lineEnd > totalLines) {
+        push(
+          'EVIDENCE_LINE_OUT_OF_BOUNDS',
+          `Evidence lineEnd ${ev.lineEnd} exceeds file line count ${totalLines}: ${ev.repoRelativePath}`,
+          ev.id,
+        )
+      }
     }
     if (ev.jsonPointer !== undefined && (typeof ev.jsonPointer !== 'string' || !ev.jsonPointer.startsWith('/'))) {
       push('INVALID_JSON_POINTER', `Invalid jsonPointer: ${String(ev.jsonPointer)}`, ev.id)

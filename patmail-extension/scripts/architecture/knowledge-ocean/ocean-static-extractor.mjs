@@ -161,6 +161,17 @@ function collectBindingNames(binding, out) {
   }
 }
 
+function collectBindingNodes(binding, out) {
+  if (ts.isIdentifier(binding)) out.push(binding)
+  else if (ts.isObjectBindingPattern(binding)) {
+    for (const el of binding.elements) collectBindingNodes(el.name, out)
+  } else if (ts.isArrayBindingPattern(binding)) {
+    for (const el of binding.elements) {
+      if (ts.isBindingElement(el)) collectBindingNodes(el.name, out)
+    }
+  }
+}
+
 function hasDefaultModifier(stmt) {
   return Boolean(stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword))
 }
@@ -171,12 +182,16 @@ function hasExportModifier(stmt) {
 
 function collectExportInfo(file, sf, isVue = false) {
   const exportedSymbols = []
+  const exportDeclLines = new Map()
+  const localDeclLines = new Map()
   const reExports = []
   const stringConsts = new Map()
   const localImports = new Map() // localName -> { specifier, importedName, isTypeOnly, isNamespace, line }
   const starReExports = []
   const topLevelDecls = new Set()
   let hasDefaultExport = isVue
+
+  const declLineOf = node => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 
   for (const stmt of sf.statements) {
     if (ts.isVariableStatement(stmt)) {
@@ -186,29 +201,49 @@ function collectExportInfo(file, sf, isVue = false) {
         if (ts.isIdentifier(decl.name) && decl.initializer && ts.isStringLiteralLike(decl.initializer)) {
           stringConsts.set(decl.name.text, decl.initializer.text)
         }
-        if (isExported) {
-          const boundNames = new Set()
-          collectBindingNames(decl.name, boundNames)
-          for (const boundName of boundNames) {
-            exportedSymbols.push(boundName)
+        const nodes = []
+        collectBindingNodes(decl.name, nodes)
+        for (const idNode of nodes) {
+          const line = declLineOf(idNode)
+          if (!localDeclLines.has(idNode.text)) localDeclLines.set(idNode.text, line)
+          if (isExported) {
+            exportedSymbols.push(idNode.text)
+            if (!exportDeclLines.has(idNode.text)) exportDeclLines.set(idNode.text, line)
           }
         }
       }
     } else if (ts.isFunctionDeclaration(stmt)) {
-      if (stmt.name) topLevelDecls.add(stmt.name.text)
-      if (hasExportModifier(stmt)) {
-        if (hasDefaultModifier(stmt)) hasDefaultExport = true
-        if (stmt.name) exportedSymbols.push(stmt.name.text)
+      if (stmt.name) {
+        topLevelDecls.add(stmt.name.text)
+        const line = declLineOf(stmt.name)
+        if (!localDeclLines.has(stmt.name.text)) localDeclLines.set(stmt.name.text, line)
+        if (hasExportModifier(stmt)) {
+          exportedSymbols.push(stmt.name.text)
+          if (!exportDeclLines.has(stmt.name.text)) exportDeclLines.set(stmt.name.text, line)
+        }
       }
+      if (hasExportModifier(stmt) && hasDefaultModifier(stmt)) hasDefaultExport = true
     } else if (ts.isClassDeclaration(stmt)) {
-      if (stmt.name) topLevelDecls.add(stmt.name.text)
-      if (hasExportModifier(stmt)) {
-        if (hasDefaultModifier(stmt)) hasDefaultExport = true
-        if (stmt.name) exportedSymbols.push(stmt.name.text)
+      if (stmt.name) {
+        topLevelDecls.add(stmt.name.text)
+        const line = declLineOf(stmt.name)
+        if (!localDeclLines.has(stmt.name.text)) localDeclLines.set(stmt.name.text, line)
+        if (hasExportModifier(stmt)) {
+          exportedSymbols.push(stmt.name.text)
+          if (!exportDeclLines.has(stmt.name.text)) exportDeclLines.set(stmt.name.text, line)
+        }
       }
+      if (hasExportModifier(stmt) && hasDefaultModifier(stmt)) hasDefaultExport = true
     } else if (ts.isEnumDeclaration(stmt)) {
-      if (stmt.name) topLevelDecls.add(stmt.name.text)
-      if (hasExportModifier(stmt) && stmt.name) exportedSymbols.push(stmt.name.text)
+      if (stmt.name) {
+        topLevelDecls.add(stmt.name.text)
+        const line = declLineOf(stmt.name)
+        if (!localDeclLines.has(stmt.name.text)) localDeclLines.set(stmt.name.text, line)
+        if (hasExportModifier(stmt)) {
+          exportedSymbols.push(stmt.name.text)
+          if (!exportDeclLines.has(stmt.name.text)) exportDeclLines.set(stmt.name.text, line)
+        }
+      }
     } else if (ts.isExportAssignment(stmt)) {
       hasDefaultExport = true
     } else if (ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier)) {
@@ -255,14 +290,18 @@ function collectExportInfo(file, sf, isVue = false) {
       } else if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
         for (const el of stmt.exportClause.elements) {
           if (el.isTypeOnly) continue
-          if (el.name.text === 'default') hasDefaultExport = true
-          exportedSymbols.push(el.name.text)
+          const localName = el.propertyName ? el.propertyName.text : el.name.text
+          const exported = el.name.text
+          if (exported === 'default') hasDefaultExport = true
+          exportedSymbols.push(exported)
+          const line = localDeclLines.get(localName) ?? declLineOf(el)
+          if (!exportDeclLines.has(exported)) exportDeclLines.set(exported, line)
         }
       }
     }
   }
 
-  return { file, exportedSymbols, hasDefaultExport, reExports, starReExports, stringConsts, localImports, topLevelDecls }
+  return { file, exportedSymbols, exportDeclLines, hasDefaultExport, reExports, starReExports, stringConsts, localImports, topLevelDecls }
 }
 
 function buildShadowedSet(node, parentShadows) {
@@ -505,6 +544,7 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
     const merged = {
       file: rel,
       exportedSymbols: new Set(),
+      exportDeclLines: new Map(),
       hasDefaultExport: rel.endsWith('.vue'),
       reExports: [],
       starReExports: [],
@@ -540,6 +580,11 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
       const info = collectExportInfo(rel, sf, rel.endsWith('.vue'))
       if (info.hasDefaultExport) merged.hasDefaultExport = true
       for (const s of info.exportedSymbols) merged.exportedSymbols.add(s)
+      for (const [sym, declLine] of info.exportDeclLines.entries()) {
+        if (!merged.exportDeclLines.has(sym)) {
+          merged.exportDeclLines.set(sym, declLine + block.lineOffset)
+        }
+      }
       for (const r of info.reExports) merged.reExports.push(r)
       for (const s of info.starReExports) merged.starReExports.push(s)
       for (const d of info.topLevelDecls) merged.topLevelDecls.add(d)
@@ -649,7 +694,7 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
 
   // Pass 1b: Build exact background handler routing tables from message-registry.ts & background/index.ts
   const channelDepMap = new Map() // channelValue -> { depName, channelConst, line }
-  const depModuleMap = new Map() // depName -> Set<moduleRelPath>
+  const depTargetMap = new Map() // depName -> Map<file#symbol, { file, symbol, declLine }>
   const appHandlerLines = new Map() // msgKey -> { file, symbol, line }
 
   const regMeta = moduleMeta.get('background/message-registry.ts')
@@ -764,22 +809,32 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
 
   const bgIndexMeta = moduleMeta.get('background/index.ts')
   if (bgIndexMeta) {
-    const localHandlerFactories = new Map() // localHandlerVar -> Set<moduleRelPath>
-    const resolveCalleeToModules = expr => {
-      const modules = new Set()
-      if (!expr) return modules
+    const localHandlerFactories = new Map() // localHandlerVar -> Map<file#symbol, { file, symbol, declLine }>
+    const mergeTargets = (dest, src) => {
+      for (const [k, v] of src.entries()) {
+        if (!dest.has(k)) dest.set(k, v)
+      }
+    }
+    const resolveCalleeToTargets = expr => {
+      const targets = new Map()
+      if (!expr) return targets
       if (ts.isIdentifier(expr)) {
         const directImp = bgIndexMeta.localImports.get(expr.text)
         if (directImp && !directImp.isTypeOnly) {
           const resolved = resolveSymbolTarget('background/index.ts', directImp.specifier, directImp.importedName)
-          if (resolved.found && resolved.targetFile) modules.add(resolved.targetFile)
+          if (resolved.found && resolved.targetFile) {
+            const declLine = moduleMeta.get(resolved.targetFile)?.exportDeclLines?.get(resolved.symbol) ?? null
+            targets.set(`${resolved.targetFile}#${resolved.symbol}`, {
+              file: resolved.targetFile,
+              symbol: resolved.symbol,
+              declLine,
+            })
+          }
         }
-        const factoryMods = localHandlerFactories.get(expr.text)
-        if (factoryMods) {
-          for (const m of factoryMods) modules.add(m)
-        }
+        const factoryTargets = localHandlerFactories.get(expr.text)
+        if (factoryTargets) mergeTargets(targets, factoryTargets)
       }
-      return modules
+      return targets
     }
 
     for (const block of bgIndexMeta.blocks) {
@@ -790,9 +845,9 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
         if (!ts.isVariableStatement(stmt)) continue
         for (const decl of stmt.declarationList.declarations) {
           if (ts.isIdentifier(decl.name) && decl.initializer && ts.isCallExpression(decl.initializer)) {
-            const mods = resolveCalleeToModules(decl.initializer.expression)
-            if (mods.size > 0) {
-              localHandlerFactories.set(decl.name.text, mods)
+            const targets = resolveCalleeToTargets(decl.initializer.expression)
+            if (targets.size > 0) {
+              localHandlerFactories.set(decl.name.text, targets)
             }
           }
         }
@@ -810,13 +865,13 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
           for (const prop of node.arguments[0].properties) {
             if (ts.isShorthandPropertyAssignment(prop)) {
               const name = prop.name.text
-              const mods = resolveCalleeToModules(prop.name)
-              if (mods.size > 0) depModuleMap.set(name, mods)
+              const targets = resolveCalleeToTargets(prop.name)
+              if (targets.size > 0) depTargetMap.set(name, targets)
             } else if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) {
               const name = prop.name.text
-              const mods = new Set()
+              const targets = new Map()
               if (ts.isIdentifier(prop.initializer)) {
-                for (const m of resolveCalleeToModules(prop.initializer)) mods.add(m)
+                mergeTargets(targets, resolveCalleeToTargets(prop.initializer))
               } else {
                 const walkInit = inner => {
                   if (
@@ -824,13 +879,13 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
                     ts.isIdentifier(inner.expression) &&
                     (/^handle[A-Z]/.test(inner.expression.text) || localHandlerFactories.has(inner.expression.text))
                   ) {
-                    for (const m of resolveCalleeToModules(inner.expression)) mods.add(m)
+                    mergeTargets(targets, resolveCalleeToTargets(inner.expression))
                   }
                   ts.forEachChild(inner, walkInit)
                 }
                 walkInit(prop.initializer)
               }
-              if (mods.size > 0) depModuleMap.set(name, mods)
+              if (targets.size > 0) depTargetMap.set(name, targets)
             }
           }
         }
@@ -841,43 +896,54 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
   }
 
   for (const [channelValue, info] of channelDepMap.entries()) {
-    const targetMods = depModuleMap.get(info.depName)
-    if (targetMods && targetMods.size > 0) {
-      for (const modFile of targetMods) {
+    const targets = depTargetMap.get(info.depName)
+    if (targets && targets.size > 0) {
+      for (const target of targets.values()) {
         channelHandlers.push({
-          file: modFile,
+          file: target.file,
+          declSymbol: target.symbol,
+          line: target.declLine,
+          registrationFile: 'background/message-registry.ts',
+          registrationSymbol: info.channelConst,
+          registrationLine: info.line,
           channelConst: info.channelConst,
           channelValue,
-          line: info.line,
-          usesPageWorld: modFile.includes('page-world'),
+          usesPageWorld: target.file.includes('page-world'),
         })
       }
     } else {
       channelHandlers.push({
         file: 'background/message-registry.ts',
         handlerSymbol: `channel:${info.depName}`,
+        declSymbol: info.channelConst,
+        line: info.line,
         channelConst: info.channelConst,
         channelValue,
-        line: info.line,
         usesPageWorld: false,
       })
     }
   }
 
   for (const [msgKey, info] of appHandlerLines.entries()) {
-    const targetMods = msgKey === 'AgentChat' ? depModuleMap.get('agentChat') : null
-    if (targetMods && targetMods.size === 1) {
+    const targets = msgKey === 'AgentChat' ? depTargetMap.get('agentChat') : null
+    if (targets && targets.size === 1) {
+      const target = [...targets.values()][0]
       messageHandlers.push({
-        file: [...targetMods][0],
+        file: target.file,
+        declSymbol: target.symbol,
+        line: target.declLine,
+        registrationFile: info.file,
+        registrationSymbol: `MessageType.${msgKey}`,
+        registrationLine: info.line,
         messageType: msgKey,
-        line: info.line,
       })
     } else {
       messageHandlers.push({
         file: info.file,
         handlerSymbol: info.handlerSymbol,
-        messageType: msgKey,
+        declSymbol: `MessageType.${msgKey}`,
         line: info.line,
+        messageType: msgKey,
       })
     }
   }
@@ -976,6 +1042,7 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
             messageHandlers.push({
               file: rel,
               handlerSymbol: `handle:${msgKey}`,
+              declSymbol: `MessageType.${msgKey}`,
               messageType: msgKey,
               line: getLine(sf, node, block.lineOffset),
             })
@@ -1252,20 +1319,83 @@ export function extractStaticSemantics(extensionRoot, options = {}) {
     }
   }
 
-  // Record Workspace action handlers when any Workspace:<action> message is dispatched
+  // Record Workspace action handlers with AST-located branches (never placeholder line 1)
   const wsActions = new Set(
     messageTypesDispatched
       .filter(m => m.messageType.startsWith('Workspace:'))
       .map(m => m.messageType.slice('Workspace:'.length)),
   )
-  if (wsActions.size > 0 && moduleMeta.has('background/workspace.ts')) {
+  const wsMeta = moduleMeta.get('background/workspace.ts')
+  if (wsActions.size > 0 && wsMeta) {
+    const workspaceActionLines = new Map()
+    for (const block of wsMeta.blocks) {
+      const sf = block.sf
+      const walkWs = node => {
+        if (
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
+        ) {
+          const checkActionEq = (propSide, litSide) => {
+            if (
+              ts.isPropertyAccessExpression(propSide) &&
+              propSide.name.text === 'action' &&
+              ts.isStringLiteralLike(litSide) &&
+              !workspaceActionLines.has(litSide.text)
+            ) {
+              workspaceActionLines.set(litSide.text, getLine(sf, node, block.lineOffset))
+            }
+          }
+          checkActionEq(node.left, node.right)
+          checkActionEq(node.right, node.left)
+        } else if (ts.isCaseClause(node) && ts.isStringLiteralLike(node.expression)) {
+          if (!workspaceActionLines.has(node.expression.text)) {
+            workspaceActionLines.set(node.expression.text, getLine(sf, node, block.lineOffset))
+          }
+        }
+        ts.forEachChild(node, walkWs)
+      }
+      walkWs(sf)
+    }
+    const wsReg = appHandlerLines.get('Workspace') ?? null
     for (const action of wsActions) {
-      messageHandlers.push({
-        file: 'background/workspace.ts',
-        handlerSymbol: `action:${action}`,
-        messageType: `Workspace:${action}`,
-        line: 1,
-      })
+      const actionLine = workspaceActionLines.get(action) ?? null
+      if (actionLine !== null) {
+        messageHandlers.push({
+          file: 'background/workspace.ts',
+          handlerSymbol: `action:${action}`,
+          declSymbol: action,
+          line: actionLine,
+          ...(wsReg
+            ? {
+                registrationFile: wsReg.file,
+                registrationSymbol: 'MessageType.Workspace',
+                registrationLine: wsReg.line,
+              }
+            : {}),
+          messageType: `Workspace:${action}`,
+        })
+      } else {
+        messageHandlers.push({
+          file: wsReg ? wsReg.file : 'background/workspace.ts',
+          handlerSymbol: `action:${action}`,
+          line: null,
+          ...(wsReg
+            ? {
+                registrationFile: wsReg.file,
+                registrationSymbol: 'MessageType.Workspace',
+                registrationLine: wsReg.line,
+              }
+            : {}),
+          messageType: `Workspace:${action}`,
+          degraded: true,
+        })
+        unresolved.push({
+          code: 'UNRESOLVED_HANDLER_DECLARATION',
+          file: 'background/workspace.ts',
+          line: wsReg?.line ?? 1,
+          reason: `Could not locate Workspace action handler branch for "${action}"`,
+        })
+      }
     }
   }
 

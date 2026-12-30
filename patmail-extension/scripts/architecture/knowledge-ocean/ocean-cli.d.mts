@@ -20,5 +20,5 @@ export function resolveAssetQueryId(graph: OceanGraph, query: string): ResolveWo
 export function publishValidatedSnapshot(
   snapshot: KnowledgeOceanSnapshot,
   outDir: string,
-  options?: { extraSentinels?: string[] },
+  options?: { extraSentinels?: string[]; repoRoot?: string },
 ): ValidationResult

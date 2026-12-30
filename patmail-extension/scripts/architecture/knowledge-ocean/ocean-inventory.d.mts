@@ -18,6 +18,7 @@ export interface RepositoryInventory {
     excludedFiles: number
     caseConflicts: string[][]
   }
+  acceptedRepoPaths: string[]
   runtimeModulePaths: string[]
   runtimeModuleRelPaths: string[]
   rejectedBoundaryPaths: Array<{ path: string; reason: string }>
