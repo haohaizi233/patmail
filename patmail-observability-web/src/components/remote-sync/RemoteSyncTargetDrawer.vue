@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { RemoteSyncCommandEventItem, RemoteSyncCommandTargetItem } from '../../models/remote-sync'
+import { sourceSystemLabel } from '../../utils/domain-labels'
 import { formatDateTimeInTz } from '../../utils/duration-format'
 import DetailDrawer from '../common/DetailDrawer.vue'
 
@@ -25,6 +26,16 @@ const emit = defineEmits<{
     @close="emit('close')"
   >
     <div v-if="target" class="kv-grid">
+      <div>
+        <span class="muted">账号别名：</span>
+        <strong>{{ target.accountDisplayAlias || target.accountId || '待识别' }}</strong>
+        <template v-if="target.accountId">（<code class="mono">{{ target.accountId }}</code>）</template>
+      </div>
+      <div><span class="muted">来源：</span>{{ target.sourceSystemId ? sourceSystemLabel(target.sourceSystemId) : '—' }}</div>
+      <div>
+        <span class="muted">业务部门：</span>
+        {{ target.businessDepartmentName || target.departmentName || (target.departmentId !== 'unassigned' ? target.departmentId : '待识别') }}
+      </div>
       <div><span class="muted">状态：</span><strong>{{ target.statusLabelZh }}</strong>（<code class="mono">{{ target.status }}</code>）</div>
       <div><span class="muted">等待原因：</span>{{ target.waitReason || '—' }}</div>
       <div><span class="muted">租约代次 / 尝试：</span>gen {{ target.leaseGeneration }} / attempt {{ target.attempt }}</div>

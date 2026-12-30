@@ -13,6 +13,7 @@ import { buildHalfOpenDateRange, type RemoteSyncCommandSummary } from '../../mod
 import type { InstallationItem } from '../../services/api'
 import { fetchInstallations } from '../../services/administration-api'
 import {
+  deleteRemoteSyncCommand,
   fetchRemoteSyncCommands,
   fetchRemoteSyncPolicyStatus,
   setOrgRemoteSyncEnabled,
@@ -36,6 +37,7 @@ const {
   canCreateBatchRemoteSync,
   canCreateOrgRemoteSync,
   canCreateReconcile,
+  canCancelRemoteSync,
   canWritePolicy,
 } = usePermissions()
 const { begin } = useRequestCancellation()
@@ -218,6 +220,24 @@ function onCreated(cmd: RemoteSyncCommandSummary): void {
   void router.push(`/remote-sync/${encodeURIComponent(cmd.commandId)}`)
 }
 
+async function onDeleteCommand(cmd: RemoteSyncCommandSummary): Promise<void> {
+  if (!token.value) return
+  const ok = await confirm({
+    title: '删除同步任务',
+    message: `确定永久删除任务 ${cmd.commandId.slice(0, 12)} 及其终端明细与审计记录吗？（已上报的业务日志不受影响）`,
+    confirmText: '确认删除',
+    variant: 'danger',
+  })
+  if (!ok) return
+  try {
+    await deleteRemoteSyncCommand(token.value, cmd.commandId)
+    toast.success('已删除同步任务')
+    await load()
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '删除失败')
+  }
+}
+
 function onPolicyChanged(enabled: boolean): void {
   if (policyStatus.value) policyStatus.value = { ...policyStatus.value, enabled }
   else void load()
@@ -374,13 +394,25 @@ onMounted(() => void load())
               <td class="mono nowrap">{{ formatDateTimeInTz(cmd.issuedAt, reportTimezone) }}</td>
               <td class="mono nowrap">{{ formatDateTimeInTz(cmd.expiresAt, reportTimezone) }}</td>
               <td>
-                <button
-                  type="button"
-                  class="btn sm ghost"
-                  @click.stop="router.push(`/remote-sync/${encodeURIComponent(cmd.commandId)}`)"
-                >
-                  详情
-                </button>
+                <div class="row-actions">
+                  <button
+                    type="button"
+                    class="btn sm ghost"
+                    @click.stop="router.push(`/remote-sync/${encodeURIComponent(cmd.commandId)}`)"
+                  >
+                    详情
+                  </button>
+                  <button
+                    v-if="canCancelRemoteSync"
+                    type="button"
+                    class="btn sm ghost text-error"
+                    :disabled="cmd.status === 'running'"
+                    :title="cmd.status === 'running' ? '有终端正在同步中，请先进入详情取消并等待结束' : '删除该同步任务'"
+                    @click.stop="onDeleteCommand(cmd)"
+                  >
+                    删除
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -402,6 +434,12 @@ onMounted(() => void load())
 </template>
 
 <style scoped>
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .policy-banner {
   display: flex;
   align-items: center;

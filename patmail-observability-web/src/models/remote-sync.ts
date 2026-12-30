@@ -89,6 +89,12 @@ export interface RemoteSyncCommandTargetItem {
   maskedInstallationId: string
   deviceAlias: string | null
   departmentId: string
+  departmentName?: string | null
+  accountId?: string | null
+  accountDisplayAlias?: string | null
+  sourceSystemId?: string | null
+  businessDepartmentId?: string | null
+  businessDepartmentName?: string | null
   extensionVersion: string | null
   status: string
   statusLabelZh: string

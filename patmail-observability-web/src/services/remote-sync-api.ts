@@ -127,6 +127,17 @@ export function cancelRemoteSyncCommand(
   )
 }
 
+export function deleteRemoteSyncCommand(
+  token: string,
+  commandId: string,
+): Promise<{ ok: boolean; deleted: boolean; commandId: string }> {
+  return requestJson<{ ok: boolean; deleted: boolean; commandId: string }>(
+    'DELETE',
+    `/api/v1/admin/sync-commands/${encodeURIComponent(commandId)}`,
+    token,
+  )
+}
+
 export function retryFailedRemoteSyncCommand(
   token: string,
   commandId: string,

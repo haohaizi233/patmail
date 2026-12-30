@@ -19,13 +19,14 @@ import {
 } from '../../models/remote-sync'
 import {
   cancelRemoteSyncCommand,
+  deleteRemoteSyncCommand,
   downloadRemoteSyncCsv,
   fetchRemoteSyncCommandDetail,
   fetchRemoteSyncCommandEvents,
   fetchRemoteSyncCommandTargets,
   retryFailedRemoteSyncCommand,
 } from '../../services/remote-sync-api'
-import { remoteSyncStatusLabel } from '../../utils/domain-labels'
+import { remoteSyncStatusLabel, sourceSystemLabel } from '../../utils/domain-labels'
 import { formatDateTimeInTz } from '../../utils/duration-format'
 import EmptyState from '../../components/common/EmptyState.vue'
 import ErrorState from '../../components/common/ErrorState.vue'
@@ -146,6 +147,25 @@ async function onRetryFailed(): Promise<void> {
   }
 }
 
+async function onDelete(): Promise<void> {
+  if (!token.value || !commandId.value) return
+  const ok = await confirm({
+    title: '删除同步任务',
+    message: '将永久删除该任务及其终端执行明细和审计记录（已上报的业务日志不受影响）。',
+    confirmText: '确认删除',
+    variant: 'danger',
+  })
+  if (!ok) return
+  try {
+    await deleteRemoteSyncCommand(token.value, commandId.value)
+    toast.success('已删除同步任务')
+    await router.push('/remote-sync')
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '删除失败'
+    toast.error(error.value)
+  }
+}
+
 async function onExportCsv(): Promise<void> {
   if (!token.value || !commandId.value) return
   try {
@@ -162,6 +182,12 @@ onMounted(() => void load())
 
 <template>
   <div class="page-stack">
+    <div class="detail-top-bar">
+      <button type="button" class="btn sm ghost back-btn" @click="router.push('/remote-sync')">
+        ← 返回同步任务列表
+      </button>
+      <span v-if="command" class="muted mono" style="font-size: 12px">{{ command.commandId }}</span>
+    </div>
     <ErrorState v-if="error && !command" :message="error" @retry="load" />
 
     <section v-if="command" class="card">
@@ -196,6 +222,16 @@ onMounted(() => void load())
             重试失败项 ({{ retryableCount }})
           </button>
           <button v-if="canCancelRemoteSync && !command.cancelledAt && isActiveCommand" type="button" class="btn sm ghost text-error" @click="onCancel">取消任务</button>
+          <button
+            v-if="canCancelRemoteSync"
+            type="button"
+            class="btn sm ghost text-error"
+            :disabled="Boolean(breakdown && breakdown.syncing > 0)"
+            :title="breakdown && breakdown.syncing > 0 ? '有终端正在同步中，请先取消并等待结束后再删除' : '删除该同步任务及明细'"
+            @click="onDelete"
+          >
+            删除任务
+          </button>
         </div>
       </div>
 
@@ -284,7 +320,9 @@ onMounted(() => void load())
           <thead>
             <tr>
               <th>终端</th>
-              <th>部门</th>
+              <th>账号别名</th>
+              <th>来源</th>
+              <th>业务部门</th>
               <th>状态</th>
               <th>上次报告</th>
               <th>尝试</th>
@@ -296,7 +334,23 @@ onMounted(() => void load())
           <tbody>
             <tr v-for="t in targets" :key="t.installationId" class="row-clickable" @click="openTargetDrawer(t)">
               <td class="mono">{{ t.deviceAlias || t.maskedInstallationId }}</td>
-              <td>{{ t.departmentId }}</td>
+              <td>
+                <template v-if="t.accountId">
+                  <strong>{{ t.accountDisplayAlias || t.accountId }}</strong>
+                  <div class="muted mono" style="font-size: 11px">{{ t.accountId }}</div>
+                </template>
+                <span v-else class="muted">待识别</span>
+              </td>
+              <td>
+                <span v-if="t.sourceSystemId" class="badge info">{{ sourceSystemLabel(t.sourceSystemId) }}</span>
+                <span v-else class="muted">—</span>
+              </td>
+              <td>
+                <span v-if="t.businessDepartmentName" class="badge ok" :title="t.businessDepartmentId || undefined">{{ t.businessDepartmentName }}</span>
+                <span v-else-if="t.departmentName">{{ t.departmentName }}</span>
+                <span v-else-if="t.departmentId && t.departmentId !== 'unassigned'">{{ t.departmentId }}</span>
+                <span v-else class="muted">待识别</span>
+              </td>
               <td><StatusBadge :status="t.status" :label="t.statusLabelZh" /></td>
               <td class="nowrap">{{ formatFreshnessLabel(t.lastActivityReportedAt, t.lastActivityState) }}</td>
               <td class="tabular">{{ t.attempt }}</td>
@@ -323,6 +377,17 @@ onMounted(() => void load())
 </template>
 
 <style scoped>
+.detail-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.back-btn {
+  font-weight: 600;
+}
+
 .auto-track-chk {
   display: inline-flex;
   align-items: center;
