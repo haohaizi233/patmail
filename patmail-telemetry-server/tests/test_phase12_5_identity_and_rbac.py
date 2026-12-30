@@ -448,3 +448,142 @@ def test_t45_t47_t48_rbac_and_resolution_audit(managed_db_url: str) -> None:
         headers=hdrs,
     )
     assert r_rev.status_code == 200 and r_rev.json()["revertedRevisionId"] == rev_id
+
+
+@pytest.mark.dual_backend
+def test_auto_register_verified_dept_and_alias_display(managed_db_url: str) -> None:
+    _, client, hdrs = _make_app(managed_db_url)
+    cat = json.loads(DEFAULT_CATALOG_PATH.read_text(encoding="utf-8"))
+    auth = _enroll(client, hdrs, "d-auto-dept")
+    skey = _sub_key("org-id-125", "large", "guid-auto-dept")
+    dept_guid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+    # 1. Verified EASY observation with displayAlias + deptName + deptFullName auto-registers department
+    resp = client.post(
+        "/api/v1/telemetry/identity/observations",
+        json={
+            "observations": [
+                {
+                    "schemaVersion": 1,
+                    "observationId": "obs-auto-1",
+                    "sourceSystemId": "large",
+                    "subjectRef": "ref-auto-1",
+                    "sourceSubjectKey": skey,
+                    "bindingVersion": 1,
+                    "observedAt": "2026-12-28T02:00:00Z",
+                    "displayAlias": "李四",
+                    "departmentObservation": {
+                        "ref": "dobs-auto-1",
+                        "sourceDepartmentKey": dept_guid,
+                        "deptName": "流程一部",
+                        "deptFullName": "专利中心/流程一部",
+                        "method": "direct_dept_id",
+                    },
+                }
+            ]
+        },
+        headers=auth,
+    )
+    assert resp.status_code == 200, resp.text
+    r1 = resp.json()["results"][0]
+    assert r1["departmentState"] == "resolved"
+
+    # 2. full_path_candidate and nameless unregistered keys MUST NOT auto-resolve
+    resp_neg = client.post(
+        "/api/v1/telemetry/identity/observations",
+        json={
+            "observations": [
+                {
+                    "schemaVersion": 1,
+                    "observationId": "obs-neg-cand",
+                    "sourceSystemId": "large",
+                    "subjectRef": "ref-auto-1",
+                    "sourceSubjectKey": skey,
+                    "bindingVersion": 1,
+                    "observedAt": "2026-12-28T02:01:00Z",
+                    "departmentObservation": {
+                        "ref": "dobs-neg-cand",
+                        "sourceDepartmentKey": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+                        "deptName": "候选部",
+                        "deptFullName": "专利中心/候选部",
+                        "method": "full_path_candidate",
+                    },
+                },
+                {
+                    "schemaVersion": 1,
+                    "observationId": "obs-neg-noname",
+                    "sourceSystemId": "large",
+                    "subjectRef": "ref-auto-1",
+                    "sourceSubjectKey": skey,
+                    "bindingVersion": 1,
+                    "observedAt": "2026-12-28T02:02:00Z",
+                    "departmentObservation": {
+                        "ref": "dobs-neg-noname",
+                        "sourceDepartmentKey": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+                        "method": "direct_dept_id",
+                    },
+                },
+            ]
+        },
+        headers=auth,
+    )
+    assert resp_neg.status_code == 200, resp_neg.text
+    neg_by_id = {x["observationId"]: x for x in resp_neg.json()["results"]}
+    assert neg_by_id["obs-neg-cand"]["departmentState"] == "ambiguous"
+    assert neg_by_id["obs-neg-noname"]["departmentState"] == "unassigned"
+
+    # 3. Upload a run event tied to ref-auto-1 + dobs-auto-1
+    b_resp = client.post(
+        "/api/v1/telemetry/events/batch",
+        json={
+            "protocolVersion": 1,
+            "batchId": "b-auto-1",
+            "installationId": "d-auto-dept",
+            "firstSequence": 1,
+            "lastSequence": 1,
+            "catalogIdentityState": "known",
+            "catalogSchemaVersion": cat["schemaVersion"],
+            "catalogVersion": cat["catalogVersion"],
+            "catalogDigest": cat["contentDigest"],
+            "events": [
+                {
+                    "schemaVersion": 1,
+                    "eventId": "ev-auto-1",
+                    "installationId": "d-auto-dept",
+                    "sequence": 1,
+                    "occurredAt": "2026-12-28T02:05:00Z",
+                    "eventType": "workflow.started",
+                    "severity": "info",
+                    "source": "extension",
+                    "release": {"extensionVersion": "2.5.0"},
+                    "actor": {
+                        "sourceSystemId": "large",
+                        "subjectRef": "ref-auto-1",
+                        "bindingVersion": 1,
+                        "departmentObservationRef": "dobs-auto-1",
+                        "attributionState": "resolved",
+                    },
+                    "workflow": {"workflowId": "publicationIntake", "runId": "run-auto-1"},
+                    "trace": {"traceId": "trc-auto-1"},
+                    "outcome": {"status": "started", "certainty": "not_applicable"},
+                }
+            ],
+        },
+        headers=auth,
+    )
+    assert b_resp.status_code == 200, b_resp.text
+
+    # 4. Verify analytics accounts list/detail/search return displayAlias and Chinese department name
+    lst = client.get("/api/v1/analytics/accounts", params={"q": "流程一部"}, headers=hdrs).json()
+    assert len(lst["items"]) == 1
+    item = lst["items"][0]
+    assert item["displayAlias"] == "李四"
+    assert item["currentDepartmentId"] == dept_guid
+    assert item["currentDepartmentName"] == "流程一部"
+    assert item["departmentsInRangeNames"][dept_guid] == "流程一部"
+
+    det = client.get(f"/api/v1/analytics/accounts/{item['accountId']}", headers=hdrs).json()
+    assert det["displayAlias"] == "李四"
+    assert det["currentDepartmentName"] == "流程一部"
+    assert det["departmentsInRangeNames"][dept_guid] == "流程一部"
+    assert det["departmentHistory"][0]["department_name"] == "流程一部"

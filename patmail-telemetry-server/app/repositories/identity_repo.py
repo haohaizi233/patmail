@@ -390,6 +390,8 @@ class IdentityRepository:
         acct_id = f"acct_{uuid.uuid4().hex[:16]}"
         alias = _make_alias(source_system_id, acct_id, display_alias)
         if self.db.is_postgres:
+            has_alias = bool(display_alias and display_alias.strip())
+            alias_update = "display_alias = EXCLUDED.display_alias, " if has_alias else ""
             cur.execute(
                 "INSERT INTO telemetry_accounts "
                 "(account_id, organization_id, source_system_id, source_subject_key, key_version, display_alias, "
@@ -397,6 +399,7 @@ class IdentityRepository:
                 "VALUES (%s, %s, %s, %s, %s, %s, 'active', %s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (organization_id, source_system_id, source_subject_key, key_version) "
                 "DO UPDATE SET "
+                f"{alias_update}"
                 "first_observed_at = CASE WHEN EXCLUDED.first_observed_at_us < telemetry_accounts.first_observed_at_us THEN EXCLUDED.first_observed_at ELSE telemetry_accounts.first_observed_at END, "
                 "first_observed_at_us = LEAST(telemetry_accounts.first_observed_at_us, EXCLUDED.first_observed_at_us), "
                 "last_observed_at = CASE WHEN EXCLUDED.last_observed_at_us > telemetry_accounts.last_observed_at_us THEN EXCLUDED.last_observed_at ELSE telemetry_accounts.last_observed_at END, "
@@ -453,9 +456,14 @@ class IdentityRepository:
         org_id: str,
         source_system_id: str,
         dept_obs: dict[str, Any],
+        now_iso: str,
     ) -> tuple[str | None, str]:
         method = str(dept_obs.get("method") or "unassigned")
         ext_key = (dept_obs.get("sourceDepartmentKey") or "").strip() or None
+        dept_name = str(dept_obs.get("deptName") or "").strip()[:120]
+        dept_full_name = str(dept_obs.get("deptFullName") or "").strip()[:240]
+        resolved_name = dept_name or (dept_full_name.split("/")[-1].strip()[:120] if dept_full_name else "")
+
         if method == "ambiguous":
             return None, "ambiguous"
         if not ext_key:
@@ -474,22 +482,85 @@ class IdentityRepository:
             return None, "ambiguous"
         cur.execute(
             self.db.adapt_sql(
-                "SELECT department_id FROM external_department_mappings "
+                "SELECT department_id, dept_name, dept_full_name FROM external_department_mappings "
                 "WHERE organization_id = ? AND source_system_id = ? AND external_dept_key = ? AND status = 'active'"
             ),
             (org_id, source_system_id, ext_key),
         )
         row = _row_dict(cur.fetchone())
         if row and row.get("department_id"):
-            return str(row["department_id"]), "resolved"
+            dept_id = str(row["department_id"])
+            if resolved_name:
+                existing_map_name = str(row.get("dept_name") or "").strip()
+                existing_map_full = str(row.get("dept_full_name") or "").strip()
+                if (not existing_map_name or existing_map_name == dept_id) or (dept_full_name and not existing_map_full):
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "UPDATE external_department_mappings SET "
+                            "dept_name = CASE WHEN dept_name IS NULL OR TRIM(dept_name) = '' OR dept_name = ? THEN ? ELSE dept_name END, "
+                            "dept_full_name = CASE WHEN (dept_full_name IS NULL OR TRIM(dept_full_name) = '') AND ? != '' THEN ? ELSE dept_full_name END, "
+                            "updated_at = ? "
+                            "WHERE organization_id = ? AND source_system_id = ? AND external_dept_key = ?"
+                        ),
+                        (dept_id, resolved_name, dept_full_name, dept_full_name, now_iso, org_id, source_system_id, ext_key),
+                    )
+                cur.execute(
+                    self.db.adapt_sql(
+                        "UPDATE departments SET name = ?, updated_at = ? "
+                        "WHERE organization_id = ? AND department_id = ? "
+                        "AND (name IS NULL OR TRIM(name) = '' OR name = ?)"
+                    ),
+                    (resolved_name, now_iso, org_id, dept_id, dept_id),
+                )
+            return dept_id, "resolved"
         # Check direct internal department match within org
         cur.execute(
-            self.db.adapt_sql("SELECT department_id FROM departments WHERE organization_id = ? AND department_id = ?"),
+            self.db.adapt_sql("SELECT department_id, name FROM departments WHERE organization_id = ? AND department_id = ?"),
             (org_id, ext_key),
         )
         drow = _row_dict(cur.fetchone())
         if drow and drow.get("department_id"):
+            if resolved_name:
+                existing_name = str(drow.get("name") or "").strip()
+                if not existing_name or existing_name == ext_key:
+                    cur.execute(
+                        self.db.adapt_sql(
+                            "UPDATE departments SET name = ?, updated_at = ? WHERE organization_id = ? AND department_id = ?"
+                        ),
+                        (resolved_name, now_iso, org_id, ext_key),
+                    )
             return str(drow["department_id"]), "resolved"
+        # Auto-register verified EASY departments when a human-readable name is provided
+        if method in ("direct_dept_id", "tree_user_exact", "verified_directory_match") and resolved_name:
+            if self.db.is_postgres:
+                cur.execute(
+                    "INSERT INTO departments "
+                    "(department_id, organization_id, name, created_at, parent_department_id, source_system_id, external_dept_key, status, updated_at) "
+                    "VALUES (%s, %s, %s, %s, NULL, %s, %s, 'active', %s) "
+                    "ON CONFLICT (organization_id, department_id) DO NOTHING",
+                    (ext_key, org_id, resolved_name, now_iso, source_system_id, ext_key, now_iso),
+                )
+                cur.execute(
+                    "INSERT INTO external_department_mappings "
+                    "(organization_id, source_system_id, external_dept_key, department_id, parent_department_id, dept_name, dept_full_name, version, status, updated_at) "
+                    "VALUES (%s, %s, %s, %s, NULL, %s, %s, 1, 'active', %s) "
+                    "ON CONFLICT (organization_id, source_system_id, external_dept_key) DO NOTHING",
+                    (org_id, source_system_id, ext_key, ext_key, resolved_name, dept_full_name or None, now_iso),
+                )
+            else:
+                cur.execute(
+                    "INSERT OR IGNORE INTO departments "
+                    "(department_id, organization_id, name, created_at, parent_department_id, source_system_id, external_dept_key, status, updated_at) "
+                    "VALUES (?, ?, ?, ?, NULL, ?, ?, 'active', ?)",
+                    (ext_key, org_id, resolved_name, now_iso, source_system_id, ext_key, now_iso),
+                )
+                cur.execute(
+                    "INSERT OR IGNORE INTO external_department_mappings "
+                    "(organization_id, source_system_id, external_dept_key, department_id, parent_department_id, dept_name, dept_full_name, version, status, updated_at) "
+                    "VALUES (?, ?, ?, ?, NULL, ?, ?, 1, 'active', ?)",
+                    (org_id, source_system_id, ext_key, ext_key, resolved_name, dept_full_name or None, now_iso),
+                )
+            return ext_key, "resolved"
         return None, "unassigned"
 
     def _record_department_history_in_tx(
@@ -991,7 +1062,7 @@ class IdentityRepository:
                 if isinstance(dept_in, dict):
                     dept_obs_ref = str(dept_in["ref"]).strip()
                     dept_obs_iso, dept_obs_us = _parse_ts(dept_in.get("observedAt"), observed_iso, observed_us)
-                    resolved_dept_id, dept_state = self._resolve_department_key_in_tx(cur, org_id, source_id, dept_in)
+                    resolved_dept_id, dept_state = self._resolve_department_key_in_tx(cur, org_id, source_id, dept_in, now_iso)
                     if self.db.is_postgres:
                         cur.execute(
                             "INSERT INTO department_observations "

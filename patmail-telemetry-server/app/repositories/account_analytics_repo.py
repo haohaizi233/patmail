@@ -472,13 +472,18 @@ class AccountAnalyticsRepository:
                 if allowed_depts is not None and cur_dept and str(cur_dept) not in allowed_depts:
                     cur_dept = None
                 short_alias = f"账号-{ak.replace('acct_', '')[:6].upper()}"
+                sorted_depts = sorted(rec["departmentsInRange"])
+                cur_dept_name = str(dept_map.get(str(cur_dept), {}).get("name") or cur_dept) if cur_dept else None
+                dept_names = {d: str(dept_map.get(d, {}).get("name") or d) for d in sorted_depts}
                 items.append(
                     {
                         "accountId": ak,
                         "displayAlias": str(meta.get("display_alias") or short_alias) if include_aliases else short_alias,
                         "sourceSystemId": meta.get("source_system_id") or rec["sourceSystemId"],
                         "currentDepartmentId": cur_dept,
-                        "departmentsInRange": sorted(rec["departmentsInRange"]),
+                        "currentDepartmentName": cur_dept_name,
+                        "departmentsInRange": sorted_depts,
+                        "departmentsInRangeNames": dept_names,
                         "activeInstallations": len(rec["installations"]),
                         "executions": rec["executions"],
                         "errorRuns": rec["errorRuns"],
@@ -498,7 +503,9 @@ class AccountAnalyticsRepository:
                     or q_norm in str(it.get("displayAlias") or "").lower()
                     or q_norm in str(it.get("sourceSystemId") or "").lower()
                     or q_norm in str(it.get("currentDepartmentId") or "").lower()
+                    or q_norm in str(it.get("currentDepartmentName") or "").lower()
                     or any(q_norm in str(d).lower() for d in (it.get("departmentsInRange") or []))
+                    or any(q_norm in str(n).lower() for n in (it.get("departmentsInRangeNames") or {}).values())
                 ]
             items.sort(key=lambda x: (-int(x["executions"]), str(x["accountId"])))
             total = len(items)
@@ -586,19 +593,27 @@ class AccountAnalyticsRepository:
             all_hist_rows = [_row_dict(hr) for hr in cur.fetchall()]
             if allowed_depts is not None:
                 all_hist_rows = [h for h in all_hist_rows if h.get("department_id") and str(h["department_id"]) in allowed_depts]
+            for h in all_hist_rows:
+                hdid = h.get("department_id")
+                h["department_name"] = str(dept_map.get(str(hdid), {}).get("name") or hdid) if hdid else None
             hist_rows = [h for h in all_hist_rows if str(h.get("status") or "active") != "reverted"]
             reverted_hist_rows = [h for h in all_hist_rows if str(h.get("status") or "") == "reverted"]
 
             cur_dept = meta.get("current_business_department_id")
             if allowed_depts is not None and cur_dept and str(cur_dept) not in allowed_depts:
                 cur_dept = None
+            cur_dept_name = str(dept_map.get(str(cur_dept), {}).get("name") or cur_dept) if cur_dept else None
+            sorted_depts = sorted(depts_in_range)
+            dept_names = {d: str(dept_map.get(d, {}).get("name") or d) for d in sorted_depts}
             short_alias = f"账号-{account_id.replace('acct_', '')[:6].upper()}"
             return {
                 "accountId": account_id,
                 "displayAlias": str(meta.get("display_alias") or short_alias) if include_aliases else short_alias,
                 "sourceSystemId": meta.get("source_system_id"),
                 "currentDepartmentId": cur_dept,
-                "departmentsInRange": sorted(depts_in_range),
+                "currentDepartmentName": cur_dept_name,
+                "departmentsInRange": sorted_depts,
+                "departmentsInRangeNames": dept_names,
                 "activeInstallations": len(by_inst),
                 "executions": len(runs),
                 "verifiedRecords": ost["verifiedRecords"],

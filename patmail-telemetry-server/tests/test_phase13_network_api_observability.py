@@ -329,7 +329,8 @@ def test_dynamic_network_api_discovery_filtering_and_rbac(tmp_path: Path) -> Non
         assert res.status_code == 200, res.text
         body = res.json()
         assert body["truncated"] is False
-        assert body["sampledRowCount"] == 5
+        # SQL pushdown excludes the 1 extension-bridge row before scanning
+        assert body["sampledRowCount"] == 4
         assert body["maxScanRows"] == 20000
         assert body["summary"]["slowThresholdMs"] == 3000
         assert body["summary"]["slowCount"] == 1
@@ -466,3 +467,122 @@ def test_dynamic_network_api_discovery_filtering_and_rbac(tmp_path: Path) -> Non
             cur.execute("SELECT api_host FROM telemetry_events WHERE event_id = 'ev_1'")
             row = cur.fetchone()
             assert (row["api_host"] if hasattr(row, "keys") else row[0]) == "new-vendor.example.com"
+
+
+def test_network_apis_sql_pushdown_bidirectional_sort_and_full_facets(tmp_path: Path) -> None:
+    app = _make_app(tmp_path, name="p13_opt.db")
+    now = datetime.now(UTC)
+    events = [
+        _event(
+            "ev_fast",
+            "inst-opt-01",
+            1,
+            occurred_at=(now - timedelta(minutes=3)).isoformat().replace("+00:00", "Z"),
+            workflow_id="wf-alpha",
+            run_id="run_a1",
+            duration_ms=50,
+            attrs={
+                "apiHost": "alpha.internal",
+                "apiPath": "/api/fast",
+                "httpMethod": "GET",
+                "httpStatus": 200,
+                "transport": "ext-fetch",
+            },
+        ),
+        _event(
+            "ev_slow_err",
+            "inst-opt-01",
+            2,
+            event_type="api.request.failed",
+            occurred_at=(now - timedelta(minutes=2)).isoformat().replace("+00:00", "Z"),
+            workflow_id="wf-beta",
+            run_id="run_b1",
+            duration_ms=2500,
+            outcome_status="failed",
+            severity="error",
+            error_code="HTTP_500",
+            error_category="HTTP_ERROR",
+            attrs={
+                "apiHost": "beta.internal",
+                "apiPath": "/api/slow",
+                "httpMethod": "POST",
+                "httpStatus": 500,
+                "transport": "page-world-fetch",
+            },
+        ),
+        _event(
+            "ev_mid",
+            "inst-opt-01",
+            3,
+            occurred_at=(now - timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+            workflow_id="wf-alpha",
+            run_id="run_a2",
+            duration_ms=400,
+            attrs={
+                "apiHost": "gamma.internal",
+                "apiPath": "/api/mid",
+                "httpMethod": "GET",
+                "httpStatus": 200,
+                "transport": "content-xhr",
+            },
+        ),
+    ]
+
+    with TestClient(app) as client:
+        admin_tok = _login(client, "admin", "AdminPassword!123")
+        inst_cred = _enroll(client, "inst-opt-01")
+        batch = client.post(
+            "/api/v1/telemetry/events/batch",
+            headers={"Authorization": f"Bearer {inst_cred}"},
+            json={
+                "protocolVersion": 1,
+                "batchId": "batch_p13_opt",
+                "installationId": "inst-opt-01",
+                "firstSequence": 1,
+                "lastSequence": 3,
+                "events": events,
+            },
+        )
+        assert batch.status_code == 200, batch.text
+        headers = {"Authorization": f"Bearer {admin_tok}"}
+
+        # Bidirectional sort by p95
+        res_desc = client.get("/api/v1/analytics/network-apis?sortBy=p95&sortDir=desc", headers=headers)
+        assert res_desc.status_code == 200, res_desc.text
+        assert [i["apiHost"] for i in res_desc.json()["items"]] == [
+            "beta.internal",
+            "gamma.internal",
+            "alpha.internal",
+        ]
+
+        res_asc = client.get("/api/v1/analytics/network-apis?sortBy=p95&sortDir=asc", headers=headers)
+        assert res_asc.status_code == 200, res_asc.text
+        assert [i["apiHost"] for i in res_asc.json()["items"]] == [
+            "alpha.internal",
+            "gamma.internal",
+            "beta.internal",
+        ]
+
+        # SQL pushdown by apiHost, transport, onlyErrors — while keeping complete facets
+        res_host = client.get("/api/v1/analytics/network-apis?apiHost=alpha.internal", headers=headers)
+        assert res_host.status_code == 200, res_host.text
+        body_host = res_host.json()
+        assert [i["apiHost"] for i in body_host["items"]] == ["alpha.internal"]
+        assert {h["host"] for h in body_host["facets"]["hosts"]} == {
+            "alpha.internal",
+            "beta.internal",
+            "gamma.internal",
+        }
+        assert {t["transport"] for t in body_host["facets"]["transports"]} == {
+            "ext-fetch",
+            "page-world-fetch",
+            "content-xhr",
+        }
+
+        res_tr = client.get("/api/v1/analytics/network-apis?transport=content-xhr", headers=headers)
+        assert res_tr.status_code == 200, res_tr.text
+        assert [i["apiHost"] for i in res_tr.json()["items"]] == ["gamma.internal"]
+
+        res_err = client.get("/api/v1/analytics/network-apis?onlyErrors=true", headers=headers)
+        assert res_err.status_code == 200, res_err.text
+        assert [i["apiHost"] for i in res_err.json()["items"]] == ["beta.internal"]
