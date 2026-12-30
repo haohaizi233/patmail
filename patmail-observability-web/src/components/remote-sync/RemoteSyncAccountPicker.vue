@@ -60,7 +60,7 @@ const emit = defineEmits<{
         <span class="device-main">
           <strong class="truncate">{{ a.displayAlias }}</strong>
           <small class="muted truncate">
-            {{ a.accountId }} · {{ a.sourceSystemId || '未知来源' }} · {{ a.departmentsInRange.join('/') || '待识别部门' }}
+            {{ a.accountId }} · {{ a.sourceSystemId || '未知来源' }} · {{ a.departmentsInRange.map(d => a.departmentsInRangeNames?.[d] || d).join('/') || '待识别部门' }}
           </small>
         </span>
         <span class="device-meta">{{ a.activeInstallations }} 台 · {{ a.executions }} 次</span>

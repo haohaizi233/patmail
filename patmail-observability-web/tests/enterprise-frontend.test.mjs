@@ -101,6 +101,7 @@ test('large cockpit components are decoupled into focused subcomponents', () => 
     'src/components/remote-sync/RemoteSyncTargetDrawer.vue',
     'src/components/identity/IdentityIssueTables.vue',
     'src/components/installations/InstallationDetailDrawer.vue',
+    'src/components/diagnostics/NetworkApiDetailDrawer.vue',
     'src/components/layout/Breadcrumbs.vue',
     'src/components/layout/LiveRefreshControl.vue',
     'src/components/layout/OpsAlertsDrawer.vue',
@@ -114,6 +115,7 @@ test('large cockpit components are decoupled into focused subcomponents', () => 
   assert.ok(lineCount('src/pages/management/OverviewPage.vue') < 500, 'OverviewPage.vue should stay compact')
   assert.ok(lineCount('src/components/CreateRemoteSyncModal.vue') < 850, 'CreateRemoteSyncModal.vue should stay compact')
   assert.ok(lineCount('src/pages/administration/IdentityGovernancePage.vue') < 400, 'IdentityGovernancePage.vue should stay compact')
+  assert.ok(lineCount('src/pages/diagnostics/NetworkApisPage.vue') < 480, 'NetworkApisPage.vue should stay compact')
 })
 
 test('number-tween parses single numeric strings cleanly and skips composite labels', async () => {

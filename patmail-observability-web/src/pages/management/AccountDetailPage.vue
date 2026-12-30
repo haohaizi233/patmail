@@ -84,8 +84,8 @@ onMounted(() => {
             <span v-if="detail" :class="sourceSystemBadgeClass(detail.sourceSystemId)">
               {{ sourceSystemLabel(detail.sourceSystemId) }}
             </span>
-            <span v-if="detail" class="badge neutral">
-              {{ detail.currentDepartmentId || '待识别 / 不在授权范围' }}
+            <span v-if="detail" class="badge neutral" :title="detail.currentDepartmentId || undefined">
+              {{ detail.currentDepartmentName || detail.currentDepartmentId || '待识别 / 不在授权范围' }}
             </span>
           </div>
           <div class="detail-id-row">
@@ -138,7 +138,7 @@ onMounted(() => {
         <MetricCard
           title="范围内部门数"
           :value="detail.departmentsInRange.length"
-          :subtext="detail.departmentsInRange.length ? detail.departmentsInRange.join('、') : '待识别部门'"
+          :subtext="detail.departmentsInRange.length ? detail.departmentsInRange.map(d => detail?.departmentsInRangeNames?.[d] || d).join('、') : '待识别部门'"
           :accent-color="CHART_COLORS.brand"
         />
       </KpiGrid>
@@ -216,7 +216,7 @@ onMounted(() => {
               </thead>
               <tbody>
                 <tr v-for="(h, idx) in detail.departmentHistory" :key="idx">
-                  <td><strong>{{ h.department_id || '未分配' }}</strong></td>
+                  <td><strong :title="h.department_id || undefined">{{ h.department_name || h.department_id || '未分配' }}</strong></td>
                   <td class="nowrap muted">
                     {{ formatDateTimeInTz(h.valid_from, reportTimezone, h.valid_from) }}
                     →

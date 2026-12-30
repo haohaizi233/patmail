@@ -72,7 +72,7 @@ function onExportCsv(): void {
     { label: '账号别名', value: r => r.displayAlias },
     { label: '账号ID', value: r => r.accountId },
     { label: '来源系统', value: r => sourceSystemLabel(r.sourceSystemId) },
-    { label: '发生时部门', value: r => r.departmentsInRange.join(' / ') || '待识别部门' },
+    { label: '发生时部门', value: r => r.departmentsInRange.map(d => r.departmentsInRangeNames?.[d] || d).join(' / ') || '待识别部门' },
     { label: '活跃终端', value: r => r.activeInstallations },
     { label: '运行次数', value: r => r.executions },
     { label: '异常运行', value: r => r.errorRuns },
@@ -225,7 +225,7 @@ onMounted(() => {
           <input
             v-model="searchText"
             class="field-input compact"
-            placeholder="搜索账号别名或 ID"
+            placeholder="搜索账号名称、ID 或部门"
             style="width: 180px"
             @keyup.enter="load"
           />
@@ -296,7 +296,9 @@ onMounted(() => {
               </td>
               <td>
                 <div v-if="row.departmentsInRange.length" class="unit-badges">
-                  <span v-for="dept in row.departmentsInRange" :key="dept" class="badge neutral">{{ dept }}</span>
+                  <span v-for="dept in row.departmentsInRange" :key="dept" class="badge neutral" :title="dept">
+                    {{ row.departmentsInRangeNames?.[dept] || dept }}
+                  </span>
                 </div>
                 <span v-else class="badge warn">待识别部门</span>
               </td>

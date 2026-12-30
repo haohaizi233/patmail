@@ -25,7 +25,9 @@ export interface AccountSummaryItem {
   displayAlias: string
   sourceSystemId: string | null
   currentDepartmentId: string | null
+  currentDepartmentName?: string | null
   departmentsInRange: string[]
+  departmentsInRangeNames?: Record<string, string>
   activeInstallations: number
   executions: number
   errorRuns: number
@@ -49,7 +51,9 @@ export interface AccountDetailResponse {
   displayAlias: string
   sourceSystemId: string | null
   currentDepartmentId: string | null
+  currentDepartmentName?: string | null
   departmentsInRange: string[]
+  departmentsInRangeNames?: Record<string, string>
   activeInstallations: number
   executions: number
   verifiedRecords: number
@@ -60,6 +64,7 @@ export interface AccountDetailResponse {
   workflowBreakdown: Array<{ workflowId: string; executions: number; errorRuns: number }>
   departmentHistory: Array<{
     department_id: string | null
+    department_name?: string | null
     valid_from: string
     valid_to: string | null
     source: string

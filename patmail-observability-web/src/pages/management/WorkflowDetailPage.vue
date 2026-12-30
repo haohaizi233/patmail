@@ -11,6 +11,7 @@ import { fetchWorkflowDetail } from '../../services/analytics-api'
 import { CHART_COLORS } from '../../utils/chart-format'
 import { formatDateTimeInTz, formatDuration } from '../../utils/duration-format'
 import { formatGroupIdentityLabel } from '../../utils/metric-semantics'
+import { methodBadgeClass, transportLabelZh } from '../../utils/network-api-format'
 import { formatPercent } from '../../utils/number-format'
 import BusinessVolumeGrid from '../../components/BusinessVolumeGrid.vue'
 import DistributionChart from '../../components/charts/DistributionChart.vue'
@@ -193,13 +194,13 @@ const wf = computed(() => detail.value?.workflow ?? null)
               >
                 <td class="mono">
                   <div style="display:flex;align-items:center;gap:6px;min-width:0">
-                    <span class="badge neutral">{{ api.httpMethod }}</span>
+                    <span class="badge" :class="methodBadgeClass(api.httpMethod)">{{ api.httpMethod }}</span>
                     <TruncatedText class="mono" :text="api.apiPath" max-width="260px" />
                   </div>
                   <div v-if="api.apiAction" class="muted" style="font-size:11px">{{ api.apiAction }}</div>
                 </td>
                 <td><TruncatedText class="mono" :text="api.apiHost" max-width="180px" /></td>
-                <td class="mono muted">{{ api.transport }}</td>
+                <td><span class="badge neutral" :title="api.transport">{{ transportLabelZh(api.transport) }}</span></td>
                 <td class="tabular">{{ api.totalCount }}</td>
                 <td class="tabular" :class="api.failedCount > 0 ? 'text-error' : 'muted'">{{ api.failedCount }}</td>
                 <td class="tabular">{{ formatPercent(api.successRate) }}</td>

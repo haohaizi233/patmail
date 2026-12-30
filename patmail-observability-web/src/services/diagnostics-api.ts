@@ -94,7 +94,8 @@ export interface NetworkApisQueryParams {
   onlyErrors?: boolean
   includeUnscoped?: boolean
   includeBridgeRpc?: boolean
-  sortBy?: 'errors' | 'count' | 'errorRate' | 'p95' | 'lastSeen'
+  sortBy?: 'errors' | 'count' | 'errorRate' | 'successRate' | 'p95' | 'apiHost' | 'apiPath' | 'lastSeen'
+  sortDir?: 'asc' | 'desc'
   limit?: number
   offset?: number
 }
@@ -119,6 +120,7 @@ export function fetchNetworkApis(
     includeUnscoped: params.includeUnscoped === false ? 'false' : 'true',
     includeBridgeRpc: params.includeBridgeRpc ? 'true' : undefined,
     sortBy: params.sortBy ?? 'errors',
+    sortDir: params.sortDir ?? 'desc',
     limit: params.limit ?? 100,
     offset: params.offset ?? 0,
   })

@@ -10,6 +10,7 @@ import { fetchRunDetail, fetchRunSpans, fetchWorkflowRuns } from '../../services
 import { buildDiagnosticSummary } from '../../utils/diagnostic-rules'
 import { formatDateTimeInTz, formatDuration } from '../../utils/duration-format'
 import { completenessLabelZh } from '../../utils/metric-semantics'
+import { methodBadgeClass, transportLabelZh } from '../../utils/network-api-format'
 import { maskInstallationId } from '../../utils/number-format'
 import RunWaterfallChart from '../../components/charts/RunWaterfallChart.vue'
 import CopyButton from '../../components/common/CopyButton.vue'
@@ -234,13 +235,13 @@ onMounted(() => loadTrace())
               <tbody>
                 <tr v-for="n in networkSpans" :key="n.raw.event_id">
                   <td class="mono nowrap">{{ formatDateTimeInTz(n.raw.occurred_at) }}</td>
-                  <td><span class="badge neutral mono">{{ n.httpMethod }}</span></td>
+                  <td><span class="badge mono" :class="methodBadgeClass(n.httpMethod)">{{ n.httpMethod }}</span></td>
                   <td class="mono">{{ n.apiHost }}</td>
                   <td class="mono">
                     {{ n.apiPath }}
                     <span v-if="n.apiAction" class="muted"> · {{ n.apiAction }}</span>
                   </td>
-                  <td class="mono muted">{{ n.transport }}</td>
+                  <td><span class="badge neutral" :title="n.transport">{{ transportLabelZh(n.transport) }}</span></td>
                   <td>
                     <span v-if="n.httpStatus !== null" class="badge mono" :class="n.httpStatus >= 400 ? 'err' : 'ok'">
                       {{ n.httpStatus }}
