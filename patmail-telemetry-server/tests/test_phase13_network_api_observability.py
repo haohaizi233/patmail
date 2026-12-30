@@ -367,7 +367,7 @@ def test_dynamic_network_api_discovery_filtering_and_rbac(tmp_path: Path) -> Non
                 "INSERT INTO telemetry_policy_versions "
                 "(organization_id, policy_id, revision, status, etag, policy_json, created_by, created_at, published_at) "
                 "VALUES ('org-test', 'enterprise-default', 99, 'published', '\"legacy-99\"', "
-                "'{\"schemaVersion\":1,\"policyId\":\"enterprise-default\",\"revision\":99,\"collection\":{\"enabled\":true}}', "
+                '\'{"schemaVersion":1,"policyId":"enterprise-default","revision":99,"collection":{"enabled":true}}\', '
                 "'admin', ?, ?)",
                 (t1, t1),
             )
