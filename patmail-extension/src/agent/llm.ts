@@ -1,10 +1,27 @@
 import { agentConnectionIssue, agentEndpointIssue, effectiveAgentApiKey, resolveFallbackConfig, type AgentConfig } from './config'
 import {
+  bgNetContext,
   buildNetworkTelemetryEvent,
   emitTelemetryEvent,
+  getUnambiguousActiveRunContext,
   normalizeNetworkObservation,
   runWithBypassedNetworkObserver,
+  type NetworkCorrelationContext,
 } from '../telemetry'
+
+function resolveLlmTelemetryContext(): NetworkCorrelationContext | undefined {
+  const swCtx = bgNetContext.getUnambiguousSwContext()
+  if (swCtx) return swCtx
+  const active = getUnambiguousActiveRunContext()
+  if (!active) return undefined
+  return {
+    workflowId: active.workflowId,
+    runId: active.runId,
+    traceId: active.traceId,
+    attemptId: active.attemptId,
+    contextSource: 'active',
+  }
+}
 
 export type ChatContentPart =
   | { type: 'text'; text: string }
@@ -440,6 +457,7 @@ export async function listModels(
   }, options.timeoutMs ?? 10_000)
   const reqUrl = `${baseUrl}/models`
   const reqStartMs = Date.now()
+  const llmCtx = resolveLlmTelemetryContext()
   let reqStatus: number | null = null
   let reqErrKind: 'timeout' | 'aborted' | 'network' | 'http_error' | null = null
   let reqErrCode: string | undefined
@@ -513,7 +531,7 @@ export async function listModels(
       provider: modelDialect({ baseUrl }),
       model: config.model,
     })
-    if (norm) emitTelemetryEvent(buildNetworkTelemetryEvent(norm, 'background'))
+    if (norm) emitTelemetryEvent(buildNetworkTelemetryEvent(norm, 'background', llmCtx))
   }
 }
 
@@ -536,6 +554,7 @@ async function runChatCompletion(
   }, options.timeoutMs ?? 120_000)
   const reqUrl = endpointOf(config.baseUrl)
   const reqStartMs = Date.now()
+  const llmCtx = resolveLlmTelemetryContext()
   let reqStatus: number | null = null
   let reqErrKind: 'timeout' | 'aborted' | 'network' | 'http_error' | null = null
   let reqErrCode: string | undefined
@@ -655,6 +674,6 @@ async function runChatCompletion(
       provider: modelDialect(config),
       model: config.model,
     })
-    if (norm) emitTelemetryEvent(buildNetworkTelemetryEvent(norm, 'background'))
+    if (norm) emitTelemetryEvent(buildNetworkTelemetryEvent(norm, 'background', llmCtx))
   }
 }

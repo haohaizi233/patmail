@@ -61,7 +61,7 @@ function containsPrivacyViolation(event: TelemetryEventInput): boolean {
   if (!event.attributes || typeof event.attributes !== 'object') return false
   for (const [key, value] of Object.entries(event.attributes)) {
     if (FORBIDDEN_ATTR_KEY_RE.test(key)) return true
-    if (typeof value === 'string' && detectContainsSensitiveContent(value)) return true
+    if (typeof value === 'string' && detectContainsSensitiveContent(value, { allowWebPath: key === 'apiPath' })) return true
   }
   return false
 }

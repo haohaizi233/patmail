@@ -73,6 +73,12 @@ const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,80}$/
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const HEX_ID_RE = /^[0-9a-f]{16,}$/i
 const PATENT_NO_RE = /^(?:CN|PCT|US|EP|WO|JP|KR)\d{6,14}(?:\.\d|[A-Z]\d?)?$/i
+const CN_APP_NO_RE = /^\d{8,14}(?:\.[\dX]|X)?$/i
+const EMBEDDED_APP_NO_RE = /(?:\b(?:CN|PCT|US|EP|WO|JP|KR)\d{6,14}|\d{12,13}\.[\dX])/i
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+const SHORT_NUMERIC_ID_RE = /^\d{3,}$/
+const DOC_FILE_EXT_RE = /\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|tar|gz|tiff?|jpe?g|png|gif|webp|bmp|csv|txt|xml|eml|msg)$/i
+const NON_ASCII_RE = /[^\x20-\x7E]/
 const LONG_DIGITS_RE = /^\d{6,}$/
 const OPAQUE_TOKEN_RE = /^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_-]{24,}$/
 
@@ -124,13 +130,28 @@ export function normalizeApiPath(rawPathname: string): string {
     } catch {
       decoded = seg
     }
-    if (UUID_RE.test(decoded) || HEX_ID_RE.test(decoded) || PATENT_NO_RE.test(decoded) || LONG_DIGITS_RE.test(decoded)) {
+    if (DOC_FILE_EXT_RE.test(decoded)) {
+      return ':file'
+    }
+    if (
+      UUID_RE.test(decoded) ||
+      HEX_ID_RE.test(decoded) ||
+      PATENT_NO_RE.test(decoded) ||
+      CN_APP_NO_RE.test(decoded) ||
+      ISO_DATE_RE.test(decoded) ||
+      SHORT_NUMERIC_ID_RE.test(decoded) ||
+      LONG_DIGITS_RE.test(decoded) ||
+      EMBEDDED_APP_NO_RE.test(decoded)
+    ) {
       return ':id'
     }
     if (OPAQUE_TOKEN_RE.test(decoded)) {
       return ':id'
     }
-    if (detectContainsSensitiveContent(decoded)) {
+    if (NON_ASCII_RE.test(decoded)) {
+      return ':segment'
+    }
+    if (detectContainsSensitiveContent(decoded, { allowWebPath: true })) {
       return ':redacted'
     }
     return seg

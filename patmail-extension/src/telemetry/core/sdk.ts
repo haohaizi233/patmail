@@ -4,6 +4,7 @@ import {
   TELEMETRY_SCHEMA_VERSION,
   type EnrollmentScopeSnapshot,
   type EventCatalogBinding,
+  type TelemetryActorInfo,
   type TelemetryDiagnosticBundle,
   type TelemetryErrorCategory,
   type TelemetryEventClass,
@@ -145,6 +146,7 @@ export interface TelemetryClientOptions {
   desktopMirrorStatus?: () => boolean
   collectionGate?: CollectionGate
   getCatalogBinding?: () => EventCatalogBinding
+  getDefaultActor?: () => TelemetryActorInfo | undefined
 }
 
 /**
@@ -175,6 +177,7 @@ export class TelemetryClient {
   private debugEnabledUntilMs = 0
   private collectionGate?: CollectionGate
   private readonly getCatalogBinding?: () => EventCatalogBinding
+  private readonly getDefaultActor?: () => TelemetryActorInfo | undefined
 
   constructor(options: TelemetryClientOptions) {
     this.store = options.store
@@ -188,6 +191,7 @@ export class TelemetryClient {
     this.desktopMirrorStatus = options.desktopMirrorStatus
     this.collectionGate = options.collectionGate
     this.getCatalogBinding = options.getCatalogBinding
+    this.getDefaultActor = options.getDefaultActor
   }
 
   setCollectionGate(gate: CollectionGate | undefined): void {
@@ -228,6 +232,22 @@ export class TelemetryClient {
       ...(input.metrics ? { metrics: { ...input.metrics } } : {}),
       eventId: input.eventId || genId('ev'),
       occurredAt: input.occurredAt || new Date(this.now()).toISOString(),
+    }
+    if (
+      !eventToQueue.actor &&
+      this.getDefaultActor &&
+      (eventToQueue.eventType.startsWith('api.request.') ||
+        eventToQueue.eventType.startsWith('agent.request.') ||
+        eventToQueue.eventType.startsWith('download.'))
+    ) {
+      try {
+        const defaultActor = this.getDefaultActor()
+        if (defaultActor) {
+          eventToQueue = { ...eventToQueue, actor: { ...defaultActor } }
+        }
+      } catch {
+        // Offline-first isolation: never fail emit when identity snapshot is unavailable.
+      }
     }
     const runId = eventToQueue.workflow?.runId
     const activeRun = runId ? this.runs.get(runId) : undefined

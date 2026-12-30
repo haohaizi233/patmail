@@ -30,7 +30,7 @@ import { LAW_REMARKS_WORKFLOW_ID } from '../shared/law-remarks'
 import { runWorkflowWrite, workflowWriteStep } from './workflow-write'
 import { pctNoticeWal, readPctPendingDownloadIds, readPctReplayBaseline, readPctReplayListSuccesses, readPctReplayReceipts, verifyPctNoticeDeletion } from './pct-notice-write'
 import { withFeeReduceCheckpoint } from './fee-reduce-checkpoint'
-import { createRunContext, type RunContext } from '../telemetry'
+import { bgNetContext, createRunContext, resolveCanonicalWorkflowId, type NetworkCorrelationContext, type RunContext } from '../telemetry'
 
 function extractForwardedRunContext(
   workflowId: string | undefined,
@@ -1120,6 +1120,19 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
     try {
       let response: unknown
       activeForwards.set(host, (activeForwards.get(host) ?? 0) + 1)
+      const forwardedCtx = extractForwardedRunContext(action.workflowId, action.telemetryContext)
+      const forwardNetCtx: NetworkCorrelationContext | undefined = forwardedCtx.runContext
+        ? {
+            workflowId: resolveCanonicalWorkflowId(forwardedCtx.runContext.workflowId),
+            runId: forwardedCtx.runContext.runId,
+            traceId: forwardedCtx.runContext.traceId,
+            attemptId: forwardedCtx.runContext.attemptId,
+            contextSource: 'explicit',
+          }
+        : action.workflowId
+          ? { workflowId: resolveCanonicalWorkflowId(action.workflowId), contextSource: 'explicit' }
+          : undefined
+      const endTabNet = bgNetContext.trackTabForward(target.tabId, forwardNetCtx)
       try {
         const request = outbound
         const send = () => request.type === MessageType.SubmitLimitMail && initialMailAccount
@@ -1142,7 +1155,6 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
             },
           )
           : host.sendToTab(target.tabId, stripSearchContinuation(request))
-        const forwardedCtx = extractForwardedRunContext(action.workflowId, action.telemetryContext)
         if (request.type === MessageType.WriteLawRemark) {
           response = await runLawRemarksWrite(request.payload,
             () => accountScopeMatches(host.connection.context, request.payload.expectedScope),
@@ -1190,6 +1202,7 @@ export async function handleWorkspaceMessage(message: AppMessage, host: Workspac
           response = await send()
         }
       } finally {
+        endTabNet()
         activeForwards.set(host, Math.max(0, (activeForwards.get(host) ?? 0) - 1))
       }
       if (frozen && !sameAccountContext(host.connection.context, frozen)) {

@@ -1,6 +1,9 @@
 import { QIHU360_IPMS_ORIGIN } from './qihu360-ipms-client'
 import { createQihu360Requester, type Qihu360Requester } from './qihu360-ipms-transport'
-import type { Qihu360ConfirmDelegateReply, Qihu360OaTaskScope } from '../shared/qihu360-proposal-channel'
+import { QIHU360_PROPOSAL_CHANNEL, type Qihu360ConfirmDelegateReply, type Qihu360OaTaskScope } from '../shared/qihu360-proposal-channel'
+import { createSwObservedExecuteScript } from '../telemetry/network/sw-observer'
+
+const qihu360ProposalOaExec = createSwObservedExecuteScript(QIHU360_PROPOSAL_CHANNEL)
 
 const TASK_LIST_FUNC = '0603:000005J9WPJAP0000A63'
 const FORM_READ_FUNC = '010501:000005OMRX5WV0000A00'
@@ -244,7 +247,7 @@ export async function download360OaAttachmentBase64(
   if (!targetTab || targetTab.id === undefined) {
     throw new Error('下载 360 OA 附件失败，且未检测到已打开的 360 OA 标签页。')
   }
-  const [injected] = await chrome.scripting.executeScript({
+  const [injected] = await qihu360ProposalOaExec({
     target: { tabId: targetTab.id, frameIds: [0] },
     world: 'ISOLATED',
     func: fetch360BinaryInTab,

@@ -2,7 +2,9 @@ import {normalizeDiagnosticError} from '../hague/diagnostics/errors'
 import type {TraceContext} from '../hague/diagnostics/trace'
 import { HAGUE_DRAFT_CHANNEL, type DraftCommand, type DraftReceipt } from '../hague/draft-contract'
 import { executeDraftPage } from '../hague/draft-page'
+import { createSwObservedExecuteScript } from '../telemetry/network/sw-observer'
 import { printHagueSummary } from './hague-pdf'
+const hagueDraftExec=createSwObservedExecuteScript(HAGUE_DRAFT_CHANNEL)
 const record=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v)
 const text=(v:unknown,max=10000):v is string=>typeof v==='string'&&v.length<=max
 const index=(v:unknown):v is number=>Number.isSafeInteger(v)&&Number(v)>=0&&Number(v)<10000
@@ -60,14 +62,14 @@ const handler=createHagueDraftHandler({
  run:async(tabId,documentId,command,reference)=>{
   if(command.op==='print'){
    if(!reference)throw new Error('只能打印当前案件的 Summary。')
-   const checked=(await chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},world:'MAIN',func:executeDraftPage,args:[{op:'inspect'},reference]}))[0]
+   const checked=(await hagueDraftExec({target:{tabId,documentIds:[documentId]},world:'MAIN',func:executeDraftPage,args:[{op:'inspect'},reference]}))[0]
    if(!checked?.result?.ok||checked.result.page!=='summary'||!reference)throw new Error('只能打印当前案件的 Summary。')
    const downloadId=await printHagueSummary(tabId,documentId,reference,command.caseVolume)
    return {documentId,result:{...checked.result,downloadId}}
   }
   // Chrome's ScriptInjection args reject undefined, unlike JSON.stringify(array).
   const args:[DraftCommand]|[DraftCommand,string]=reference===undefined?[command]:[command,reference]
-  return (await chrome.scripting.executeScript({target:{tabId,documentIds:[documentId]},world:'MAIN',func:executeDraftPage,args}))[0]??{}
+  return (await hagueDraftExec({target:{tabId,documentIds:[documentId]},world:'MAIN',func:executeDraftPage,args}))[0]??{}
  }
 })
 export const handleHagueDraftMessage=handler

@@ -24,12 +24,33 @@ interface CollectorState {
  * Compatible with Chrome 108+ and CSP-restricted sites (WIPO, Exmail, CNIPA, Jihua).
  * Wraps fetch and XMLHttpRequest passively without modifying headers, body, or RuiShu hooks.
  */
-export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor: number } {
+export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor: number; activeToken: string } {
   const g = globalThis as unknown as Record<string, unknown>
+  const now = Date.now()
+  const activeToken = `tok_${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+  // Self-pruning per-invocation token map so concurrent or abandoned windows never leak or corrupt siblings.
+  const rawTokens = g.__patmailPageNetActiveTokens
+  const tokens: Record<string, number> =
+    rawTokens && typeof rawTokens === 'object' ? (rawTokens as Record<string, number>) : {}
+  let maxExpiry = now + 120_000
+  tokens[activeToken] = maxExpiry
+  let activeCount = 0
+  for (const key of Object.keys(tokens)) {
+    const exp = Number(tokens[key]) || 0
+    if (exp <= now) {
+      delete tokens[key]
+    } else {
+      activeCount += 1
+      if (exp > maxExpiry) maxExpiry = exp
+    }
+  }
+  g.__patmailPageNetActiveTokens = tokens
+  g.__patmailPageNetActiveCount = activeCount
+  g.__patmailPageNetActiveUntil = maxExpiry
   const KEY = '__patmailPageNetObsV1'
   const existing = g[KEY] as CollectorState | undefined
   if (existing && Array.isArray(existing.records)) {
-    return { instanceId: existing.instanceId, cursor: existing.seq }
+    return { instanceId: existing.instanceId, cursor: existing.seq, activeToken }
   }
 
   const state: CollectorState = {
@@ -185,6 +206,9 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
             if (meta && meta.url) {
               meta.startedAtMs = Date.now()
               meta.bodyAction = readBodyAction(body)
+              let xhrErrKind: 'aborted' | 'timeout' | null = null
+              this.addEventListener('abort', () => { xhrErrKind = 'aborted' }, { once: true })
+              this.addEventListener('timeout', () => { xhrErrKind = 'timeout' }, { once: true })
               this.addEventListener(
                 'loadend',
                 () => {
@@ -196,7 +220,7 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
                     url: meta.url,
                     ...(meta.bodyAction ? { bodyAction: meta.bodyAction } : {}),
                     status: status > 0 ? status : null,
-                    errorKind: status === 0 ? 'network' : null,
+                    errorKind: status === 0 ? (xhrErrKind ?? 'network') : null,
                     transport: 'page-world-xhr',
                   })
                 },
@@ -214,17 +238,43 @@ export function ensurePageWorldNetworkCollector(): { instanceId: string; cursor:
     // Host page or RuiShu may protect XMLHttpRequest.prototype
   }
 
-  return { instanceId: state.instanceId, cursor: state.seq }
+  return { instanceId: state.instanceId, cursor: state.seq, activeToken }
 }
 
 /**
  * Self-contained drain function for chrome.scripting.executeScript.
- * Returns only records with seq > sinceCursor.
+ * Returns only records with seq > sinceCursor and releases the caller's activeToken.
  */
 export function drainPageWorldNetworkCollector(
   sinceCursor: number,
+  activeToken?: string,
 ): { instanceId: string; records: PageWorldNetRecord[] } {
   const g = globalThis as unknown as Record<string, unknown>
+  const now = Date.now()
+  const rawTokens = g.__patmailPageNetActiveTokens
+  if (rawTokens && typeof rawTokens === 'object') {
+    const tokens = rawTokens as Record<string, number>
+    if (typeof activeToken === 'string' && activeToken) {
+      delete tokens[activeToken]
+    }
+    let activeCount = 0
+    let maxExpiry = 0
+    for (const key of Object.keys(tokens)) {
+      const exp = Number(tokens[key]) || 0
+      if (exp <= now) {
+        delete tokens[key]
+      } else {
+        activeCount += 1
+        if (exp > maxExpiry) maxExpiry = exp
+      }
+    }
+    g.__patmailPageNetActiveCount = activeCount
+    g.__patmailPageNetActiveUntil = maxExpiry
+  } else {
+    const nextActive = Math.max(0, (Number(g.__patmailPageNetActiveCount) || 0) - 1)
+    g.__patmailPageNetActiveCount = nextActive
+    if (nextActive === 0) g.__patmailPageNetActiveUntil = 0
+  }
   const state = g.__patmailPageNetObsV1 as CollectorState | undefined
   if (!state || !Array.isArray(state.records)) {
     return { instanceId: '', records: [] }
@@ -292,61 +342,82 @@ export function createObservedExecuteScript<TExec extends (injection: never) => 
       ctx = undefined
     }
 
-    let before: { instanceId: string; cursor: number } | null = null
+    const frameCursors = new Map<string, { cursor: number; activeToken?: string }>()
+    let primaryCursor = 0
+    let primaryToken: string | undefined
     try {
       const injected = await withTimeout(
         exec({ target, world, func: ensurePageWorldNetworkCollector }),
         drainTimeoutMs,
       )
-      const firstResult = Array.isArray(injected) ? (injected[0] as RawInjectionResult | undefined)?.result : null
-      if (firstResult && typeof firstResult === 'object') {
-        const candidate = firstResult as { instanceId?: unknown; cursor?: unknown }
-        if (typeof candidate.instanceId === 'string' && typeof candidate.cursor === 'number') {
-          before = { instanceId: candidate.instanceId, cursor: candidate.cursor }
+      if (Array.isArray(injected)) {
+        for (const entry of injected) {
+          const firstResult = (entry as RawInjectionResult | undefined)?.result
+          if (firstResult && typeof firstResult === 'object') {
+            const candidate = firstResult as { instanceId?: unknown; cursor?: unknown; activeToken?: unknown }
+            if (typeof candidate.instanceId === 'string' && candidate.instanceId && typeof candidate.cursor === 'number') {
+              const tok = typeof candidate.activeToken === 'string' ? candidate.activeToken : undefined
+              if (frameCursors.size === 0) {
+                primaryCursor = candidate.cursor
+                primaryToken = tok
+              }
+              frameCursors.set(candidate.instanceId, { cursor: candidate.cursor, activeToken: tok })
+            }
+          }
         }
       }
     } catch {
-      before = null
+      frameCursors.clear()
     }
 
     try {
       return await exec(injection)
     } finally {
-      if (before && before.instanceId) {
+      if (frameCursors.size > 0) {
         try {
+          const drainArgs: [number] | [number, string] =
+            primaryToken !== undefined ? [primaryCursor, primaryToken] : [primaryCursor]
           const drained = await withTimeout(
             exec({
               target,
               world,
               func: drainPageWorldNetworkCollector,
-              args: [before.cursor],
+              args: drainArgs,
             }),
             drainTimeoutMs,
           )
-          const rawRes = Array.isArray(drained) ? (drained[0] as RawInjectionResult | undefined)?.result : null
-          const res = rawRes && typeof rawRes === 'object'
-            ? (rawRes as { instanceId?: unknown; records?: unknown })
-            : null
-          if (res && typeof res.instanceId === 'string' && Array.isArray(res.records) && res.records.length > 0) {
+          if (Array.isArray(drained)) {
             const fresh: RawNetworkObservation[] = []
-            for (const rec of res.records as PageWorldNetRecord[]) {
-              const dedupKey = `${String(tabId ?? 'x')}:${world}:${res.instanceId}:${rec.seq}`
-              if (seenPageWorldKeys.has(dedupKey)) continue
-              seenPageWorldKeys.add(dedupKey)
-              if (seenPageWorldKeys.size > MAX_SEEN_KEYS) {
-                const oldest = seenPageWorldKeys.values().next().value
-                if (oldest !== undefined) seenPageWorldKeys.delete(oldest)
+            for (const entry of drained) {
+              const rawRes = (entry as RawInjectionResult | undefined)?.result
+              const res = rawRes && typeof rawRes === 'object'
+                ? (rawRes as { instanceId?: unknown; records?: unknown })
+                : null
+              if (!res || typeof res.instanceId !== 'string' || !Array.isArray(res.records) || res.records.length === 0) {
+                continue
               }
-              fresh.push({
-                method: rec.method,
-                url: rec.url,
-                bodyAction: rec.bodyAction,
-                status: rec.status,
-                durationMs: rec.durationMs,
-                startedAtMs: rec.startedAtMs,
-                errorKind: rec.errorKind,
-                transport: rec.transport,
-              })
+              const frameMeta = frameCursors.get(res.instanceId)
+              const minSeq = frameMeta ? frameMeta.cursor : 0
+              for (const rec of res.records as PageWorldNetRecord[]) {
+                if (rec.seq <= minSeq) continue
+                const dedupKey = `${String(tabId ?? 'x')}:${world}:${res.instanceId}:${rec.seq}`
+                if (seenPageWorldKeys.has(dedupKey)) continue
+                seenPageWorldKeys.add(dedupKey)
+                if (seenPageWorldKeys.size > MAX_SEEN_KEYS) {
+                  const oldest = seenPageWorldKeys.values().next().value
+                  if (oldest !== undefined) seenPageWorldKeys.delete(oldest)
+                }
+                fresh.push({
+                  method: rec.method,
+                  url: rec.url,
+                  bodyAction: rec.bodyAction,
+                  status: rec.status,
+                  durationMs: rec.durationMs,
+                  startedAtMs: rec.startedAtMs,
+                  errorKind: rec.errorKind,
+                  transport: rec.transport,
+                })
+              }
             }
             if (fresh.length > 0) {
               options.onRecords(fresh, ctx)

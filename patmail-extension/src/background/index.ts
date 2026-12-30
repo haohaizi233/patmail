@@ -31,16 +31,25 @@ import { type BrowserFileReply } from '../browser-download/types'
 import { createNativeDownloadTarget, type NativeFetchEvent } from './native-download-target'
 import { NATIVE_NAVIGATION_CHANNEL } from '../browser-download/native-navigation'
 import { handleEasyPageWorld } from './easy-page-world'
+import { EASY_PAGE_WORLD_CHANNEL } from '../shared/easy-page-world'
 import { createGeelyAutomationHandler } from './geely-proposal-page-world'
+import { GEELY_AUTOMATION_CHANNEL } from '../shared/geely-proposal-channel'
 import { createCmbAutomationHandler } from './cmb-transfer-page-world'
+import { CMB_AUTOMATION_CHANNEL } from '../shared/cmb-transfer-channel'
 import { createTclAutomationHandler } from './tcl-transfer-page-world'
+import { TCL_AUTOMATION_CHANNEL } from '../shared/tcl-transfer-channel'
 import { createEasyFileStatusHandler } from './easy-file-status-page-world'
+import { EASY_FILE_STATUS_CHANNEL } from '../shared/easy-file-status-channel'
 import { createMideaAutomationHandler } from './midea-oa-page-world'
+import { MIDEA_AUTOMATION_CHANNEL } from '../shared/midea-oa-channel'
 import { createQihu360AutomationHandler } from './qihu360-automation'
 import { createQihu360ProposalAutomationHandler } from './qihu360-proposal-page-world'
+import { QIHU360_PROPOSAL_CHANNEL } from '../shared/qihu360-proposal-channel'
 import { syncTelemetryIdentityFromConnection } from '../telemetry/core/runtime-singleton'
 import { createYunnanGridProposalAutomationHandler } from './yunnan-grid-proposal-page-world'
+import { YUNNAN_GRID_PROPOSAL_CHANNEL } from '../shared/yunnan-grid-proposal-channel'
 import { createPublicationIntakeHandler } from './publication-intake-page-world'
+import { PUBLICATION_INTAKE_CHANNEL } from '../shared/publication-intake-channel'
 import { createPublicationEasyHandler, isPublicationEasyAction } from './publication-easy-page-world'
 import { handleJihuaMessage } from './jihua-page-world'
 import { CALL_CHANNEL, createBackgroundMessageRegistry, RESULT_CHANNEL } from './message-registry'
@@ -84,6 +93,7 @@ import {
   normalizeNetworkObservation,
   refreshTelemetrySchedulerConfig,
   reportWorkflowCatalogIfChanged,
+  resolveCanonicalWorkflowId,
   saveTelemetryConfig,
   saveTelemetryCredential,
   scheduleTelemetryRetryAlarm,
@@ -188,15 +198,15 @@ installNetworkTelemetryObserver({
   onRecord: (obs, ctx) => emitSwNetworkObservations([obs], ctx),
 })
 
-const geelyExec = createSwObservedExecuteScript('PATMAIL_GEELY_AUTOMATION')
-const cmbExec = createSwObservedExecuteScript('PATMAIL_CMB_AUTOMATION')
-const tclExec = createSwObservedExecuteScript('PATMAIL_TCL_AUTOMATION')
-const pubIntakeExec = createSwObservedExecuteScript('PATMAIL_PUBLICATION_INTAKE')
-const easyFileStatusExec = createSwObservedExecuteScript('PATMAIL_EASY_FILE_STATUS')
-const mideaExec = createSwObservedExecuteScript('PATMAIL_MIDEA_AUTOMATION')
-const qihu360ProposalExec = createSwObservedExecuteScript('PATMAIL_QIHU360_PROPOSAL')
-const yunnanGridExec = createSwObservedExecuteScript('PATMAIL_YUNNAN_GRID_PROPOSAL')
-const easyPageWorldExec = createSwObservedExecuteScript('PATMAIL_EASY_PAGE_WORLD')
+const geelyExec = createSwObservedExecuteScript(GEELY_AUTOMATION_CHANNEL)
+const cmbExec = createSwObservedExecuteScript(CMB_AUTOMATION_CHANNEL)
+const tclExec = createSwObservedExecuteScript(TCL_AUTOMATION_CHANNEL)
+const pubIntakeExec = createSwObservedExecuteScript(PUBLICATION_INTAKE_CHANNEL)
+const easyFileStatusExec = createSwObservedExecuteScript(EASY_FILE_STATUS_CHANNEL)
+const mideaExec = createSwObservedExecuteScript(MIDEA_AUTOMATION_CHANNEL)
+const qihu360ProposalExec = createSwObservedExecuteScript(QIHU360_PROPOSAL_CHANNEL)
+const yunnanGridExec = createSwObservedExecuteScript(YUNNAN_GRID_PROPOSAL_CHANNEL)
+const easyPageWorldExec = createSwObservedExecuteScript(EASY_PAGE_WORLD_CHANNEL)
 
 const ownerId = globalThis.crypto.randomUUID()
 const transactions = indexedTransactionStore()
@@ -413,7 +423,15 @@ async function openReplayRetryTab(origin: string) {
         if (frame?.documentId && tabOrigin(frame.url) === origin) {
           const documentId = frame.documentId
           return {
-            send: (message: AppMessage) => chrome.tabs.sendMessage(id, message, { documentId }),
+            send: async (message: AppMessage): Promise<unknown> => {
+              const endTabWindow = bgNetContext.trackTabForward(id, bgNetContext.getUnambiguousSwContext())
+              try {
+                const reply: unknown = await chrome.tabs.sendMessage(id, message, { documentId })
+                return reply
+              } finally {
+                endTabWindow()
+              }
+            },
             close
           }
         }
@@ -591,7 +609,9 @@ if (typeof chrome !== 'undefined' && chrome.downloads?.onCreated) {
     try {
       const url = typeof item.finalUrl === 'string' && item.finalUrl ? item.finalUrl : typeof item.url === 'string' ? item.url : ''
       if (!url || !/^https?:\/\//i.test(url)) return
+      const initiatedBySelf = item.byExtensionId === chrome.runtime.id
       const ctx = bgNetContext.getUnambiguousSwContext()
+      if (!initiatedBySelf && !ctx) return
       if (trackedDownloads.size >= 500) {
         const oldest = trackedDownloads.keys().next().value
         if (oldest !== undefined) trackedDownloads.delete(oldest)
@@ -926,7 +946,8 @@ const messageRegistry = createBackgroundMessageRegistry({
       for (const item of message.records.slice(0, 100)) {
         if (!isRecord(item) || typeof item.url !== 'string') continue
         const startedAtMs = typeof item.startedAtMs === 'number' ? item.startedAtMs : undefined
-        const ctx = bgNetContext.matchTabContext(tabId, startedAtMs)
+        const rawCtx = bgNetContext.matchTabContext(tabId, startedAtMs)
+        const ctx = rawCtx?.workflowId ? { ...rawCtx, workflowId: resolveCanonicalWorkflowId(rawCtx.workflowId) } : rawCtx
         const obs: RawNetworkObservation = {
           method: typeof item.method === 'string' ? item.method : 'GET',
           url: item.url,

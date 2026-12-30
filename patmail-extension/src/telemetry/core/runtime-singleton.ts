@@ -480,6 +480,17 @@ export function getTelemetryClient(source: TelemetrySource = 'extension'): Telem
       release: resolveRelease(),
       collectionGate: getTelemetryCollectionGate(),
       desktopMirrorStatus: () => mirror.isAvailable,
+      getDefaultActor: () => {
+        const snap = sharedIdentityManager?.captureRunIdentitySnapshot()
+        if (!snap) return undefined
+        return {
+          ...(snap.sourceSystemId ? { sourceSystemId: snap.sourceSystemId } : {}),
+          ...(snap.subjectRef ? { subjectRef: snap.subjectRef } : {}),
+          ...(snap.bindingVersion !== undefined ? { bindingVersion: snap.bindingVersion } : {}),
+          ...(snap.departmentObservationRef ? { departmentObservationRef: snap.departmentObservationRef } : {}),
+          attributionState: snap.state,
+        }
+      },
       getCatalogBinding: () => {
         try {
           const meta = getBundledMeasurementCatalogIdentity(resolveRelease().extensionVersion)
@@ -739,6 +750,48 @@ export async function getTelemetryHealthSnapshot(): Promise<TelemetryRuntimeHeal
     ...(syncState.lastSyncErrorCode ? { lastSyncErrorCode: syncState.lastSyncErrorCode } : {}),
     ...(syncState.lastReceiptRecoveryAtMs ? { lastReceiptRecoveryAt: new Date(syncState.lastReceiptRecoveryAtMs).toISOString() } : {}),
   }
+}
+
+export function resolveCanonicalWorkflowId(rawId?: string): string | undefined {
+  if (!rawId) return undefined
+  const workflows = getRuntimeWorkflowRegistry().getSnapshot().workflows
+  const trimmed = rawId.trim()
+  if (!trimmed) return undefined
+  for (const wf of workflows) {
+    if (wf.metadata.id === trimmed) return wf.metadata.id
+    const metrics = wf.metadata.measurement?.metrics
+    if (Array.isArray(metrics)) {
+      for (const m of metrics) {
+        if (m.workflowId === trimmed) return m.workflowId
+      }
+    }
+  }
+  const norm = trimmed.toLowerCase().replace(/[^a-z0-9]/g, '')
+  if (!norm) return trimmed
+  for (const wf of workflows) {
+    if (String(wf.metadata.id).toLowerCase().replace(/[^a-z0-9]/g, '') === norm) {
+      return wf.metadata.id
+    }
+    const metrics = wf.metadata.measurement?.metrics
+    if (Array.isArray(metrics)) {
+      for (const m of metrics) {
+        if (m.workflowId && String(m.workflowId).toLowerCase().replace(/[^a-z0-9]/g, '') === norm) {
+          return m.workflowId
+        }
+      }
+    }
+  }
+  for (const wf of workflows) {
+    const aliases = wf.metadata.aliases
+    if (Array.isArray(aliases)) {
+      for (const alias of aliases) {
+        if (String(alias).toLowerCase().replace(/[^a-z0-9]/g, '') === norm) {
+          return wf.metadata.id
+        }
+      }
+    }
+  }
+  return trimmed
 }
 
 /**

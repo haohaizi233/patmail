@@ -1,3 +1,5 @@
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import {
   BackgroundNetworkContextTracker,
@@ -17,9 +19,13 @@ import {
   normalizeNetworkObservation,
   popActiveRunContext,
   pushActiveRunContext,
+  resolveCanonicalWorkflowId,
   runWithBypassedNetworkObserver,
   sanitizeAttributes,
+  TelemetryClient,
+  TelemetryOutboxStore,
 } from '../../../src/telemetry'
+import { installContentNetworkRelay } from '../../../src/telemetry/network/fetch-observer-content'
 
 describe('network observability normalizer', () => {
   it('replaces UUIDs, hex IDs, patent numbers, and long digits with :id', () => {
@@ -254,5 +260,326 @@ describe('fetch observer bypass & page-world collector deduplication', () => {
       globalThis.fetch = origFetch
       delete (globalThis as Record<string, unknown>).__patmailPageNetObsV1
     }
+  })
+
+  it('P0-3: runWithBypassedNetworkObserver does not blind concurrent fetches during pending async promise', async () => {
+    const records: unknown[] = []
+    const origFetch = globalThis.fetch
+    let releaseSlow!: () => void
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.includes('/slow-llm')) {
+        return new Promise<Response>(res => {
+          releaseSlow = () => res(new Response('ok', { status: 200 }))
+        })
+      }
+      return Promise.resolve(new Response('ok', { status: 200 }))
+    })
+    try {
+      delete (globalThis as Record<string, unknown>).__patmailNetFetchObsInstalledV1
+      installNetworkTelemetryObserver({
+        transportPrefix: 'ext',
+        onRecord: obs => records.push(obs),
+      })
+      const llmPromise = runWithBypassedNetworkObserver(() => globalThis.fetch('https://llm.local/slow-llm'))
+      // Concurrent business fetch invoked while LLM promise is still pending MUST be observed!
+      await globalThis.fetch('https://biz.local/concurrent-api')
+      releaseSlow()
+      await llmPromise
+      expect(records).toHaveLength(1)
+      expect((records[0] as { url: string }).url).toBe('https://biz.local/concurrent-api')
+    } finally {
+      globalThis.fetch = origFetch
+      delete (globalThis as Record<string, unknown>).__patmailNetFetchObsInstalledV1
+    }
+  })
+
+  it('P0-4: content-script fetch observer yields during active page-world collector window to avoid double counting', async () => {
+    const sent: Array<{ records: Array<{ url: string; transport: string }> }> = []
+    const origFetch = globalThis.fetch
+    const origChrome = (globalThis as Record<string, unknown>).chrome
+    const g = globalThis as Record<string, unknown>
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
+    g.chrome = {
+      runtime: {
+        sendMessage: (msg: { records?: Array<{ url: string; transport: string }> }) => {
+          if (msg.records) sent.push({ records: msg.records })
+        },
+        lastError: undefined,
+      },
+    }
+    try {
+      delete g.__patmailContentNetObsV1
+      delete g.__patmailPageNetObsV1
+      delete g.__patmailPageNetActiveTokens
+      delete g.__patmailPageNetActiveCount
+      delete g.__patmailPageNetActiveUntil
+      vi.useFakeTimers()
+      installContentNetworkRelay('patmail-telemetry')
+
+      // Activate page-world collector window: content observer must yield
+      const before = ensurePageWorldNetworkCollector()
+      await globalThis.fetch('https://easy.local/during-page-world')
+      vi.advanceTimersByTime(200)
+      expect(sent).toHaveLength(0)
+
+      // Drain releases active window: content observer must resume
+      drainPageWorldNetworkCollector(before.cursor, before.activeToken)
+      await globalThis.fetch('https://easy.local/after-page-world')
+      vi.advanceTimersByTime(200)
+      expect(sent).toHaveLength(1)
+      expect(sent[0].records[0].url).toBe('https://easy.local/after-page-world')
+      expect(sent[0].records[0].transport).toBe('content-fetch')
+    } finally {
+      vi.useRealTimers()
+      globalThis.fetch = origFetch
+      g.chrome = origChrome
+      delete g.__patmailContentNetObsV1
+      delete g.__patmailPageNetObsV1
+      delete g.__patmailPageNetActiveTokens
+      delete g.__patmailPageNetActiveCount
+      delete g.__patmailPageNetActiveUntil
+    }
+  })
+
+  it('P1-2: extractAndStripTelemetryContext parses Workspace.forward inside patmail-call without mutating', () => {
+    const raw = {
+      channel: 'patmail-call',
+      id: 'call_1',
+      message: {
+        type: 'WORKSPACE',
+        payload: {
+          action: 'forward',
+          workflowId: 'fee-reduce',
+          telemetryContext: {
+            runId: 'run_fr_2',
+            traceId: 'trc_fr_2',
+            attemptId: 'att_fr_2',
+            spanId: 'spn_parent_2',
+          },
+          message: { type: 'PING' },
+        },
+      },
+    }
+    const { cleanedMessage, context, channel } = extractAndStripTelemetryContext(raw)
+    expect(channel).toBe('patmail-call')
+    expect(cleanedMessage).toBe(raw)
+    expect(context?.workflowId).toBe('fee-reduce')
+    expect(context?.runId).toBe('run_fr_2')
+    expect(context?.traceId).toBe('trc_fr_2')
+    expect(context?.parentSpanId).toBe('spn_parent_2')
+  })
+
+  it('P1-4: normalizes CN app numbers and non-ASCII segments, and allows web /home/ /Users/ apiPath', () => {
+    expect(normalizeApiPath('/cases/202310123456.7/files')).toBe('/cases/:id/files')
+    expect(normalizeApiPath('/cases/202310123456X/detail')).toBe('/cases/:id/detail')
+    expect(normalizeApiPath(`/files/${encodeURIComponent('中文专利说明书.pdf')}`)).toBe('/files/:file')
+    expect(normalizeApiPath(`/cases/${encodeURIComponent('发明专利申请')}/detail`)).toBe('/cases/:segment/detail')
+
+    const gate = new DefaultCollectionGate({ getPolicy: () => DEFAULT_RUNTIME_POLICY })
+    expect(
+      gate.evaluate({
+        eventType: 'api.request.completed',
+        eventClass: 'performance',
+        severity: 'info',
+        source: 'extension',
+        outcome: { status: 'success', durationMs: 40 },
+        attributes: { apiHost: 'app.example.com', apiPath: '/home/dashboard' },
+      }).allowed,
+    ).toBe(true)
+    expect(
+      gate.evaluate({
+        eventType: 'api.request.completed',
+        eventClass: 'performance',
+        severity: 'info',
+        source: 'extension',
+        outcome: { status: 'success', durationMs: 40 },
+        attributes: { apiHost: 'app.example.com', apiPath: '/Users/profile' },
+      }).allowed,
+    ).toBe(true)
+    // Still blocks actual sensitive content in apiPath
+    expect(
+      gate.evaluate({
+        eventType: 'api.request.completed',
+        eventClass: 'performance',
+        severity: 'info',
+        source: 'extension',
+        outcome: { status: 'success', durationMs: 40 },
+        attributes: { apiHost: 'app.example.com', apiPath: '/cases/CN202410123456.7' },
+      }).allowed,
+    ).toBe(false)
+    // Still blocks Unix local paths on non-apiPath attributes
+    expect(
+      gate.evaluate({
+        eventType: 'api.request.completed',
+        eventClass: 'performance',
+        severity: 'info',
+        source: 'extension',
+        outcome: { status: 'success', durationMs: 40 },
+        attributes: { apiHost: 'app.example.com', apiAction: '/Users/alice/secret.pdf' },
+      }).allowed,
+    ).toBe(false)
+  })
+
+  it('P1-1: TelemetryClient auto-attaches default actor snapshot to network events only when omitted', async () => {
+    const persisted: Array<{ eventType: string; actor?: { sourceSystemId?: string; subjectRef?: string } }> = []
+    const fakeStore = {
+      isAvailable: true,
+      getInstallationId: async () => 'inst_test',
+      appendEventsBatch: async (events: Array<{ eventId?: string; eventType: string; actor?: { sourceSystemId?: string; subjectRef?: string } }>) => {
+        persisted.push(...events)
+        return events.map(e => ({ eventId: e.eventId ?? 'ev' }))
+      },
+      appendEvent: async (ev: { eventId?: string; eventType: string; actor?: { sourceSystemId?: string; subjectRef?: string } }) => {
+        persisted.push(ev)
+        return { eventId: ev.eventId ?? 'ev' }
+      },
+    }
+    const client = new TelemetryClient({
+      store: fakeStore as unknown as TelemetryOutboxStore,
+      source: 'extension',
+      getDefaultActor: () => ({
+        sourceSystemId: 'large',
+        subjectRef: 'subj_123',
+        bindingVersion: 1,
+        attributionState: 'pending_mapping',
+      }),
+    })
+    client.emit({
+      eventType: 'api.request.completed',
+      eventClass: 'performance',
+      severity: 'info',
+      source: 'extension',
+      outcome: { status: 'success', durationMs: 25 },
+      attributes: { apiHost: 'example.com', apiPath: '/ping' },
+    })
+    client.emit({
+      eventType: 'workflow.started',
+      eventClass: 'audit',
+      severity: 'info',
+      source: 'extension',
+      workflow: { workflowId: 'wf-1', runId: 'r-1' },
+      outcome: { status: 'started' },
+    })
+    await client.flush()
+    expect(persisted).toHaveLength(2)
+    const netEv = persisted.find(e => e.eventType === 'api.request.completed')
+    const wfEv = persisted.find(e => e.eventType === 'workflow.started')
+    expect(netEv?.actor?.sourceSystemId).toBe('large')
+    expect(netEv?.actor?.subjectRef).toBe('subj_123')
+    expect(wfEv?.actor).toBeUndefined()
+  })
+
+  it('P0-1 & P0-2: zero bare chrome.scripting.executeScript calls exist outside sw-observer and content.js reinjection', () => {
+    const srcRoot = resolve(import.meta.dirname, '../../../src')
+    const offenders: string[] = []
+    const walk = (dir: string): void => {
+      for (const name of readdirSync(dir)) {
+        const full = resolve(dir, name)
+        const st = statSync(full)
+        if (st.isDirectory()) walk(full)
+        else if (/\.(?:ts|vue)$/.test(name)) {
+          const rel = full.slice(srcRoot.length + 1).replace(/\\/g, '/')
+          if (rel === 'telemetry/network/sw-observer.ts') continue
+          const text = readFileSync(full, 'utf8')
+          const re = /chrome\.scripting\.executeScript\s*\(/g
+          let match: RegExpExecArray | null
+          while ((match = re.exec(text)) !== null) {
+            const snippet = text.slice(match.index, match.index + 120)
+            if (rel === 'background/index.ts' && snippet.includes("files:['content.js']")) continue
+            offenders.push(`${rel}: ${snippet.replace(/\s+/g, ' ')}`)
+          }
+        }
+      }
+    }
+    expect(existsSync(srcRoot)).toBe(true)
+    walk(srcRoot)
+    expect(offenders).toEqual([])
+  })
+
+  it('R2-3: normalizeApiPath collapses document filenames, dates, short numeric IDs, and embedded patent numbers', () => {
+    expect(normalizeApiPath('/download/202310123456.7.pdf')).toBe('/download/:file')
+    expect(normalizeApiPath('/files/P202412345HAGUE.docx')).toBe('/files/:file')
+    expect(normalizeApiPath('/api/tasks/48291/items/391')).toBe('/api/tasks/:id/items/:id')
+    expect(normalizeApiPath('/reports/2026-12-30/summary')).toBe('/reports/:id/summary')
+    expect(normalizeApiPath('/cases/case_202310123456.7_v2/meta')).toBe('/cases/:id/meta')
+    // Preserve server handler endpoints and short API versions
+    expect(normalizeApiPath('/AjaxServers/CaseInfo.ashx')).toBe('/AjaxServers/CaseInfo.ashx')
+    expect(normalizeApiPath('/api/v2/records')).toBe('/api/v2/records')
+  })
+
+  it('R2-4: token-scoped ensure/drain isolates concurrent windows and collects multi-frame records', async () => {
+    const g = globalThis as Record<string, unknown>
+    delete g.__patmailPageNetObsV1
+    delete g.__patmailPageNetActiveTokens
+    delete g.__patmailPageNetActiveCount
+    delete g.__patmailPageNetActiveUntil
+    const origFetch = globalThis.fetch
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
+    try {
+      const w1 = ensurePageWorldNetworkCollector()
+      const w2 = ensurePageWorldNetworkCollector()
+      expect(w1.activeToken).not.toBe(w2.activeToken)
+      expect(g.__patmailPageNetActiveCount).toBe(2)
+
+      // Draining w1 must keep w2 active!
+      drainPageWorldNetworkCollector(w1.cursor, w1.activeToken)
+      expect(g.__patmailPageNetActiveCount).toBe(1)
+
+      // Draining w2 drops count to 0
+      drainPageWorldNetworkCollector(w2.cursor, w2.activeToken)
+      expect(g.__patmailPageNetActiveCount).toBe(0)
+
+      // Multi-frame executeScript collector aggregation
+      const collected: Array<{ url: string }> = []
+      const fakeExec = async (injection: { func: (...a: unknown[]) => unknown; args?: unknown[] }) => {
+        if (injection.func === ensurePageWorldNetworkCollector) {
+          return [
+            { result: { instanceId: 'frame_1', cursor: 1, activeToken: 't1' } },
+            { result: { instanceId: 'frame_2', cursor: 5, activeToken: 't2' } },
+          ]
+        }
+        if (injection.func === drainPageWorldNetworkCollector) {
+          return [
+            {
+              result: {
+                instanceId: 'frame_1',
+                records: [
+                  { seq: 1, startedAtMs: 1, durationMs: 10, method: 'GET', url: 'https://f1.local/old', status: 200, errorKind: null, transport: 'page-world-fetch' },
+                  { seq: 2, startedAtMs: 2, durationMs: 12, method: 'GET', url: 'https://f1.local/new', status: 200, errorKind: null, transport: 'page-world-fetch' },
+                ],
+              },
+            },
+            {
+              result: {
+                instanceId: 'frame_2',
+                records: [
+                  { seq: 6, startedAtMs: 3, durationMs: 15, method: 'POST', url: 'https://f2.local/new', status: 201, errorKind: null, transport: 'page-world-xhr' },
+                ],
+              },
+            },
+          ]
+        }
+        return [{ result: 'ok' }]
+      }
+      const observed = createObservedExecuteScript(fakeExec as never, {
+        getContext: () => ({ workflowId: 'feeReduce', runId: 'run_mf', traceId: 'trc_mf' }),
+        onRecords: recs => collected.push(...(recs as Array<{ url: string }>)),
+      })
+      await (observed as typeof fakeExec)({ func: () => 'biz' })
+      expect(collected.map(r => r.url)).toEqual(['https://f1.local/new', 'https://f2.local/new'])
+    } finally {
+      globalThis.fetch = origFetch
+      delete g.__patmailPageNetObsV1
+      delete g.__patmailPageNetActiveTokens
+      delete g.__patmailPageNetActiveCount
+      delete g.__patmailPageNetActiveUntil
+    }
+  })
+
+  it('R2-1: resolveCanonicalWorkflowId falls back gracefully for unknown IDs', () => {
+    expect(resolveCanonicalWorkflowId(undefined)).toBeUndefined()
+    expect(resolveCanonicalWorkflowId('')).toBeUndefined()
+    expect(resolveCanonicalWorkflowId('new-synthetic-workflow-99')).toBe('new-synthetic-workflow-99')
   })
 })

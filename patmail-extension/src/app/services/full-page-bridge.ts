@@ -10,18 +10,8 @@ import {
   getActiveRunContext,
   getTelemetryClient,
   getUnambiguousActiveRunContext,
+  resolveCanonicalWorkflowId,
 } from '../../telemetry'
-import { getRuntimeWorkflowRegistry } from '../../workflow/registry/runtime-registry'
-
-function resolveCanonicalWorkflowId(rawId?: string): string | undefined {
-  if (!rawId) return undefined
-  const norm = rawId.toLowerCase().replace(/[^a-z0-9]/g, '')
-  const matched = getRuntimeWorkflowRegistry().getSnapshot().workflows.find(wf => {
-    const defIdNorm = String(wf.metadata.id).toLowerCase().replace(/[^a-z0-9]/g, '')
-    return defIdNorm === norm
-  })
-  return matched ? matched.metadata.id : rawId
-}
 
 function forwardTimeoutMs(message: ContentRequest, workflowId?: string): number {
   if (workflowId === 'pct-notice' && message.type === MessageType.NoticeAction && message.pctRun &&

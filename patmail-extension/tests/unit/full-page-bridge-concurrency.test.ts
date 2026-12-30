@@ -19,6 +19,7 @@ vi.mock('../../src/telemetry', () => ({
   generateTelemetryId: (prefix: string) => `${prefix}_test_1`,
   getTelemetryClient: () => ({ isDiagnosticModeActive: () => true }),
   getUnambiguousActiveRunContext: () => undefined,
+  resolveCanonicalWorkflowId: (rawId?: string) => (rawId === 'cmb-transfer' ? 'cmbTransfer' : rawId),
   getActiveRunContext: (wfId?: string) => {
     for (let i = activeStack.length - 1; i >= 0; i -= 1) {
       if (!wfId || activeStack[i].workflowId === wfId) return activeStack[i]

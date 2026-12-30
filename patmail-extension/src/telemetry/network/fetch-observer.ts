@@ -8,24 +8,17 @@ const OBSERVER_INSTALLED_KEY = '__patmailNetFetchObsInstalledV1'
 let bypassDepth = 0
 
 /**
- * Runs an operation with global network observation bypassed.
- * Used for telemetry's own HTTP calls and manually-instrumented callers (e.g. llm.ts)
- * to prevent double-counting or recursive self-observation.
+ * Runs a synchronous operation frame with global network observation bypassed.
+ * Because `observedFetch` inspects `bypassDepth` synchronously upon invocation,
+ * restoring it in `finally` prevents long-running async promises (e.g. LLM calls)
+ * from blinding unrelated concurrent fetches.
  */
 export function runWithBypassedNetworkObserver<T>(fn: () => T): T {
   bypassDepth += 1
   try {
-    const result = fn()
-    if (result && typeof (result as unknown as Promise<unknown>).finally === 'function') {
-      return (result as unknown as Promise<unknown>).finally(() => {
-        bypassDepth = Math.max(0, bypassDepth - 1)
-      }) as unknown as T
-    }
+    return fn()
+  } finally {
     bypassDepth = Math.max(0, bypassDepth - 1)
-    return result
-  } catch (err) {
-    bypassDepth = Math.max(0, bypassDepth - 1)
-    throw err
   }
 }
 
@@ -201,6 +194,9 @@ export function installNetworkTelemetryObserver(options: NetworkObserverOptions)
             meta.startedAtMs = Date.now()
             meta.bodyAction = extractSafeActionFromBody(body)
             meta.ctx = options.getContext?.()
+            let xhrErrKind: 'aborted' | 'timeout' | null = null
+            this.addEventListener('abort', () => { xhrErrKind = 'aborted' }, { once: true })
+            this.addEventListener('timeout', () => { xhrErrKind = 'timeout' }, { once: true })
             const baseUrl = typeof globalThis.location?.href === 'string' ? globalThis.location.href : undefined
             this.addEventListener(
               'loadend',
@@ -216,7 +212,7 @@ export function installNetworkTelemetryObserver(options: NetworkObserverOptions)
                       status: status > 0 ? status : null,
                       durationMs: Math.max(0, Date.now() - meta.startedAtMs),
                       startedAtMs: meta.startedAtMs,
-                      errorKind: status === 0 ? 'network' : null,
+                      errorKind: status === 0 ? (xhrErrKind ?? 'network') : null,
                       transport: xhrTransport,
                     },
                     meta.ctx,

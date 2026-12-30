@@ -100,9 +100,15 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
     }
   }
 
+  const isSuppressedByPageWorld = (): boolean =>
+    Number(g.__patmailPageNetActiveCount) > 0 && Date.now() < Number(g.__patmailPageNetActiveUntil || 0)
+
   if (typeof globalThis.fetch === 'function') {
     const origFetch = globalThis.fetch
     globalThis.fetch = function contentObservedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+      if (isSuppressedByPageWorld()) {
+        return origFetch.call(globalThis, input, init)
+      }
       let rawUrl = ''
       let method = 'GET'
       try {
@@ -133,7 +139,8 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
           return response
         },
         (err: unknown) => {
-          const name = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : ''
+          const rawName = err && typeof err === 'object' && 'name' in err ? (err as { name?: unknown }).name : undefined
+          const name = typeof rawName === 'string' ? rawName : ''
           enqueue({
             method: String(method || 'GET').toUpperCase(),
             url: safeUrl,
@@ -147,6 +154,73 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
           throw err
         },
       )
+    }
+  }
+
+  if (typeof globalThis.XMLHttpRequest === 'function' && globalThis.XMLHttpRequest.prototype) {
+    const xhrProto = globalThis.XMLHttpRequest.prototype as XMLHttpRequest & {
+      __pmContentNetMeta?: { method: string; url: string; bodyAction?: string; startedAtMs: number }
+    }
+    const origOpen = Object.getOwnPropertyDescriptor(xhrProto, 'open')?.value as
+      | ((this: XMLHttpRequest, ...args: unknown[]) => void)
+      | undefined
+    const origSend = Object.getOwnPropertyDescriptor(xhrProto, 'send')?.value as
+      | ((this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null) => void)
+      | undefined
+    if (typeof origOpen === 'function' && typeof origSend === 'function') {
+      try {
+        xhrProto.open = function contentObservedXhrOpen(this: typeof xhrProto, ...args: unknown[]): void {
+          try {
+            const method = typeof args[0] === 'string' && args[0] ? args[0] : 'GET'
+            const rawUrl = typeof args[1] === 'string' ? args[1] : args[1] instanceof URL ? args[1].href : ''
+            this.__pmContentNetMeta = { method, url: sanitizeContentUrl(rawUrl), startedAtMs: 0 }
+          } catch {
+            // Ignore
+          }
+          return origOpen.apply(this, args)
+        }
+        xhrProto.send = function contentObservedXhrSend(
+          this: typeof xhrProto,
+          body?: Document | XMLHttpRequestBodyInit | null,
+        ): void {
+          try {
+            const meta = this.__pmContentNetMeta
+            if (!isSuppressedByPageWorld() && meta && meta.url) {
+              meta.startedAtMs = Date.now()
+              meta.bodyAction = readBodyAction(body)
+              let xhrErrKind: 'aborted' | 'timeout' | null = null
+              this.addEventListener('abort', () => { xhrErrKind = 'aborted' }, { once: true })
+              this.addEventListener('timeout', () => { xhrErrKind = 'timeout' }, { once: true })
+              this.addEventListener(
+                'loadend',
+                () => {
+                  try {
+                    const status = this.status || 0
+                    enqueue({
+                      method: meta.method.toUpperCase(),
+                      url: meta.url,
+                      ...(meta.bodyAction ? { bodyAction: meta.bodyAction } : {}),
+                      status: status > 0 ? status : null,
+                      durationMs: Math.max(0, Date.now() - meta.startedAtMs),
+                      startedAtMs: meta.startedAtMs,
+                      errorKind: status === 0 ? (xhrErrKind ?? 'network') : null,
+                      transport: 'content-xhr',
+                    })
+                  } catch {
+                    // Ignore
+                  }
+                },
+                { once: true },
+              )
+            }
+          } catch {
+            // Ignore
+          }
+          return origSend.call(this, body)
+        }
+      } catch {
+        // Prototype may be frozen or protected by host page scripts.
+      }
     }
   }
 

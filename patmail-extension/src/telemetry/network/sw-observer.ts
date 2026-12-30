@@ -1,4 +1,4 @@
-import { getTelemetryClient } from '../core/runtime-singleton'
+import { getTelemetryClient, resolveCanonicalWorkflowId } from '../core/runtime-singleton'
 import { BackgroundNetworkContextTracker } from './context-bridge'
 import {
   buildNetworkTelemetryEvent,
@@ -23,10 +23,13 @@ export function emitSwNetworkObservations(
   try {
     const client = getTelemetryClient('background')
     const excluded = excludedOriginsProvider()
+    const canonicalCtx = ctx?.workflowId
+      ? { ...ctx, workflowId: resolveCanonicalWorkflowId(ctx.workflowId) }
+      : ctx
     for (const obs of records) {
       const normalized = normalizeNetworkObservation(obs, excluded)
       if (!normalized) continue
-      client.emit(buildNetworkTelemetryEvent(normalized, 'background', ctx))
+      client.emit(buildNetworkTelemetryEvent(normalized, 'background', canonicalCtx))
     }
   } catch {
     // Telemetry isolation: never affect business execution.

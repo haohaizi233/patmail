@@ -91,7 +91,7 @@ export const ALLOWED_ATTRIBUTE_KEYS = new Set<string>([
 const FORBIDDEN_KEY_RE =
   /cookie|auth|token|secret|password|passwd|apikey|api_key|bearer|session|credential|body|content|attachment|mail|subject|recipient|sender|patent|title|abstract|claim|applicant|inventor|filename|file_path|filepath|fullpath|localpath|query|url|href|raw|payload|response|request_body/i
 
-const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
+const BASE_SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
   /\bsk-[A-Za-z0-9_-]{12,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9_]{16,}\b/g,
@@ -99,17 +99,28 @@ const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /(?:cookie|set-cookie|authorization|x-api-key|frp_auth_token|token|password|passwd|secret)\s*[:=]\s*[^\s;,&"']+/gi,
   /https?:\/\/[^\s"'<>?]+\?[^\s"'<>]+/gi,
   /[A-Za-z]:\\(?:[^\s\\/:*?"<>|\r\n]+\\)*[^\s\\/:*?"<>|\r\n]*/g,
-  /(?:\/(?:Users|home|var|etc|tmp|opt|srv|root)\/[^\s"'<>]+)/g,
   /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
   /(?<![0-9A-Za-z])1[3-9]\d{9}(?![0-9A-Za-z])/g,
   /\b(?:CN|PCT\/CN|US|EP)\d{6,14}(?:\.\d|[A-Z]\d?)?\b/gi,
 ]
 
+const UNIX_LOCAL_PATH_RE = /(?:\/(?:Users|home|var|etc|tmp|opt|srv|root)\/[^\s"'<>]+)/g
+
+const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
+  ...BASE_SECRET_VALUE_PATTERNS,
+  UNIX_LOCAL_PATH_RE,
+]
+
 const ALLOWED_SEVERITIES = new Set<TelemetrySeverity>(['debug', 'info', 'warning', 'error', 'critical'])
 
-export function sanitizeTelemetryString(raw: string, maxLen = TELEMETRY_MAX_STRING_LEN): string {
+export function sanitizeTelemetryString(
+  raw: string,
+  maxLen = TELEMETRY_MAX_STRING_LEN,
+  options?: { allowWebPath?: boolean },
+): string {
   let text = raw.normalize('NFKC').trim()
-  for (const pattern of SECRET_VALUE_PATTERNS) {
+  const patterns = options?.allowWebPath ? BASE_SECRET_VALUE_PATTERNS : SECRET_VALUE_PATTERNS
+  for (const pattern of patterns) {
     text = text.replace(pattern, '[REDACTED]')
   }
   if (text.length > maxLen) {
@@ -129,7 +140,7 @@ export function sanitizeAttributes(
     if (!ALLOWED_ATTRIBUTE_KEYS.has(key)) continue
     if (FORBIDDEN_KEY_RE.test(key)) continue
     if (typeof value === 'string') {
-      const cleaned = sanitizeTelemetryString(value, 160)
+      const cleaned = sanitizeTelemetryString(value, 160, { allowWebPath: key === 'apiPath' })
       if (key === 'outcomeKey' && !OUTCOME_KEY_RE.test(cleaned)) continue
       if (key === 'businessPeriod' && !BUSINESS_PERIOD_RE.test(cleaned)) continue
       if (key === 'operationSemantic' && !OPERATION_SEMANTIC_RE.test(cleaned)) continue
@@ -348,8 +359,9 @@ export function extractStackSignature(error: unknown): string {
   return sanitizeTelemetryString(lines.join(' > ') || 'no-stack', 120)
 }
 
-export function detectContainsSensitiveContent(value: string): boolean {
-  return SECRET_VALUE_PATTERNS.some(re => {
+export function detectContainsSensitiveContent(value: string, options?: { allowWebPath?: boolean }): boolean {
+  const patterns = options?.allowWebPath ? BASE_SECRET_VALUE_PATTERNS : SECRET_VALUE_PATTERNS
+  return patterns.some(re => {
     re.lastIndex = 0
     return re.test(value)
   })

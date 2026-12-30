@@ -34,6 +34,41 @@ function parseWireContext(raw: unknown): NetworkCorrelationContext | undefined {
   }
 }
 
+function extractWorkspaceForwardContext(message: Record<string, unknown>): NetworkCorrelationContext | undefined {
+  const inner =
+    message.channel === 'patmail-call' && isPlainObject(message.message)
+      ? message.message
+      : message
+  if (inner.type !== 'WORKSPACE' || !isPlainObject(inner.payload) || inner.payload.action !== 'forward') {
+    return undefined
+  }
+  const rawCtx = inner.payload.telemetryContext
+  if (!isPlainObject(rawCtx)) return undefined
+  const workflowId =
+    typeof inner.payload.workflowId === 'string' && inner.payload.workflowId.trim()
+      ? inner.payload.workflowId.trim().slice(0, 80)
+      : undefined
+  const runId = typeof rawCtx.runId === 'string' && rawCtx.runId.trim() ? rawCtx.runId.trim().slice(0, 96) : undefined
+  const traceId = typeof rawCtx.traceId === 'string' && rawCtx.traceId.trim() ? rawCtx.traceId.trim().slice(0, 96) : undefined
+  const attemptId =
+    typeof rawCtx.attemptId === 'string' && rawCtx.attemptId.trim() ? rawCtx.attemptId.trim().slice(0, 96) : undefined
+  const parentSpanId =
+    typeof rawCtx.parentSpanId === 'string' && rawCtx.parentSpanId.trim()
+      ? rawCtx.parentSpanId.trim().slice(0, 96)
+      : typeof rawCtx.spanId === 'string' && rawCtx.spanId.trim()
+        ? rawCtx.spanId.trim().slice(0, 96)
+        : undefined
+  if (!workflowId && !runId && !traceId) return undefined
+  return {
+    ...(workflowId ? { workflowId } : {}),
+    ...(runId ? { runId } : {}),
+    ...(traceId ? { traceId } : {}),
+    ...(attemptId ? { attemptId } : {}),
+    ...(parentSpanId ? { parentSpanId } : {}),
+    contextSource: 'explicit',
+  }
+}
+
 /**
  * Strips `_telemetryContext` cleanly before passing messages to strict schema validators or channel handlers.
  */
@@ -45,7 +80,7 @@ export function extractAndStripTelemetryContext(message: unknown): {
   if (!isPlainObject(message)) return { cleanedMessage: message }
   const channel = typeof message.channel === 'string' ? message.channel : undefined
   if (!(INTERNAL_TELEMETRY_CONTEXT_KEY in message)) {
-    return { cleanedMessage: message, channel }
+    return { cleanedMessage: message, context: extractWorkspaceForwardContext(message), channel }
   }
   const context = parseWireContext(message[INTERNAL_TELEMETRY_CONTEXT_KEY])
   const cleaned: Record<string, unknown> = {}

@@ -119,5 +119,5 @@ export function createHagueKeepalive(host:Pick<HagueSessionHost,'queryTabs'|'exe
 }
 export const keepHagueSessionAlive=createHagueKeepalive({
   queryTabs:()=>chrome.tabs.query({url:`${HAGUE_ORIGIN}/*`}),
-  executeScript:async injection=>await withIdleHagueProbe(()=>chrome.scripting.executeScript(injection))??[]
+  executeScript:async injection=>await withIdleHagueProbe(()=>hagueSessionExec(injection))??[]
 },Date.now,hagueBusinessActive)
