@@ -1,7 +1,23 @@
 /**
- * Lightweight, zero-dependency network observer for Content Script (IIFE bundle).
- * Avoids pulling IndexedDB / TelemetryClient / DesktopBridge into content.js.
+ * Lightweight network observer for Content Script (IIFE bundle).
+ * Imports ONLY zero-dependency shared storage keys — never IndexedDB / TelemetryClient / DesktopBridge.
+ *
+ * P0 guarantees:
+ * - Captures an opaque, non-reversible `scopeRef` + `enrollmentGeneration` + `actorEpoch` at request initiation.
+ * - Fails closed before storage hydration, while `switching === true`, or when `scopeRef` rotates.
+ * - Invalidates in-flight Fetch and XHR captures on any scope change or pause.
+ *
+ * P1 guarantees:
+ * - Shares `TELEMETRY_POLICY_STORAGE_KEY` (`patmail_telemetry_policy_v1`) directly with `TelemetryPolicyManager`.
+ * - Pauses collection until policy state is known (explicit policy key or SW `policyReady`).
+ * - Clears buffered records and invalidates in-flight Fetch and XHR captures on hot-disable / removal.
  */
+import {
+  TELEMETRY_CONFIG_STORAGE_KEY,
+  TELEMETRY_POLICY_STORAGE_KEY,
+  TELEMETRY_SCOPE_EPOCH_STORAGE_KEY,
+  type TelemetryScopeEpochSnapshot,
+} from '../contracts/storage-keys'
 
 export interface ContentNetRecord {
   method: string
@@ -14,11 +30,12 @@ export interface ContentNetRecord {
   errorKind: 'timeout' | 'aborted' | 'network' | null
   transport: 'content-fetch' | 'content-xhr'
   responseBytes?: number
+  scopeRef: string
+  enrollmentGeneration: number
+  actorEpoch: number
 }
 
 const INSTALLED_KEY = '__patmailContentNetObsV1'
-const CONFIG_KEY = 'patmail_telemetry_config_v1'
-const POLICY_KEY = 'patmail_telemetry_policy_cache_v1'
 const SAFE_ACTION_KEYS = new Set(['Call', 'call', 'funcCode', 'FuncCode', 'action', 'javax.faces.source'])
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,80}$/
 const PURE_NUMBER_RE = /^\d+(?:\.\d+)?$/
@@ -84,6 +101,27 @@ function sanitizeContentUrl(rawUrl: string): string {
   }
 }
 
+function parseScopeEpoch(raw: unknown): TelemetryScopeEpochSnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  if (typeof r.scopeRef !== 'string' || !r.scopeRef.trim()) return null
+  if (typeof r.enrollmentGeneration !== 'number' || !Number.isInteger(r.enrollmentGeneration) || r.enrollmentGeneration < 1) {
+    return null
+  }
+  if (typeof r.switching !== 'boolean') return null
+  if (typeof r.actorEpoch !== 'number' || !Number.isInteger(r.actorEpoch) || r.actorEpoch < 1) return null
+  if (r.policyReady !== undefined && typeof r.policyReady !== 'boolean') return null
+  if (r.policyNetworkEnabled !== undefined && typeof r.policyNetworkEnabled !== 'boolean') return null
+  return {
+    scopeRef: r.scopeRef.trim(),
+    enrollmentGeneration: r.enrollmentGeneration,
+    switching: r.switching,
+    actorEpoch: r.actorEpoch,
+    ...(r.policyReady !== undefined ? { policyReady: r.policyReady } : {}),
+    ...(r.policyNetworkEnabled !== undefined ? { policyNetworkEnabled: r.policyNetworkEnabled } : {}),
+  }
+}
+
 export function installContentNetworkRelay(channel = 'patmail-telemetry'): void {
   const g = globalThis as Record<string, unknown>
   if (g[INSTALLED_KEY]) return
@@ -91,8 +129,16 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
 
   const buffer: ContentNetRecord[] = []
   let flushTimer: ReturnType<typeof setTimeout> | null = null
-  let localEnabled = true
-  let remoteEnabled = true
+  let storageHydrated = false
+  let localEnabled = false
+  let remoteEnabled = false
+  let hasExplicitPolicy = false
+  let currentScopeEpoch: TelemetryScopeEpochSnapshot | null = null
+  let captureEpoch = 1
+  let configTouchedByChange = false
+  let policyTouchedByChange = false
+  let scopeTouchedByChange = false
+  let scopeHandshakeInflight = false
 
   const clearBuffer = (): void => {
     buffer.length = 0
@@ -102,42 +148,181 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
     }
   }
 
-  const isRelayEnabled = (): boolean => localEnabled && remoteEnabled
-
-  const applyConfigVal = (cfg: unknown): void => {
-    if (!cfg || typeof cfg !== 'object') return
-    const c = cfg as { enabled?: unknown; collectionEnabled?: unknown }
-    localEnabled = c.enabled !== false && c.collectionEnabled !== false
-    if (!isRelayEnabled()) clearBuffer()
+  const invalidateInFlightAndClear = (): void => {
+    captureEpoch += 1
+    clearBuffer()
   }
 
-  const applyPolicyVal = (pol: unknown): void => {
-    if (!pol || typeof pol !== 'object') return
-    const root = pol as { policy?: { collection?: { enabled?: unknown; networkRequests?: { enabled?: unknown } } }; collection?: { enabled?: unknown; networkRequests?: { enabled?: unknown } } }
+  const isRelayEnabled = (): boolean =>
+    storageHydrated &&
+    localEnabled &&
+    remoteEnabled &&
+    currentScopeEpoch !== null &&
+    !currentScopeEpoch.switching
+
+  const isFrozenCaptureStillValid = (
+    frozenScope: TelemetryScopeEpochSnapshot,
+    frozenCaptureEpoch: number,
+  ): boolean =>
+    frozenCaptureEpoch === captureEpoch &&
+    isRelayEnabled() &&
+    currentScopeEpoch !== null &&
+    currentScopeEpoch.scopeRef === frozenScope.scopeRef &&
+    currentScopeEpoch.enrollmentGeneration === frozenScope.enrollmentGeneration
+
+  const applyConfigVal = (cfg: unknown, isInitial: boolean): void => {
+    if (cfg === undefined) {
+      if (isInitial) {
+        localEnabled = true
+      } else {
+        localEnabled = false
+        invalidateInFlightAndClear()
+      }
+      return
+    }
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+      localEnabled = false
+      invalidateInFlightAndClear()
+      return
+    }
+    const c = cfg as { enabled?: unknown; collectionEnabled?: unknown }
+    const next = c.enabled !== false && c.collectionEnabled !== false
+    if (!next) {
+      invalidateInFlightAndClear()
+    }
+    localEnabled = next
+  }
+
+  const applyPolicyVal = (pol: unknown, isInitial: boolean): void => {
+    if (pol === undefined) {
+      hasExplicitPolicy = false
+      if (isInitial) {
+        remoteEnabled = Boolean(
+          currentScopeEpoch?.policyReady === true && currentScopeEpoch.policyNetworkEnabled !== false,
+        )
+      } else {
+        remoteEnabled = false
+        invalidateInFlightAndClear()
+      }
+      return
+    }
+    hasExplicitPolicy = true
+    if (!pol || typeof pol !== 'object' || Array.isArray(pol)) {
+      remoteEnabled = false
+      invalidateInFlightAndClear()
+      return
+    }
+    const root = pol as {
+      policy?: { collection?: { enabled?: unknown; networkRequests?: { enabled?: unknown } } }
+      collection?: { enabled?: unknown; networkRequests?: { enabled?: unknown } }
+    }
     const col = root.collection ?? root.policy?.collection
-    if (!col) return
-    remoteEnabled = col.enabled !== false && col.networkRequests?.enabled !== false
-    if (!isRelayEnabled()) clearBuffer()
+    if (!col || typeof col !== 'object' || Array.isArray(col)) {
+      remoteEnabled = false
+      invalidateInFlightAndClear()
+      return
+    }
+    const next = col.enabled !== false && col.networkRequests?.enabled !== false
+    if (!next) {
+      invalidateInFlightAndClear()
+    }
+    remoteEnabled = next
+  }
+
+  const applyScopeEpochVal = (raw: unknown): void => {
+    const parsed = parseScopeEpoch(raw)
+    if (!parsed || parsed.switching) {
+      currentScopeEpoch = parsed
+      invalidateInFlightAndClear()
+      return
+    }
+    if (
+      currentScopeEpoch &&
+      (currentScopeEpoch.scopeRef !== parsed.scopeRef ||
+        currentScopeEpoch.enrollmentGeneration !== parsed.enrollmentGeneration)
+    ) {
+      invalidateInFlightAndClear()
+    }
+    currentScopeEpoch = parsed
+    if (!hasExplicitPolicy && parsed.policyReady === true) {
+      const nextRemote = parsed.policyNetworkEnabled !== false
+      if (!nextRemote) invalidateInFlightAndClear()
+      remoteEnabled = nextRemote
+    }
+  }
+
+  const requestScopeEpochFromBackground = (): void => {
+    if (scopeHandshakeInflight) return
+    if (typeof chrome === 'undefined' || typeof chrome.runtime?.sendMessage !== 'function') return
+    scopeHandshakeInflight = true
+    try {
+      chrome.runtime.sendMessage({ channel, action: 'get-scope-epoch' }, (resp: unknown) => {
+        scopeHandshakeInflight = false
+        void chrome.runtime?.lastError
+        if (!resp || typeof resp !== 'object') return
+        const r = resp as {
+          ok?: unknown
+          scopeEpoch?: unknown
+          localEnabled?: unknown
+          remoteEnabled?: unknown
+        }
+        if (r.ok !== true) return
+        if (!scopeTouchedByChange && r.scopeEpoch !== undefined) {
+          applyScopeEpochVal(r.scopeEpoch)
+        }
+        if (!configTouchedByChange && typeof r.localEnabled === 'boolean') {
+          if (!r.localEnabled) invalidateInFlightAndClear()
+          localEnabled = r.localEnabled
+        }
+        if (!policyTouchedByChange && !hasExplicitPolicy && typeof r.remoteEnabled === 'boolean') {
+          if (!r.remoteEnabled) invalidateInFlightAndClear()
+          remoteEnabled = r.remoteEnabled
+        }
+      })
+    } catch {
+      scopeHandshakeInflight = false
+    }
   }
 
   try {
-    if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
-      chrome.storage.local.get([CONFIG_KEY, POLICY_KEY], items => {
-        if (items && typeof items === 'object') {
-          applyConfigVal((items as Record<string, unknown>)[CONFIG_KEY])
-          applyPolicyVal((items as Record<string, unknown>)[POLICY_KEY])
-        }
-      })
-    }
+    // Register onChanged FIRST so live changes during initial storage.local.get() win over stale reads.
     if (typeof chrome !== 'undefined' && chrome.storage?.onChanged?.addListener) {
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local') return
-        if (CONFIG_KEY in changes) applyConfigVal(changes[CONFIG_KEY]?.newValue)
-        if (POLICY_KEY in changes) applyPolicyVal(changes[POLICY_KEY]?.newValue)
+        if (TELEMETRY_CONFIG_STORAGE_KEY in changes) {
+          configTouchedByChange = true
+          applyConfigVal(changes[TELEMETRY_CONFIG_STORAGE_KEY]?.newValue, false)
+        }
+        if (TELEMETRY_POLICY_STORAGE_KEY in changes) {
+          policyTouchedByChange = true
+          applyPolicyVal(changes[TELEMETRY_POLICY_STORAGE_KEY]?.newValue, false)
+        }
+        if (TELEMETRY_SCOPE_EPOCH_STORAGE_KEY in changes) {
+          scopeTouchedByChange = true
+          applyScopeEpochVal(changes[TELEMETRY_SCOPE_EPOCH_STORAGE_KEY]?.newValue)
+        }
       })
     }
+    if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
+      chrome.storage.local.get(
+        [TELEMETRY_CONFIG_STORAGE_KEY, TELEMETRY_POLICY_STORAGE_KEY, TELEMETRY_SCOPE_EPOCH_STORAGE_KEY],
+        items => {
+          if (chrome.runtime?.lastError || !items || typeof items !== 'object') {
+            return
+          }
+          const rec = items as Record<string, unknown>
+          if (!scopeTouchedByChange) applyScopeEpochVal(rec[TELEMETRY_SCOPE_EPOCH_STORAGE_KEY])
+          if (!configTouchedByChange) applyConfigVal(rec[TELEMETRY_CONFIG_STORAGE_KEY], true)
+          if (!policyTouchedByChange) applyPolicyVal(rec[TELEMETRY_POLICY_STORAGE_KEY], true)
+          storageHydrated = true
+          if (!currentScopeEpoch || (!hasExplicitPolicy && currentScopeEpoch.policyReady !== true)) {
+            requestScopeEpochFromBackground()
+          }
+        },
+      )
+    }
   } catch {
-    // Ignore storage unavailability
+    // Fail closed if storage is unavailable
   }
 
   const flush = (): void => {
@@ -145,12 +330,25 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
       clearTimeout(flushTimer)
       flushTimer = null
     }
-    if (!isRelayEnabled()) {
-      buffer.length = 0
+    if (!isRelayEnabled() || !currentScopeEpoch) {
+      clearBuffer()
       return
     }
     if (buffer.length === 0) return
-    const batch = buffer.splice(0, 50)
+    const activeScope = currentScopeEpoch
+    const batch = buffer
+      .splice(0, 50)
+      .filter(
+        item =>
+          item.scopeRef === activeScope.scopeRef &&
+          item.enrollmentGeneration === activeScope.enrollmentGeneration,
+      )
+    if (batch.length === 0) {
+      if (buffer.length > 0 && flushTimer === null) {
+        flushTimer = setTimeout(flush, 150)
+      }
+      return
+    }
     try {
       chrome.runtime.sendMessage({ channel, action: 'emit-network-batch', records: batch }, () => {
         void chrome.runtime.lastError
@@ -165,7 +363,13 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
 
   const enqueue = (rec: ContentNetRecord): void => {
     try {
-      if (!isRelayEnabled()) return
+      if (!isRelayEnabled() || !currentScopeEpoch) return
+      if (
+        rec.scopeRef !== currentScopeEpoch.scopeRef ||
+        rec.enrollmentGeneration !== currentScopeEpoch.enrollmentGeneration
+      ) {
+        return
+      }
       if (buffer.length >= 200) buffer.shift()
       buffer.push(rec)
       if (buffer.length >= 10) {
@@ -204,7 +408,7 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
   if (typeof globalThis.fetch === 'function') {
     const origFetch = globalThis.fetch
     globalThis.fetch = function contentObservedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-      if (!isRelayEnabled() || isSuppressedByPageWorld()) {
+      if (!isRelayEnabled() || !currentScopeEpoch || isSuppressedByPageWorld()) {
         return origFetch.call(globalThis, input, init)
       }
       let rawUrl = ''
@@ -217,38 +421,50 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
       }
       const safeUrl = sanitizeContentUrl(rawUrl)
       if (!safeUrl) return origFetch.call(globalThis, input, init)
+      const frozenScope: TelemetryScopeEpochSnapshot = { ...currentScopeEpoch }
+      const frozenCaptureEpoch = captureEpoch
       const startedAtMs = Date.now()
       const bodyAction = readBodyAction(init?.body)
       return origFetch.call(globalThis, input, init).then(
         response => {
-          const clRaw = response.headers?.get?.('content-length')
-          const cl = clRaw ? Number(clRaw) : NaN
-          enqueue({
-            method: String(method || 'GET').toUpperCase(),
-            url: safeUrl,
-            ...(bodyAction ? { bodyAction } : {}),
-            status: response.status,
-            durationMs: Math.max(0, Date.now() - startedAtMs),
-            startedAtMs,
-            errorKind: null,
-            transport: 'content-fetch',
-            ...(Number.isFinite(cl) && cl > 0 ? { responseBytes: cl } : {}),
-          })
+          if (isFrozenCaptureStillValid(frozenScope, frozenCaptureEpoch)) {
+            const clRaw = response.headers?.get?.('content-length')
+            const cl = clRaw ? Number(clRaw) : NaN
+            enqueue({
+              method: String(method || 'GET').toUpperCase(),
+              url: safeUrl,
+              ...(bodyAction ? { bodyAction } : {}),
+              status: response.status,
+              durationMs: Math.max(0, Date.now() - startedAtMs),
+              startedAtMs,
+              errorKind: null,
+              transport: 'content-fetch',
+              ...(Number.isFinite(cl) && cl > 0 ? { responseBytes: cl } : {}),
+              scopeRef: frozenScope.scopeRef,
+              enrollmentGeneration: frozenScope.enrollmentGeneration,
+              actorEpoch: frozenScope.actorEpoch,
+            })
+          }
           return response
         },
         (err: unknown) => {
-          const rawName = err && typeof err === 'object' && 'name' in err ? (err as { name?: unknown }).name : undefined
-          const name = typeof rawName === 'string' ? rawName : ''
-          enqueue({
-            method: String(method || 'GET').toUpperCase(),
-            url: safeUrl,
-            ...(bodyAction ? { bodyAction } : {}),
-            status: null,
-            durationMs: Math.max(0, Date.now() - startedAtMs),
-            startedAtMs,
-            errorKind: name === 'TimeoutError' ? 'timeout' : name === 'AbortError' ? (init?.signal?.aborted ? 'aborted' : 'timeout') : 'network',
-            transport: 'content-fetch',
-          })
+          if (isFrozenCaptureStillValid(frozenScope, frozenCaptureEpoch)) {
+            const rawName = err && typeof err === 'object' && 'name' in err ? (err as { name?: unknown }).name : undefined
+            const name = typeof rawName === 'string' ? rawName : ''
+            enqueue({
+              method: String(method || 'GET').toUpperCase(),
+              url: safeUrl,
+              ...(bodyAction ? { bodyAction } : {}),
+              status: null,
+              durationMs: Math.max(0, Date.now() - startedAtMs),
+              startedAtMs,
+              errorKind: name === 'TimeoutError' ? 'timeout' : name === 'AbortError' ? (init?.signal?.aborted ? 'aborted' : 'timeout') : 'network',
+              transport: 'content-fetch',
+              scopeRef: frozenScope.scopeRef,
+              enrollmentGeneration: frozenScope.enrollmentGeneration,
+              actorEpoch: frozenScope.actorEpoch,
+            })
+          }
           throw err
         },
       )
@@ -257,7 +473,7 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
 
   if (typeof globalThis.XMLHttpRequest === 'function' && globalThis.XMLHttpRequest.prototype) {
     const xhrProto = globalThis.XMLHttpRequest.prototype as XMLHttpRequest & {
-      __pmContentNetMeta?: { method: string; url: string; bodyAction?: string; startedAtMs: number }
+      __pmContentNetMeta?: { method: string; url: string }
     }
     const origOpen = Object.getOwnPropertyDescriptor(xhrProto, 'open')?.value as
       | ((this: XMLHttpRequest, ...args: unknown[]) => void)
@@ -269,13 +485,9 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
       try {
         xhrProto.open = function contentObservedXhrOpen(this: typeof xhrProto, ...args: unknown[]): void {
           try {
-            if (!isRelayEnabled() || isSuppressedByPageWorld()) {
-              this.__pmContentNetMeta = undefined
-            } else {
-              const method = typeof args[0] === 'string' && args[0] ? args[0] : 'GET'
-              const rawUrl = typeof args[1] === 'string' ? args[1] : args[1] instanceof URL ? args[1].href : ''
-              this.__pmContentNetMeta = { method, url: sanitizeContentUrl(rawUrl), startedAtMs: 0 }
-            }
+            const method = typeof args[0] === 'string' && args[0] ? args[0] : 'GET'
+            const rawUrl = typeof args[1] === 'string' ? args[1] : args[1] instanceof URL ? args[1].href : ''
+            this.__pmContentNetMeta = { method, url: sanitizeContentUrl(rawUrl) }
           } catch {
             // Ignore
           }
@@ -287,9 +499,13 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
         ): void {
           try {
             const meta = this.__pmContentNetMeta
-            if (isRelayEnabled() && !isSuppressedByPageWorld() && meta && meta.url) {
-              meta.startedAtMs = Date.now()
-              meta.bodyAction = readBodyAction(body)
+            if (isRelayEnabled() && currentScopeEpoch && !isSuppressedByPageWorld() && meta && meta.url) {
+              const frozenScope: TelemetryScopeEpochSnapshot = { ...currentScopeEpoch }
+              const frozenCaptureEpoch = captureEpoch
+              const startedAtMs = Date.now()
+              const bodyAction = readBodyAction(body)
+              const reqMethod = meta.method.toUpperCase()
+              const reqUrl = meta.url
               let xhrErrKind: 'aborted' | 'timeout' | null = null
               this.addEventListener('abort', () => { xhrErrKind = 'aborted' }, { once: true })
               this.addEventListener('timeout', () => { xhrErrKind = 'timeout' }, { once: true })
@@ -297,16 +513,20 @@ export function installContentNetworkRelay(channel = 'patmail-telemetry'): void 
                 'loadend',
                 () => {
                   try {
+                    if (!isFrozenCaptureStillValid(frozenScope, frozenCaptureEpoch)) return
                     const status = this.status || 0
                     enqueue({
-                      method: meta.method.toUpperCase(),
-                      url: meta.url,
-                      ...(meta.bodyAction ? { bodyAction: meta.bodyAction } : {}),
+                      method: reqMethod,
+                      url: reqUrl,
+                      ...(bodyAction ? { bodyAction } : {}),
                       status: status > 0 ? status : null,
-                      durationMs: Math.max(0, Date.now() - meta.startedAtMs),
-                      startedAtMs: meta.startedAtMs,
+                      durationMs: Math.max(0, Date.now() - startedAtMs),
+                      startedAtMs,
                       errorKind: status === 0 ? (xhrErrKind ?? 'network') : null,
                       transport: 'content-xhr',
+                      scopeRef: frozenScope.scopeRef,
+                      enrollmentGeneration: frozenScope.enrollmentGeneration,
+                      actorEpoch: frozenScope.actorEpoch,
                     })
                   } catch {
                     // Ignore

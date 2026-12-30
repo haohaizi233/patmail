@@ -207,6 +207,7 @@ export interface TelemetryEventV1 {
 export interface EnrollmentScopeSnapshot {
   organizationId?: string
   enrollmentGeneration?: number
+  scopeRef?: string
   switching?: boolean
 }
 
@@ -468,6 +469,9 @@ export interface InstallationRecord {
   installationId: string
   organizationId?: string
   enrollmentGeneration?: number
+  scopeRef?: string
+  lastOrgSwitchAtMs?: number
+  actorEpoch?: number
   createdAtMs: number
   nextSequence: number
   extensionVersion: string

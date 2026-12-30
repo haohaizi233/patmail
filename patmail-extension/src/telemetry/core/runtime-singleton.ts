@@ -5,7 +5,11 @@ import {
   resolveTelemetryConfig,
   TELEMETRY_CONFIG_STORAGE_KEY,
 } from '../configuration/config-store'
-import type { TelemetrySource } from '../contracts/events'
+import type { TelemetryActorInfo, TelemetrySource } from '../contracts/events'
+import {
+  TELEMETRY_SCOPE_EPOCH_STORAGE_KEY,
+  type TelemetryScopeEpochSnapshot,
+} from '../contracts/storage-keys'
 import type { NetworkCorrelationContext } from '../network/normalizer'
 import { TelemetryNativeMirror, type NativeBridgeSender } from '../health/native-mirror'
 import { TelemetryOutboxStore } from '../persistence/indexed-db'
@@ -48,6 +52,8 @@ let cachedEasyOrigin: string | null = null
 let lastSyncedConnectionContext: EasyConnectionContext | null = null
 let lastActorIdentityKey: string | null = null
 let lastActorSwitchAtMs = 0
+const actorEpochSnapshots = new Map<number, TelemetryActorInfo>()
+const MAX_ACTOR_EPOCH_SNAPSHOTS = 16
 let identityFlushInflight: Promise<void> | null = null
 let lifecycleObserverUnsub: (() => void) | null = null
 let localPermissions: LocalTelemetryPermissions = {
@@ -197,6 +203,74 @@ export async function getEffectiveTelemetryPermissions(): Promise<EffectiveTelem
   })
 }
 
+function isPolicyRuntimeReady(): boolean {
+  if (!hasPersistentStorage()) return true
+  return policyLoaded && policyCacheStatus !== 'invalid' && policyCacheStatus !== 'storage_unavailable'
+}
+
+export function getActorSnapshotForEpoch(epoch: number): TelemetryActorInfo | undefined {
+  const snap = actorEpochSnapshots.get(epoch)
+  return snap ? { ...snap } : undefined
+}
+
+function recordActorSnapshotForEpoch(epoch: number, actor: TelemetryActorInfo | undefined): void {
+  if (!actor || !Number.isInteger(epoch) || epoch < 1) return
+  if (!actorEpochSnapshots.has(epoch) && actorEpochSnapshots.size >= MAX_ACTOR_EPOCH_SNAPSHOTS) {
+    const oldest = actorEpochSnapshots.keys().next().value
+    if (oldest !== undefined) actorEpochSnapshots.delete(oldest)
+  }
+  actorEpochSnapshots.set(epoch, { ...actor })
+}
+
+function readCurrentActorInfo(): TelemetryActorInfo | undefined {
+  const snap = sharedIdentityManager?.captureRunIdentitySnapshot()
+  if (
+    !snap ||
+    !(
+      snap.subjectRef ||
+      snap.sourceSystemId ||
+      snap.state === 'resolved' ||
+      snap.state === 'pending_mapping' ||
+      snap.state === 'confirmed_local'
+    )
+  ) {
+    return undefined
+  }
+  return {
+    ...(snap.sourceSystemId ? { sourceSystemId: snap.sourceSystemId } : {}),
+    ...(snap.subjectRef ? { subjectRef: snap.subjectRef } : {}),
+    ...(snap.bindingVersion !== undefined ? { bindingVersion: snap.bindingVersion } : {}),
+    ...(snap.departmentObservationRef ? { departmentObservationRef: snap.departmentObservationRef } : {}),
+    attributionState: snap.state,
+  }
+}
+
+export async function publishTelemetryScopeEpoch(epoch: TelemetryScopeEpochSnapshot): Promise<void> {
+  if (!hasPersistentStorage() || typeof chrome.storage?.local?.set !== 'function') return
+  const payload: TelemetryScopeEpochSnapshot = {
+    scopeRef: epoch.scopeRef,
+    enrollmentGeneration: epoch.enrollmentGeneration,
+    switching: epoch.switching,
+    actorEpoch: epoch.actorEpoch,
+    ...(epoch.policyReady !== undefined ? { policyReady: epoch.policyReady } : {}),
+    ...(epoch.policyNetworkEnabled !== undefined ? { policyNetworkEnabled: epoch.policyNetworkEnabled } : {}),
+  }
+  try {
+    await chrome.storage.local.set({ [TELEMETRY_SCOPE_EPOCH_STORAGE_KEY]: payload })
+  } catch {
+    // Non-fatal: content script stays fail-closed until next publish/handshake.
+  }
+}
+
+function enrichScopeEpochWithPolicy(epoch: TelemetryScopeEpochSnapshot): TelemetryScopeEpochSnapshot {
+  const policyReady = isPolicyRuntimeReady()
+  return {
+    ...epoch,
+    policyReady,
+    ...(policyReady ? { policyNetworkEnabled: isNetworkTelemetryEnabled() } : {}),
+  }
+}
+
 export function bootstrapTelemetryRuntime(): Promise<TelemetryRuntimeReadiness> {
   if (bootstrapPromise) return bootstrapPromise
   initState = 'initializing'
@@ -221,6 +295,9 @@ export function bootstrapTelemetryRuntime(): Promise<TelemetryRuntimeReadiness> 
         return getTelemetryReadiness()
       }
       applyLocalConfig(resolved.config)
+      if (resolved.config.organizationId) {
+        cachedOrganizationId = resolved.config.organizationId
+      }
       const mgr = getTelemetryPolicyManager()
       await mgr.hydrate()
       policyCacheStatus = mgr.getCacheStatus()
@@ -232,7 +309,20 @@ export function bootstrapTelemetryRuntime(): Promise<TelemetryRuntimeReadiness> 
         return getTelemetryReadiness()
       }
       policyLoaded = true
-      void getTelemetryStore().getOrCreateInstallation().catch(() => undefined)
+      const store = getTelemetryStore()
+      if (store.isAvailable) {
+        const authScope = await store.hydrateAuthoritativeScope().catch(() => null)
+        if (authScope) {
+          await publishTelemetryScopeEpoch(
+            enrichScopeEpochWithPolicy({
+              scopeRef: authScope.scopeRef,
+              enrollmentGeneration: authScope.enrollmentGeneration,
+              switching: authScope.switching,
+              actorEpoch: authScope.actorEpoch,
+            }),
+          )
+        }
+      }
       await getRuntimeWorkflowRegistry().hydrate()
       initializedAt = Date.now()
       initState = localPermissions.enabled ? 'ready' : 'disabled'
@@ -450,13 +540,25 @@ export function flushPendingTelemetryIdentity(): Promise<void> {
 
 export async function syncTelemetryIdentityFromConnection(ctx: EasyConnectionContext): Promise<void> {
   try {
-    const nextKey = ctx.sessionStatus === 'authenticated' && ctx.operatorId
-      ? `${ctx.easyOrigin || ''}|${ctx.operatorId}`
-      : `status:${ctx.sessionStatus}`
-    if (lastActorIdentityKey !== null && lastActorIdentityKey !== nextKey) {
-      lastActorSwitchAtMs = Date.now()
+    const prevActor = readCurrentActorInfo()
+    const nextKey =
+      ctx.sessionStatus === 'authenticated' && ctx.operatorId
+        ? `${ctx.easyOrigin || ''}|${ctx.operatorId}`
+        : ctx.sessionStatus === 'expired' || ctx.sessionStatus === 'unauthenticated'
+          ? '__unauthenticated__'
+          : null
+    if (nextKey !== null) {
+      const actorChanged = lastActorIdentityKey !== null && lastActorIdentityKey !== nextKey
+      if (actorChanged) {
+        const priorScope = sharedStore?.getAuthoritativeScopeSnapshot()
+        if (priorScope && prevActor) {
+          recordActorSnapshotForEpoch(priorScope.actorEpoch, prevActor)
+        }
+        lastActorSwitchAtMs = Date.now()
+        await getTelemetryStore().bumpActorEpoch().catch(() => undefined)
+      }
+      lastActorIdentityKey = nextKey
     }
-    lastActorIdentityKey = nextKey
     lastSyncedConnectionContext = ctx
     if (ctx.easyOrigin) cachedEasyOrigin = ctx.easyOrigin
     if (ctx.sessionStatus !== 'authenticated') {
@@ -468,6 +570,11 @@ export async function syncTelemetryIdentityFromConnection(ctx: EasyConnectionCon
       if (cfg.organizationId) cachedOrganizationId = cfg.organizationId
     }
     await getTelemetryIdentityManager().onConnectionUpdated(ctx, { directDeptId: ctx.deptId })
+    const curScope = sharedStore?.getAuthoritativeScopeSnapshot()
+    const nextActor = readCurrentActorInfo()
+    if (curScope && nextActor) {
+      recordActorSnapshotForEpoch(curScope.actorEpoch, nextActor)
+    }
     void flushPendingTelemetryIdentity()
   } catch {
     // Offline-first invariant: identity resolution failure must never break business execution.
@@ -485,6 +592,7 @@ export function stopTelemetryForOrgSwitch(): void {
   } catch {
     // ignore
   }
+  actorEpochSnapshots.clear()
   sharedIdentityManager?.resetForTests()
   lastSyncedConnectionContext = null
   lastActorIdentityKey = null
@@ -498,6 +606,9 @@ export function getTelemetryStore(): TelemetryOutboxStore {
     sharedStore = new TelemetryOutboxStore({
       release: resolveRelease(),
       getOrganizationId: () => cachedOrganizationId,
+      onScopeEpochChanged: epoch => {
+        void publishTelemetryScopeEpoch(enrichScopeEpochWithPolicy(epoch))
+      },
       getCatalogRef: () => {
         const meta = getBundledMeasurementCatalogIdentity(resolveRelease().extensionVersion)
         return {
@@ -624,6 +735,17 @@ export function getTelemetryPolicyManager(): TelemetryPolicyManager {
     })
     sharedPolicyManager.subscribe(() => {
       void refreshTelemetrySchedulerConfig().catch(() => undefined)
+      const authScope = sharedStore?.getAuthoritativeScopeSnapshot()
+      if (authScope) {
+        void publishTelemetryScopeEpoch(
+          enrichScopeEpochWithPolicy({
+            scopeRef: authScope.scopeRef,
+            enrollmentGeneration: authScope.enrollmentGeneration,
+            switching: authScope.switching,
+            actorEpoch: authScope.actorEpoch,
+          }),
+        )
+      }
     })
     void sharedPolicyManager
       .hydrate()

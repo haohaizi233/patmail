@@ -81,6 +81,7 @@ import {
   ensureTelemetryPolicyRefreshAlarm,
   ensureTelemetrySyncAlarm,
   extractAndStripTelemetryContext,
+  getActorSnapshotForEpoch,
   getEffectiveTelemetryPermissions,
   getNetworkObserverStats,
   getTelemetryClient,
@@ -88,15 +89,16 @@ import {
   getTelemetryScheduler,
   getTelemetryHealthSnapshot,
   getTelemetryStore,
+  ingestContentNetworkBatch,
   installNetworkTelemetryObserver,
   installSwExecuteScriptObserver,
   isBeforeLastActorSwitch,
-  isBeforeLastOrgSwitch,
   isNetworkTelemetryEnabled,
   isWithinSyncWindow,
   loadTelemetryConfig,
   loadTelemetryCredential,
   normalizeNetworkObservation,
+  publishTelemetryScopeEpoch,
   recordNetworkObserverStat,
   refreshTelemetrySchedulerConfig,
   reportWorkflowCatalogIfChanged,
@@ -107,8 +109,8 @@ import {
   setSwExcludedOriginsProvider,
   stopTelemetryForOrgSwitch,
   testTelemetryConnection,
-  type RawNetworkObservation,
   type TelemetryEventInput,
+  type TelemetryScopeEpochSnapshot,
 } from '../telemetry'
 
 /**
@@ -957,40 +959,48 @@ const messageRegistry = createBackgroundMessageRegistry({
     if (action === 'network-stats') {
       return { ok: true, stats: getNetworkObserverStats() }
     }
+    if (action === 'get-scope-epoch') {
+      const readiness = await bootstrapTelemetryRuntime()
+      const authScope = await getTelemetryStore().hydrateAuthoritativeScope().catch(() => null)
+      if (!authScope || readiness.state === 'degraded') {
+        return { ok: false, error: 'scope_unavailable' }
+      }
+      const cfg = await loadTelemetryConfig().catch(() => null)
+      const localEnabled = Boolean(cfg ? cfg.enabled && cfg.collectionEnabled !== false : false)
+      const policyReady =
+        readiness.policyLoaded &&
+        readiness.policyCacheStatus !== 'invalid' &&
+        readiness.policyCacheStatus !== 'storage_unavailable'
+      const remoteEnabled = policyReady && isNetworkTelemetryEnabled()
+      const scopeEpoch: TelemetryScopeEpochSnapshot = {
+        scopeRef: authScope.scopeRef,
+        enrollmentGeneration: authScope.enrollmentGeneration,
+        switching: authScope.switching,
+        actorEpoch: authScope.actorEpoch,
+        policyReady,
+        ...(policyReady ? { policyNetworkEnabled: remoteEnabled } : {}),
+      }
+      await publishTelemetryScopeEpoch(scopeEpoch)
+      return { ok: true, scopeEpoch, localEnabled, remoteEnabled }
+    }
     if (action === 'emit-network-batch' && Array.isArray(message.records)) {
       recordNetworkObserverStat('contentBatchesReceived')
-      const tabId = sender.tab?.id
-      for (const item of message.records.slice(0, 100)) {
-        if (!isRecord(item) || typeof item.url !== 'string') continue
-        recordNetworkObserverStat('contentRecordsReceived')
-        const startedAtMs = typeof item.startedAtMs === 'number' ? item.startedAtMs : undefined
-        // CR-01: Never attribute content-script requests initiated before an org switch to the new organization.
-        if (isBeforeLastOrgSwitch(startedAtMs)) continue
-        const rawCtx = bgNetContext.matchTabContext(tabId, startedAtMs)
-        const scopedCtx = rawCtx?.workflowId ? { ...rawCtx, workflowId: resolveCanonicalWorkflowId(rawCtx.workflowId) } : rawCtx
-        const preSwitchUnscoped =
-          !scopedCtx?.runId && !scopedCtx?.actor && isBeforeLastActorSwitch(startedAtMs)
-        const ctx = captureNetworkObservationSnapshot(
-          preSwitchUnscoped ? { ...(scopedCtx ?? {}), actorUnresolved: true } : scopedCtx,
-        )
-        const obs: RawNetworkObservation = {
-          method: typeof item.method === 'string' ? item.method : 'GET',
-          url: item.url,
-          ...(typeof item.bodyAction === 'string' ? { bodyAction: item.bodyAction } : {}),
-          status: typeof item.status === 'number' ? item.status : null,
-          durationMs: typeof item.durationMs === 'number' ? item.durationMs : 0,
-          ...(startedAtMs !== undefined ? { startedAtMs } : {}),
-          errorKind:
-            item.errorKind === 'timeout' || item.errorKind === 'aborted' || item.errorKind === 'network'
-              ? item.errorKind
-              : null,
-          transport: item.transport === 'content-xhr' ? 'content-xhr' : 'content-fetch',
-          ...(typeof item.responseBytes === 'number' ? { responseBytes: item.responseBytes } : {}),
-        }
-        const norm = normalizeNetworkObservation(obs, swExcludedTelemetryOrigins)
-        if (norm) client.emit(buildNetworkTelemetryEvent(norm, 'background', ctx))
-      }
-      return { ok: true }
+      const res = await ingestContentNetworkBatch(message.records, sender.tab?.id, {
+        ensureRuntimeReady: async () => {
+          const readiness = await bootstrapTelemetryRuntime()
+          return readiness.collectionReadiness === 'ready'
+        },
+        hydrateAuthoritativeScope: () => getTelemetryStore().hydrateAuthoritativeScope().catch(() => null),
+        isCollectionAllowed: () => isNetworkTelemetryEnabled(),
+        matchTabContext: (tId, startedAt) => bgNetContext.matchTabContext(tId, startedAt),
+        resolveWorkflowId: rawId => resolveCanonicalWorkflowId(rawId),
+        captureSnapshot: baseCtx => captureNetworkObservationSnapshot(baseCtx),
+        isBeforeLastActorSwitch: startedAt => isBeforeLastActorSwitch(startedAt),
+        getActorForEpoch: epoch => getActorSnapshotForEpoch(epoch),
+        excludedOrigins: swExcludedTelemetryOrigins,
+        emit: ev => client.emit(ev),
+      })
+      return { ok: true, ...res }
     }
     if (action === 'emit' && isRecord(message.event)) {
       client.emit(message.event as unknown as TelemetryEventInput)

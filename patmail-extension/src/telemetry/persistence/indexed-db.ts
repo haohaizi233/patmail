@@ -29,6 +29,7 @@ import type {
 } from '../remote/contracts'
 import { sanitizeTelemetryEvent, validateEventSize } from '../redaction/sanitizer'
 import { bumpOrgSwitchEpoch } from '../core/initiation-snapshot'
+import type { TelemetryScopeEpochSnapshot } from '../contracts/storage-keys'
 
 const RECOVERABLE_COMPAT_ERROR_CODES = new Set([
   'WORKFLOW_UNKNOWN',
@@ -254,6 +255,19 @@ export interface ClaimPendingBatchStepResult {
   scannedCount: number
 }
 
+function randomScopeRef(): string {
+  return `sr_${randomUuid()}`
+}
+
+export interface AuthoritativeEnrollmentScope {
+  organizationId?: string
+  enrollmentGeneration: number
+  scopeRef: string
+  lastOrgSwitchAtMs: number
+  switching: boolean
+  actorEpoch: number
+}
+
 export interface OutboxStoreOptions {
   indexedDB?: IDBFactory
   dbName?: string
@@ -261,6 +275,7 @@ export interface OutboxStoreOptions {
   release?: TelemetryReleaseInfo
   getCatalogRef?: () => EventCatalogRef | null
   getOrganizationId?: () => string | null
+  onScopeEpochChanged?: (epoch: TelemetryScopeEpochSnapshot) => void
 }
 
 /**
@@ -274,11 +289,14 @@ export class TelemetryOutboxStore {
   private readonly release: TelemetryReleaseInfo
   private readonly getCatalogRef?: () => EventCatalogRef | null
   private readonly getOrganizationId?: () => string | null
+  private readonly onScopeEpochChanged?: (epoch: TelemetryScopeEpochSnapshot) => void
   private dbPromise: Promise<IDBDatabase> | null = null
   private lastExcludedScanSeq = 0
-  private cachedEnrollmentScope: { organizationId?: string; enrollmentGeneration?: number } | null = null
+  private cachedEnrollmentScope: { organizationId?: string; enrollmentGeneration?: number; scopeRef?: string } | null = null
   private orgSwitchInProgress = false
   private lastOrgSwitchAtMs = 0
+  private actorEpoch = 1
+  private authoritativeScopeHydrated = false
 
   constructor(options: OutboxStoreOptions = {}) {
     this.factory = options.indexedDB ?? (typeof globalThis.indexedDB !== 'undefined' ? globalThis.indexedDB : undefined)
@@ -287,6 +305,7 @@ export class TelemetryOutboxStore {
     this.release = options.release ?? {}
     this.getCatalogRef = options.getCatalogRef
     this.getOrganizationId = options.getOrganizationId
+    this.onScopeEpochChanged = options.onScopeEpochChanged
   }
 
   get isAvailable(): boolean {
@@ -378,14 +397,99 @@ export class TelemetryOutboxStore {
     }
   }
 
+  private emitScopeEpochChanged(): void {
+    const scopeRef = this.cachedEnrollmentScope?.scopeRef
+    if (!scopeRef || !this.onScopeEpochChanged) return
+    try {
+      this.onScopeEpochChanged({
+        scopeRef,
+        enrollmentGeneration: this.cachedEnrollmentScope?.enrollmentGeneration ?? 1,
+        switching: this.orgSwitchInProgress,
+        actorEpoch: this.actorEpoch,
+      })
+    } catch {
+      // Never break store operations when scope observer fails.
+    }
+  }
+
   beginOrgSwitch(): void {
     this.orgSwitchInProgress = true
-    this.lastOrgSwitchAtMs = this.now()
+    this.lastOrgSwitchAtMs = Math.max(this.lastOrgSwitchAtMs, this.now())
     bumpOrgSwitchEpoch()
+    this.emitScopeEpochChanged()
   }
 
   getLastOrgSwitchAtMs(): number {
     return this.lastOrgSwitchAtMs
+  }
+
+  isAuthoritativeScopeHydrated(): boolean {
+    return this.authoritativeScopeHydrated
+  }
+
+  getAuthoritativeScopeSnapshot(): AuthoritativeEnrollmentScope | null {
+    if (!this.authoritativeScopeHydrated || !this.cachedEnrollmentScope?.scopeRef) return null
+    const organizationId = this.cachedEnrollmentScope.organizationId ?? this.getOrganizationId?.() ?? undefined
+    return {
+      ...(organizationId ? { organizationId } : {}),
+      enrollmentGeneration: this.cachedEnrollmentScope.enrollmentGeneration ?? 1,
+      scopeRef: this.cachedEnrollmentScope.scopeRef,
+      lastOrgSwitchAtMs: this.lastOrgSwitchAtMs,
+      switching: this.orgSwitchInProgress,
+      actorEpoch: this.actorEpoch,
+    }
+  }
+
+  async hydrateAuthoritativeScope(): Promise<AuthoritativeEnrollmentScope> {
+    const inst = await this.getOrCreateInstallation()
+    const snap = this.getAuthoritativeScopeSnapshot()
+    if (snap) return snap
+    const fallbackScopeRef = inst.scopeRef || randomScopeRef()
+    const organizationId = inst.organizationId ?? this.getOrganizationId?.() ?? undefined
+    return {
+      ...(organizationId ? { organizationId } : {}),
+      enrollmentGeneration: inst.enrollmentGeneration ?? 1,
+      scopeRef: fallbackScopeRef,
+      lastOrgSwitchAtMs: this.lastOrgSwitchAtMs,
+      switching: this.orgSwitchInProgress,
+      actorEpoch: this.actorEpoch,
+    }
+  }
+
+  async bumpActorEpoch(): Promise<number> {
+    this.actorEpoch += 1
+    this.emitScopeEpochChanged()
+    const db = await this.open()
+    const tx = db.transaction([STORE_INSTALLATIONS], 'readwrite')
+    const store = tx.objectStore(STORE_INSTALLATIONS)
+    const nowMs = this.now()
+    const existing = await reqPromise(store.get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    const next: InstallationRecord = existing
+      ? {
+          ...existing,
+          scopeRef: existing.scopeRef || randomScopeRef(),
+          enrollmentGeneration: existing.enrollmentGeneration ?? 1,
+          lastOrgSwitchAtMs: Math.max(this.lastOrgSwitchAtMs, existing.lastOrgSwitchAtMs ?? 0),
+          actorEpoch: Math.max(this.actorEpoch, (existing.actorEpoch ?? 1) + 1),
+        }
+      : {
+          id: 'singleton',
+          installationId: randomUuid(),
+          createdAtMs: nowMs,
+          nextSequence: 1,
+          extensionVersion: this.release.extensionVersion ?? 'unknown',
+          compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
+          enrolled: false,
+          enrollmentGeneration: 1,
+          scopeRef: randomScopeRef(),
+          lastOrgSwitchAtMs: this.lastOrgSwitchAtMs,
+          actorEpoch: this.actorEpoch,
+        }
+    store.put(next)
+    await txDone(tx)
+    this.rememberInstallationScope(next)
+    this.emitScopeEpochChanged()
+    return this.actorEpoch
   }
 
   getActiveEnrollmentScope(): EnrollmentScopeSnapshot | null {
@@ -397,6 +501,7 @@ export class TelemetryOutboxStore {
         ...(this.cachedEnrollmentScope?.enrollmentGeneration !== undefined
           ? { enrollmentGeneration: this.cachedEnrollmentScope.enrollmentGeneration }
           : {}),
+        ...(this.cachedEnrollmentScope?.scopeRef ? { scopeRef: this.cachedEnrollmentScope.scopeRef } : {}),
       }
     }
     if (this.cachedEnrollmentScope) {
@@ -412,6 +517,7 @@ export class TelemetryOutboxStore {
         ...(this.cachedEnrollmentScope.enrollmentGeneration !== undefined
           ? { enrollmentGeneration: this.cachedEnrollmentScope.enrollmentGeneration }
           : {}),
+        ...(this.cachedEnrollmentScope.scopeRef ? { scopeRef: this.cachedEnrollmentScope.scopeRef } : {}),
       }
     }
     if (liveOrg) {
@@ -424,7 +530,11 @@ export class TelemetryOutboxStore {
     this.cachedEnrollmentScope = {
       ...(inst.organizationId ? { organizationId: inst.organizationId } : {}),
       enrollmentGeneration: inst.enrollmentGeneration ?? 1,
+      ...(inst.scopeRef ? { scopeRef: inst.scopeRef } : {}),
     }
+    this.lastOrgSwitchAtMs = Math.max(this.lastOrgSwitchAtMs, inst.lastOrgSwitchAtMs ?? 0)
+    this.actorEpoch = Math.max(this.actorEpoch, inst.actorEpoch ?? 1)
+    this.authoritativeScopeHydrated = Boolean(inst.scopeRef)
   }
 
   private checkEnrollmentScopeMismatch(
@@ -439,6 +549,9 @@ export class TelemetryOutboxStore {
     const reason = activeOrg ? `org_changed:${activeOrg}` : 'enrollment_generation_superseded'
 
     if (this.orgSwitchInProgress || incomingScope?.switching === true) {
+      return { mismatch: true, frozenOrg, frozenGen, reason }
+    }
+    if (incomingScope?.scopeRef && inst.scopeRef && incomingScope.scopeRef !== inst.scopeRef) {
       return { mismatch: true, frozenOrg, frozenGen, reason }
     }
     if (
@@ -468,8 +581,29 @@ export class TelemetryOutboxStore {
     const store = tx.objectStore(STORE_INSTALLATIONS)
     const existing = await reqPromise(store.get('singleton') as IDBRequest<InstallationRecord | undefined>)
     if (existing) {
+      let mutated = false
+      if (!existing.scopeRef) {
+        existing.scopeRef = randomScopeRef()
+        mutated = true
+      }
+      if (existing.enrollmentGeneration === undefined) {
+        existing.enrollmentGeneration = 1
+        mutated = true
+      }
+      if (existing.actorEpoch === undefined) {
+        existing.actorEpoch = this.actorEpoch
+        mutated = true
+      }
+      if (existing.lastOrgSwitchAtMs === undefined) {
+        existing.lastOrgSwitchAtMs = 0
+        mutated = true
+      }
+      if (mutated) {
+        store.put(existing)
+      }
       this.rememberInstallationScope(existing)
       await txDone(tx)
+      this.emitScopeEpochChanged()
       return existing
     }
     const created: InstallationRecord = {
@@ -480,10 +614,15 @@ export class TelemetryOutboxStore {
       extensionVersion: this.release.extensionVersion ?? 'unknown',
       compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
       enrolled: false,
+      enrollmentGeneration: 1,
+      scopeRef: randomScopeRef(),
+      lastOrgSwitchAtMs: 0,
+      actorEpoch: 1,
     }
     store.put(created)
     this.rememberInstallationScope(created)
     await txDone(tx)
+    this.emitScopeEpochChanged()
     return created
   }
 
@@ -556,7 +695,15 @@ export class TelemetryOutboxStore {
         extensionVersion: this.release.extensionVersion ?? 'unknown',
         compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
         enrolled: false,
+        enrollmentGeneration: 1,
+        scopeRef: randomScopeRef(),
+        lastOrgSwitchAtMs: 0,
+        actorEpoch: this.actorEpoch,
       }
+    } else {
+      if (!inst.scopeRef) inst.scopeRef = randomScopeRef()
+      if (inst.enrollmentGeneration === undefined) inst.enrollmentGeneration = 1
+      if (inst.actorEpoch === undefined) inst.actorEpoch = this.actorEpoch
     }
     const sequence = inst.nextSequence
     inst.nextSequence = sequence + 1
@@ -778,7 +925,15 @@ export class TelemetryOutboxStore {
         extensionVersion: this.release.extensionVersion ?? 'unknown',
         compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
         enrolled: false,
+        enrollmentGeneration: 1,
+        scopeRef: randomScopeRef(),
+        lastOrgSwitchAtMs: 0,
+        actorEpoch: this.actorEpoch,
       }
+    } else {
+      if (!inst.scopeRef) inst.scopeRef = randomScopeRef()
+      if (inst.enrollmentGeneration === undefined) inst.enrollmentGeneration = 1
+      if (inst.actorEpoch === undefined) inst.actorEpoch = this.actorEpoch
     }
 
     const fallbackBinding = captureFallbackBinding(this.getCatalogRef, this.release.extensionVersion, nowMs)
@@ -979,27 +1134,42 @@ export class TelemetryOutboxStore {
     const instStore = tx.objectStore(STORE_INSTALLATIONS)
     const nowMs = this.now()
     const existing = await reqPromise(instStore.get('singleton') as IDBRequest<InstallationRecord | undefined>)
-    const next: InstallationRecord = existing
-      ? {
-          ...existing,
-          organizationId,
-          enrollmentGeneration: existing.enrollmentGeneration ?? 1,
-        }
-      : {
-          id: 'singleton',
-          installationId: randomUuid(),
-          createdAtMs: nowMs,
-          nextSequence: 1,
-          extensionVersion: this.release.extensionVersion ?? 'unknown',
-          compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
-          enrolled: true,
-          organizationId,
-          enrollmentGeneration: 1,
-        }
+    let next: InstallationRecord
+    if (existing) {
+      const orgChanged = Boolean(existing.organizationId && existing.organizationId !== organizationId)
+      next = {
+        ...existing,
+        organizationId,
+        enrollmentGeneration: orgChanged ? (existing.enrollmentGeneration ?? 1) + 1 : (existing.enrollmentGeneration ?? 1),
+        scopeRef: orgChanged ? randomScopeRef() : (existing.scopeRef || randomScopeRef()),
+        lastOrgSwitchAtMs: orgChanged
+          ? Math.max(nowMs, this.lastOrgSwitchAtMs, existing.lastOrgSwitchAtMs ?? 0)
+          : (existing.lastOrgSwitchAtMs ?? 0),
+        actorEpoch: orgChanged
+          ? Math.max(this.actorEpoch, existing.actorEpoch ?? 1) + 1
+          : Math.max(this.actorEpoch, existing.actorEpoch ?? 1),
+      }
+    } else {
+      next = {
+        id: 'singleton',
+        installationId: randomUuid(),
+        createdAtMs: nowMs,
+        nextSequence: 1,
+        extensionVersion: this.release.extensionVersion ?? 'unknown',
+        compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
+        enrolled: true,
+        organizationId,
+        enrollmentGeneration: 1,
+        scopeRef: randomScopeRef(),
+        lastOrgSwitchAtMs: 0,
+        actorEpoch: this.actorEpoch,
+      }
+    }
     instStore.put(next)
+    await txDone(tx)
     this.rememberInstallationScope(next)
     this.orgSwitchInProgress = false
-    await txDone(tx)
+    this.emitScopeEpochChanged()
   }
 
   /**
@@ -2322,11 +2492,11 @@ export class TelemetryOutboxStore {
     const nowMs = this.now()
     let quarantinedEvents = 0
 
-    // R8: Quarantine ALL previous-org records across pending, in_flight, AND acknowledged.
+    // R8 + O1->O2->O1: Quarantine ALL pre-existing non-quarantined records because the new
+    // enrollmentGeneration is strictly higher than every previous generation (even if returning to O1).
     const allEvents = await reqPromise(evStore.getAll() as IDBRequest<OutboxRecord[]>)
     for (const rec of allEvents ?? []) {
       if (rec.status === 'quarantined') continue
-      if (rec.organizationId === newOrganizationId) continue
       const updated: OutboxRecord = {
         ...rec,
         status: 'quarantined',
@@ -2382,11 +2552,18 @@ export class TelemetryOutboxStore {
     }
 
     const inst = await reqPromise(instStore.get('singleton') as IDBRequest<InstallationRecord | undefined>)
+    const nextGen = inst ? (inst.enrollmentGeneration ?? 1) + 1 : 2
+    const nextScopeRef = randomScopeRef()
+    const nextSwitchAtMs = Math.max(nowMs, this.lastOrgSwitchAtMs, inst?.lastOrgSwitchAtMs ?? 0)
+    const nextActorEpoch = Math.max(this.actorEpoch, inst?.actorEpoch ?? 1) + 1
     const nextInst: InstallationRecord = inst
       ? {
           ...inst,
           organizationId: newOrganizationId,
-          enrollmentGeneration: (inst.enrollmentGeneration ?? 1) + 1,
+          enrollmentGeneration: nextGen,
+          scopeRef: nextScopeRef,
+          lastOrgSwitchAtMs: nextSwitchAtMs,
+          actorEpoch: nextActorEpoch,
         }
       : {
           id: 'singleton',
@@ -2397,14 +2574,20 @@ export class TelemetryOutboxStore {
           compatibilityTarget: this.release.compatibilityTarget ?? 'chrome114+',
           enrolled: true,
           organizationId: newOrganizationId,
-          enrollmentGeneration: 2,
+          enrollmentGeneration: nextGen,
+          scopeRef: nextScopeRef,
+          lastOrgSwitchAtMs: nextSwitchAtMs,
+          actorEpoch: nextActorEpoch,
         }
     instStore.put(nextInst)
 
     await txDone(tx)
+    this.lastOrgSwitchAtMs = nextSwitchAtMs
+    this.actorEpoch = nextActorEpoch
     this.rememberInstallationScope(nextInst)
     this.orgSwitchInProgress = false
     this.lastExcludedScanSeq = 0
+    this.emitScopeEpochChanged()
     return { quarantinedEvents, clearedBindings: bindings.length }
   }
 }

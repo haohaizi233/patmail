@@ -163,4 +163,5 @@ export const DEFAULT_RUNTIME_POLICY: Readonly<TelemetryPolicyV1> = Object.freeze
   activeDiagnostic: null,
 })
 
-export const TELEMETRY_POLICY_STORAGE_KEY = 'patmail_telemetry_policy_v1'
+export { TELEMETRY_POLICY_STORAGE_KEY } from '../contracts/storage-keys'
+

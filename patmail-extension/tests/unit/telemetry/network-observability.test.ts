@@ -38,6 +38,11 @@ import {
 } from '../../../src/telemetry'
 import { createTelemetryWorkflowObserver } from '../../../src/telemetry/lifecycle/observer'
 import { installContentNetworkRelay } from '../../../src/telemetry/network/fetch-observer-content'
+import {
+  TELEMETRY_CONFIG_STORAGE_KEY,
+  TELEMETRY_POLICY_STORAGE_KEY,
+  TELEMETRY_SCOPE_EPOCH_STORAGE_KEY,
+} from '../../../src/telemetry/contracts/storage-keys'
 import { bumpOrgSwitchEpoch } from '../../../src/telemetry/core/initiation-snapshot'
 
 describe('network observability normalizer', () => {
@@ -314,6 +319,27 @@ describe('fetch observer bypass & page-world collector deduplication', () => {
     const g = globalThis as Record<string, unknown>
     globalThis.fetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
     g.chrome = {
+      storage: {
+        local: {
+          get: (_keys: unknown, cb: (items: Record<string, unknown>) => void) => {
+            cb({
+              [TELEMETRY_CONFIG_STORAGE_KEY]: { enabled: true, collectionEnabled: true },
+              [TELEMETRY_POLICY_STORAGE_KEY]: { collection: { enabled: true, networkRequests: { enabled: true } } },
+              [TELEMETRY_SCOPE_EPOCH_STORAGE_KEY]: {
+                scopeRef: 'sr_test_p04',
+                enrollmentGeneration: 1,
+                switching: false,
+                actorEpoch: 1,
+                policyReady: true,
+                policyNetworkEnabled: true,
+              },
+            })
+          },
+        },
+        onChanged: {
+          addListener: () => undefined,
+        },
+      },
       runtime: {
         sendMessage: (msg: { records?: Array<{ url: string; transport: string }> }) => {
           if (msg.records) sent.push({ records: msg.records })

@@ -1,7 +1,13 @@
 import {
+  TELEMETRY_CONFIG_STORAGE_KEY,
+  TELEMETRY_CREDENTIAL_STORAGE_KEY,
+} from '../contracts/storage-keys'
+import {
   DEFAULT_TELEMETRY_SYNC_POLICY,
   type TelemetrySyncPolicy,
 } from '../contracts/events'
+
+export { TELEMETRY_CONFIG_STORAGE_KEY, TELEMETRY_CREDENTIAL_STORAGE_KEY }
 
 export type EnrollmentStatus =
   | 'unenrolled'
@@ -29,8 +35,6 @@ export interface TelemetryInstallationConfig {
   lastUpdatedAt: string
 }
 
-export const TELEMETRY_CONFIG_STORAGE_KEY = 'patmail_telemetry_config_v1'
-export const TELEMETRY_CREDENTIAL_STORAGE_KEY = 'patmail_telemetry_cred_v1'
 /**
  * Never hardcode a public plaintext HTTP telemetry server URL in production builds (R03).
  * Configure an HTTPS endpoint via build-time VITE_TELEMETRY_SERVER_URL, deployment policy, or extension settings.
