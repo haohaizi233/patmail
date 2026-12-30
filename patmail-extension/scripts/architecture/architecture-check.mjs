@@ -10,7 +10,16 @@ import { EXTENSION_ROOT, REPO_ROOT } from '../shared/paths.mjs'
  *
  * 检查十一项核心架构规则（A-K，支持历史例外棘轮控制，严禁新增违规、未解析内部依赖与新增循环依赖）。
  */
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -243,7 +252,12 @@ function resolveImportTarget(fromFile, specifier, srcRoot, tsAliases = [], bound
     }
     if (clean === rule.prefix) {
       for (const entry of rule.targets) {
-        const resolved = resolveCandidateFile(resolve(entry.baseUrl, entry.target), srcRoot, boundaryRoot, allowedRelSet)
+        const resolved = resolveCandidateFile(
+          resolve(entry.baseUrl, entry.target),
+          srcRoot,
+          boundaryRoot,
+          allowedRelSet,
+        )
         if (resolved) return { internalSpecifier: true, target: resolved }
       }
       return { internalSpecifier: true, target: null }
@@ -338,7 +352,14 @@ function scanScriptAst(
   }
 
   const addEdge = (specifier, kind, isTypeOnly, node) => {
-    const { internalSpecifier, target } = resolveImportTarget(file, specifier, srcRoot, tsAliases, boundaryRoot, allowedRelSet)
+    const { internalSpecifier, target } = resolveImportTarget(
+      file,
+      specifier,
+      srcRoot,
+      tsAliases,
+      boundaryRoot,
+      allowedRelSet,
+    )
     const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf))
     const resolvedLine = line + 1 + lineOffset
     if (internalSpecifier && !target) {
