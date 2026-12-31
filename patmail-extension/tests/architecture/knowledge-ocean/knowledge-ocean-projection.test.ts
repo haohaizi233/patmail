@@ -308,6 +308,44 @@ describe('Phase 14.1 Milestone A — Projection Contract & Browser Isolation', (
     expect(hl2.conditionalLinkIds).toContain('dlink:dependency:workflow:W2->parser:src/shared.ts#P')
     // Reverse lock on R1 only hits W1
     expect(deriveHighlight(crossProj, { lockedAssetId: 'rule:src/only1.ts#R1' }).reverseWorkflowIds).toEqual(['workflow:W1'])
+
+    // Phase 14.1-R: maxAlternatives slicing preserves complete workflowIds reachability & excludes tentative edges from credible reuse
+    const buildFanIn = (wfCount: number, lastGrade: 'confirmed' | 'candidate' | 'unresolved', cap: number) => {
+      const fNodes: OceanNode[] = [
+        { id: 'parser:src/shared.ts#parse', kind: 'parser', label: 'parse', provenance: 'static-ast', evidenceIds: [ev[0].id] },
+        { id: 'rule:src/r.ts#rule', kind: 'rule', label: 'rule', provenance: 'static-ast', evidenceIds: [ev[0].id] },
+      ]
+      const fEdges: OceanEdge[] = [
+        { id: 'edge:calls:p->r', from: 'parser:src/shared.ts#parse', to: 'rule:src/r.ts#rule', kind: 'calls', basis: 'static-ast', resolution: 'confirmed', evidenceIds: [ev[0].id] },
+      ]
+      for (let i = 1; i <= wfCount; i += 1) {
+        const bare = `wfFan${i}`
+        const wfId = `workflow:${bare}`
+        const entryId = `entry:${bare}`
+        const modId = `module:src/fan${i}.ts`
+        fNodes.push(
+          { id: wfId, kind: 'workflow', label: bare, provenance: 'registry', evidenceIds: [ev[0].id], workflowId: bare, categoryId: 'demo' },
+          { id: entryId, kind: 'entry', label: bare, provenance: 'registry', evidenceIds: [ev[0].id], workflowId: bare },
+          { id: modId, kind: 'module', label: modId, provenance: 'static-ast', evidenceIds: [ev[0].id] },
+        )
+        fEdges.push(
+          { id: `edge:opensEntry:${wfId}->${entryId}`, from: wfId, to: entryId, kind: 'opensEntry', basis: 'registry', resolution: 'confirmed', evidenceIds: [ev[0].id] },
+          { id: `edge:loads:${entryId}->${modId}`, from: entryId, to: modId, kind: 'loads', basis: 'entry-binding', resolution: 'confirmed', evidenceIds: [ev[0].id] },
+          { id: `edge:calls:${modId}->p`, from: modId, to: 'parser:src/shared.ts#parse', kind: 'calls', basis: 'static-ast', resolution: i === wfCount ? lastGrade : 'confirmed', evidenceIds: [ev[0].id] },
+        )
+      }
+      return buildProjection({ graph: { nodes: fNodes, edges: fEdges }, evidence: ev }, { view: 'business', depth: 5, visitLimit: 300, maxAlternatives: cap })
+    }
+    const fan5Cap4 = buildFanIn(5, 'confirmed', 4)
+    expect(deriveHighlight(fan5Cap4, { heldWorkflowId: 'workflow:wfFan5' }).activeNodeIds).toContain('rule:src/r.ts#rule')
+    const fan2Cap1 = buildFanIn(2, 'confirmed', 1)
+    expect(deriveHighlight(fan2Cap1, { heldWorkflowId: 'workflow:wfFan2' }).activeNodeIds).toContain('rule:src/r.ts#rule')
+    for (const grade of ['candidate', 'unresolved'] as const) {
+      const tent = buildFanIn(2, grade, 4)
+      expect(tent.assetIndex['parser:src/shared.ts#parse']?.reverseWorkflowIds).toEqual(['workflow:wfFan1'])
+      expect(tent.assetIndex['parser:src/shared.ts#parse']?.isSharedWithinKnownScope).toBe(false)
+      expect(deriveHighlight(tent, { heldWorkflowId: 'workflow:wfFan2' }).activeNodeIds).not.toContain('rule:src/r.ts#rule')
+    }
   })
 
   it('A08: distinguishes depthReached, visitLimitTruncated, and alternativesTruncated with 0 dangling links and expands out-of-budget path', async () => {

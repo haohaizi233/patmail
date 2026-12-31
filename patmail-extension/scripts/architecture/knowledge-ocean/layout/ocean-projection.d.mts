@@ -229,6 +229,22 @@ export function expandOutOfBudgetPath(
   resolution: OceanResolution
 }
 
+export function computeProjectionDigest(projection: Pick<
+  OceanProjection,
+  | 'schemaVersion'
+  | 'algorithmVersion'
+  | 'config'
+  | 'categories'
+  | 'visibleNodes'
+  | 'displayLinks'
+  | 'unverifiedLinks'
+  | 'membershipLinks'
+  | 'unboundCapabilities'
+  | 'legacyMigrations'
+  | 'workflowSummaries'
+  | 'stats'
+>): string
+
 export function buildProjection(
   input: ProjectionSnapshotInput,
   options?: Partial<ProjectionConfig>,

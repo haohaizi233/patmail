@@ -107,6 +107,7 @@ export function createOceanSelectors(graph, evidence = []) {
     const depth = Math.max(1, options.depth ?? 5)
     const limit = Math.max(1, options.limit ?? 300)
     const includeTypeOnly = options.includeTypeOnly === true
+    const credibleOnly = options.credibleOnly === true
 
     if (!nodesById.has(rootId)) {
       return {
@@ -137,6 +138,7 @@ export function createOceanSelectors(graph, evidence = []) {
       for (const edge of outgoing) {
         const isDirectMetric = edge.kind === 'measuredBy' && current.id === rootId
         if (!isDirectMetric && !isTraversableDependencyEdge(edge, includeTypeOnly)) continue
+        if (credibleOnly && (edge.resolution === 'candidate' || edge.resolution === 'unresolved')) continue
         if (visited.has(edge.to)) {
           collectedEdges.set(edge.id, edge)
           continue
@@ -219,6 +221,7 @@ export function createOceanSelectors(graph, evidence = []) {
   function getImpact(assetId, options = {}) {
     const startId = resolveAssetId(assetId)
     const includeTypeOnly = options.includeTypeOnly === true
+    const credibleOnly = options.credibleOnly === true
     const limit = Math.max(1, options.limit ?? 500)
     const maxDepth = Math.max(1, options.maxDepth ?? 12)
 
@@ -233,7 +236,11 @@ export function createOceanSelectors(graph, evidence = []) {
       }
     }
 
-    const directIncoming = (inEdges.get(startId) ?? []).filter(e => isTraversableDependencyEdge(e, includeTypeOnly))
+    const directIncoming = (inEdges.get(startId) ?? []).filter(
+      e =>
+        isTraversableDependencyEdge(e, includeTypeOnly) &&
+        (!credibleOnly || (e.resolution !== 'candidate' && e.resolution !== 'unresolved')),
+    )
     const directCount = new Set(directIncoming.map(e => e.from)).size
 
     const visited = new Set([startId])
@@ -253,6 +260,7 @@ export function createOceanSelectors(graph, evidence = []) {
       const incoming = inEdges.get(current.id) ?? []
       for (const edge of incoming) {
         if (!isTraversableDependencyEdge(edge, includeTypeOnly)) continue
+        if (credibleOnly && (edge.resolution === 'candidate' || edge.resolution === 'unresolved')) continue
         if (visited.has(edge.from)) continue
         if (visited.size >= limit) {
           truncated = true
@@ -281,6 +289,7 @@ export function createOceanSelectors(graph, evidence = []) {
     const maxDepth = Math.max(1, options.maxDepth ?? 8)
     const maxPaths = Math.max(1, options.maxPaths ?? 5)
     const includeTypeOnly = options.includeTypeOnly === true
+    const credibleOnly = options.credibleOnly === true
 
     const paths = []
     let truncated = false
@@ -306,6 +315,7 @@ export function createOceanSelectors(graph, evidence = []) {
       const outgoing = outEdges.get(curr) ?? []
       for (const edge of outgoing) {
         if (!isTraversableDependencyEdge(edge, includeTypeOnly)) continue
+        if (credibleOnly && (edge.resolution === 'candidate' || edge.resolution === 'unresolved')) continue
         if (seen.has(edge.to)) continue
         seen.add(edge.to)
         pathNodes.push(edge.to)

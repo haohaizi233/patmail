@@ -270,6 +270,34 @@ export function expandOutOfBudgetPath(input, workflowId, targetAssetId, options 
   }
 }
 
+export function computeProjectionDigest(projection) {
+  const corePayload = {
+    schemaVersion: projection.schemaVersion,
+    algorithmVersion: projection.algorithmVersion,
+    config: projection.config,
+    categories: projection.categories,
+    visibleNodes: (projection.visibleNodes ?? []).map(n => ({ id: n.id, kind: n.kind, categoryId: n.categoryId })),
+    displayLinks: projection.displayLinks ?? [],
+    unverifiedLinks: projection.unverifiedLinks ?? [],
+    membershipLinks: projection.membershipLinks ?? [],
+    unboundCapabilities: projection.unboundCapabilities ?? [],
+    legacyMigrations: projection.legacyMigrations ?? [],
+    workflowSummaries: (projection.workflowSummaries ?? []).map(w => ({
+      workflowId: w.workflowId,
+      categoryId: w.categoryId,
+      visibleTargetCount: w.visibleTargetCount,
+      validPathTargets: w.validPathTargets,
+      metricCount: w.metricCount,
+      conditionalPathCount: w.conditionalPathCount,
+      depthReached: w.depthReached,
+      visitLimitTruncated: w.visitLimitTruncated,
+      fullGraphExplored: w.fullGraphExplored,
+    })),
+    stats: projection.stats,
+  }
+  return sha256HexPure(canonicalJson(corePayload))
+}
+
 export function buildProjection(input, options = {}) {
   const norm = validateAndNormalizeSnapshot(input)
   const cfg = normalizeConfig(options)
@@ -311,6 +339,7 @@ export function buildProjection(input, options = {}) {
 
   const forwardAdj = new Map()
   for (const edge of norm.edges) {
+    if (edge.resolution === 'candidate' || edge.resolution === 'unresolved') continue
     if (isTraversableDependencyEdge(edge, cfg.includeTypeOnly)) {
       inDegreeByNode.set(edge.to, (inDegreeByNode.get(edge.to) ?? 0) + 1)
       let list = forwardAdj.get(edge.from)
@@ -373,6 +402,7 @@ export function buildProjection(input, options = {}) {
       depth: cfg.depth,
       limit: cfg.visitLimit,
       includeTypeOnly: cfg.includeTypeOnly,
+      credibleOnly: true,
     })
     const visibleSet = new Set(focus.nodeIds)
     const wfCat = workflowCategoryMap.get(wf.id) ?? 'uncategorized'
@@ -408,6 +438,7 @@ export function buildProjection(input, options = {}) {
           maxDepth: cfg.depth,
           maxPaths: 1,
           includeTypeOnly: cfg.includeTypeOnly,
+          credibleOnly: true,
         })
         if (exp.paths[0]) {
           rawEdgeIds = exp.paths[0].edges.map(e => e.id)
@@ -570,13 +601,11 @@ export function buildProjection(input, options = {}) {
     })
   }
 
-  // Also include candidate/unresolved edges touching visible nodes (strictly separated into unverifiedLinks!)
+  // Record candidate/unresolved edges strictly into unverifiedLinks (never into displayLinks or credible reuse)
   for (const edge of norm.edges) {
     if (edge.resolution !== 'candidate' && edge.resolution !== 'unresolved') continue
     if (!isTraversableDependencyEdge(edge, cfg.includeTypeOnly)) continue
-    if (visibleNodeMap.has(edge.to) && (visibleNodeMap.has(edge.from) || norm.nodesById.has(edge.from))) {
-      const targetNode = norm.nodesById.get(edge.to)
-      if (targetNode) addVisibleNode(targetNode)
+    if (norm.nodesById.has(edge.from) && norm.nodesById.has(edge.to)) {
       addProof(unverifiedLinkBuckets, edge.from, 'dependency', edge.to, {
         workflowId: norm.nodesById.get(edge.from)?.kind === 'workflow' ? edge.from : '',
         sourceEdgeIds: [edge.id],
@@ -606,7 +635,13 @@ export function buildProjection(input, options = {}) {
   const unboundCapabilities = []
   for (const node of norm.nodes) {
     if (node.kind === 'capability') {
-      const hasBoundWorkflow = norm.edges.some(e => e.to === node.id && isTraversableDependencyEdge(e, cfg.includeTypeOnly))
+      const hasBoundWorkflow = norm.edges.some(
+        e =>
+          e.to === node.id &&
+          e.resolution !== 'candidate' &&
+          e.resolution !== 'unresolved' &&
+          isTraversableDependencyEdge(e, cfg.includeTypeOnly),
+      )
       if (!hasBoundWorkflow) {
         unboundCapabilities.push(node.id)
         addVisibleNode(node)
@@ -649,8 +684,9 @@ export function buildProjection(input, options = {}) {
       const truncated = sortedProofs.length > cfg.maxAlternatives
       if (truncated) alternativesTruncatedCount += 1
       const kept = sortedProofs.slice(0, cfg.maxAlternatives)
-      const worstGrade = worstResolution(kept.map(p => p.resolution))
-      const workflowIds = [...new Set(kept.map(p => p.workflowId).filter(Boolean))].sort(compareStable)
+      // Preserve complete workflow reachability & worst resolution across ALL proofs before slicing UI alternatives
+      const worstGrade = worstResolution(sortedProofs.map(p => p.resolution))
+      const workflowIds = [...new Set(sortedProofs.map(p => p.workflowId).filter(Boolean))].sort(compareStable)
       out.push({
         id: bucket.id,
         source: bucket.source,
@@ -708,6 +744,7 @@ export function buildProjection(input, options = {}) {
         ? { workflows: [], directCount: 0, transitiveWorkflowCount: 0, truncated: false }
         : selectors.getImpact(node.id, {
             includeTypeOnly: cfg.includeTypeOnly,
+            credibleOnly: true,
             limit: maxImpactLimit,
             maxDepth: maxImpactLimit,
           })
@@ -727,6 +764,7 @@ export function buildProjection(input, options = {}) {
           maxDepth: Math.max(12, cfg.depth * 2),
           maxPaths: 1,
           includeTypeOnly: cfg.includeTypeOnly,
+          credibleOnly: true,
         })
         const first = explained.paths[0]
         if (first && first.edges.length > 0) {
@@ -835,31 +873,20 @@ export function buildProjection(input, options = {}) {
     sortedOutOfBudgetPaths[key] = outOfBudgetPaths[key]
   }
 
-  const corePayload = {
+  const projectionDigest = computeProjectionDigest({
     schemaVersion: LAYOUT_SCHEMA_VERSION,
     algorithmVersion: LAYOUT_ALGORITHM_VERSION,
     config: cfg,
     categories,
-    visibleNodes: visibleNodes.map(n => ({ id: n.id, kind: n.kind, categoryId: n.categoryId })),
+    visibleNodes,
     displayLinks,
     unverifiedLinks,
     membershipLinks,
     unboundCapabilities,
     legacyMigrations,
-    workflowSummaries: workflowSummaries.map(w => ({
-      workflowId: w.workflowId,
-      categoryId: w.categoryId,
-      visibleTargetCount: w.visibleTargetCount,
-      validPathTargets: w.validPathTargets,
-      metricCount: w.metricCount,
-      conditionalPathCount: w.conditionalPathCount,
-      depthReached: w.depthReached,
-      visitLimitTruncated: w.visitLimitTruncated,
-      fullGraphExplored: w.fullGraphExplored,
-    })),
+    workflowSummaries,
     stats,
-  }
-  const projectionDigest = sha256HexPure(canonicalJson(corePayload))
+  })
 
   return {
     schemaVersion: LAYOUT_SCHEMA_VERSION,
@@ -1000,12 +1027,15 @@ export function deriveHighlight(projection, interaction = {}, options = {}) {
       const wfProofs = link.proofs.filter(p => p.workflowId === focusId)
       const wfGrade = wfProofs.length > 0 ? worstResolution(wfProofs.map(p => p.resolution)) : link.resolution
       if (wfGrade === 'conditional') conditionalLinkIds.push(link.id)
-    } else if (link.resolution === 'conditional') {
-      conditionalLinkIds.push(link.id)
-    }
-    for (const proof of link.proofs) {
-      if (direction === 'forward' && proof.workflowId && proof.workflowId !== focusId) continue
-      for (const eid of proof.evidenceIds) evSet.add(eid)
+      const evSource = wfProofs.length > 0 ? wfProofs : link.proofs.slice(0, 1)
+      for (const proof of evSource) {
+        for (const eid of proof.evidenceIds) evSet.add(eid)
+      }
+    } else {
+      if (link.resolution === 'conditional') conditionalLinkIds.push(link.id)
+      for (const proof of link.proofs) {
+        for (const eid of proof.evidenceIds) evSet.add(eid)
+      }
     }
   }
 

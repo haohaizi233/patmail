@@ -40,16 +40,16 @@ export interface OceanSelectors {
   ): { rootId: string; nodes: Array<{ id: string; distance: number }>; edges: OceanEdge[]; truncated: boolean }
   getWorkflowFocus(
     workflowId: string,
-    options?: { view?: 'business' | 'engineering'; depth?: number; limit?: number; includeTypeOnly?: boolean },
+    options?: { view?: 'business' | 'engineering'; depth?: number; limit?: number; includeTypeOnly?: boolean; credibleOnly?: boolean },
   ): WorkflowFocusResult
   getImpact(
     assetId: string,
-    options?: { includeTypeOnly?: boolean; limit?: number; maxDepth?: number },
+    options?: { includeTypeOnly?: boolean; limit?: number; maxDepth?: number; credibleOnly?: boolean },
   ): ImpactResult
   explainPath(
     fromId: string,
     toId: string,
-    options?: { maxDepth?: number; maxPaths?: number; includeTypeOnly?: boolean },
+    options?: { maxDepth?: number; maxPaths?: number; includeTypeOnly?: boolean; credibleOnly?: boolean },
   ): ExplainPathResult
 }
 
