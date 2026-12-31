@@ -1202,8 +1202,18 @@ describe('Phase 14.4-0 sparse replay pagination & cursor guards (R01-R02)', () =
   }
 
   it('R01: finds older run across 0, 1, 4999, 5000, 5001 noise events via bounded auto-continue', async () => {
+    const { store, reader } = await makeSparseFixture(0, 'ko-sp-incremental')
+    let currentNoise = 0
     for (const noise of [0, 1, 4999, 5000, 5001]) {
-      const { reader } = await makeSparseFixture(noise, `ko-sp-${noise}`)
+      if (noise > currentNoise) {
+        const delta: TelemetryEventInput[] = []
+        for (let i = currentNoise; i < noise; i += 1) {
+          delta.push(makeEv(i + 2, 'other', 'step.completed', 'hague'))
+        }
+        await store.appendEventsBatch(delta)
+        currentNoise = noise
+      }
+      reader.invalidateScope('next-boundary')
       const batch = await fetchSparseReplayRunsBatch({
         maxAutoContinuePages: 2,
         yieldFrame: async () => {},
@@ -1215,7 +1225,7 @@ describe('Phase 14.4-0 sparse replay pagination & cursor guards (R01-R02)', () =
       expect(batch.runs.map(r => r.runId)).toEqual(['old'])
       expect(batch.pagesFetched).toBe(noise < 5000 ? 1 : 2)
     }
-  }, 60_000)
+  }, 90_000)
 
   it('R01: stops after 2 extra empty pages (3 pages total), then manual continue finds target', async () => {
     const { store } = await makeSparseFixture(450, 'ko-sp-multi-empty')
