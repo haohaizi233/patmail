@@ -96,6 +96,31 @@
 | CR-07 | 侧栏/证据抽屉/对比面板/标签后缀/1920×1080 工程视图回放覆盖补全 | `e8ea65c0` + `812e3354` | **PASS** |
 | CR-08 | 验收报告提交链与 CR 验证记录同步更新 | 本提交 | **PASS** |
 
+## 4.2 独立复验包（`PatMail-Phase14.3-d87e8d75-repro.zip`）CR-09 ~ CR-16 修复与验证汇总
+
+| 编号 | 问题描述 | 修复文件 | 状态 |
+| --- | --- | --- | --- |
+| CR-09 | `listAuthorizedRunEventsPage` 在 `afterSequence === snapshotMaxSeq`（精确 250 / 500 条）时触发 `IDBKeyRange.bound` DataError | `indexed-db.ts` | **PASS** |
+| CR-10 | `listAuthorizedRunEventsPage` / `listAuthorizedWorkflowRunsPage` `maxScanRecords` 边界 off-by-one 跳过边界匹配记录 | `indexed-db.ts` | **PASS** |
+| CR-11 | 交错运行的 `runId` 跨默认运行列表分页重复出现，或新 `TelemetryOutboxStore` 实例翻页重复 | `indexed-db.ts` | **PASS** |
+| CR-12 | `ocean-runtime-reader.ts` 预中止 `AbortSignal` 仍命中缓存，且跨页 `truncated` 误锁存 | `ocean-runtime-reader.ts` | **PASS** |
+| CR-13 | `business.item.*` 显式 `measurementVersion` 不匹配时错误回退到旧版本计量节点 | `ocean-runtime-timeline.mjs` / `ocean-domain-view.d.mts` | **PASS** |
+| CR-14 | 仅终态且无显式 `durationMs` 的运行伪造 `0ms` 耗时差；缺 `outcome` 的 `cancelled`/`interrupted`/`blocked`/`partially_completed` 误判为 `success` | `ocean-runtime-timeline.mjs` / `indexed-db.ts` | **PASS** |
+| CR-15 | 探索器空刷新 / 错误刷新保留旧选择、旧对比面板与旧高亮覆盖层，且支持自对比 | `KnowledgeOceanExplorer.vue` | **PASS** |
+| CR-16 | `A09` 与 `e2e-shards.test.ts` 超时加固及 `setup-playwright-chromium` `apt-get` dpkg 锁超时重试 | `knowledge-ocean-layout.test.ts` / `e2e-shards.test.ts` / `action.yml` | **PASS** |
+
+复验命令与最新结果（`patmail-extension/`）：
+
+- `qa143.test.ts`（原包独立复验，用完已移除）：**17/17 PASS**（1.59s，exit 0）。
+- `browser.mjs`（原包独立复验，Windows 适配 `path.sep` 后运行）：`after empty refresh` 清空 `selectedRunKey`/`compareRunKey`/`comparisonAvailable`/`observedNodeIds`/`failedNodeIds` 且 `old compare visible false` / `old TIMEOUT visible false`；`browser exact 250` 状态 `ready`/`authorized`/`runStatus: 'success'`/`external []`（exit 0）。
+- `pnpm build:ci` + `pnpm verify:dist` + `pnpm build:chrome108` + `pnpm verify:chrome108`：**exit 0**（509 个 JS 文件校验通过）。
+- `pnpm exec vitest run tests/unit/knowledge-ocean tests/unit/qa-reaccept.test.ts tests/integration/e2e-shards.test.ts`：**4 files / 39 tests PASS**（exit 0）。
+- `pnpm architecture:check`：**exit 0**（857 files, 2,745 edges, 0 cycles, 21/21 arch tests / 89/89 passed）。
+- `node scripts/ci/run-e2e.mjs knowledge-ocean-runtime-replay`（含空刷新清空断言与精确 250 边界断言）：**exit 0**（`coldEnterMs=1102.91 warmP50=2127.25 warmP95=6340.48 warmMax=9340.58 semP95=73.75 forbidden=0`）。
+- `$env:PATMAIL_BUILD_TARGET='chrome108'; $env:PATMAIL_CHROME108_COMPAT_SHIM='1'; node scripts/ci/run-e2e.mjs knowledge-ocean-runtime-replay`：**exit 0**（`coldEnterMs=1017.22 warmP50=2524.77 warmP95=3623.15 warmMax=4286.52 semP95=81.86 forbidden=0`）。
+- 二轮 CR 加固已覆盖：IDB `pruneAcknowledged` / soft-limit 裁剪 / 隔离恢复后清理 `replayRunsSeenAboveCache` 及空白 `outcome.status` trim 回退；探索器对比失败同步清 `replayCompareRunKey`、“加载更多”鉴权/冲突/禁用立即清空、追加分页去重、侧栏警告色分级；`setup-playwright-chromium` `timeout 240` + `DPkg::Lock::Timeout "90"` + `dpkg --configure -a` 重试；用例 H 绝对路径解耦与用例 J 空白 `outcome.status` 断言。
+- 遥测全量回归 `pnpm exec vitest run tests/unit/telemetry tests/integration/telemetry-e2e-runtime.test.ts`：**57 files / 331 tests PASS**（exit 0）。
+
 ## 5. 20 轮独立冷启动 / 热重进 / 语义交互性能实测（nearest-rank：`ceil(n×p)−1`）
 
 > **环境声明**：`win32 10.0.19045 x64` · Node `v26.13.0` · Chromium `159.0.8154.6` · `ANGLE (SwiftShader Device (Subzero))` **软件渲染**（不等同于真机 GPU 成绩）。原始 20 样本数组完整保存在 [phase14-3-perf-samples.json](file:///d:/Users/Administrator/Desktop/插件/docs/knowledge-ocean/acceptance/phase14-3-perf-samples.json)。

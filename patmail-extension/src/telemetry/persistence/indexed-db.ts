@@ -292,6 +292,7 @@ export class TelemetryOutboxStore {
   private readonly onScopeEpochChanged?: (epoch: TelemetryScopeEpochSnapshot) => void
   private dbPromise: Promise<IDBDatabase> | null = null
   private lastExcludedScanSeq = 0
+  private readonly replayRunsSeenAboveCache = new Map<string, Set<string>>()
   private cachedEnrollmentScope: { organizationId?: string; enrollmentGeneration?: number; scopeRef?: string } | null = null
   private orgSwitchInProgress = false
   private lastOrgSwitchAtMs = 0
@@ -394,6 +395,7 @@ export class TelemetryOutboxStore {
       db.close()
     } finally {
       this.dbPromise = null
+      this.replayRunsSeenAboveCache.clear()
     }
   }
 
@@ -1821,6 +1823,7 @@ export class TelemetryOutboxStore {
       }
     }
     await txDone(tx)
+    if (removed > 0) this.replayRunsSeenAboveCache.clear()
     return removed
   }
 
@@ -1948,6 +1951,7 @@ export class TelemetryOutboxStore {
       healthStore.put(curHealth)
     }
     await txDone(tx)
+    if (prunedAcknowledged > 0 || droppedDebug > 0) this.replayRunsSeenAboveCache.clear()
     return { prunedAcknowledged, droppedDebug, degraded }
   }
 
@@ -2054,6 +2058,7 @@ export class TelemetryOutboxStore {
     }
 
     await txDone(tx)
+    if (recovered > 0) this.replayRunsSeenAboveCache.clear()
     return { scanned, eligible, recovered, skippedBlocked, eventIds }
   }
 
@@ -2587,11 +2592,35 @@ export class TelemetryOutboxStore {
     this.rememberInstallationScope(nextInst)
     this.orgSwitchInProgress = false
     this.lastExcludedScanSeq = 0
+    this.replayRunsSeenAboveCache.clear()
     this.emitScopeEpochChanged()
     return { quarantinedEvents, clearedBindings: bindings.length }
   }
 
   // --- Phase 14.3 Read-Only Paginated Local Runtime Replay Queries ---
+
+  private static readonly TERMINAL_DEFAULT_STATUS_MAP: Record<string, TelemetryOutcome> = {
+    'workflow.completed': 'success',
+    'workflow.failed': 'failed',
+    'workflow.cancelled': 'cancelled',
+    'workflow.interrupted': 'interrupted',
+    'workflow.blocked': 'blocked',
+    'workflow.partially_completed': 'partial_success',
+  }
+
+  private static replayAuthScopeCacheKey(scope: ReplayAuthScope): string {
+    return `${scope.organizationId ?? ''}\u0000${scope.subjectRef}\u0000${scope.sourceSystemId ?? ''}\u0000${scope.bindingVersion ?? ''}`
+  }
+
+  private setReplayRunsSeenAboveCache(key: string, keys: Set<string>): void {
+    this.replayRunsSeenAboveCache.delete(key)
+    this.replayRunsSeenAboveCache.set(key, keys)
+    while (this.replayRunsSeenAboveCache.size > 64) {
+      const oldest = this.replayRunsSeenAboveCache.keys().next().value
+      if (oldest === undefined) break
+      this.replayRunsSeenAboveCache.delete(oldest)
+    }
+  }
 
   private isRecordAuthorizedForReplay(
     inst: InstallationRecord | undefined,
@@ -2662,19 +2691,78 @@ export class TelemetryOutboxStore {
         ? options.snapshotMaxSeq
         : Math.max(0, (inst?.nextSequence ?? 1) - 1)
 
+    if (options.cursorSeq !== undefined && options.cursorSeq <= 0) {
+      await txDone(tx)
+      return {
+        runs: [],
+        nextCursorSeq: 0,
+        snapshotMaxSeq,
+        done: true,
+        truncated: false,
+        scannedCount: 0,
+        dataGapDetected: Boolean(health?.dataGapDetected),
+        ...(health?.dataGapReason ? { dataGapReason: health.dataGapReason } : {}),
+        partiallyExpired: Boolean(health?.dataGapDetected),
+      }
+    }
+
+    const effectiveUpperCursor =
+      options.cursorSeq !== undefined && options.cursorSeq > 0
+        ? snapshotMaxSeq > 0 && options.cursorSeq > snapshotMaxSeq
+          ? snapshotMaxSeq + 1
+          : options.cursorSeq
+        : undefined
+    const cachePrefix = `${options.workflowId}\u0000${TelemetryOutboxStore.replayAuthScopeCacheKey(options.authScope)}\u0000${options.installationId ?? ''}\u0000${snapshotMaxSeq}`
+    const seenAboveCursor = new Set<string>()
+    if (effectiveUpperCursor !== undefined) {
+      const cached = this.replayRunsSeenAboveCache.get(`${cachePrefix}\u0000${effectiveUpperCursor}`)
+      if (cached) {
+        for (const k of cached) seenAboveCursor.add(k)
+      } else if (snapshotMaxSeq >= effectiveUpperCursor && typeof IDBKeyRange !== 'undefined') {
+        const preRange = IDBKeyRange.bound(effectiveUpperCursor, snapshotMaxSeq, false, false)
+        let preScanned = 0
+        await new Promise<void>((resolve, reject) => {
+          const preReq = index.openCursor(preRange, 'prev')
+          preReq.onerror = () => reject(preReq.error ?? new Error('replay_runs_pre_cursor_failed'))
+          preReq.onsuccess = () => {
+            const cursor = preReq.result
+            if (!cursor || preScanned >= maxScan) {
+              resolve()
+              return
+            }
+            preScanned += 1
+            const rec = cursor.value as OutboxRecord
+            const ev = rec.event
+            if (ev.workflow?.workflowId === options.workflowId && ev.eventType !== 'workflow.opened' && ev.workflow.runId) {
+              const termId = ev.installationId || rec.installationId || 'unknown-terminal'
+              if (
+                (!options.installationId || termId === options.installationId) &&
+                this.isRecordAuthorizedForReplay(inst, rec, options.authScope)
+              ) {
+                seenAboveCursor.add(`${ev.workflow.runId}\u0000${termId}`)
+              }
+            }
+            cursor.continue()
+          }
+        })
+      }
+    }
+
     let range: IDBKeyRange | undefined
     if (typeof IDBKeyRange !== 'undefined') {
-      if (options.cursorSeq !== undefined && options.cursorSeq > 0) {
-        const upperExclusive = snapshotMaxSeq > 0 && options.cursorSeq > snapshotMaxSeq ? false : true
-        range = IDBKeyRange.upperBound(upperExclusive ? options.cursorSeq : snapshotMaxSeq, upperExclusive)
+      if (effectiveUpperCursor !== undefined) {
+        range = IDBKeyRange.upperBound(effectiveUpperCursor, true)
       } else if (snapshotMaxSeq > 0) {
         range = IDBKeyRange.upperBound(snapshotMaxSeq, false)
       }
     }
 
     const byRunKey = new Map<string, ReplayRunSummary>()
+    const pendingStartKeys = new Set<string>()
+    const terminalStatusesByKey = new Map<string, Set<TelemetryOutcome>>()
     let scannedCount = 0
-    let lastSeq = options.cursorSeq ?? snapshotMaxSeq
+    let lastScannedSeq = options.cursorSeq ?? snapshotMaxSeq
+    let firstDeferredSeq: number | null = null
     let minSeenSeq = Number.MAX_SAFE_INTEGER
     let hitScanCap = false
     let done = true
@@ -2685,20 +2773,24 @@ export class TelemetryOutboxStore {
       req.onsuccess = () => {
         const cursor = req.result
         if (!cursor) {
-          done = true
+          done = firstDeferredSeq === null
+          resolve()
+          return
+        }
+        if (scannedCount >= maxScan) {
+          for (const k of pendingStartKeys) {
+            const s = byRunKey.get(k)
+            if (s) s.truncated = true
+          }
+          hitScanCap = firstDeferredSeq === null || pendingStartKeys.size > 0
+          done = false
           resolve()
           return
         }
         scannedCount += 1
         const rec = cursor.value as OutboxRecord
-        lastSeq = rec.sequence
+        lastScannedSeq = rec.sequence
         if (rec.sequence < minSeenSeq) minSeenSeq = rec.sequence
-        if (scannedCount > maxScan) {
-          hitScanCap = true
-          done = false
-          resolve()
-          return
-        }
         const ev = rec.event
         if (ev.workflow?.workflowId === options.workflowId && ev.eventType !== 'workflow.opened' && ev.workflow.runId) {
           const termId = ev.installationId || rec.installationId || 'unknown-terminal'
@@ -2707,12 +2799,22 @@ export class TelemetryOutboxStore {
             this.isRecordAuthorizedForReplay(inst, rec, options.authScope)
           ) {
             const key = `${ev.workflow.runId}\u0000${termId}`
+            if (seenAboveCursor.has(key)) {
+              cursor.continue()
+              return
+            }
             let summary = byRunKey.get(key)
             if (!summary) {
               if (byRunKey.size >= pageSize) {
-                lastSeq = rec.sequence + 1
-                done = false
-                resolve()
+                if (firstDeferredSeq === null) {
+                  firstDeferredSeq = rec.sequence
+                  done = false
+                }
+                if (pendingStartKeys.size === 0) {
+                  resolve()
+                  return
+                }
+                cursor.continue()
                 return
               }
               summary = {
@@ -2734,6 +2836,7 @@ export class TelemetryOutboxStore {
                 truncated: false,
               }
               byRunKey.set(key, summary)
+              pendingStartKeys.add(key)
             }
             summary.eventCount += 1
             if (ev.occurredAt < summary.startedAt) summary.startedAt = ev.occurredAt
@@ -2750,9 +2853,6 @@ export class TelemetryOutboxStore {
             if (!summary.catalogDigest && rec.catalogRef?.catalogDigest) {
               summary.catalogDigest = rec.catalogRef.catalogDigest
             }
-            if (ev.eventType === 'workflow.started') {
-              summary.hasStartEvent = true
-            }
             if (
               ev.eventType === 'step.retried' ||
               ev.eventType === 'agent.model.failover' ||
@@ -2767,16 +2867,29 @@ export class TelemetryOutboxStore {
             ) {
               summary.hasFailure = true
             }
-            if (
-              ev.eventType === 'workflow.completed' ||
-              ev.eventType === 'workflow.failed' ||
-              ev.eventType === 'workflow.cancelled' ||
-              ev.eventType === 'workflow.interrupted' ||
-              ev.eventType === 'workflow.blocked' ||
-              ev.eventType === 'workflow.partially_completed'
-            ) {
+            const defaultTerminalStatus = TelemetryOutboxStore.TERMINAL_DEFAULT_STATUS_MAP[ev.eventType]
+            if (defaultTerminalStatus) {
+              const rawOutcomeStatus =
+                typeof ev.outcome?.status === 'string' && ev.outcome.status.trim()
+                  ? (ev.outcome.status.trim() as TelemetryOutcome)
+                  : undefined
+              const terminalStatus = rawOutcomeStatus ?? defaultTerminalStatus
+              let tSet = terminalStatusesByKey.get(key)
+              if (!tSet) {
+                tSet = new Set<TelemetryOutcome>()
+                terminalStatusesByKey.set(key, tSet)
+              }
+              tSet.add(terminalStatus)
               summary.hasTerminalEvent = true
-              summary.status = ev.outcome?.status ?? (ev.eventType === 'workflow.failed' ? 'failed' : 'success')
+              summary.status = tSet.size > 1 ? 'unknown' : terminalStatus
+            }
+            if (ev.eventType === 'workflow.started') {
+              summary.hasStartEvent = true
+              pendingStartKeys.delete(key)
+              if (firstDeferredSeq !== null && pendingStartKeys.size === 0) {
+                resolve()
+                return
+              }
             }
           }
         }
@@ -2785,13 +2898,21 @@ export class TelemetryOutboxStore {
     })
     await txDone(tx)
 
+    const nextCursorSeq = firstDeferredSeq !== null ? Number(firstDeferredSeq) + 1 : lastScannedSeq
+    if (!done && nextCursorSeq > 0) {
+      this.setReplayRunsSeenAboveCache(
+        `${cachePrefix}\u0000${nextCursorSeq}`,
+        new Set([...seenAboveCursor, ...byRunKey.keys()]),
+      )
+    }
+
     const dataGapDetected = Boolean(health?.dataGapDetected)
     const partiallyExpired =
       dataGapDetected || (done && minSeenSeq !== Number.MAX_SAFE_INTEGER && minSeenSeq > 1)
     const runs = [...byRunKey.values()].sort((a, b) => (a.latestAt > b.latestAt ? -1 : a.latestAt < b.latestAt ? 1 : 0))
     return {
       runs,
-      nextCursorSeq: lastSeq,
+      nextCursorSeq,
       snapshotMaxSeq,
       done,
       truncated: hitScanCap,
@@ -2837,7 +2958,7 @@ export class TelemetryOutboxStore {
 
     let range: IDBKeyRange | undefined
     if (typeof IDBKeyRange !== 'undefined') {
-      if (snapshotMaxSeq > 0 && startSeq > snapshotMaxSeq) {
+      if (snapshotMaxSeq > 0 && startSeq >= snapshotMaxSeq) {
         await txDone(tx)
         return {
           events: [],
@@ -2879,16 +3000,16 @@ export class TelemetryOutboxStore {
           resolve()
           return
         }
-        scannedCount += 1
-        const rec = cursor.value as OutboxRecord
-        lastSeq = rec.sequence
-        if (rec.sequence < firstSeenSeq) firstSeenSeq = rec.sequence
-        if (scannedCount > maxScan) {
+        if (scannedCount >= maxScan) {
           hitScanCap = true
           done = false
           resolve()
           return
         }
+        scannedCount += 1
+        const rec = cursor.value as OutboxRecord
+        lastSeq = rec.sequence
+        if (rec.sequence < firstSeenSeq) firstSeenSeq = rec.sequence
         const ev = rec.event
         if (
           ev.workflow?.workflowId === options.workflowId &&
@@ -2905,7 +3026,7 @@ export class TelemetryOutboxStore {
             eventProvenance[ev.eventId] = prov
           }
           if (events.length >= pageSize) {
-            done = false
+            done = snapshotMaxSeq > 0 && rec.sequence >= snapshotMaxSeq
             resolve()
             return
           }

@@ -1,4 +1,6 @@
 import 'fake-indexeddb/auto'
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { IDBFactory } from 'fake-indexeddb'
 import { describe, expect, it, vi } from 'vitest'
 import { TelemetryOutboxStore } from '../../../src/telemetry/persistence/indexed-db'
@@ -832,4 +834,319 @@ describe('Phase 14.3 Knowledge Ocean Runtime Replay (T02-T11)', () => {
     expect(mismatchTl.steps[0].mapping).toBe('version_unknown')
     expect(mismatchTl.steps[0].unmappedReason).toBe('build_version_mismatch')
   })
+})
+
+describe('Phase 14.3 independent CR regressions (A-J)', () => {
+  const workflowId = 'publicationIntake'
+  const authScope = { subjectRef: 'qa-user', organizationId: 'qa-org', bindingVersion: 1, sourceSystemId: 'easy' }
+  const actor = { subjectRef: 'qa-user', bindingVersion: 1, sourceSystemId: 'easy', attributionState: 'resolved' as const }
+  const makeEv = (i: number, runId = 'a', eventType: TelemetryEventInput['eventType'] = 'step.completed', wf = workflowId): TelemetryEventInput => ({
+    eventId: `cr-${i}`,
+    source: 'extension',
+    severity: 'info',
+    actor,
+    workflow: { workflowId: wf, runId, attemptId: 'try1' },
+    eventType,
+    outcome: { status: eventType === 'workflow.started' ? 'started' : 'success' },
+    trace: { traceId: 'cr', stepId: `s${i}` },
+    occurredAt: new Date(Date.UTC(2026, 11, 31) + i * 50).toISOString(),
+  })
+
+  async function makeFixture(rows: TelemetryEventInput[], dbName: string) {
+    const idb = new IDBFactory()
+    const store = new TelemetryOutboxStore({
+      indexedDB: idb,
+      dbName,
+      getOrganizationId: () => authScope.organizationId,
+      release: { extensionVersion: '2.14.3' },
+    })
+    await store.setInstallationOrganization(authScope.organizationId)
+    await store.appendEventsBatch(rows)
+    const reader = createOceanRuntimeReader({
+      store,
+      getOrganizationId: () => authScope.organizationId,
+      getIdentitySnapshot: () => ({
+        version: 1,
+        state: 'resolved',
+        subjectRef: 'qa-user',
+        bindingVersion: 1,
+        sourceSystemId: 'easy',
+        capturedAt: '2026-12-31T00:00:00Z',
+        evidenceSource: 'none',
+      }),
+    })
+    return { idb, store, reader }
+  }
+
+  for (const n of [249, 250, 251, 500]) {
+    it(`A: default page size 250 reads all ${n} events cleanly`, async () => {
+      const rows = Array.from({ length: n }, (_, i) =>
+        makeEv(i, 'a', i === 0 ? 'workflow.started' : i === n - 1 ? 'workflow.completed' : 'step.completed'),
+      )
+      const { store, reader } = await makeFixture(rows, `ko-cr-a-${n}`)
+      const runs = await reader.listRuns({ workflowId })
+      expect(runs.ok).toBe(true)
+      if (!runs.ok) return
+      expect(runs.runs[0].eventCount).toBe(n)
+      const out = await reader.readEvents({
+        workflowId,
+        runId: 'a',
+        installationId: runs.runs[0].installationId,
+        snapshotMaxSeq: runs.snapshotMaxSeq,
+      })
+      expect(out.ok).toBe(true)
+      if (out.ok) {
+        expect(out.events).toHaveLength(n)
+        expect(out.truncated).toBe(false)
+      }
+      // Calling with afterSequence === snapshotMaxSeq must return empty done=true instead of throwing IDBKeyRange error
+      const beyond = await store.listAuthorizedRunEventsPage({
+        workflowId,
+        runId: 'a',
+        authScope,
+        afterSequence: runs.snapshotMaxSeq,
+        snapshotMaxSeq: runs.snapshotMaxSeq,
+      })
+      expect(beyond.events).toEqual([])
+      expect(beyond.done).toBe(true)
+    })
+  }
+
+  it('B: forward maxScanRecords=100 boundary preserves row 101 match', async () => {
+    const rows = Array.from({ length: 102 }, (_, i) => makeEv(i, i === 100 ? 'a' : 'b'))
+    const { store } = await makeFixture(rows, 'ko-cr-b')
+    const p1 = await store.listAuthorizedRunEventsPage({ workflowId, runId: 'a', authScope, maxScanRecords: 100 })
+    const p2 = await store.listAuthorizedRunEventsPage({
+      workflowId,
+      runId: 'a',
+      authScope,
+      maxScanRecords: 100,
+      afterSequence: p1.nextAfterSequence,
+      snapshotMaxSeq: p1.snapshotMaxSeq,
+    })
+    expect([...p1.events, ...p2.events].map(x => x.eventId)).toEqual(['cr-100'])
+  })
+
+  it('C: reverse maxScanRecords=100 boundary preserves seq 2 match', async () => {
+    const rows = Array.from({ length: 102 }, (_, i) => makeEv(i, 'a', 'workflow.completed', i === 1 ? workflowId : 'hague'))
+    const { store } = await makeFixture(rows, 'ko-cr-c')
+    const p1 = await store.listAuthorizedWorkflowRunsPage({ workflowId, authScope, maxScanRecords: 100 })
+    const p2 = await store.listAuthorizedWorkflowRunsPage({
+      workflowId,
+      authScope,
+      maxScanRecords: 100,
+      cursorSeq: p1.nextCursorSeq,
+      snapshotMaxSeq: p1.snapshotMaxSeq,
+    })
+    expect([...p1.runs, ...p2.runs].map(x => x.runId)).toEqual(['a'])
+  })
+
+  it('D: interleaved run appears exactly once across default run-list pages (stateful & fresh store)', async () => {
+    const rows = [
+      makeEv(0, 'a', 'workflow.started'),
+      ...Array.from({ length: 20 }, (_, i) => makeEv(i + 1, `r${i}`, 'workflow.completed')),
+      makeEv(21, 'a', 'workflow.completed'),
+    ]
+    const { idb, reader } = await makeFixture(rows, 'ko-cr-d')
+    const p1 = await reader.listRuns({ workflowId })
+    expect(p1.ok).toBe(true)
+    if (!p1.ok) return
+    const p2 = await reader.listRuns({ workflowId, cursorSeq: p1.nextCursorSeq, snapshotMaxSeq: p1.snapshotMaxSeq })
+    expect(p2.ok).toBe(true)
+    if (!p2.ok) return
+    const all = [...p1.runs, ...p2.runs]
+    expect(all).toHaveLength(21)
+    expect(new Set(all.map(r => r.runId)).size).toBe(21)
+    expect(all.find(x => x.runId === 'a')?.eventCount).toBe(2)
+    expect(all.find(x => x.runId === 'a')?.status).toBe('success')
+
+    // Fresh store without warm seen-above cache must also avoid duplicating run 'a'
+    const freshStore = new TelemetryOutboxStore({
+      indexedDB: idb,
+      dbName: 'ko-cr-d',
+      getOrganizationId: () => authScope.organizationId,
+      release: { extensionVersion: '2.14.3' },
+    })
+    const freshP2 = await freshStore.listAuthorizedWorkflowRunsPage({
+      workflowId,
+      authScope,
+      cursorSeq: p1.nextCursorSeq,
+      snapshotMaxSeq: p1.snapshotMaxSeq,
+    })
+    expect(freshP2.runs.some(r => r.runId === 'a')).toBe(false)
+  })
+
+  it('E: pre-aborted AbortSignal never returns cached runs or events', async () => {
+    const { reader } = await makeFixture([makeEv(0)], 'ko-cr-e')
+    expect((await reader.listRuns({ workflowId })).ok).toBe(true)
+    expect((await reader.readEvents({ workflowId, runId: 'a' })).ok).toBe(true)
+    const ac = new AbortController()
+    ac.abort()
+    const runsRes = await reader.listRuns({ workflowId }, ac.signal)
+    expect(runsRes.ok).toBe(false)
+    expect(runsRes.runs).toEqual([])
+    const evRes = await reader.readEvents({ workflowId, runId: 'a' }, ac.signal)
+    expect(evRes.ok).toBe(false)
+    expect(evRes.events).toEqual([])
+  })
+
+  it('F: measurementVersion v2 never silently falls back to v1 metric node', () => {
+    const metricId = 'publication_notice'
+    const metricNodeId = 'metric:publicationIntake:publication_notice@v1'
+    const owner = `workflow:${workflowId}`
+    const syntheticBundle = {
+      manifest: { buildId: 'demo' },
+      projection: {
+        visibleNodes: [
+          { id: owner, kind: 'workflow' },
+          { id: metricNodeId, kind: 'metric', metricId, measurementVersion: 1 },
+        ],
+        displayLinks: [{ source: owner, target: metricNodeId, relation: 'measurement', workflowIds: [owner] }],
+      },
+    } as unknown as OceanLayoutBundle
+    const run = (ver: number) =>
+      projectRuntimeTimeline({
+        workflowId,
+        runId: 'a',
+        bundle: syntheticBundle,
+        events: [
+          {
+            schemaVersion: 1,
+            eventId: `m-${ver}`,
+            installationId: 'i',
+            sequence: 1,
+            occurredAt: '2026-12-31T00:00:00Z',
+            eventType: 'business.item.verified',
+            severity: 'info',
+            source: 'extension',
+            release: { extensionVersion: '2.14.3' },
+            workflow: { workflowId, runId: 'a', attemptId: 'try1' },
+            outcome: { status: 'success' },
+            attributes: { metricId, measurementVersion: ver },
+          },
+        ],
+      }).steps[0]
+    expect(run(1).mappedNodeId).toBe(metricNodeId)
+    expect(run(2).mappedNodeId).toBeNull()
+    expect(run(2).unmappedReason).toBe('measurement_version_mismatch')
+  })
+
+  it('G & I: incomplete and missing-start runs without explicit duration never fabricate 0ms delta', () => {
+    const mk = (events: TelemetryEventInput[]) =>
+      projectRuntimeTimeline({
+        workflowId,
+        runId: 'a',
+        bundle: null,
+        events: events.map((e, i) => ({
+          schemaVersion: 1,
+          installationId: 'i',
+          sequence: i + 1,
+          release: { extensionVersion: '2.14.3' },
+          ...e,
+        })) as TelemetryEventV1[],
+      })
+    const complete = mk([makeEv(0, 'a', 'workflow.started'), makeEv(4, 'a', 'workflow.completed')])
+    const incomplete = mk([makeEv(0, 'a', 'workflow.started'), makeEv(1)])
+    const terminalOnly = mk([makeEv(4, 'a', 'workflow.completed')])
+    const terminalWithDur = mk([
+      { ...makeEv(4, 'a', 'workflow.completed'), outcome: { status: 'success', durationMs: 120 } },
+    ])
+    expect(incomplete.totalDurationMs).toBeNull()
+    expect(compareRuntimeTimelines(incomplete, complete).durationMs.deltaMs).toBeNull()
+    expect(terminalOnly.missingStart).toBe(true)
+    expect(terminalOnly.totalDurationMs).toBeNull()
+    expect(compareRuntimeTimelines(terminalOnly, complete).durationMs.deltaMs).toBeNull()
+    expect(terminalWithDur.totalDurationMs).toBe(120)
+  })
+
+  it('H: built business bundle metric node rejects mismatched measurementVersion', () => {
+    const root = resolve(import.meta.dirname, '../../../dist/assets/knowledge-ocean/business')
+    if (!existsSync(join(root, 'current.json'))) return
+    const readJson = (p: string): unknown => JSON.parse(readFileSync(join(root, p), 'utf8'))
+    const ptr = readJson('current.json') as { generationDir: string }
+    const dir = ptr.generationDir
+    const real = {
+      manifest: readJson(join(dir, 'layout-manifest.json')),
+      projection: readJson(join(dir, 'projection.json')),
+      layout: readJson(join(dir, 'layout.json')),
+    } as OceanLayoutBundle
+    const actual = real.projection.visibleNodes.find(n => n.kind === 'metric' && n.workflowId === workflowId)
+    expect(actual).toBeTruthy()
+    if (!actual || typeof actual.measurementVersion !== 'number' || !actual.metricId) return
+    const run = (ver: number) =>
+      projectRuntimeTimeline({
+        workflowId,
+        runId: 'a',
+        bundle: real,
+        events: [
+          {
+            schemaVersion: 1,
+            eventId: `mh-${ver}`,
+            installationId: 'i',
+            sequence: 1,
+            occurredAt: '2026-12-31T00:00:00Z',
+            eventType: 'business.item.verified',
+            severity: 'info',
+            source: 'extension',
+            release: { extensionVersion: '2.14.3' },
+            workflow: { workflowId, runId: 'a', attemptId: 'try1' },
+            outcome: { status: 'success' },
+            attributes: { metricId: actual.metricId!, measurementVersion: ver },
+          },
+        ],
+      }).steps[0].mappedNodeId
+    expect(run(actual.measurementVersion)).toBe(actual.id)
+    expect(run(actual.measurementVersion + 1)).toBeNull()
+  })
+
+  for (const [kind, expected] of [
+    ['cancelled', 'cancelled'],
+    ['interrupted', 'interrupted'],
+    ['blocked', 'blocked'],
+    ['partially_completed', 'partial_success'],
+  ] as const) {
+    it(`J: workflow.${kind} without outcome never resolves to success`, async () => {
+      const eventType = `workflow.${kind}` as TelemetryEventInput['eventType']
+      const evStart = makeEv(0, 'a', 'workflow.started')
+      const evEnd: TelemetryEventInput = { ...makeEv(5, 'a', eventType), outcome: undefined }
+      const tl = projectRuntimeTimeline({
+        workflowId,
+        runId: 'a',
+        bundle: null,
+        events: [
+          { schemaVersion: 1, installationId: 'i', sequence: 1, release: { extensionVersion: '2.14.3' }, ...evStart },
+          { schemaVersion: 1, installationId: 'i', sequence: 2, release: { extensionVersion: '2.14.3' }, ...evEnd },
+        ] as TelemetryEventV1[],
+      })
+      expect(tl.runStatus).toBe(expected)
+      expect(tl.runStatus).not.toBe('success')
+
+      const { store } = await makeFixture([evStart, evEnd], `ko-cr-j-${kind}`)
+      const runs = await store.listAuthorizedWorkflowRunsPage({ workflowId, authScope })
+      expect(runs.runs[0].status).toBe(expected)
+      expect(runs.runs[0].status).not.toBe('success')
+
+      // Blank outcome.status string must also fall back to terminal event default status
+      const evBlankEnd: TelemetryEventInput = {
+        ...makeEv(6, 'b', eventType),
+        outcome: { status: '' as unknown as NonNullable<TelemetryEventInput['outcome']>['status'] },
+      }
+      const blankTl = projectRuntimeTimeline({
+        workflowId,
+        runId: 'b',
+        bundle: null,
+        events: [
+          { schemaVersion: 1, installationId: 'i', sequence: 1, release: { extensionVersion: '2.14.3' }, ...makeEv(0, 'b', 'workflow.started') },
+          { schemaVersion: 1, installationId: 'i', sequence: 2, release: { extensionVersion: '2.14.3' }, ...evBlankEnd },
+        ] as TelemetryEventV1[],
+      })
+      expect(blankTl.runStatus).toBe(expected)
+      expect(blankTl.runStatus).not.toBe('success')
+
+      const { store: blankStore } = await makeFixture([makeEv(0, 'b', 'workflow.started'), evBlankEnd], `ko-cr-j-blank-${kind}`)
+      const blankRuns = await blankStore.listAuthorizedWorkflowRunsPage({ workflowId, authScope })
+      expect(blankRuns.runs[0].status).toBe(expected)
+      expect(blankRuns.runs[0].status).not.toBe('success')
+    })
+  }
 })

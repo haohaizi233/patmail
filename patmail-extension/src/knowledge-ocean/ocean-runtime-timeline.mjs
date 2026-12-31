@@ -76,6 +76,15 @@ const TERMINAL_EVENT_TYPES = new Set([
   'workflow.partially_completed',
 ])
 
+const TERMINAL_DEFAULT_STATUS = Object.freeze({
+  'workflow.completed': 'success',
+  'workflow.failed': 'failed',
+  'workflow.cancelled': 'cancelled',
+  'workflow.interrupted': 'interrupted',
+  'workflow.blocked': 'blocked',
+  'workflow.partially_completed': 'partial_success',
+})
+
 const SYSTEM_ALIASES = Object.freeze({
   ehague: 'wipo-ehague',
   'wipo-ehague': 'wipo-ehague',
@@ -129,6 +138,7 @@ function classifyPhaseKind(ev) {
     t === 'workflow.blocked' ||
     t === 'step.failed' ||
     t === 'step.blocked' ||
+    t === 'business.item.failed' ||
     t === 'api.request.failed' ||
     t === 'api.request.timeout' ||
     t === 'agent.request.failed' ||
@@ -404,6 +414,7 @@ export function projectRuntimeSteps(normalized) {
   let catalogVersion = null
   let minStartMs = null
   let maxEndMs = null
+  let terminalDurationMs = null
   const gaps = []
   const spanIntervals = new Map()
 
@@ -441,8 +452,15 @@ export function projectRuntimeSteps(normalized) {
     if (ev.eventType === 'workflow.started') hasStartEvent = true
     if (TERMINAL_EVENT_TYPES.has(ev.eventType)) {
       hasTerminalEvent = true
-      const st = String(ev.outcome?.status ?? (ev.eventType === 'workflow.failed' ? 'failed' : 'success'))
+      const rawStatus =
+        typeof ev.outcome?.status === 'string' && ev.outcome.status.trim()
+          ? ev.outcome.status.trim()
+          : null
+      const st = rawStatus ?? TERMINAL_DEFAULT_STATUS[ev.eventType] ?? 'unknown'
       terminalStatuses.push(st)
+      if (durationMs !== null) {
+        terminalDurationMs = durationMs
+      }
     }
     if (phaseKind === 'retried') retryCount += 1
     if (phaseKind === 'skipped') skippedCount += 1
@@ -562,8 +580,10 @@ export function projectRuntimeSteps(normalized) {
       ? 'incomplete'
       : distinctTerminals[0] || 'unknown'
   const totalDurationMs =
-    !missingTerminal && !conflictingTerminals && minStartMs !== null && maxEndMs !== null && maxEndMs >= minStartMs
-      ? maxEndMs - minStartMs
+    !missingTerminal && !conflictingTerminals
+      ? !missingStart && minStartMs !== null && maxEndMs !== null && maxEndMs >= minStartMs
+        ? maxEndMs - minStartMs
+        : terminalDurationMs
       : null
 
   return {
@@ -590,6 +610,14 @@ export function projectRuntimeSteps(normalized) {
     firstFailureStepIndex,
     gaps,
   }
+}
+
+function getMetricNodeVersion(node) {
+  if (typeof node?.measurementVersion === 'number' && Number.isInteger(node.measurementVersion)) {
+    return node.measurementVersion
+  }
+  const m = typeof node?.id === 'string' ? /@v(\d+)$/.exec(node.id) : null
+  return m ? Number(m[1]) : null
 }
 
 function mapSingleStep(step, workflowId, workflowNodeId, graphIndex) {
@@ -710,17 +738,61 @@ function mapSingleStep(step, workflowId, workflowNodeId, graphIndex) {
   // 4. Exact business metric mapping.
   if (t.startsWith('business.item.') && typeof attrs.metricId === 'string' && attrs.metricId.trim()) {
     const metricId = attrs.metricId.trim()
-    const ver = attrs.measurementVersion !== undefined ? Number(attrs.measurementVersion) : null
-    const exactId = ver !== null && Number.isInteger(ver) ? `metric:${workflowId}:${metricId}@v${ver}` : null
-    if (exactId && ownedNodeIds.has(exactId)) {
-      return degradeIfNoVersion({
-        mappedNodeId: exactId,
-        mapping: 'direct',
-        mappingStatus: 'mapped',
-        mappingBasis: 'metric_id',
-        unmappedReason: null,
-        candidateNodeIds: [exactId],
-      })
+    const hasExplicitVersion =
+      attrs.measurementVersion !== undefined && attrs.measurementVersion !== null && attrs.measurementVersion !== ''
+    if (hasExplicitVersion) {
+      const ver = Number(attrs.measurementVersion)
+      if (!Number.isInteger(ver) || ver < 1) {
+        return {
+          mappedNodeId: null,
+          mapping: 'version_unknown',
+          mappingStatus: 'unmapped',
+          mappingBasis: 'none',
+          unmappedReason: 'measurement_version_mismatch',
+          candidateNodeIds: [],
+        }
+      }
+      const exactId = `metric:${workflowId}:${metricId}@v${ver}`
+      if (ownedNodeIds.has(exactId)) {
+        return degradeIfNoVersion({
+          mappedNodeId: exactId,
+          mapping: 'direct',
+          mappingStatus: 'mapped',
+          mappingBasis: 'metric_id',
+          unmappedReason: null,
+          candidateNodeIds: [exactId],
+        })
+      }
+      const versionMatches = ownedMetricNodes.filter(n => n.metricId === metricId && getMetricNodeVersion(n) === ver)
+      if (versionMatches.length === 1) {
+        return degradeIfNoVersion({
+          mappedNodeId: versionMatches[0].id,
+          mapping: 'direct',
+          mappingStatus: 'mapped',
+          mappingBasis: 'metric_id',
+          unmappedReason: null,
+          candidateNodeIds: [versionMatches[0].id],
+        })
+      }
+      if (versionMatches.length > 1) {
+        return {
+          mappedNodeId: null,
+          mapping: 'ambiguous',
+          mappingStatus: 'ambiguous',
+          mappingBasis: 'none',
+          unmappedReason: 'ambiguous_candidates',
+          candidateNodeIds: versionMatches.map(m => m.id).sort(compareStable),
+        }
+      }
+      const sameMetricOtherVersion = ownedMetricNodes.some(n => n.metricId === metricId)
+      return {
+        mappedNodeId: null,
+        mapping: sameMetricOtherVersion ? 'version_unknown' : 'unmapped',
+        mappingStatus: 'unmapped',
+        mappingBasis: 'none',
+        unmappedReason: sameMetricOtherVersion ? 'measurement_version_mismatch' : 'metric_not_in_view',
+        candidateNodeIds: [],
+      }
     }
     const matches = ownedMetricNodes.filter(n => n.metricId === metricId)
     if (matches.length === 1) {

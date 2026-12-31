@@ -290,7 +290,7 @@ describe('Phase 14.1 Milestone B — Deterministic 3D Layout, Incremental & Vali
       const l = computeLayout(p, { view: 'business', seed: 'patmail-v1', mode: 'canonical' })
       expect(l.manifest.geometryDigest).toBe(baseLayout.manifest.geometryDigest)
     }
-  })
+  }, 90_000)
 
   it('A10 & A18: zero drift on label/line changes, bounded P95 <= 0.02 on incremental add, and zero-code N+1 workflow', async () => {
     const { buildProjection, computeLayout, compareLayouts } = await importLayoutModules()

@@ -379,6 +379,9 @@ export function createOceanRuntimeReader(options: OceanRuntimeReaderOptions = {}
     if (!resolved.authScope) {
       return { ok: false, accessState: resolved.accessState, reason: resolved.reason, runs: [], done: true, truncated: false }
     }
+    if (input.signal?.aborted) {
+      return { ok: false, accessState: resolved.accessState, reason: 'aborted', runs: [], done: true, truncated: false }
+    }
     const startKey = authScopeKey(resolved.authScope)
     const cacheKey = `${startEpoch}|${startKey}|${input.workflowId}|${input.installationId ?? ''}|${input.cursorSeq ?? ''}|${input.snapshotMaxSeq ?? ''}|${input.pageSize ?? ''}`
     if (scopedRunsCache.has(cacheKey)) {
@@ -444,8 +447,13 @@ export function createOceanRuntimeReader(options: OceanRuntimeReaderOptions = {}
     if (!resolved.authScope) {
       return { ok: false, accessState: resolved.accessState, reason: resolved.reason, events: [], eventProvenance: {}, truncated: false }
     }
+    if (input.signal?.aborted) {
+      return { ok: false, accessState: resolved.accessState, reason: 'aborted', events: [], eventProvenance: {}, truncated: false }
+    }
+    const limitPages = Math.max(1, Math.min(input.maxPages ?? maxEventPages, 40))
+    const size = Math.max(50, Math.min(input.pageSize ?? eventPageSize, 500))
     const startKey = authScopeKey(resolved.authScope)
-    const cacheKey = `${startEpoch}|${startKey}|${input.workflowId}|${input.runId}|${input.installationId ?? ''}|${input.snapshotMaxSeq ?? ''}`
+    const cacheKey = `${startEpoch}|${startKey}|${input.workflowId}|${input.runId}|${input.installationId ?? ''}|${input.snapshotMaxSeq ?? ''}|${size}|${limitPages}`
     if (scopedEventsCache.has(cacheKey)) {
       return scopedEventsCache.get(cacheKey)!
     }
@@ -460,8 +468,6 @@ export function createOceanRuntimeReader(options: OceanRuntimeReaderOptions = {}
     let dataGapDetected = false
     let dataGapReason: string | undefined
     let partiallyExpired = false
-    const limitPages = Math.max(1, Math.min(input.maxPages ?? maxEventPages, 40))
-    const size = Math.max(50, Math.min(input.pageSize ?? eventPageSize, 500))
 
     try {
       while (pagesRead < limitPages) {
@@ -509,10 +515,15 @@ export function createOceanRuntimeReader(options: OceanRuntimeReaderOptions = {}
         if (page.eventProvenance) {
           Object.assign(provenance, page.eventProvenance)
         }
-        if (page.truncated) truncated = true
-        if (page.done || page.nextAfterSequence <= afterSequence) break
+        if (page.done) break
+        if (page.nextAfterSequence <= afterSequence) {
+          truncated = true
+          break
+        }
         afterSequence = page.nextAfterSequence
-        if (pagesRead >= limitPages && !page.done) truncated = true
+        if (pagesRead >= limitPages) {
+          truncated = true
+        }
       }
       const result: ReplayEventsLoadResult = {
         ok: true,

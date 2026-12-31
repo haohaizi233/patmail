@@ -343,6 +343,112 @@ async function main() {
     await page.selectOption('[data-testid="ko-replay-compare-select"]', '')
     assert.equal(await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState().stepIndex), stepBeforeUncompare)
 
+    // Re-select comparison, clear local IDB events, and refresh -> MUST clear selection, comparison, and overlay
+    await page.selectOption('[data-testid="ko-replay-compare-select"]', compareVal)
+    await page.waitForSelector('[data-testid="ko-replay-comparison-panel"]', { timeout: 5_000 })
+    await page.evaluate(() =>
+      new Promise((resolve, reject) => {
+        const op = indexedDB.open('patmail-telemetry', 3)
+        op.onerror = () => reject(op.error)
+        op.onsuccess = () => {
+          const tx = op.result.transaction('events', 'readwrite')
+          tx.objectStore('events').clear()
+          tx.oncomplete = () => { op.result.close(); resolve() }
+          tx.onerror = () => { op.result.close(); reject(tx.error) }
+        }
+      }),
+    )
+    await page.click('[data-testid="ko-replay-refresh"]')
+    await page.waitForSelector('[data-testid="ko-replay-empty"]', { timeout: 10_000 })
+    const afterEmpty = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState())
+    assert.equal(afterEmpty.runCount, 0)
+    assert.equal(afterEmpty.selectedRunKey, '')
+    assert.equal(afterEmpty.compareRunKey, '')
+    assert.equal(afterEmpty.comparisonAvailable, false)
+    assert.deepEqual(afterEmpty.observedNodeIds, [])
+    assert.deepEqual(afterEmpty.failedNodeIds, [])
+    assert.deepEqual(afterEmpty.unknownNodeIds, [])
+    assert.equal(await page.locator('[data-testid="ko-replay-comparison-panel"]').count(), 0)
+
+    // Seed exact 250-event boundary run and refresh -> MUST load cleanly with zero IDBKeyRange error
+    await page.evaluate(() =>
+      new Promise((resolve, reject) => {
+        const op = indexedDB.open('patmail-telemetry', 3)
+        op.onerror = () => reject(op.error)
+        op.onsuccess = () => {
+          const tx = op.result.transaction(['events', 'installations'], 'readwrite')
+          const instStore = tx.objectStore('installations')
+          const getReq = instStore.get('singleton')
+          getReq.onsuccess = () => instStore.put({ ...getReq.result, nextSequence: 251 })
+          const evStore = tx.objectStore('events')
+          for (let seq = 1; seq <= 250; seq += 1) {
+            const eventId = `e2e-boundary-${seq}`
+            const installationId = 'term-primary-01'
+            evStore.put({
+              eventId,
+              sequence: seq,
+              installationId,
+              organizationId: 'org-e2e',
+              enrollmentGeneration: 1,
+              status: 'pending',
+              byteSize: 256,
+              createdAtMs: Date.now(),
+              updatedAtMs: Date.now(),
+              retryCount: 0,
+              event: {
+                schemaVersion: 1,
+                eventId,
+                installationId,
+                sequence: seq,
+                occurredAt: new Date(Date.UTC(2026, 11, 31) + seq * 100).toISOString(),
+                eventType: seq === 1 ? 'workflow.started' : seq === 250 ? 'workflow.completed' : 'step.completed',
+                severity: 'info',
+                source: 'extension',
+                release: { extensionVersion: '2.14.3' },
+                actor: { subjectRef: 'subj-e2e-a', bindingVersion: 1, sourceSystemId: 'easy', attributionState: 'resolved' },
+                workflow: { workflowId: 'publicationIntake', runId: 'run-250', attemptId: 'a1' },
+                trace: { traceId: 'e2e-250' },
+                outcome: { status: seq === 1 ? 'started' : 'success' },
+              },
+            })
+          }
+          tx.oncomplete = () => { op.result.close(); resolve() }
+          tx.onerror = () => { op.result.close(); reject(tx.error) }
+        }
+      }),
+    )
+    await page.click('[data-testid="ko-replay-refresh"]')
+    await page.waitForFunction(
+      () => {
+        const s = window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState()
+        return s.runCount === 1 && s.replayState === 'ready'
+      },
+      undefined,
+      { timeout: 15_000 },
+    )
+    const exact250 = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState())
+    assert.equal(exact250.accessState, 'authorized')
+    assert.equal(exact250.accessReason, '')
+    assert.equal(exact250.selectedRunKey, 'run-250\u0000term-primary-01')
+    assert.equal(exact250.compareRunKey, '')
+    assert.equal(exact250.runStatus, 'success')
+    assert.equal(await page.locator('[data-testid="ko-replay-counter"]').innerText(), '1 / 250')
+
+    // Clear boundary events and re-seed original fixture so subsequent Hague incomplete-run check has clean data
+    await page.evaluate(() =>
+      new Promise((resolve, reject) => {
+        const op = indexedDB.open('patmail-telemetry', 3)
+        op.onerror = () => reject(op.error)
+        op.onsuccess = () => {
+          const tx = op.result.transaction('events', 'readwrite')
+          tx.objectStore('events').clear()
+          tx.oncomplete = () => { op.result.close(); resolve() }
+          tx.onerror = () => { op.result.close(); reject(tx.error) }
+        }
+      }),
+    )
+    await seedRealTelemetryDb(page)
+
     // Canvas 2D fallback retains replay bar & controls; WebGL recovery restores 3D cleanly
     await page.selectOption('[data-testid="ko-quality-select"]', 'fallback')
     await page.waitForSelector('[data-testid="ko-fallback-2d"]', { timeout: 5_000 })

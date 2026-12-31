@@ -26,8 +26,10 @@ export interface OceanVisibleNode {
   kind: string
   label: string
   categoryId: string
+  workflowId?: string
   unit?: string
   metricId?: string
+  measurementVersion?: number
   layer?: string
 }
 

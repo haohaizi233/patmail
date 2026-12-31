@@ -115,6 +115,7 @@ let runAbort: AbortController | null = null
 let compareAbort: AbortController | null = null
 let runRequestSeq = 0
 let compareRequestSeq = 0
+let runsRequestSeq = 0
 let runtimeReader = createOceanRuntimeReader()
 let savedStaticSnapshot: {
   camera: OceanCameraState
@@ -275,6 +276,8 @@ const focusedRuntimeEvidence = computed(() => {
 
 const UNMAPPED_REASON_LABELS: Record<string, string> = {
   build_version_mismatch: '构建版本不一致',
+  measurement_version_mismatch: '计量版本不一致',
+  metric_not_in_view: '计量节点不在当前视图',
   version_unknown: '缺少版本信息',
   skipped_step: '已跳过步骤',
   workflow_not_in_view: '工作流不在当前视图',
@@ -285,6 +288,18 @@ const UNMAPPED_REASON_LABELS: Record<string, string> = {
   missing_http_signature: '缺少接口签名',
   http_op_not_in_workflow_subgraph: '接口不在子图内',
   no_exact_node_id: '无精确节点ID',
+}
+
+const RUN_STATUS_LABELS: Record<string, string> = {
+  success: '成功',
+  partial_success: '部分成功',
+  failed: '失败',
+  cancelled: '已取消',
+  blocked: '已阻塞',
+  interrupted: '已中断',
+  unknown: '未知',
+  incomplete: '不完整',
+  no_op: '无变更',
 }
 
 const unmappedReasonSummary = computed(() => {
@@ -397,31 +412,36 @@ function toggleReplayPlay(): void {
   }
 }
 
-function clearReplayData(reason = 'exit'): void {
-  stopReplayPlayback('idle')
-  replayAbort?.abort()
-  replayAbort = null
+function clearReplaySelection(nextState: ReplayLifecycleState = 'idle'): void {
+  stopReplayPlayback(nextState)
   runAbort?.abort()
   runAbort = null
   compareAbort?.abort()
   compareAbort = null
   runRequestSeq += 1
   compareRequestSeq += 1
-  runtimeReader.invalidateScope(reason)
   cachedRawRunEvents = null
   cachedRawCompareEvents = null
-  replayRuns.value = []
-  replayRunsDone.value = true
-  replayRunsTruncated.value = false
-  replayRunsPartiallyExpired.value = false
-  replayRunsCursorSeq.value = undefined
-  replaySnapshotMaxSeq.value = undefined
   replaySelectedRunKey.value = ''
   replayCompareRunKey.value = ''
   replayTimeline.value = null
   replayCompareTimeline.value = null
   replayStepIndex.value = 0
   engine?.setRuntimeOverlay(null)
+}
+
+function clearReplayData(reason = 'exit'): void {
+  clearReplaySelection('idle')
+  replayAbort?.abort()
+  replayAbort = null
+  runsRequestSeq += 1
+  runtimeReader.invalidateScope(reason)
+  replayRuns.value = []
+  replayRunsDone.value = true
+  replayRunsTruncated.value = false
+  replayRunsPartiallyExpired.value = false
+  replayRunsCursorSeq.value = undefined
+  replaySnapshotMaxSeq.value = undefined
 }
 
 function runKeyOf(r: ReplayRunSummary): string {
@@ -470,6 +490,7 @@ async function loadSelectedRunTimeline(runKey: string, isCompare = false): Promi
   const reqSeq = isCompare ? ++compareRequestSeq : ++runRequestSeq
   if (!runKey) {
     if (isCompare) {
+      replayCompareRunKey.value = ''
       cachedRawCompareEvents = null
       replayCompareTimeline.value = null
     } else {
@@ -509,12 +530,17 @@ async function loadSelectedRunTimeline(runKey: string, isCompare = false): Promi
     if (res.reason === 'aborted' || res.reason === 'scope_changed') return
     replayAccessState.value = res.accessState
     replayAccessReason.value = res.reason
-    if (!isCompare) {
+    if (isCompare) {
+      replayCompareRunKey.value = ''
+      cachedRawCompareEvents = null
+      replayCompareTimeline.value = null
+    } else {
       cachedRawRunEvents = null
       replayTimeline.value = null
       replayStepIndex.value = 0
       replayState.value = 'error'
     }
+    syncDiagnostics()
     return
   }
   if (replaySnapshotMaxSeq.value === undefined && res.snapshotMaxSeq !== undefined) {
@@ -548,12 +574,16 @@ async function loadSelectedRunTimeline(runKey: string, isCompare = false): Promi
     replayStepIndex.value = 0
     replayState.value = 'ready'
   }
+  syncDiagnostics()
 }
 
 async function fetchReplayRuns(append = false): Promise<void> {
   if (!replayWorkflowId.value) return
+  const reqSeq = ++runsRequestSeq
   replayLoading.value = true
-  replayState.value = 'loading'
+  if (!append) {
+    clearReplaySelection('loading')
+  }
   const epoch = runtimeReader.getScopeEpoch()
   replayAbort?.abort()
   replayAbort = new AbortController()
@@ -564,19 +594,33 @@ async function fetchReplayRuns(append = false): Promise<void> {
     pageSize: 20,
     signal: replayAbort.signal,
   })
-  if (isDisposed || runtimeReader.getScopeEpoch() !== epoch || !replayActive.value) return
+  if (isDisposed || reqSeq !== runsRequestSeq || runtimeReader.getScopeEpoch() !== epoch || !replayActive.value) return
   replayLoading.value = false
   if (!res.ok) {
     if (res.reason === 'aborted' || res.reason === 'scope_changed') return
     replayAccessState.value = res.accessState
     replayAccessReason.value = res.reason
     replayState.value = 'error'
-    if (!append) replayRuns.value = []
+    if (!append || res.accessState !== 'storage_unavailable') {
+      replayRuns.value = []
+      replayRunsDone.value = true
+      replayRunsTruncated.value = false
+      replayRunsPartiallyExpired.value = false
+      replayRunsCursorSeq.value = undefined
+      replaySnapshotMaxSeq.value = undefined
+      clearReplaySelection('error')
+    }
+    syncDiagnostics()
     return
   }
   replayAccessState.value = 'authorized'
   replayAccessReason.value = ''
-  replayRuns.value = append ? [...replayRuns.value, ...res.runs] : res.runs
+  if (append) {
+    const seen = new Set(replayRuns.value.map(runKeyOf))
+    replayRuns.value = [...replayRuns.value, ...res.runs.filter(r => !seen.has(runKeyOf(r)))]
+  } else {
+    replayRuns.value = res.runs
+  }
   replayRunsDone.value = res.done
   replayRunsTruncated.value = res.truncated
   replayRunsPartiallyExpired.value = res.partiallyExpired
@@ -589,8 +633,9 @@ async function fetchReplayRuns(append = false): Promise<void> {
     replaySelectedRunKey.value = firstKey
     await loadSelectedRunTimeline(firstKey, false)
   } else if (!append) {
-    replayState.value = 'ready'
+    clearReplaySelection('ready')
   }
+  syncDiagnostics()
 }
 
 async function refreshReplayRuns(): Promise<void> {
@@ -651,6 +696,14 @@ function exitReplay(): void {
 function onReplaySelectRun(key: string): void {
   stopReplayPlayback()
   replaySelectedRunKey.value = key
+  if (replayCompareRunKey.value === key) {
+    compareAbort?.abort()
+    compareAbort = null
+    compareRequestSeq += 1
+    replayCompareRunKey.value = ''
+    cachedRawCompareEvents = null
+    replayCompareTimeline.value = null
+  }
   void loadSelectedRunTimeline(key, false)
 }
 
@@ -1416,8 +1469,8 @@ onBeforeUnmount(() => {
               <strong>{{ r.runId.length > 14 ? `${r.runId.slice(0, 12)}…` : r.runId }}</strong>
               <span style="display:flex;gap:3px;">
                 <span :class="runCompletenessBadge(r).cls">{{ runCompletenessBadge(r).text }}</span>
-                <span :class="r.hasFailure ? 'ko-badge-err' : r.status === 'incomplete' ? 'ko-badge-cond' : 'ko-badge-ok'">
-                  {{ r.status === 'incomplete' ? '不完整' : r.status }}
+                <span :class="r.hasFailure || r.status === 'failed' ? 'ko-badge-err' : r.status === 'success' || r.status === 'no_op' ? 'ko-badge-ok' : 'ko-badge-cond'">
+                  {{ RUN_STATUS_LABELS[r.status] ?? r.status }}
                 </span>
               </span>
             </div>
@@ -1759,7 +1812,7 @@ onBeforeUnmount(() => {
             <div>完整性：A {{ formatCompletenessTags(replayComparison.completeness.base) }} · B {{ formatCompletenessTags(replayComparison.completeness.other) }}</div>
             <div>样本/状态：{{ replayComparison.eventCount.base }} ({{ replayComparison.runStatus.base }}) vs {{ replayComparison.eventCount.other }} ({{ replayComparison.runStatus.other }})</div>
             <div>可映射比例：{{ Math.round(replayComparison.mappableRatio.base * 100) }}% vs {{ Math.round(replayComparison.mappableRatio.other * 100) }}%</div>
-            <div>耗时：{{ replayComparison.durationMs.comparable ? `${replayComparison.durationMs.base}ms vs ${replayComparison.durationMs.other}ms（差值 ${replayComparison.durationMs.deltaMs}ms）` : '缺少完整终态耗时' }}</div>
+            <div>耗时：{{ replayComparison.durationMs.comparable ? `${replayComparison.durationMs.base}ms vs ${replayComparison.durationMs.other}ms（差值 ${replayComparison.durationMs.deltaMs}ms）` : '缺少完整起止耗时' }}</div>
             <div>失败/重试/未映射：{{ replayComparison.failedCount.base }}/{{ replayComparison.retryCount.base }}/{{ replayComparison.unmappedCount.base }} vs {{ replayComparison.failedCount.other }}/{{ replayComparison.retryCount.other }}/{{ replayComparison.unmappedCount.other }}</div>
             <div v-if="replayComparison.firstDifference" style="color:#fde68a;">
               首次差异：{{ replayComparison.firstDifference.stepKey }}（{{ replayComparison.firstDifference.kind }}）

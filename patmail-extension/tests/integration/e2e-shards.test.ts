@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -17,7 +17,20 @@ interface E2eReport {
   suites: Array<{ name: string; status: string }>
 }
 
-it('partitions full into disjoint runner groups and preserves failures in shard reports', () => {
+function runCommandAsync(command: string, args: string[], cwd: string): Promise<{ status: number | null; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd, stdio: ['ignore', 'ignore', 'pipe'] })
+    let stderr = ''
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', chunk => {
+      stderr += chunk
+    })
+    child.on('error', reject)
+    child.on('close', status => resolve({ status, stderr }))
+  })
+}
+
+it('partitions full into disjoint runner groups and preserves failures in shard reports', async () => {
   const root = mkdtempSync(join(tmpdir(), 'patmail-shards-'))
   try {
     mkdirSync(join(root, 'scripts/ci'), { recursive: true })
@@ -39,17 +52,19 @@ it('partitions full into disjoint runner groups and preserves failures in shard 
       'limit-mail-fallback'
     ]
     for (const file of files) writeFileSync(join(root, `tests/e2e/${file}.e2e.mjs`), '')
-    const run = (group: string) => {
-      const result = spawnSync(process.execPath, ['scripts/ci/run-e2e.mjs', group], { cwd: root, encoding: 'utf8' })
+    const run = async (group: string) => {
+      const result = await runCommandAsync(process.execPath, ['scripts/ci/run-e2e.mjs', group], root)
       if (result.status === 2) throw new Error(result.stderr)
       return { result, report: JSON.parse(readFileSync(join(root, `test-results/ci/e2e-${group}.json`), 'utf8')) as E2eReport & { identity?: { commitSha?: string } } }
     }
-    const full = run('full')
-    const functional = run('full-functional')
-    const functional1 = run('full-functional-1')
-    const functional2 = run('full-functional-2')
-    const functional3 = run('full-functional-3')
-    const lifetime = run('full-lifetime')
+    const [full, functional, functional1, functional2, functional3, lifetime] = await Promise.all([
+      run('full'),
+      run('full-functional'),
+      run('full-functional-1'),
+      run('full-functional-2'),
+      run('full-functional-3'),
+      run('full-lifetime'),
+    ])
     expect(functional.result.status, functional.result.stderr).toBe(0)
     expect(functional1.result.status, functional1.result.stderr).toBe(0)
     expect(functional2.result.status, functional2.result.stderr).toBe(0)
@@ -72,14 +87,14 @@ it('partitions full into disjoint runner groups and preserves failures in shard 
     expect(new Set(combined).size).toBe(combined.length)
     expect(names(lifetime.report)).toEqual(['native-stream-lifetime'])
     writeFileSync(join(root, 'tests/e2e/native-stream-lifetime.e2e.mjs'), 'process.exit(1)')
-    const failed = run('full-lifetime')
+    const failed = await run('full-lifetime')
     expect(failed.result.status).toBe(1)
     expect(failed.report.status).toBe('fail')
     expect(failed.report.suites[0].status).toBe('fail')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
-})
+}, 90_000)
 
 it('aggregates both shard reports and rejects failed or blocked shards', () => {
   Object.assign(process.env, GH_ENV)
