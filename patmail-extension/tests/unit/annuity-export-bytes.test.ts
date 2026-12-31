@@ -192,7 +192,9 @@ describe('R06 byte-level XLSX export and sanitized evidence ZIP verification', (
     const indexEntry = entries.find(e => e.filename === 'evidence-index.json')!
     const recordsEntry = entries.find(e => e.filename === 'sanitized-fee-records.json')!
     const TextWriterCtor = (await import('@zip.js/zip.js')).TextWriter
-    const indexJson = JSON.parse(await (!indexEntry.directory && indexEntry.getData ? indexEntry.getData(new TextWriterCtor()) : Promise.resolve('{}')))
+    const indexJson = JSON.parse(
+      await (!indexEntry.directory && indexEntry.getData ? indexEntry.getData(new TextWriterCtor()) : Promise.resolve('{}')),
+    ) as { isPartialTask: boolean; counts: { pending: number } }
     const recordsJsonText = await (!recordsEntry.directory && recordsEntry.getData ? recordsEntry.getData(new TextWriterCtor()) : Promise.resolve(''))
     await reader.close()
 

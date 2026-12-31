@@ -33,6 +33,23 @@ import {
   selectNearestPayableAnnualFee,
 } from './verdict'
 
+function hasLeadingFormulaPrefix(str: string): boolean {
+  let i = 0
+  while (i < str.length) {
+    const code = str.charCodeAt(i)
+    const ch = str[i]
+    if (ch === '\t' || ch === '\r' || ch === '=' || ch === '+' || ch === '-' || ch === '@') {
+      return true
+    }
+    if (code <= 0x1f || /\s/.test(ch)) {
+      i += 1
+      continue
+    }
+    return false
+  }
+  return false
+}
+
 /**
  * CSV / Excel 公式注入防护：以空白/控制字符后的 = + - @ \t \r 开头的值前加单引号。
  */
@@ -44,7 +61,7 @@ export function sanitizeSpreadsheetCell(value: unknown): string {
       ? String(value)
       : JSON.stringify(value)
   if (!str) return ''
-  if (/^[\s\u0000-\u001F]*[=+\-@\t\r]/.test(str)) {
+  if (hasLeadingFormulaPrefix(str)) {
     return `'${str}`
   }
   return str

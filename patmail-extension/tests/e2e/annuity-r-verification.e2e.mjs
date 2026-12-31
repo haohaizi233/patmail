@@ -270,7 +270,7 @@ try {
   await app.locator('textarea').first().fill('合成甲公司\t91000000000000001A\n合成乙公司\t91000000000000002B')
   await app.getByRole('button', { name: '开始查询备案', exact: true }).click()
   await app.getByText('官网费减备案查询结果（表二）').waitFor({ timeout: 25_000 })
-  await app.getByText(/共返回 52 条记录|共返回 51 条记录/).first().waitFor({ timeout: 15_000 })
+  await app.getByText(/共返回 5[12] 条(?:备案)?记录/).first().waitFor({ timeout: 15_000 })
   const fjCalls = await app.evaluate(() => window.__fjCalls)
   assert.ok(fjCalls.includes('合成甲公司:p1') && fjCalls.includes('合成甲公司:p2'), `expected 2 pages for 51 rows, got ${JSON.stringify(fjCalls)}`)
 
