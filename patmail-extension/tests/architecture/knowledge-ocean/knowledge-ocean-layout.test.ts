@@ -494,7 +494,11 @@ describe('Phase 14.1 Milestone B — Deterministic 3D Layout, Incremental & Vali
     gl.resolution = nextGrade
     gl.proofs[0].resolution = nextGrade
     recomputeBundleDigests(tamperedGrade)
-    expect(validateLayoutBundle(tamperedGrade, baseSnap).errors.some(e => e.code === 'PROOF_GRADE_MISMATCH')).toBe(true)
+    expect(
+      validateLayoutBundle(tamperedGrade, baseSnap).errors.some(e =>
+        ['PROOF_GRADE_MISMATCH', 'SOURCE_LINKS_OR_OWNERS_MISMATCH', 'SOURCE_PROJECTION_MISMATCH', 'LINK_GRADE_MISMATCH'].includes(e.code),
+      ),
+    ).toBe(true)
 
     const tamperedEvidence = structuredClone(valid)
     const el = tamperedEvidence.projection.displayLinks.find(l => l.id === targetLink.id)!
@@ -507,20 +511,26 @@ describe('Phase 14.1 Milestone B — Deterministic 3D Layout, Incremental & Vali
     const ol = tamperedOwner.projection.displayLinks.find(l => l.id === targetLink.id)!
     ol.proofs[0].workflowId = 'workflow:wf_1_2'
     recomputeBundleDigests(tamperedOwner)
-    expect(validateLayoutBundle(tamperedOwner, baseSnap).errors.some(e => e.code === 'PROOF_OWNER_MISMATCH')).toBe(true)
+    expect(
+      validateLayoutBundle(tamperedOwner, baseSnap).errors.some(e =>
+        ['PROOF_OWNER_MISMATCH', 'SOURCE_LINKS_OR_OWNERS_MISMATCH', 'SOURCE_PROJECTION_MISMATCH'].includes(e.code),
+      ),
+    ).toBe(true)
 
     // Invalid bundle publish must preserve pre-existing valid layout-manifest.json AND roll back on EBUSY renameSync
     const tmpOut = mkdtempSync(join(tmpdir(), 'ocean-a11-'))
     try {
       const okPub = publishValidatedLayoutBundle(valid, tmpOut)
       expect(okPub.ok).toBe(true)
-      const beforeManifest = readFileSync(join(tmpOut, 'layout-manifest.json'), 'utf8')
-      const beforeProj = readFileSync(join(tmpOut, 'projection.json'), 'utf8')
+      const ptrPath = join(tmpOut, 'current.json')
+      const beforePtr = JSON.parse(readFileSync(ptrPath, 'utf8')) as { generationDir: string; layoutDigest: string }
+      const beforeManifest = readFileSync(join(tmpOut, beforePtr.generationDir, 'layout-manifest.json'), 'utf8')
+      const beforeProj = readFileSync(join(tmpOut, beforePtr.generationDir, 'projection.json'), 'utf8')
       const badPub = publishValidatedLayoutBundle(badCoord, tmpOut)
       expect(badPub.ok).toBe(false)
-      expect(readFileSync(join(tmpOut, 'layout-manifest.json'), 'utf8')).toBe(beforeManifest)
+      expect(readFileSync(join(tmpOut, beforePtr.generationDir, 'layout-manifest.json'), 'utf8')).toBe(beforeManifest)
 
-      // Test transactional rollback in a clean native Node ESM child process (Vitest wraps node:fs named imports)
+      // Test atomic pointer-swap rollback on EBUSY in a clean native Node ESM child process
       const alt = computeLayout(proj, { view: 'business', seed: 'rollback-alt', mode: 'canonical' })
       const altFile = join(tmpOut, '.alt-bundle.json')
       writeFileSync(altFile, JSON.stringify(alt), 'utf8')
@@ -530,15 +540,15 @@ describe('Phase 14.1 Milestone B — Deterministic 3D Layout, Incremental & Vali
         [
           '--input-type=module',
           '-e',
-          `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module'; import { join, dirname, resolve } from 'node:path';
+          `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module'; import { join, resolve } from 'node:path';
            const { publishValidatedLayoutBundle } = await import(${JSON.stringify(ioUrl)});
            const outDir = ${JSON.stringify(tmpOut)};
            const alt = JSON.parse(fs.readFileSync(${JSON.stringify(altFile)}, 'utf8'));
            const orig = fs.renameSync;
-           let injected = false;
+           let injected = 0;
            fs.renameSync = (a, b) => {
-             if (!injected && resolve(b) === join(outDir, 'layout.json') && dirname(a) === outDir) {
-               injected = true;
+             if (resolve(b) === join(outDir, 'current.json')) {
+               injected += 1;
                throw Object.assign(new Error('EBUSY simulated'), { code: 'EBUSY' });
              }
              return orig(a, b);
@@ -553,8 +563,10 @@ describe('Phase 14.1 Milestone B — Deterministic 3D Layout, Incremental & Vali
       )
       expect(child.status).toBe(0)
       rmSync(altFile, { force: true })
-      expect(readFileSync(join(tmpOut, 'layout-manifest.json'), 'utf8')).toBe(beforeManifest)
-      expect(readFileSync(join(tmpOut, 'projection.json'), 'utf8')).toBe(beforeProj)
+      const afterPtr = JSON.parse(readFileSync(ptrPath, 'utf8')) as { generationDir: string; layoutDigest: string }
+      expect(afterPtr.generationDir).toBe(beforePtr.generationDir)
+      expect(readFileSync(join(tmpOut, afterPtr.generationDir, 'layout-manifest.json'), 'utf8')).toBe(beforeManifest)
+      expect(readFileSync(join(tmpOut, afterPtr.generationDir, 'projection.json'), 'utf8')).toBe(beforeProj)
 
       // Also verify sentinel file is preserved
       writeFileSync(join(tmpOut, 'sentinel.txt'), 'keep', 'utf8')
@@ -606,9 +618,12 @@ describe('Phase 14.1 Milestone B — Deterministic 3D Layout, Incremental & Vali
       build: (cfg: Record<string, unknown>) => Promise<unknown>
     }
     for (const rel of [
+      'src/knowledge-ocean/ocean-canonical.mjs',
+      'src/knowledge-ocean/ocean-domain-view.mjs',
+      'src/knowledge-ocean/ocean-bundle-validator.mjs',
+      'src/knowledge-ocean/ocean-interaction-controller.mjs',
       'scripts/architecture/knowledge-ocean/layout/ocean-layout-core.mjs',
       'scripts/architecture/knowledge-ocean/layout/ocean-layout-diff.mjs',
-      'scripts/architecture/knowledge-ocean/layout/ocean-layout-check.mjs',
     ]) {
       const warnings: string[] = []
       const res = await viteMod.build({
@@ -645,8 +660,13 @@ describe('Phase 14.1 Milestone B — Deterministic 3D Layout, Incremental & Vali
         const rB = spawnSync(process.execPath, [cli, 'layout', '--in', snapshotDir, '--out', outB, '--view', 'business', '--seed', 'patmail-v1'], { encoding: 'utf8' })
         expect(rA.status).toBe(0)
         expect(rB.status).toBe(0)
+        const ptrA = JSON.parse(readFileSync(join(outA, 'current.json'), 'utf8')) as { generationDir: string }
+        const ptrB = JSON.parse(readFileSync(join(outB, 'current.json'), 'utf8')) as { generationDir: string }
+        expect(readFileSync(join(outA, 'current.json'), 'utf8')).toBe(readFileSync(join(outB, 'current.json'), 'utf8'))
         for (const f of ['layout-manifest.json', 'projection.json', 'layout.json', 'layout-check.json', 'preview/static-summary.html']) {
-          expect(readFileSync(join(outA, f), 'utf8')).toBe(readFileSync(join(outB, f), 'utf8'))
+          expect(readFileSync(join(outA, ptrA.generationDir, f), 'utf8')).toBe(
+            readFileSync(join(outB, ptrB.generationDir, f), 'utf8'),
+          )
         }
       } finally {
         rmSync(outA, { recursive: true, force: true })

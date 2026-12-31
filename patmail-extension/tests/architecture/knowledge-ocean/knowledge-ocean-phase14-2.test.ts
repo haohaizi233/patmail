@@ -236,6 +236,8 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
           const expectedGrade = i % 2 === 1 ? 'conditional' : 'confirmed'
           const ownerEntry = sharedLink.ownerIndex[wfId]
           expect(ownerEntry, `missing ownerIndex for ${wfId} at cap=${cap}`).toBeDefined()
+          expect(ownerEntry.segmentGrade).toBe('confirmed')
+          expect(ownerEntry.rootPathGrade).toBe(expectedGrade)
           expect(ownerEntry.grade).toBe(expectedGrade)
           expect(proj.proofStore[ownerEntry.proofRef]).toBeDefined()
           expect(proj.proofStore[ownerEntry.proofRef].workflowId).toBeDefined()
@@ -375,6 +377,32 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
     expect(legacyCheck.ok).toBe(false)
     expect(legacyCheck.errors.some(e => e.code === 'LEGACY_SCHEMA_VERSION_UNSUPPORTED')).toBe(true)
 
+    // Additional A2 edge cases: null, NaN, -0, missing array vs empty array, oversized string, duplicate ID, invalid snapshot
+    expect(validateLayoutBundle(null as any).ok).toBe(false)
+
+    const badNegZero = structuredClone(validBundle) as Record<string, any>
+    badNegZero.layout.placements[0].position[0] = -0
+    expect(validateLayoutBundle(badNegZero as any).ok).toBe(false)
+
+    const badNaN = structuredClone(validBundle) as Record<string, any>
+    badNaN.layout.placements[0].position[0] = Number.NaN
+    expect(validateLayoutBundle(badNaN as any).ok).toBe(false)
+
+    const missingArray = structuredClone(validBundle) as Record<string, any>
+    delete missingArray.projection.diagnostics
+    expect(validateLayoutBundle(missingArray as any).ok).toBe(false)
+
+    const oversizedLabel = structuredClone(validBundle) as Record<string, any>
+    oversizedLabel.projection.visibleNodes[0].label = 'x'.repeat(2500)
+    expect(validateLayoutBundle(oversizedLabel as any).ok).toBe(false)
+
+    const dupNode = structuredClone(validBundle) as Record<string, any>
+    dupNode.projection.visibleNodes.push({ ...dupNode.projection.visibleNodes[0] })
+    expect(validateLayoutBundle(dupNode as any).ok).toBe(false)
+
+    const invalidSnap = { manifest: { schemaVersion: 1 }, graph: { nodes: 'bad', edges: [] }, evidence: [] }
+    expect(validateLayoutBundle(validBundle, invalidSnap as any).errors.some(e => e.code === 'SOURCE_SNAPSHOT_INVALID')).toBe(true)
+
     const incFallback = computeLayout(
       proj,
       { view: 'business', seed: 'patmail-v1', mode: 'incremental' },
@@ -430,13 +458,50 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
       expect(readAfterFail.manifest.layoutDigest).toBe(bundleV1.manifest.layoutDigest)
       expect(validateLayoutBundle(readAfterFail, snap).ok).toBe(true)
 
-      // Clean publish of V2 advances pointer cleanly and preserves V1 generation
-      const p2 = publishValidatedLayoutBundle(bundleV2, tmp)
+      // Interrupted write/rename fault injections on fresh generation preserve prior valid generation
+      const bundleV2FaultWrite = computeLayout(proj, { view: 'business', seed: 'patmail-v2-fault-write', mode: 'canonical' })
+      expect(() =>
+        publishValidatedLayoutBundle(bundleV2FaultWrite, tmp, {
+          _faultHooks: {
+            onWriteFile: (rel: string) => {
+              if (rel === 'projection.json') throw new Error('Simulated crash during write')
+            },
+          },
+        } as any),
+      ).toThrow()
+      expect(readLayoutBundle(tmp).manifest.layoutDigest).toBe(bundleV1.manifest.layoutDigest)
+
+      const bundleV2FaultRename = computeLayout(proj, { view: 'business', seed: 'patmail-v2-fault-rename', mode: 'canonical' })
+      expect(() =>
+        publishValidatedLayoutBundle(bundleV2FaultRename, tmp, {
+          _faultHooks: {
+            onRenameGeneration: () => {
+              const err = new Error('Simulated EBUSY on generation rename') as NodeJS.ErrnoException
+              err.code = 'EBUSY'
+              throw err
+            },
+          },
+        } as any),
+      ).toThrow()
+      expect(readLayoutBundle(tmp).manifest.layoutDigest).toBe(bundleV1.manifest.layoutDigest)
+
+      // Clean publish of V2 advances pointer cleanly and preserves V1 generation when pinned
+      const p2 = publishValidatedLayoutBundle(bundleV2, tmp, {
+        retainGenerations: 1,
+        pinnedContentIds: [pointerV1.contentId],
+      })
       expect(p2.ok).toBe(true)
       const readV2 = readLayoutBundle(tmp)
       expect(readV2.manifest.layoutDigest).toBe(bundleV2.manifest.layoutDigest)
       expect(validateLayoutBundle(readV2, snap).ok).toBe(true)
       expect(existsSync(join(tmp, pointerV1.generationDir, 'layout-manifest.json'))).toBe(true)
+
+      // Publishing V3 with retainGenerations=1 and no pin prunes V1 but keeps V3
+      const bundleV3 = computeLayout(proj, { view: 'business', seed: 'patmail-v3', mode: 'canonical' })
+      const p3 = publishValidatedLayoutBundle(bundleV3, tmp, { retainGenerations: 1 })
+      expect(p3.ok).toBe(true)
+      expect(readLayoutBundle(tmp).manifest.layoutDigest).toBe(bundleV3.manifest.layoutDigest)
+      expect(existsSync(join(tmp, (p3 as any).pointer.generationDir, 'layout-manifest.json'))).toBe(true)
 
       // Reject overlapping input/output directory
       const overlapDir = join(tmp, 'overlap')

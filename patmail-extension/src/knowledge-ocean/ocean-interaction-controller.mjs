@@ -17,6 +17,7 @@ export function createOceanInteractionController(initialBundle, options = {}) {
   let reducedMotion = Boolean(options.reducedMotion)
   let expandedProof = null
   let expandedOobKeys = new Set()
+  let expandedOutOfBudget = []
   let generationId = 1
   const layoutSolveCount = 0
   let maxHighlightLinks = options.maxHighlightLinks
@@ -51,9 +52,11 @@ export function createOceanInteractionController(initialBundle, options = {}) {
       searchQuery,
       categoryFilter,
       includeUnverified,
+      showUnverified: includeUnverified,
       reducedMotion,
       expandedProof,
       expandedOobKeys: [...expandedOobKeys],
+      expandedOutOfBudget: [...expandedOutOfBudget],
       layoutSolveCount,
       notice,
       dragThresholdPx,
@@ -155,6 +158,18 @@ export function createOceanInteractionController(initialBundle, options = {}) {
     emit()
   }
 
+  const recordExpandedPath = (gen, workflowId, targetAssetId, path) => {
+    if (gen !== generationId || !path) return false
+    const key = `${workflowId}|${targetAssetId}`
+    expandedOobKeys.add(key)
+    expandedOutOfBudget = expandedOutOfBudget.filter(
+      item => !(item.workflowId === workflowId && item.targetAssetId === targetAssetId),
+    )
+    expandedOutOfBudget.push({ workflowId, targetAssetId, ...path })
+    emit()
+    return true
+  }
+
   const escape = () => {
     if (heldWorkflowId) {
       heldWorkflowId = null
@@ -199,6 +214,10 @@ export function createOceanInteractionController(initialBundle, options = {}) {
     emit()
   }
 
+  const setShowUnverified = flag => {
+    setIncludeUnverified(flag)
+  }
+
   const setReducedMotion = flag => {
     reducedMotion = Boolean(flag)
     emit()
@@ -229,6 +248,7 @@ export function createOceanInteractionController(initialBundle, options = {}) {
     activePointerId = null
     expandedProof = null
     expandedOobKeys = new Set()
+    expandedOutOfBudget = []
 
     if (lockedNodeId) {
       if (keepLock && hasNode(lockedNodeId)) {
@@ -266,11 +286,13 @@ export function createOceanInteractionController(initialBundle, options = {}) {
     clickNode,
     openProof,
     toggleOobKey,
+    recordExpandedPath,
     escape,
     cancelTransient,
     setSearchQuery,
     setCategoryFilter,
     setIncludeUnverified,
+    setShowUnverified,
     setReducedMotion,
     setCamera,
     resetCamera,

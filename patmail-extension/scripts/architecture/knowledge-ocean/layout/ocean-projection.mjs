@@ -377,8 +377,14 @@ export function buildProjection(input, options = {}) {
       buckets.set(id, bucket)
     }
     const proofKey = `${proof.workflowId}|${proof.sourceEdgeIds.join('|')}`
-    if (!bucket.proofMap.has(proofKey)) {
+    const prev = bucket.proofMap.get(proofKey)
+    if (!prev) {
       bucket.proofMap.set(proofKey, proof)
+    } else if (proof.rootPathGrade) {
+      const prevRoot = prev.rootPathGrade ?? prev.resolution
+      if (RESOLUTION_RANK[proof.rootPathGrade] < RESOLUTION_RANK[prevRoot]) {
+        prev.rootPathGrade = proof.rootPathGrade
+      }
     }
   }
 
@@ -403,6 +409,7 @@ export function buildProjection(input, options = {}) {
     })
     const visibleSet = new Set(focus.nodeIds)
     const wfCat = workflowCategoryMap.get(wf.id) ?? 'uncategorized'
+    const nodeRootGradeFromWf = new Map([[wf.id, 'confirmed']])
     let wfConditionalCount = 0
     let wfDepthReached = checkDepthReached(wf.id)
     let wfValidPathTargets = 0
@@ -541,6 +548,10 @@ export function buildProjection(input, options = {}) {
             addProof(unverifiedLinkBuckets, segStart, 'dependency', edge.to, proof)
           } else {
             addProof(displayLinkBuckets, segStart, 'dependency', edge.to, proof)
+            const prevBest = nodeRootGradeFromWf.get(edge.to)
+            if (!prevBest || RESOLUTION_RANK[rootPathGrade] < RESOLUTION_RANK[prevBest]) {
+              nodeRootGradeFromWf.set(edge.to, rootPathGrade)
+            }
           }
           prefixGrade = rootPathGrade
           segStart = edge.to
@@ -569,11 +580,13 @@ export function buildProjection(input, options = {}) {
       }
       if (!isTraversableDependencyEdge(edge, cfg.includeTypeOnly)) continue
       const grade = worstResolution([edge.resolution])
+      const rootPathGrade = worstResolution([nodeRootGradeFromWf.get(edge.from) ?? 'confirmed', grade])
       const proof = {
         workflowId: wf.id,
         sourceEdgeIds: [edge.id],
         evidenceIds: collectEvidenceIdsFromEdges([edge]),
         resolution: grade,
+        rootPathGrade,
         hiddenNodeCount: 0,
       }
       if (grade === 'candidate' || grade === 'unresolved') {

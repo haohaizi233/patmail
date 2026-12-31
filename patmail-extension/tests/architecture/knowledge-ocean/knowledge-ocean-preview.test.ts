@@ -234,11 +234,15 @@ describe('Phase 14.1 Milestone C — Offline Preview Interactions, Lifecycle & I
       expect(chunk.code).not.toMatch(/https?:\/\/(?:cdn|fonts|unpkg|jsdelivr)/i)
     }
 
-    // Ensure production extension src/ has zero references to knowledge-ocean or layout tools
+    // Phase 14.2 boundary: src/ may consume browser-safe shared pure core (src/knowledge-ocean/*),
+    // but MUST NOT import Node built-ins, scanners, CLIs, preview servers, or raw workspace artifacts.
     const srcFiles = collectSourceFiles(resolve(extRoot, 'src'))
     for (const file of srcFiles) {
       const content = readFileSync(file, 'utf8')
-      expect(content).not.toMatch(/knowledge-ocean|ocean-layout|ocean-preview|artifacts\/knowledge-ocean/)
+      expect(content, file).not.toMatch(/from\s+['"]node:|require\(\s*['"]node:/)
+      expect(content, file).not.toMatch(
+        /ocean-static-extractor|ocean-graph-builder|ocean-cli|ocean-preview-server|artifacts\/knowledge-ocean/,
+      )
     }
   }, 30_000)
 

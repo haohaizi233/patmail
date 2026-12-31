@@ -280,7 +280,7 @@ export function runLayoutBenchmarks({ snapshotDir, outDir, rounds = 5 } = {}) {
   computeLayout(engWarmProj, { view: 'engineering', seed: 'patmail-v1', mode: 'canonical' })
   const engRounds = []
   let lastEngBundle = null
-  for (let r = 1; r <= 3; r += 1) {
+  for (let r = 1; r <= rounds; r += 1) {
     const tp0 = performance.now()
     const proj = buildProjection(realSnap, { view: 'engineering', depth: 5, visitLimit: 300, maxAlternatives: 4 })
     const projectionMs = round2(performance.now() - tp0)

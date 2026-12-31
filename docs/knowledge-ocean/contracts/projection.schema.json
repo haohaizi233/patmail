@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://patmail.local/schemas/knowledge-ocean/projection.schema.json",
-  "title": "PatMail Knowledge Ocean Projection v1",
+  "title": "PatMail Knowledge Ocean Projection v2",
   "type": "object",
   "required": [
     "schemaVersion",
@@ -18,11 +18,13 @@
     "assetIndex",
     "outOfBudgetPaths",
     "budgetStatus",
+    "proofStore",
     "evidenceRefs",
+    "diagnostics",
     "stats"
   ],
   "properties": {
-    "schemaVersion": { "type": "integer", "const": 1 },
+    "schemaVersion": { "type": "integer", "const": 2 },
     "algorithmVersion": { "type": "string", "minLength": 1 },
     "sourceCommit": { "type": "string" },
     "sourceDigest": { "type": "string" },
@@ -57,7 +59,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "source", "target", "relation", "resolution", "proofs", "alternativesTruncated"],
+        "required": ["id", "source", "target", "relation", "resolution", "workflowIds", "ownerIndex", "proofs", "alternativesTruncated"],
         "properties": {
           "id": { "type": "string", "minLength": 1 },
           "source": { "type": "string", "minLength": 1 },

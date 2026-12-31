@@ -19,9 +19,11 @@ export interface OceanInteractionState {
   searchQuery: string
   categoryFilter: string
   includeUnverified: boolean
+  showUnverified: boolean
   reducedMotion: boolean
   expandedProof: { linkId: string; workflowId: string | null } | null
   expandedOobKeys: string[]
+  expandedOutOfBudget: Array<Record<string, unknown>>
   layoutSolveCount: number
   notice: string
   dragThresholdPx: number
@@ -44,11 +46,13 @@ export interface OceanInteractionController {
   clickNode(nodeId: string, meta?: { dragDistancePx?: number; forcePin?: boolean }): void
   openProof(linkId: string | null, workflowId?: string | null): void
   toggleOobKey(key: string): void
+  recordExpandedPath(gen: number, workflowId: string, targetAssetId: string, path: Record<string, unknown>): boolean
   escape(): 'cleared-hold' | 'cleared-proof' | 'cleared-lock' | 'noop'
   cancelTransient(reason?: string): void
   setSearchQuery(q: string): void
   setCategoryFilter(catId: string): void
   setIncludeUnverified(flag: boolean): void
+  setShowUnverified(flag: boolean): void
   setReducedMotion(flag: boolean): void
   setCamera(patch: Partial<OceanCameraState>): void
   resetCamera(): void

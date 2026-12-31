@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://patmail.local/schemas/knowledge-ocean/layout.schema.json",
-  "title": "PatMail Knowledge Ocean Layout v1",
+  "title": "PatMail Knowledge Ocean Layout v2",
   "type": "object",
   "required": ["schemaVersion", "algorithmVersion", "cameraPilot", "clusters", "anchors", "placements", "qualityMetrics"],
   "properties": {
-    "schemaVersion": { "type": "integer", "const": 1 },
+    "schemaVersion": { "type": "integer", "const": 2 },
     "algorithmVersion": { "type": "string", "minLength": 1 },
     "cameraPilot": {
       "type": "object",

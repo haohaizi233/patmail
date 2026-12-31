@@ -240,23 +240,15 @@ function validatePreviousLayoutForIncremental(previousLayout, request) {
     }
   }
   const expectedGeomDigest = sha256HexPure(
-    canonicalJson({
-      schemaVersion: prevManifest.schemaVersion,
-      algorithmVersion: prevManifest.algorithmVersion,
-      view: prevManifest.view,
-      seed: prevManifest.seed,
-      placements: prevPlacements,
-      anchors: prevAnchors,
-    }),
+    canonicalJson(computeGeometryDigestPayload(prevManifest, previousLayout.layout)),
   )
   if (prevManifest.geometryDigest !== expectedGeomDigest) {
     return { valid: false, reason: 'previous_geometryDigest_mismatch' }
   }
-  const { layoutDigest: prevLayoutDigest, ...prevManifestCore } = prevManifest
   const expectedLayoutDigest = sha256HexPure(
-    canonicalJson({ manifestCore: prevManifestCore, placements: prevPlacements, anchors: prevAnchors }),
+    canonicalJson(computeLayoutDigestPayload(prevManifest, previousLayout.layout)),
   )
-  if (prevLayoutDigest !== expectedLayoutDigest) {
+  if (prevManifest.layoutDigest !== expectedLayoutDigest) {
     return { valid: false, reason: 'previous_layoutDigest_integrity_mismatch' }
   }
   return { valid: true, reason: null }
