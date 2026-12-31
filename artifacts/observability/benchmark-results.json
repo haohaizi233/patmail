@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-30T03:58:20.738Z",
+  "generatedAt": "2026-12-31T07:50:02.569Z",
   "env": {
     "node": "v26.13.0",
     "platform": "win32 x64",
@@ -19,10 +19,10 @@
     "checksum": 10000
   },
   "discoveryColdCompileMs": {
-    "21": 0.316,
-    "67": 0.076,
-    "117": 0.088,
-    "217": 0.143
+    "21": 0.308,
+    "67": 0.077,
+    "117": 0.122,
+    "217": 0.208
   },
   "measurementNormalizeMs": {
     "samples": 4500,
