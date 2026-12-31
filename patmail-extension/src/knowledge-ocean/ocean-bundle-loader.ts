@@ -149,8 +149,9 @@ export function createOceanBundleLoader(options: OceanBundleLoaderOptions = {}) 
       errorCode: string,
       errorMessage: string,
       issues: OceanValidationIssue[] = [],
+      allowFallback = true,
     ): OceanBundleLoadFailure => {
-      const fb = fallback()
+      const fb = allowFallback ? fallback() : null
       return {
         ok: false,
         view,
@@ -167,7 +168,7 @@ export function createOceanBundleLoader(options: OceanBundleLoaderOptions = {}) 
       const base = resolveBase(view).replace(/\/+$/, '')
       const pointerRaw = await fetchBoundedJson(`${base}/current.json`, loadOpts.signal)
       if (!isLatestRequest(view, seq)) {
-        return fail('STALE_REQUEST', '过期加载请求已丢弃')
+        return fail('STALE_REQUEST', '过期加载请求已丢弃', [], false)
       }
 
       const ptrCheck = validateGenerationPointer(pointerRaw, view)
@@ -199,6 +200,9 @@ export function createOceanBundleLoader(options: OceanBundleLoaderOptions = {}) 
             consistency.errors,
           )
         }
+        if (!isLatestRequest(view, seq)) {
+          return fail('STALE_REQUEST', '过期加载请求已丢弃', [], false)
+        }
         lastValidByView.set(view, { pointer, bundle: hit.bundle })
         return {
           ok: true,
@@ -217,12 +221,12 @@ export function createOceanBundleLoader(options: OceanBundleLoaderOptions = {}) 
         fetchBoundedJson(`${genBase}/layout.json`, loadOpts.signal),
       ])
       if (!isLatestRequest(view, seq)) {
-        return fail('STALE_REQUEST', '过期加载请求已丢弃')
+        return fail('STALE_REQUEST', '过期加载请求已丢弃', [], false)
       }
 
       const validated = await validateRawBundle({ manifest, projection, layout })
       if (!isLatestRequest(view, seq)) {
-        return fail('STALE_REQUEST', '过期加载请求已丢弃')
+        return fail('STALE_REQUEST', '过期加载请求已丢弃', [], false)
       }
       if (!validated.ok) {
         return fail(validated.code, validated.message, validated.issues)
@@ -255,6 +259,9 @@ export function createOceanBundleLoader(options: OceanBundleLoaderOptions = {}) 
         rolledBack: false,
       }
     } catch (err) {
+      if (!isLatestRequest(view, seq)) {
+        return fail('STALE_REQUEST', '过期加载请求已丢弃', [], false)
+      }
       const code =
         err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
           ? (err as { code: string }).code
@@ -264,7 +271,7 @@ export function createOceanBundleLoader(options: OceanBundleLoaderOptions = {}) 
               ? 'INVALID_JSON'
               : 'BUNDLE_LOAD_ERROR'
       const message = err instanceof Error ? err.message : String(err)
-      return fail(code, message)
+      return fail(code, message, [], code !== 'ABORTED')
     }
   }
 
@@ -272,7 +279,22 @@ export function createOceanBundleLoader(options: OceanBundleLoaderOptions = {}) 
     return (requestSeqByView.get(view) ?? 0) === seq
   }
 
-  function clearCache(): void {
+  function invalidatePendingRequests(view?: OceanViewMode): void {
+    const views: OceanViewMode[] = view ? [view] : ['business', 'engineering']
+    for (const v of views) {
+      requestSeqByView.set(v, (requestSeqByView.get(v) ?? 0) + 1)
+    }
+  }
+
+  function clearCache(view?: OceanViewMode): void {
+    invalidatePendingRequests(view)
+    if (view) {
+      const prefix = `${view}:`
+      for (const key of [...generationCache.keys()]) {
+        if (key.startsWith(prefix)) generationCache.delete(key)
+      }
+      return
+    }
     generationCache.clear()
   }
 
@@ -281,6 +303,7 @@ export function createOceanBundleLoader(options: OceanBundleLoaderOptions = {}) 
     loadView,
     validateRawBundle,
     isLatestRequest,
+    invalidatePendingRequests,
     clearCache,
     getLastValid(view: OceanViewMode): OceanLayoutBundle | null {
       return lastValidByView.get(view)?.bundle ?? null
