@@ -74,6 +74,7 @@ export function evaluateSingleCaseRisks(input: DeadlineEvaluationInput): Deadlin
   let hasUrgent = false
   let hasUpcoming = false
   let hasUnclassified = false
+  const surchargeFees: PatentFeeRecord[] = []
 
   for (const fee of input.fees) {
     if (fee.feeCategory === 'UNCLASSIFIED') {
@@ -96,20 +97,8 @@ export function evaluateSingleCaseRisks(input: DeadlineEvaluationInput): Deadlin
 
     if (fee.feeCategory === 'SURCHARGE') {
       hasOverdue = true
-      findings.push({
-        findingId: `${input.applicationNumber}:SURCHARGE:${fee.recordId}`,
-        applicationNumber: input.applicationNumber,
-        ruleId: 'R_SURCHARGE',
-        ruleVersion: ANNUITY_RULE_VERSION,
-        severity: 'P0',
-        title: '官方返回待缴滞纳金记录',
-        description: `存在「${fee.feeTypeRaw ?? '滞纳金'}」，提示可能已超过正常缴费期限（不代表专利权已终止）。`,
-        evidenceRefs: fee.evidenceRef ? [fee.evidenceRef] : [],
-        sourceFacts: { payableAmount: fee.payableAmount, dueDate: fee.normalDueDate },
-        confidence: 'CONFIRMED',
-        recommendedAction: '立即核实对应年度年费与滞纳金补缴截止日，优先安排核查处理。',
-        detectedAt,
-      })
+      surchargeFees.push(fee)
+      continue
     }
 
     if (fee.paymentStatus === 'UNPAID' && fee.normalDueDate) {
@@ -176,6 +165,33 @@ export function evaluateSingleCaseRisks(input: DeadlineEvaluationInput): Deadlin
         }
       }
     }
+  }
+
+  if (surchargeFees.length > 0) {
+    const first = surchargeFees[0]
+    const evidenceRefs = [...new Set(surchargeFees.map(f => f.evidenceRef).filter((ref): ref is string => Boolean(ref)))]
+    const description =
+      surchargeFees.length > 1
+        ? `官方返回 ${surchargeFees.length} 档滞纳金记录（首档「${first.feeTypeRaw ?? '滞纳金'}」），提示可能已超过正常缴费期限（不代表专利权已终止）。`
+        : `存在「${first.feeTypeRaw ?? '滞纳金'}」，提示可能已超过正常缴费期限（不代表专利权已终止）。`
+    findings.push({
+      findingId: `${input.applicationNumber}:SURCHARGE`,
+      applicationNumber: input.applicationNumber,
+      ruleId: 'R_SURCHARGE',
+      ruleVersion: ANNUITY_RULE_VERSION,
+      severity: 'P0',
+      title: '官方返回待缴滞纳金记录',
+      description,
+      evidenceRefs,
+      sourceFacts: {
+        tierCount: surchargeFees.length,
+        payableAmount: first.payableAmount,
+        dueDate: first.normalDueDate,
+      },
+      confidence: 'CONFIRMED',
+      recommendedAction: '立即核实对应年度年费与滞纳金补缴截止日，优先安排核查处理。',
+      detectedAt,
+    })
   }
 
   let riskStatus: VerificationRiskStatus = 'NORMAL'

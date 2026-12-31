@@ -26,12 +26,19 @@ import {
 import { runAnnuityVerificationTask } from '../../src/annuity/runner'
 import { buildFeeReductionBatchFromManualInput } from '../../src/annuity/fee-reduction-filing'
 import { previewCsvText } from '../../src/annuity/import'
-import { addCalendarMonths, classifyFeeType, extractPatentYear, type PatentFeeRecord } from '../../src/annuity/fee-model'
+import {
+  addCalendarMonths,
+  classifyFeeType,
+  extractPatentYear,
+  resolveSurchargeSummary,
+  type PatentFeeRecord,
+  type PatentSurchargeTier,
+} from '../../src/annuity/fee-model'
 import { buildIdentityBatch, computeCnCheckDigit, normalizeApplicationNumber } from '../../src/annuity/identity'
 import { compareMoney, diffMoney, sumMoney } from '../../src/annuity/money'
 import { reconcileCaseDualSource } from '../../src/annuity/reconciliation'
 import { evaluateSingleCaseRisks } from '../../src/annuity/risk-rules'
-import type { AnnuityVerificationTask } from '../../src/annuity/store'
+import { listAnnuityTasks, saveAnnuityTask, type AnnuityVerificationTask } from '../../src/annuity/store'
 
 function makeFee(overrides: Partial<PatentFeeRecord> = {}): PatentFeeRecord {
   return {
@@ -217,6 +224,9 @@ describe('risk rules and dual-source reconciliation (R001-R010)', () => {
       '最近一期费用状态',
       '距期限天数',
       '官方案件状态',
+      '当前应缴滞纳金',
+      '当前应缴总计（含滞纳金）',
+      '应缴滞纳金明细',
     ])
   })
 
@@ -576,6 +586,9 @@ describe('risk rules and dual-source reconciliation (R001-R010)', () => {
       '距期限天数',
       '官方案件状态',
       '校对',
+      '当前应缴滞纳金',
+      '当前应缴总计（含滞纳金）',
+      '应缴滞纳金明细',
     ])
     expect(sheets[0].rows[1][1]).toBe('CASE-001')
     expect(sheets[0].rows[1][2]).toBe('测试客户A')
@@ -746,5 +759,303 @@ describe('risk rules and dual-source reconciliation (R001-R010)', () => {
     expect(legendSheet.rows[1][0]).toBe('无应缴记录')
     expect(legendSheet.rows[2][0]).toBe('状态未知')
     expect(legendSheet.rows[3][0]).toBe('已逾期')
+    expect(legendSheet.rows[4][0]).toBe('应缴滞纳金')
+  })
+
+  it('resolves surcharge tiers, deduplicates R_SURCHARGE, keeps payableTotal accurate, and exports surcharge columns', async () => {
+    const tiers: PatentSurchargeTier[] = [
+      { periodText: '2026年12月26日到2027年01月25日', startDate: '2026-12-26', endDate: '2027-01-25', annualFeeAmount: '1200', surchargeAmount: '60', totalAmount: '1260' },
+      { periodText: '2027年01月26日到2027年02月25日', startDate: '2027-01-26', endDate: '2027-02-25', annualFeeAmount: '1200', surchargeAmount: '120', totalAmount: '1320' },
+      { periodText: '2027年02月26日到2027年03月25日', startDate: '2027-02-26', endDate: '2027-03-25', annualFeeAmount: '1200', surchargeAmount: '180', totalAmount: '1380' },
+      { periodText: '2027年03月26日到2027年04月26日', startDate: '2027-03-26', endDate: '2027-04-26', annualFeeAmount: '1200', surchargeAmount: '240', totalAmount: '1440' },
+      { periodText: '2027年04月27日到2027年05月25日', startDate: '2027-04-27', endDate: '2027-05-25', annualFeeAmount: '1200', surchargeAmount: '300', totalAmount: '1500' },
+    ]
+
+    const active = resolveSurchargeSummary(tiers, [], '2026-12-31')
+    expect(active.status).toBe('ACTIVE')
+    expect(active.currentSurchargeAmount).toBe('60')
+    expect(active.currentTotalAmount).toBe('1260')
+    expect(active.detailText).toContain('2026-12-26~2027-01-25：滞纳金60/总计1260')
+    expect(active.detailText).toContain('2027-04-27~2027-05-25：滞纳金300/总计1500')
+
+    const before = resolveSurchargeSummary(tiers, [], '2026-12-01')
+    expect(before.status).toBe('BEFORE_START')
+    expect(before.currentSurchargeAmount).toBe('0')
+    expect(before.currentTotalAmount).toBe('1200')
+
+    const expired = resolveSurchargeSummary(tiers, [], '2027-06-01')
+    expect(expired.status).toBe('EXPIRED')
+    expect(expired.currentSurchargeAmount).toBeNull()
+    expect(expired.currentTotalAmount).toBeNull()
+
+    const none = resolveSurchargeSummary(undefined, [], '2026-12-31')
+    expect(none.hasSurcharge).toBe(false)
+    expect(none.status).toBe('NONE')
+
+    const riskFees: PatentFeeRecord[] = [
+      makeFee({ recordId: 'y7', patentYear: 7, payableAmount: '1200', normalDueDate: '2027-05-25' }),
+      ...tiers.map((t, idx) =>
+        makeFee({
+          recordId: `s-${idx}`,
+          feeCategory: 'SURCHARGE',
+          feeType: '年费滞纳金',
+          feeTypeRaw: `年费滞纳金（${t.periodText}）`,
+          patentYear: null,
+          payableAmount: t.surchargeAmount,
+          surchargeAmount: t.surchargeAmount,
+          normalDueDate: t.endDate,
+        }),
+      ),
+    ]
+    const risk = evaluateSingleCaseRisks({
+      applicationNumber: '2020227705350',
+      fees: riskFees,
+      asOfDate: '2026-12-31',
+      querySucceeded: true,
+    })
+    expect(risk.findings.filter(f => f.ruleId === 'R_SURCHARGE')).toHaveLength(1)
+    expect(risk.nearestDueDate).toBe('2027-05-25')
+    expect(risk.daysToDue).toBe(145)
+    expect(risk.riskStatus).toBe('OVERDUE')
+
+    const runnerTask: AnnuityVerificationTask = {
+      taskId: 't-surcharge',
+      schemaVersion: 2,
+      ownerScope: 'local::tester',
+      createdAt: '2026-12-31T00:00:00.000Z',
+      updatedAt: '2026-12-31T00:00:00.000Z',
+      inputSummary: 'manual',
+      policy: { mode: 'cnipa_only', annualFeeOnly: true, watchWindowDays: 90, batchSize: 10, saveEvidence: true },
+      status: 'QUEUED',
+      identities: buildIdentityBatch([{ rawInput: '2020227705350', source: 'manual', sourceRowIndex: 1 }]).items,
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: ['2020227705350'],
+      telemetry: { totalQueryMs: 0, requestCount: 0, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+    const done = await runAnnuityVerificationTask(
+      runnerTask,
+      {
+        queryBatchPayableFees: async () => ({
+          ok: true,
+          outcomes: [],
+          missingApplicationNumbers: [],
+          total: 0,
+          size: 10,
+          current: 1,
+          message: 'ok',
+          observedAt: '2026-12-31T00:00:00.000Z',
+        }),
+        queryPayableFees: async () => ({
+          applicationNumber: '2020227705350',
+          outcome: 'no_payable_record',
+          fees: [],
+          message: 'ok',
+          observedAt: '2026-12-31T00:00:00.000Z',
+          evidenceRef: 'ev',
+        }),
+        queryCpqueryFees: async () => ({
+          applicationNumber: '2020227705350',
+          outcome: 'has_payable',
+          dataSource: 'cpquery',
+          fees: [
+            {
+              applicationNumber: '2020227705350',
+              feeTypeRaw: '实用新型专利第7年年费',
+              feeCode: null,
+              payableAmount: '1200',
+              currency: 'CNY',
+              dueDate: '2027-05-25',
+              remark: '未缴',
+              paymentStatus: 'UNPAID',
+            },
+            ...tiers.map(t => ({
+              applicationNumber: '2020227705350',
+              feeTypeRaw: `年费滞纳金（${t.periodText}）`,
+              feeCode: null,
+              payableAmount: t.surchargeAmount,
+              currency: 'CNY',
+              dueDate: t.endDate,
+              remark: `总计：${t.totalAmount}`,
+              paymentStatus: 'UNPAID' as const,
+              isSurcharge: true,
+            })),
+          ],
+          surchargeSchedule: tiers,
+          message: 'ok',
+          observedAt: '2026-12-31T00:00:00.000Z',
+          evidenceRef: 'ev-cpq',
+        }),
+      },
+      { asOfDate: '2026-12-31', cpqueryDelayMs: 0 },
+    )
+    const caseRes = done.resultsByAppNo['2020227705350']
+    expect(caseRes.payableTotal).toBe('1260.00')
+    expect(caseRes.surchargeSchedule).toHaveLength(5)
+    expect(caseRes.nearestDueDate).toBe('2027-05-25')
+
+    const sheets = buildAnnuityWorkbookSheets(done, undefined, { asOfDate: '2026-12-31' })
+    expect(sheets[0].rows[1][12]).toBe('60')
+    expect(sheets[0].rows[1][13]).toBe('1260')
+    expect(sheets[0].rows[1][14]).toContain('2026-12-26~2027-01-25：滞纳金60/总计1260')
+  })
+
+  it('does not emit false R008 or 5x R003 when reconciling 5 CNIPA surcharge tiers against EASY', () => {
+    const tiers = [
+      { periodText: '2026年12月26日到2027年01月25日', endDate: '2027-01-25', surchargeAmount: '60' },
+      { periodText: '2027年01月26日到2027年02月25日', endDate: '2027-02-25', surchargeAmount: '120' },
+      { periodText: '2027年02月26日到2027年03月25日', endDate: '2027-03-25', surchargeAmount: '180' },
+      { periodText: '2027年03月26日到2027年04月26日', endDate: '2027-04-26', surchargeAmount: '240' },
+      { periodText: '2027年04月27日到2027年05月25日', endDate: '2027-05-25', surchargeAmount: '300' },
+    ]
+    const cnipaFees: PatentFeeRecord[] = [
+      makeFee({ recordId: 'c-y7', source: 'CNIPA', patentYear: 7, payableAmount: '1200', normalDueDate: '2027-05-25' }),
+      ...tiers.map((t, idx) =>
+        makeFee({
+          recordId: `c-sur-${idx}`,
+          source: 'CNIPA',
+          feeCategory: 'SURCHARGE',
+          feeType: '年费滞纳金',
+          feeTypeRaw: `年费滞纳金（${t.periodText}）`,
+          patentYear: null,
+          payableAmount: t.surchargeAmount,
+          surchargeAmount: t.surchargeAmount,
+          normalDueDate: t.endDate,
+        }),
+      ),
+    ]
+    const easyFees: PatentFeeRecord[] = [
+      makeFee({ recordId: 'e-y7', source: 'EASY', patentYear: 7, payableAmount: '1200', normalDueDate: '2027-05-25' }),
+    ]
+    const diffs = reconcileCaseDualSource({
+      applicationNumber: '2020227705350',
+      easyCaseMatches: [{ easyCaseId: 'case-1', caseVolume: 'V-1', system: 'large' }],
+      cnipaQuerySucceeded: true,
+      cnipaLegalStatus: 'VALID',
+      cnipaFees,
+      easyFees,
+      easyQueryComplete: true,
+    })
+    expect(diffs.filter(d => d.finding.ruleId === 'R008')).toHaveLength(0)
+    expect(diffs.filter(d => d.finding.ruleId === 'R003')).toHaveLength(1)
+  })
+
+  it('pauses cleanly when queryCpqueryBasicInfo triggers a long server cooldown', async () => {
+    const task: AnnuityVerificationTask = {
+      taskId: 't-sqxx-cooldown',
+      schemaVersion: 2,
+      ownerScope: 'local::tester',
+      createdAt: '2026-12-31T00:00:00.000Z',
+      updatedAt: '2026-12-31T00:00:00.000Z',
+      inputSummary: 'manual',
+      policy: { mode: 'cnipa_only', annualFeeOnly: true, watchWindowDays: 90, batchSize: 10, saveEvidence: true },
+      status: 'QUEUED',
+      identities: buildIdentityBatch([
+        { rawInput: '2020227705350', source: 'manual', sourceRowIndex: 1 },
+        { rawInput: '2023231913932', source: 'manual', sourceRowIndex: 2 },
+      ]).items,
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: ['2020227705350', '2023231913932'],
+      telemetry: { totalQueryMs: 0, requestCount: 0, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+    let basicCalls = 0
+    let fyxxCalls = 0
+    const res = await runAnnuityVerificationTask(
+      task,
+      {
+        queryBatchPayableFees: async () => ({
+          ok: true,
+          outcomes: [],
+          missingApplicationNumbers: [],
+          total: 0,
+          size: 10,
+          current: 1,
+          message: 'ok',
+          observedAt: '2026-12-31T00:00:00.000Z',
+        }),
+        queryPayableFees: async () => ({
+          applicationNumber: '2020227705350',
+          outcome: 'no_payable_record',
+          fees: [],
+          message: 'ok',
+          observedAt: '2026-12-31T00:00:00.000Z',
+          evidenceRef: 'ev',
+        }),
+        queryCpqueryFees: async appNo => {
+          fyxxCalls += 1
+          return {
+            applicationNumber: appNo,
+            outcome: 'no_payable_record',
+            dataSource: 'cpquery',
+            fees: [],
+            message: 'ok',
+            observedAt: '2026-12-31T00:00:00.000Z',
+            evidenceRef: `ev-${appNo}`,
+          }
+        },
+        queryCpqueryBasicInfo: async () => {
+          basicCalls += 1
+          return { ok: false, rateLimited: true, retryAfterMs: 120_000 }
+        },
+      },
+      { cpqueryDelayMs: 1, longCooldownPauseMs: 60_000, sleep: async () => {} },
+    )
+    expect(res.status).toBe('PAUSED')
+    expect(res.nextEligibleAt).toBeTruthy()
+    expect(fyxxCalls).toBe(1)
+    expect(basicCalls).toBe(1)
+    expect(res.completedAppNos).toEqual(['2020227705350'])
+    expect(res.pendingAppNos).toEqual(['2023231913932'])
+  })
+
+  it('prunes oldest historical tasks when localStorage hits QuotaExceededError', () => {
+    const store = new Map<string, string>()
+    const quotaStorage: Storage = {
+      get length() {
+        return store.size
+      },
+      clear() {
+        store.clear()
+      },
+      getItem(k) {
+        return store.get(k) ?? null
+      },
+      key(i) {
+        return [...store.keys()][i] ?? null
+      },
+      removeItem(k) {
+        store.delete(k)
+      },
+      setItem(k, v) {
+        if (v.length > 500) {
+          const err = new Error('QuotaExceededError')
+          err.name = 'QuotaExceededError'
+          throw err
+        }
+        store.set(k, v)
+      },
+    }
+    const baseTask: AnnuityVerificationTask = {
+      taskId: 'old-1',
+      schemaVersion: 2,
+      ownerScope: 'local::tester',
+      createdAt: '2026-12-31T00:00:00.000Z',
+      updatedAt: '2026-12-31T00:00:00.000Z',
+      inputSummary: 'old',
+      policy: { mode: 'cnipa_only', annualFeeOnly: true, watchWindowDays: 90, batchSize: 10, saveEvidence: true },
+      status: 'SUCCEEDED',
+      identities: [],
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: [],
+      telemetry: { totalQueryMs: 0, requestCount: 0, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+    expect(saveAnnuityTask(baseTask, quotaStorage).ok).toBe(true)
+    const newer = { ...baseTask, taskId: 'new-2', inputSummary: 'new' }
+    expect(saveAnnuityTask(newer, quotaStorage).ok).toBe(true)
+    const loaded = listAnnuityTasks('local::tester', quotaStorage)
+    expect(loaded).toHaveLength(1)
+    expect(loaded[0].taskId).toBe('new-2')
   })
 })

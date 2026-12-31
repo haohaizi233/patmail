@@ -186,6 +186,125 @@ export function addCalendarMonths(isoDate: string, months: number): string | nul
   return `${targetYear}-${String(targetMonthIndex + 1).padStart(2, '0')}-${String(targetDay).padStart(2, '0')}`
 }
 
+export interface PatentSurchargeTier {
+  periodText: string | null
+  startDate: string | null
+  endDate: string | null
+  annualFeeAmount: string | null
+  surchargeAmount: string | null
+  totalAmount: string | null
+}
+
+export type SurchargeSummaryStatus = 'NONE' | 'BEFORE_START' | 'ACTIVE' | 'EXPIRED' | 'UNSCHEDULED'
+
+export interface SurchargeSummary {
+  hasSurcharge: boolean
+  status: SurchargeSummaryStatus
+  activeTier: PatentSurchargeTier | null
+  tiers: PatentSurchargeTier[]
+  currentSurchargeAmount: string | null
+  currentTotalAmount: string | null
+  detailText: string
+  compactSummary: string
+}
+
+export function resolveSurchargeSummary(
+  tiers: readonly PatentSurchargeTier[] | undefined,
+  fallbackSurcharges: readonly PatentFeeRecord[],
+  asOfDate: string,
+): SurchargeSummary {
+  if (tiers && tiers.length > 0) {
+    const sorted = [...tiers].sort((a, b) => {
+      const ka = a.startDate ?? a.endDate ?? a.periodText ?? ''
+      const kb = b.startDate ?? b.endDate ?? b.periodText ?? ''
+      return ka.localeCompare(kb)
+    })
+    const activeTier = sorted.find(t => t.startDate && t.endDate && asOfDate >= t.startDate && asOfDate <= t.endDate) ?? null
+    const firstTier = sorted[0]
+    const lastTier = sorted[sorted.length - 1]
+    const detailText = sorted
+      .map(t => {
+        const periodLabel = t.startDate && t.endDate ? `${t.startDate}~${t.endDate}` : (t.periodText ?? '未知区间')
+        return `${periodLabel}：滞纳金${t.surchargeAmount ?? '未知'}${t.totalAmount ? `/总计${t.totalAmount}` : ''}`
+      })
+      .join('；')
+
+    if (activeTier) {
+      return {
+        hasSurcharge: true,
+        status: 'ACTIVE',
+        activeTier,
+        tiers: sorted,
+        currentSurchargeAmount: activeTier.surchargeAmount,
+        currentTotalAmount: activeTier.totalAmount,
+        detailText,
+        compactSummary: `当前滞纳金${activeTier.surchargeAmount ?? '未知'}${activeTier.totalAmount ? `（总计${activeTier.totalAmount}）` : ''}；共${sorted.length}档`,
+      }
+    }
+    if (firstTier.startDate && asOfDate < firstTier.startDate) {
+      return {
+        hasSurcharge: true,
+        status: 'BEFORE_START',
+        activeTier: null,
+        tiers: sorted,
+        currentSurchargeAmount: '0',
+        currentTotalAmount: firstTier.annualFeeAmount,
+        detailText,
+        compactSummary: `当前免滞纳金（${firstTier.startDate}起收）；共${sorted.length}档`,
+      }
+    }
+    if (lastTier.endDate && asOfDate > lastTier.endDate) {
+      return {
+        hasSurcharge: true,
+        status: 'EXPIRED',
+        activeTier: null,
+        tiers: sorted,
+        currentSurchargeAmount: null,
+        currentTotalAmount: null,
+        detailText,
+        compactSummary: `已超滞纳金期（截止${lastTier.endDate}）`,
+      }
+    }
+    return {
+      hasSurcharge: true,
+      status: 'UNSCHEDULED',
+      activeTier: null,
+      tiers: sorted,
+      currentSurchargeAmount: firstTier.surchargeAmount,
+      currentTotalAmount: firstTier.totalAmount,
+      detailText,
+      compactSummary: detailText,
+    }
+  }
+
+  if (fallbackSurcharges.length > 0) {
+    const detailText = fallbackSurcharges
+      .map(s => `${s.feeTypeRaw ?? '年费滞纳金'}:${s.payableAmount ?? '未知'}`)
+      .join('; ')
+    return {
+      hasSurcharge: true,
+      status: 'UNSCHEDULED',
+      activeTier: null,
+      tiers: [],
+      currentSurchargeAmount: fallbackSurcharges[0].surchargeAmount ?? fallbackSurcharges[0].payableAmount,
+      currentTotalAmount: null,
+      detailText,
+      compactSummary: detailText,
+    }
+  }
+
+  return {
+    hasSurcharge: false,
+    status: 'NONE',
+    activeTier: null,
+    tiers: [],
+    currentSurchargeAmount: null,
+    currentTotalAmount: null,
+    detailText: '',
+    compactSummary: '',
+  }
+}
+
 export function diffDaysFromDate(fromIsoDate: string, toIsoDate: string): number | null {
   const a = /^(\d{4})-(\d{2})-(\d{2})$/.exec(fromIsoDate.trim())
   const b = /^(\d{4})-(\d{2})-(\d{2})$/.exec(toIsoDate.trim())

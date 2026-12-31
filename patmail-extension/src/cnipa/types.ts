@@ -107,6 +107,15 @@ export interface CnipaFeeReductionQueryOutcome {
   evidenceRef: string
 }
 
+export interface CnipaSurchargeTier {
+  periodText: string | null
+  startDate: string | null
+  endDate: string | null
+  annualFeeAmount: string | null
+  surchargeAmount: string | null
+  totalAmount: string | null
+}
+
 export interface CnipaApplicationFeeOutcome {
   applicationNumber: string
   outcome:
@@ -122,6 +131,7 @@ export interface CnipaApplicationFeeOutcome {
   dataSource?: 'cpquery' | 'interactive'
   basicInfo?: CnipaPatentBasicInfo
   fees: CnipaPayableFeeEntry[]
+  surchargeSchedule?: CnipaSurchargeTier[]
   invalidRowCount?: number
   unknownStatusCount?: number
   coverageStatus?: 'COMPLETE' | 'EXPLICIT_EMPTY' | 'PARTIAL' | 'ERROR' | 'AUTH_REQUIRED' | 'PERMISSION_DENIED' | 'RATE_LIMITED'

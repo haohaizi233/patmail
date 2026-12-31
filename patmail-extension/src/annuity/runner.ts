@@ -6,6 +6,7 @@ import {
   ANNUITY_PARSER_VERSION,
   classifyFeeType,
   extractPatentYear,
+  resolveSurchargeSummary,
   type PatentFeeRecord,
   type SourceCoverageRecord,
   type SourceCoverageStatus,
@@ -200,7 +201,24 @@ export async function runAnnuityVerificationTask(
       outcome.outcome === 'all_paid' ||
       outcome.outcome === 'no_payable_record'
     const cnipaFees = querySucceeded ? mapCnipaOutcomeToFees(outcome, task.policy.annualFeeOnly) : []
+    const surchargeSchedule = querySucceeded && outcome.surchargeSchedule?.length ? outcome.surchargeSchedule : undefined
     const unpaidFees = cnipaFees.filter(f => f.paymentStatus === 'UNPAID' || f.paymentStatus === 'PARTIALLY_PAID')
+    const unpaidNonSurchargeFees = unpaidFees.filter(f => f.feeCategory !== 'SURCHARGE')
+    const surchargeSummary = resolveSurchargeSummary(
+      surchargeSchedule,
+      surchargeSchedule ? [] : unpaidFees.filter(f => f.feeCategory === 'SURCHARGE'),
+      asOfDate,
+    )
+    const payableAmounts = unpaidNonSurchargeFees.map(f => f.payableAmount)
+    if (surchargeSchedule) {
+      if (surchargeSummary.status === 'ACTIVE' && surchargeSummary.currentSurchargeAmount) {
+        payableAmounts.push(surchargeSummary.currentSurchargeAmount)
+      }
+    } else {
+      for (const sf of unpaidFees) {
+        if (sf.feeCategory === 'SURCHARGE') payableAmounts.push(sf.payableAmount)
+      }
+    }
     const paidFees = cnipaFees.filter(f => f.paymentStatus === 'PAID')
     const easyFees = callbacks.easyFeesByAppNo?.[appNo] ?? []
     const easyMatches = callbacks.easyMatchesByAppNo?.[appNo] ?? (
@@ -392,6 +410,7 @@ export async function runAnnuityVerificationTask(
               : 'NO_PAYABLE_RECORD',
       riskStatus,
       cnipaFees,
+      ...(surchargeSchedule ? { surchargeSchedule } : {}),
       easyFees,
       easyNearestAnnualFee: easyMatches.length > 1 ? null : (callbacks.easyNearestByAppNo?.[appNo] ?? null),
       easyCaseMatches: easyMatches,
@@ -399,7 +418,7 @@ export async function runAnnuityVerificationTask(
       latestHistoricalPaidAnnualFee: selectLatestHistoricalPaidAnnualFee(cnipaFees),
       nearestDueDate: riskEval.nearestDueDate,
       daysToDue: riskEval.daysToDue,
-      payableTotal: sumMoney(unpaidFees.map(f => f.payableAmount)),
+      payableTotal: sumMoney(payableAmounts),
       findings: combinedFindings,
       reconciliationDiffs,
       errorCode: querySucceeded ? undefined : outcome.outcome,
@@ -520,7 +539,10 @@ export async function runAnnuityVerificationTask(
         // 独立受令牌桶限速拉取 sqxx 著录项目（软降级：限流或失败不影响 fyxx 主结果，但记录真实覆盖）
         if (typeof client.queryCpqueryBasicInfo === 'function' && !outcome.basicInfo) {
           const gotBasicToken = await cpqueryBucket.acquire(shouldStop)
-          if (gotBasicToken) {
+          if (!gotBasicToken) {
+            if (callbacks.shouldCancel?.()) cancelled = true
+            else paused = true
+          } else {
             task.telemetry.requestCount += 1
             let basicRes = await client.queryCpqueryBasicInfo(appNo)
             let basicRl = 0
@@ -530,6 +552,8 @@ export async function runAnnuityVerificationTask(
               persistCnipaCooldown('cnipa:cpquery', info.nextEligibleAt)
               if (!isFastTestMode && info.waitMs > longCooldownPauseMs) {
                 task.nextEligibleAt = new Date(info.nextEligibleAt).toISOString()
+                rateLimitPaused = true
+                paused = true
                 callbacks.onPausedForCooldown?.(task.nextEligibleAt, info.waitMs)
                 break
               }
@@ -541,7 +565,11 @@ export async function runAnnuityVerificationTask(
                 currentIntervalMs: info.currentIntervalMs,
               })
               const retryToken = await cpqueryBucket.acquire(shouldStop)
-              if (!retryToken) break
+              if (!retryToken) {
+                if (callbacks.shouldCancel?.()) cancelled = true
+                else paused = true
+                break
+              }
               task.telemetry.requestCount += 1
               basicRes = await client.queryCpqueryBasicInfo(appNo)
             }
@@ -619,6 +647,7 @@ export async function runAnnuityVerificationTask(
       const etaMs = processedInRun >= 2 ? Math.round((elapsed / processedInRun) * remaining) : null
       callbacks.onProgress?.(task, etaMs)
       await callbacks.onCheckpoint?.(task)
+      if (cancelled || paused) break
     }
   }
 
@@ -647,13 +676,19 @@ export async function runAnnuityVerificationTask(
     while (!batchResult.ok && batchResult.errorClass === 'retryable' && retryCount < maxRetries) {
       retryCount += 1
       task.telemetry.retryCount += 1
-      await sleep(400 * retryCount)
+      const okWait = await interruptibleSleep(400 * retryCount, sleep, shouldStop, Boolean(callbacks.sleep))
+      if (!okWait) {
+        if (callbacks.shouldCancel?.()) cancelled = true
+        else paused = true
+        break
+      }
       const okRetryToken = await interactiveBucket.acquire(shouldStop)
       if (!okRetryToken) {
         if (callbacks.shouldCancel?.()) cancelled = true
         else paused = true
         break
       }
+      task.telemetry.requestCount += 1
       batchResult = await client.queryBatchPayableFees(batch, { size: batchSize, current: 1 })
     }
     task.telemetry.totalQueryMs += Date.now() - t0
@@ -677,17 +712,28 @@ export async function runAnnuityVerificationTask(
           paused = true
           break
         }
+        const okSingleToken = await interactiveBucket.acquire(shouldStop)
+        if (!okSingleToken) {
+          if (callbacks.shouldCancel?.()) cancelled = true
+          else paused = true
+          break
+        }
         task.telemetry.requestCount += 1
         const single = await client.queryPayableFees(appNo)
         if (single.outcome === 'auth_required' || single.outcome === 'rate_limited' || single.outcome === 'permission_denied') {
           if (single.outcome === 'auth_required') task.telemetry.authExpiredCount += 1
           applyOutcome(single, retryCount)
-          authPaused = true
+          if (single.outcome === 'rate_limited') {
+            rateLimitPaused = true
+            paused = true
+          } else {
+            authPaused = true
+          }
           break
         }
         applyOutcome(single, retryCount)
       }
-      if (authPaused || cancelled || paused) break
+      if (authPaused || rateLimitPaused || cancelled || paused) break
     } else {
       const collectedOutcomes = [...batchResult.outcomes]
       const returnedKeys = new Set(collectedOutcomes.map(o => o.applicationNumber))
@@ -702,6 +748,12 @@ export async function runAnnuityVerificationTask(
         collectedOutcomes.length < batch.length &&
         page < maxPages
       ) {
+        const okPageToken = await interactiveBucket.acquire(shouldStop)
+        if (!okPageToken) {
+          if (callbacks.shouldCancel?.()) cancelled = true
+          else paused = true
+          break
+        }
         page += 1
         task.telemetry.requestCount += 1
         const nextPage = await client.queryBatchPayableFees(batch, { size: batchSize, current: page })
@@ -713,6 +765,7 @@ export async function runAnnuityVerificationTask(
           }
         }
       }
+      if (cancelled || paused) break
 
       for (const outcome of collectedOutcomes) {
         applyOutcome(outcome, retryCount)
@@ -729,11 +782,28 @@ export async function runAnnuityVerificationTask(
           paused = true
           break
         }
+        const okRetrySingleToken = await interactiveBucket.acquire(shouldStop)
+        if (!okRetrySingleToken) {
+          if (callbacks.shouldCancel?.()) cancelled = true
+          else paused = true
+          break
+        }
         task.telemetry.requestCount += 1
         const single = await client.queryPayableFees(appNo)
+        if (single.outcome === 'auth_required' || single.outcome === 'rate_limited' || single.outcome === 'permission_denied') {
+          if (single.outcome === 'auth_required') task.telemetry.authExpiredCount += 1
+          applyOutcome(single, retryCount)
+          if (single.outcome === 'rate_limited') {
+            rateLimitPaused = true
+            paused = true
+          } else {
+            authPaused = true
+          }
+          break
+        }
         applyOutcome(single, retryCount)
       }
-      if (cancelled || paused) break
+      if (authPaused || rateLimitPaused || cancelled || paused) break
     }
 
     task.completedAppNos = [...completedSet]

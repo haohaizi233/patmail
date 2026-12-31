@@ -7,7 +7,7 @@ import {
   type FeeReductionCaseResult,
   type FeeReductionYearRange,
 } from './fee-reduction-filing'
-import type { PatentFeeRecord } from './fee-model'
+import { resolveSurchargeSummary, type PatentFeeRecord } from './fee-model'
 import {
   formatConfidenceLabel,
   formatCurrencyLabel,
@@ -109,6 +109,14 @@ export function evaluateEasyVsCnipaCheck(result: AnnuityCaseResult): string {
   return deriveVerdict(result, 'dual_easy').label
 }
 
+function todayLocalIsoDate(): string {
+  const now = new Date()
+  const y = now.getFullYear()
+  const m = String(now.getMonth() + 1).padStart(2, '0')
+  const d = String(now.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
 export interface AnnuityExportOptions {
   scopeLabel?: string
   asOfDate?: string
@@ -122,6 +130,7 @@ export function buildAnnuityWorkbookSheets(
   const results = filteredResults ? [...filteredResults] : Object.values(task.resultsByAppNo)
   const isDual = task.policy.mode === 'dual_easy'
   const summary = deriveTaskSummary(task)
+  const asOfDate = options?.asOfDate ?? todayLocalIsoDate()
   const scopeLabel = options?.scopeLabel ?? (filteredResults ? `筛选导出（${results.length} / ${summary.processedCount}）` : `全量导出（${results.length}）`)
 
   const officialListHeaders = [
@@ -137,6 +146,9 @@ export function buildAnnuityWorkbookSheets(
     '最近一期费用状态',
     '距期限天数',
     '官方案件状态',
+    '当前应缴滞纳金',
+    '当前应缴总计（含滞纳金）',
+    '应缴滞纳金明细',
   ]
 
   const dualListHeaders = [
@@ -158,6 +170,9 @@ export function buildAnnuityWorkbookSheets(
     '距期限天数',
     '官方案件状态',
     '校对',
+    '当前应缴滞纳金',
+    '当前应缴总计（含滞纳金）',
+    '应缴滞纳金明细',
   ]
 
   const officialListSheet: XlsxSheet = isDual
@@ -168,6 +183,11 @@ export function buildAnnuityWorkbookSheets(
           ...results.map((r, idx) => {
             const nearest = pickNearestAnnualFee(r)
             const easyNearest = pickNearestEasyAnnualFee(r)
+            const surchargeInfo = resolveSurchargeSummary(
+              r.surchargeSchedule,
+              selectNearestPayableAnnualFee(r.cnipaFees).surcharges,
+              asOfDate,
+            )
             return [
               String(idx + 1),
               asTextCell(r.identity.caseVolume ?? ''),
@@ -187,6 +207,9 @@ export function buildAnnuityWorkbookSheets(
               r.daysToDue === null ? '' : String(r.daysToDue),
               asTextCell(formatLegalStatusLabel(r.basicInfo?.officialCaseStatus ?? r.basicInfo?.legalStatusText ?? r.legalStatus)),
               asTextCell(evaluateEasyVsCnipaCheck(r)),
+              surchargeInfo.currentSurchargeAmount ?? '',
+              surchargeInfo.currentTotalAmount ?? '',
+              asTextCell(surchargeInfo.detailText),
             ]
           }),
         ],
@@ -197,6 +220,11 @@ export function buildAnnuityWorkbookSheets(
           officialListHeaders,
           ...results.map((r, idx) => {
             const nearest = pickNearestAnnualFee(r)
+            const surchargeInfo = resolveSurchargeSummary(
+              r.surchargeSchedule,
+              selectNearestPayableAnnualFee(r.cnipaFees).surcharges,
+              asOfDate,
+            )
             return [
               String(idx + 1),
               asTextCell(r.applicationNumber),
@@ -210,6 +238,9 @@ export function buildAnnuityWorkbookSheets(
               formatNearestFeeStatus(r, nearest),
               r.daysToDue === null ? '' : String(r.daysToDue),
               asTextCell(formatLegalStatusLabel(r.basicInfo?.officialCaseStatus ?? r.basicInfo?.legalStatusText ?? r.legalStatus)),
+              surchargeInfo.currentSurchargeAmount ?? '',
+              surchargeInfo.currentTotalAmount ?? '',
+              asTextCell(surchargeInfo.detailText),
             ]
           }),
         ],
@@ -258,6 +289,7 @@ export function buildAnnuityWorkbookSheets(
       ...results.map((r, idx) => {
         const latestPaid = r.latestHistoricalPaidAnnualFee ?? selectLatestHistoricalPaidAnnualFee(r.cnipaFees)
         const surcharges = selectNearestPayableAnnualFee(r.cnipaFees).surcharges
+        const surchargeInfo = resolveSurchargeSummary(r.surchargeSchedule, surcharges, asOfDate)
         const cov = deriveCoverage(r, task.policy.mode, task.selectedEasySystems)
         const verdict = deriveVerdict(r, task.policy.mode)
         return [
@@ -277,7 +309,7 @@ export function buildAnnuityWorkbookSheets(
           asTextCell(formatLocalDateTime(r.observedAt)),
           asTextCell(r.manualReview ? `${formatManualReviewStatusLabel(r.manualReview.status)}：${r.manualReview.note}` : ''),
           asTextCell(latestPaid ? `${latestPaid.feeType ?? latestPaid.feeTypeRaw ?? ''} ${latestPaid.paidAmount ?? ''}`.trim() : ''),
-          asTextCell(surcharges.length > 0 ? surcharges.map(s => `${s.feeTypeRaw ?? '滞纳金'}:${s.payableAmount ?? '未知'}`).join('; ') : ''),
+          asTextCell(surchargeInfo.compactSummary),
           asTextCell(cov.complete ? '完整' : `不完整(${cov.missingSources.join('/') || '待核查'})`),
           asTextCell(verdict.label),
         ]
@@ -392,6 +424,7 @@ export function buildAnnuityWorkbookSheets(
       ['无应缴记录', '当前应缴费列表未返回费用记录，不代表历史费用已全部缴纳。'],
       ['状态未知', '查询失败、响应结构异常或权限不足时返回，严禁解读为正常。'],
       ['已逾期', '超过正常缴费期限，不代表专利权已终止；滞纳金补缴窗口按精确日历月份计算。'],
+      ['应缴滞纳金', '根据核查基准日自动匹配官网滞纳金阶梯档位，呈现当前应缴滞纳金、含滞纳金总计及全部阶梯明细；免滞纳金期内当前滞纳金为 0。'],
       ['金额精度', '内部采用 BigInt 定点数运算，未知金额导出留空，绝不默认填 0。'],
       ['安全边界', '报告不包含 Cookie、SESSION、Token 等认证信息，所有文本单元格已做公式注入防护。'],
     ],
@@ -501,19 +534,21 @@ export function exportFeeReductionReportXlsx(
 export function exportAnnuityReportXlsx(
   task: AnnuityVerificationTask,
   filteredResults?: readonly AnnuityCaseResult[],
+  options?: AnnuityExportOptions,
 ): void {
-  const datePart = new Date().toISOString().slice(0, 10)
-  const sheets = buildAnnuityWorkbookSheets(task, filteredResults)
+  const datePart = options?.asOfDate ?? todayLocalIsoDate()
+  const sheets = buildAnnuityWorkbookSheets(task, filteredResults, options)
   downloadXlsxSheets(sheets, `专利年费智能核查报告_${datePart}.xlsx`)
 }
 
 export async function buildAnnuityEvidenceZipBytes(
   task: AnnuityVerificationTask,
   filteredResults?: readonly AnnuityCaseResult[],
+  options?: AnnuityExportOptions,
 ): Promise<Uint8Array> {
-  const datePart = new Date().toISOString().slice(0, 10)
+  const datePart = options?.asOfDate ?? todayLocalIsoDate()
   const results = filteredResults ? [...filteredResults] : Object.values(task.resultsByAppNo)
-  const sheets = buildAnnuityWorkbookSheets(task, results)
+  const sheets = buildAnnuityWorkbookSheets(task, results, options)
   const xlsxBytes = new Uint8Array(xlsxBookBytes(sheets))
 
     const sanitizedRecords = results.map(r => {
@@ -543,6 +578,7 @@ export async function buildAnnuityEvidenceZipBytes(
         normalDueDate: f.normalDueDate,
         paymentStatus: f.paymentStatus,
       })),
+      surchargeSchedule: r.surchargeSchedule ?? [],
       findings: r.findings.map(f => ({
         ruleId: f.ruleId,
         severity: f.severity,
@@ -591,16 +627,18 @@ export async function buildAnnuityEvidenceZipBytes(
 export async function buildAnnuityEvidenceZipBlob(
   task: AnnuityVerificationTask,
   filteredResults?: readonly AnnuityCaseResult[],
+  options?: AnnuityExportOptions,
 ): Promise<Blob> {
-  const bytes = await buildAnnuityEvidenceZipBytes(task, filteredResults)
+  const bytes = await buildAnnuityEvidenceZipBytes(task, filteredResults, options)
   return new Blob([new Uint8Array(bytes)], { type: 'application/zip' })
 }
 
 export async function exportAnnuityEvidenceZip(
   task: AnnuityVerificationTask,
   filteredResults?: readonly AnnuityCaseResult[],
+  options?: AnnuityExportOptions,
 ): Promise<void> {
-  const datePart = new Date().toISOString().slice(0, 10)
-  const blob = await buildAnnuityEvidenceZipBlob(task, filteredResults)
+  const datePart = options?.asOfDate ?? todayLocalIsoDate()
+  const blob = await buildAnnuityEvidenceZipBlob(task, filteredResults, options)
   downloadNamedBlob(blob, `专利年费智能核查证据包_${datePart}.zip`)
 }

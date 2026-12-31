@@ -50,7 +50,7 @@ export function createFeeReductionTask(
     }
   }
   return {
-    taskId: `fjba_${Date.now()}`,
+    taskId: `fjba_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     schemaVersion: 1,
     ownerScope,
     createdAt: now,
@@ -116,16 +116,39 @@ export function listFeeReductionTasks(ownerScope: string, storage: Storage = loc
   }
 }
 
+function isQuotaExceededError(err: unknown): boolean {
+  return (
+    (err instanceof Error && (err.name === 'QuotaExceededError' || /quota/i.test(err.message))) ||
+    (typeof err === 'object' && err !== null && (err as { code?: number }).code === 22)
+  )
+}
+
 export function saveFeeReductionTask(task: FeeReductionTask, storage: Storage = localStorage): SaveTaskResult {
+  const storageKey = `${STORAGE_KEY_PREFIX}${task.ownerScope}`
   try {
     const list = listFeeReductionTasks(task.ownerScope, storage)
     const next = [task, ...list.filter(t => t.taskId !== task.taskId)].slice(0, MAX_STORED_TASKS)
-    storage.setItem(`${STORAGE_KEY_PREFIX}${task.ownerScope}`, JSON.stringify(next))
-    return { ok: true }
+    try {
+      storage.setItem(storageKey, JSON.stringify(next))
+      return { ok: true }
+    } catch (err) {
+      if (!isQuotaExceededError(err)) throw err
+      for (let keep = next.length - 1; keep >= 1; keep -= 1) {
+        try {
+          storage.setItem(storageKey, JSON.stringify(next.slice(0, keep)))
+          return { ok: true }
+        } catch (retryErr) {
+          if (!isQuotaExceededError(retryErr)) throw retryErr
+        }
+      }
+      return {
+        ok: false,
+        code: 'QUOTA_EXCEEDED',
+        message: '费减备案检查点未保存：本地存储配额不足，刷新后可能无法恢复。',
+      }
+    }
   } catch (err) {
-    const isQuota =
-      (err instanceof Error && (err.name === 'QuotaExceededError' || /quota/i.test(err.message))) ||
-      (typeof err === 'object' && err !== null && (err as { code?: number }).code === 22)
+    const isQuota = isQuotaExceededError(err)
     return {
       ok: false,
       code: isQuota ? 'QUOTA_EXCEEDED' : 'STORAGE_ERROR',

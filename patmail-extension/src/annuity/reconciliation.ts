@@ -149,9 +149,11 @@ export function reconcileCaseDualSource(input: ReconciliationCaseInput): Reconci
   }
 
   // R008：重复费用记录（同源同年度同类型出现多笔）
+  // CNIPA svZnjList 返回的是互斥日期档位（5 档），不得误判为重复费用记录
   const checkDup = (records: readonly PatentFeeRecord[], srcLabel: 'CNIPA' | 'EASY') => {
     const counts = new Map<string, PatentFeeRecord[]>()
     for (const r of records) {
+      if (srcLabel === 'CNIPA' && r.feeCategory === 'SURCHARGE') continue
       if (!r.feeType && !r.feeTypeRaw) continue
       const key = `${r.feeCategory}|${r.patentYear ?? 'na'}|${r.feeType ?? r.feeTypeRaw}`
       const arr = counts.get(key) ?? []
@@ -182,8 +184,13 @@ export function reconcileCaseDualSource(input: ReconciliationCaseInput): Reconci
   // 逐笔匹配（仅限官费口径，绝不把代理费拿来与官费比较）
   const comparableEasy = input.easyFees.filter(fee => !fee.isAgencyFee)
   const matchedEasyIds = new Set<string>()
+  const cnipaSurcharges: PatentFeeRecord[] = []
 
   for (const cnipaFee of input.cnipaFees) {
+    if (cnipaFee.feeCategory === 'SURCHARGE') {
+      cnipaSurcharges.push(cnipaFee)
+      continue
+    }
     const candidates = comparableEasy.filter(e => sameFeeKey(cnipaFee, e))
     if (candidates.length === 0) {
       // R003：潜在漏监控
@@ -300,6 +307,77 @@ export function reconcileCaseDualSource(input: ReconciliationCaseInput): Reconci
         { cnipaAmount, easyAmount, diff, patentYear: cnipaFee.patentYear },
         '核对是否存在费减比例变化、滞纳金未计入或币种差异。',
       )
+    }
+  }
+
+  // CNIPA 滞纳金档位聚合对账：多档位视为互斥日期区间，最多触发 1 条 R003
+  if (cnipaSurcharges.length > 0) {
+    const easySurcharges = comparableEasy.filter(e => e.feeCategory === 'SURCHARGE')
+    if (easySurcharges.length === 0) {
+      const unpaidSurcharges = cnipaSurcharges.filter(s => s.paymentStatus === 'UNPAID')
+      if (unpaidSurcharges.length > 0) {
+        const first = unpaidSurcharges[0]
+        const evidenceRefs = [...new Set(unpaidSurcharges.map(s => s.evidenceRef).filter((x): x is string => Boolean(x)))]
+        const desc =
+          unpaidSurcharges.length > 1
+            ? `CNIPA 返回 ${unpaidSurcharges.length} 档年费滞纳金（首档「${first.feeTypeRaw ?? '年费滞纳金'}」），但当前 EASY 导入范围未找到对应滞纳金记录。`
+            : `CNIPA 显示「${first.feeTypeRaw ?? first.feeType ?? '年费滞纳金'}」待缴，但当前 EASY 导入范围未找到对应滞纳金记录。`
+        pushDiff(
+          'R003',
+          'P0',
+          'SUSPECTED',
+          '潜在漏监控（官方待缴、内部无记录）',
+          desc,
+          unpaidSurcharges.length > 1
+            ? `${unpaidSurcharges.length} 档滞纳金（首档 ${first.payableAmount ?? '未知'}）`
+            : `${first.payableAmount ?? '未知'} / 截止 ${first.normalDueDate ?? '未知'}`,
+          '未匹配到记录',
+          '内部缺失',
+          evidenceRefs,
+          { cnipaSurchargeCount: unpaidSurcharges.length, firstSurcharge: first },
+          '确认 EASY 是否已登记滞纳金监控，并核对当前生效滞纳金档位。',
+        )
+      }
+    } else if (cnipaSurcharges.length === 1 && easySurcharges.length === 1) {
+      const cnipaFee = cnipaSurcharges[0]
+      const easyFee = easySurcharges[0]
+      matchedEasyIds.add(easyFee.recordId)
+      if (easyFee.paymentStatus === 'PAID' && cnipaFee.paymentStatus === 'UNPAID') {
+        pushDiff(
+          'R001',
+          'P0',
+          'SUSPECTED',
+          '疑似漏缴或官方尚未同步入账',
+          `EASY 登记「${easyFee.feeTypeRaw ?? easyFee.feeType}」已缴，但 CNIPA 仍返回滞纳金记录。`,
+          `应缴 ${cnipaFee.payableAmount ?? '未知'}（截止 ${cnipaFee.normalDueDate ?? '未知'}）`,
+          `已缴（${easyFee.actualPaymentDate ?? '日期未知'}）`,
+          '状态冲突：内部已缴 / 官方待缴',
+          [cnipaFee.evidenceRef, easyFee.evidenceRef].filter((x): x is string => Boolean(x)),
+          { cnipaFee, easyFee },
+          '核对银行/国知局缴费回执及入账时间差，排除更新延迟后立即处理。',
+        )
+      }
+      const cnipaAmount = cnipaFee.payableAmount ?? cnipaFee.paidAmount
+      const easyAmount = easyFee.payableAmount ?? easyFee.paidAmount
+      const cmp = compareMoney(cnipaAmount, easyAmount)
+      if (cmp !== null && cmp !== 0 && (cnipaFee.currency ?? 'CNY') === (easyFee.currency ?? 'CNY')) {
+        const diff = diffMoney(cnipaAmount, easyAmount)
+        pushDiff(
+          'R004',
+          'P1',
+          'CONFIRMED',
+          '官费金额不一致',
+          `「年费滞纳金」官网金额 ${cnipaAmount} ${cnipaFee.currency ?? 'CNY'}，知易通金额 ${easyAmount} ${easyFee.currency ?? 'CNY'}（差额 ${diff ?? '未知'} ${cnipaFee.currency ?? 'CNY'}）。`,
+          `${cnipaAmount} ${cnipaFee.currency ?? 'CNY'}`,
+          `${easyAmount} ${easyFee.currency ?? 'CNY'}`,
+          diff ?? '差异',
+          [cnipaFee.evidenceRef, easyFee.evidenceRef].filter((x): x is string => Boolean(x)),
+          { cnipaAmount, easyAmount, diff },
+          '核对滞纳金当前生效档位与内部登记金额是否一致。',
+        )
+      }
+    } else {
+      for (const es of easySurcharges) matchedEasyIds.add(es.recordId)
     }
   }
 

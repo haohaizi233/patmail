@@ -59,6 +59,7 @@ import {
   formatPaymentStatusLabel,
   formatSeverityLabel,
 } from '../../annuity/labels'
+import { resolveSurchargeSummary } from '../../annuity/fee-model'
 import type { IdentityBatchSummary, PatentIdentity } from '../../annuity/identity'
 import type { ReconciliationDiffItem } from '../../annuity/reconciliation'
 import type { AnnuityRiskFinding } from '../../annuity/risk-rules'
@@ -917,6 +918,7 @@ async function fetchEasyFeesForAppNos(appNos: readonly string[]): Promise<EasyAn
     maxFeeSearchPages: 10,
     maxIcSearchPages: 10,
     caseConcurrency: 3,
+    shouldStop: () => cancelRequested.value || pauseRequested.value,
     adapters: {
       async searchFees(sys, { pageIndex, pageSize, appNos: variants }) {
         const res = await searchFees(easyBridges[sys], {
@@ -1075,7 +1077,7 @@ async function startVerification(resume = false): Promise<void> {
     }
     const now = new Date().toISOString()
     task = {
-      taskId: `annuity_${Date.now()}`,
+      taskId: `annuity_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       schemaVersion: 2,
       ownerScope: ownerScope.value,
       createdAt: now,
@@ -1241,6 +1243,9 @@ async function startVerification(resume = false): Promise<void> {
       statusTone.value = 'info'
       statusNotice.value = '已取消当前核查，已完成的结果均已本地保留。'
     }
+  } catch (err) {
+    statusTone.value = 'error'
+    statusNotice.value = err instanceof Error ? err.message : '年费核查执行异常，请稍后重试。'
   } finally {
     running.value = false
     etaMs.value = null
@@ -1254,7 +1259,19 @@ function nearestFeeSummary(result: AnnuityCaseResult): string {
   }
   const yearLabel = first.patentYear ? `第${first.patentYear}年` : (first.feeTypeRaw || first.feeType || '')
   const amt = first.payableAmount ?? first.paidAmount
-  return `${yearLabel} ${amt ? `¥${amt}` : ''}`.trim()
+  const base = `${yearLabel} ${amt ? `¥${amt}` : ''}`.trim()
+  const surcharge = resolveSurchargeSummary(
+    result.surchargeSchedule,
+    selectNearestPayableAnnualFee(result.cnipaFees).surcharges,
+    formatLocalIsoDate(new Date()),
+  )
+  if (surcharge.hasSurcharge) {
+    if (surcharge.status === 'ACTIVE' && surcharge.currentSurchargeAmount) {
+      return `${base}（含滞纳金 ¥${surcharge.currentSurchargeAmount}）`
+    }
+    return `${base}（有滞纳金档位）`
+  }
+  return base
 }
 
 function easyFeeAmountSummary(result: AnnuityCaseResult): string {
@@ -1313,11 +1330,20 @@ function resultsForExport(): AnnuityCaseResult[] {
   return filteredResults.value
 }
 
+function exportScopeLabel(): string {
+  if (exportScope.value === 'all') return '全部结果'
+  if (exportScope.value === 'anomalies') return '仅异常'
+  return '当前筛选'
+}
+
 function exportReport(): void {
   if (!currentTask.value) return
   currentTask.value.telemetry.exportCount += 1
   saveAnnuityTask(currentTask.value)
-  exportAnnuityReportXlsx(currentTask.value, resultsForExport())
+  exportAnnuityReportXlsx(currentTask.value, resultsForExport(), {
+    asOfDate: formatLocalIsoDate(new Date()),
+    scopeLabel: exportScopeLabel(),
+  })
 }
 
 async function exportEvidenceZip(): Promise<void> {
@@ -1326,7 +1352,10 @@ async function exportEvidenceZip(): Promise<void> {
   try {
     currentTask.value.telemetry.exportCount += 1
     saveAnnuityTask(currentTask.value)
-    await exportAnnuityEvidenceZip(currentTask.value, resultsForExport())
+    await exportAnnuityEvidenceZip(currentTask.value, resultsForExport(), {
+      asOfDate: formatLocalIsoDate(new Date()),
+      scopeLabel: exportScopeLabel(),
+    })
   } finally {
     exportingZip.value = false
   }
@@ -1368,6 +1397,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  pauseRequested.value = true
+  fjPauseRequested.value = true
   easyImportController?.abort()
   window.removeEventListener('focus', onWindowFocusOrVisible)
   document.removeEventListener('visibilitychange', onWindowFocusOrVisible)
@@ -2217,7 +2248,32 @@ onUnmounted(() => {
             最近历史已缴年费（不参与应缴比对）：{{ selectLatestHistoricalPaidAnnualFee(selectedCase.cnipaFees)?.feeType ?? selectLatestHistoricalPaidAnnualFee(selectedCase.cnipaFees)?.feeTypeRaw }}
             · 实缴 {{ selectLatestHistoricalPaidAnnualFee(selectedCase.cnipaFees)?.paidAmount ?? '未知' }}
           </p>
-          <p v-if="selectNearestPayableAnnualFee(selectedCase.cnipaFees).surcharges.length > 0" class="annuity-sub">
+          <div v-if="selectedCase.surchargeSchedule && selectedCase.surchargeSchedule.length > 0" class="annuity-surcharge-sec">
+            <h5 class="annuity-sub-heading">应缴滞纳金阶梯明细</h5>
+            <table class="grid annuity-surcharge-table">
+              <thead>
+                <tr>
+                  <th>缴费时间</th>
+                  <th>当前年费</th>
+                  <th>应缴滞纳金</th>
+                  <th>总计</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="(tier, tIdx) in selectedCase.surchargeSchedule"
+                  :key="`${tier.startDate ?? ''}-${tier.endDate ?? ''}-${tIdx}`"
+                  :class="{ 'is-active-tier': Boolean(tier.startDate && tier.endDate && formatLocalIsoDate(new Date()) >= tier.startDate && formatLocalIsoDate(new Date()) <= tier.endDate) }"
+                >
+                  <td class="mono">{{ tier.periodText ?? `${tier.startDate ?? ''}~${tier.endDate ?? ''}` }}</td>
+                  <td class="mono">{{ tier.annualFeeAmount ?? '—' }}</td>
+                  <td class="mono">{{ tier.surchargeAmount ?? '—' }}</td>
+                  <td class="mono">{{ tier.totalAmount ?? '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else-if="selectNearestPayableAnnualFee(selectedCase.cnipaFees).surcharges.length > 0" class="annuity-sub">
             待核滞纳金（独立列示）：{{ selectNearestPayableAnnualFee(selectedCase.cnipaFees).surcharges.map(s => `${s.feeTypeRaw ?? '滞纳金'} ${s.payableAmount ?? '未知'}`).join('；') }}
           </p>
           <p v-if="(selectedCase.easyCaseMatches?.length ?? 0) > 1" class="annuity-alert warn">
@@ -2255,6 +2311,10 @@ onUnmounted(() => {
 <style scoped>
 .annuity-desk { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .annuity-sub { margin: 3px 0 0; font-size: 12.5px; color: var(--sub); }
+.annuity-surcharge-sec { margin-top: 8px; }
+.annuity-sub-heading { margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--text); }
+.annuity-surcharge-table { width: 100%; font-size: 12px; }
+.annuity-surcharge-table tr.is-active-tier td { background: #fff3f8; font-weight: 600; color: #b4235a; }
 .annuity-head-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .annuity-conn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
 .annuity-conn-card { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: 14px; border: 1px solid #f0e2ec; background: linear-gradient(180deg, #fff 0%, #fffbfd 100%); transition: border-color .16s ease, box-shadow .16s ease; }

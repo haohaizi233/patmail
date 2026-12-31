@@ -173,6 +173,10 @@ describe('R06 byte-level XLSX export and sanitized evidence ZIP verification', (
     expect(listSheet.rows[2][17]).toContain('待核查')
     // S03: R009 MUST NOT be 【正常】
     expect(listSheet.rows[3][17]).toContain('多案卷冲突')
+    // Appended surcharge columns exist at indices 18, 19, 20
+    expect(listSheet.rows[0].slice(18, 21)).toEqual(['当前应缴滞纳金', '当前应缴总计（含滞纳金）', '应缴滞纳金明细'])
+    expect(listSheet.rows[1][18]).toBe('150.00')
+    expect(listSheet.rows[1][20]).toContain('年费滞纳金:150.00')
 
     // Partial task banner present in 核查概览
     expect(summarySheet.rows.some(r => r[0] === '完整性警告' && r[1].includes('部分核查'))).toBe(true)
@@ -200,6 +204,7 @@ describe('R06 byte-level XLSX export and sanitized evidence ZIP verification', (
 
     expect(indexJson.isPartialTask).toBe(true)
     expect(indexJson.counts.pending).toBe(1)
+    expect(recordsJsonText).toContain('"surchargeSchedule"')
     expect(recordsJsonText).not.toMatch(/cookie|authorization|public-token|access_token/i)
   })
 

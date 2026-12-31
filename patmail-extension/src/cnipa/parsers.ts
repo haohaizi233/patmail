@@ -8,6 +8,7 @@ import type {
   CnipaPatentBasicInfo,
   CnipaPayableFeeEntry,
   CnipaRawFeeItem,
+  CnipaSurchargeTier,
 } from './types'
 
 function normalizeAppNoForMatch(value: string): string {
@@ -367,6 +368,34 @@ function normalizeFeeNameKey(name: string | null | undefined): string {
   return (name ?? '').replace(/\s+/g, '').trim()
 }
 
+function pad2(value: string): string {
+  return value.padStart(2, '0')
+}
+
+export function parseSurchargePeriod(periodText: string | null): { startDate: string | null; endDate: string | null } {
+  if (!periodText) return { startDate: null, endDate: null }
+  const normalized = periodText.trim()
+  const cnMatch =
+    /^(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(?:到|至|-|~|～)\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日$/.exec(
+      normalized,
+    )
+  if (cnMatch) {
+    return {
+      startDate: `${cnMatch[1]}-${pad2(cnMatch[2])}-${pad2(cnMatch[3])}`,
+      endDate: `${cnMatch[4]}-${pad2(cnMatch[5])}-${pad2(cnMatch[6])}`,
+    }
+  }
+  const isoMatch =
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s*(?:到|至|-|~|～)\s*(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(normalized)
+  if (isoMatch) {
+    return {
+      startDate: `${isoMatch[1]}-${pad2(isoMatch[2])}-${pad2(isoMatch[3])}`,
+      endDate: `${isoMatch[4]}-${pad2(isoMatch[5])}-${pad2(isoMatch[6])}`,
+    }
+  }
+  return { startDate: null, endDate: null }
+}
+
 function mapCpqueryPaymentStatus(rawStatus: string | null): 'PAID' | 'UNPAID' | 'PARTIALLY_PAID' | 'UNKNOWN' {
   if (!rawStatus) return 'UNKNOWN'
   const text = rawStatus.trim()
@@ -638,17 +667,33 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
     })
   }
 
+  const surchargeSchedule: CnipaSurchargeTier[] = []
   const surchargeRows = zhinajinValidated.rows
   for (const row of surchargeRows) {
     if (!isRecord(row)) {
       invalidRowCount += 1
       continue
     }
-    const feeTypeRaw =
-      toStringOrNull(row.zhinajinmc ?? row.feiyongzlmc ?? row.yingjiaoffyzlmc ?? row.zhinajinfyzlmc) ?? '年费滞纳金'
-    const payableAmount = toStringOrNull(row.zhinajinje ?? row.yingjiaoje ?? row.jine)
+    const periodText = toStringOrNull(row.zhinajjfsj)
+    const annualFeeAmount = toStringOrNull(row.zhinajdqnfje)
+    const surchargeAmount = toStringOrNull(row.zhinajyjznje ?? row.zhinajinje ?? row.yingjiaoje ?? row.jine)
+    const totalAmount = toStringOrNull(row.zhinajzj)
+    const { startDate, endDate } = parseSurchargePeriod(periodText)
+    if (periodText || surchargeAmount || annualFeeAmount || totalAmount) {
+      surchargeSchedule.push({
+        periodText,
+        startDate,
+        endDate,
+        annualFeeAmount,
+        surchargeAmount,
+        totalAmount,
+      })
+    }
+    const feeTypeRaw = periodText
+      ? `年费滞纳金（${periodText}）`
+      : (toStringOrNull(row.zhinajinmc ?? row.feiyongzlmc ?? row.yingjiaoffyzlmc ?? row.zhinajinfyzlmc) ?? '年费滞纳金')
     const dueRaw = toStringOrNull(row.jiaofeijzr ?? row.zhinajinjzr)
-    const dueDate = dueRaw ? dueRaw.slice(0, 10).replaceAll('/', '-') : null
+    const dueDate = endDate ?? (dueRaw ? dueRaw.slice(0, 10).replaceAll('/', '-') : null)
     const rawStatus = toStringOrNull(row.feiyongzt ?? row.zhinajinzt)
     const status = rawStatus ? mapCpqueryPaymentStatus(rawStatus) : 'UNPAID'
     if (rawStatus && status === 'UNKNOWN') unknownStatusCount += 1
@@ -656,10 +701,10 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
       applicationNumber: appNo,
       feeTypeRaw,
       feeCode: null,
-      payableAmount,
+      payableAmount: surchargeAmount,
       currency: 'CNY',
       dueDate,
-      remark: rawStatus ?? '滞纳金',
+      remark: totalAmount ? `总计：${totalAmount}` : (rawStatus ?? '滞纳金'),
       paymentStatus: status,
       isSurcharge: true,
       rawStatus,
@@ -712,6 +757,7 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
     dataSource: 'cpquery',
     ...(basicInfo ? { basicInfo } : {}),
     fees,
+    ...(surchargeSchedule.length > 0 ? { surchargeSchedule } : {}),
     invalidRowCount,
     unknownStatusCount,
     coverageStatus,

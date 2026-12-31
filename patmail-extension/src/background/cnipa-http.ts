@@ -369,6 +369,11 @@ function isTrustedCaller(sender: chrome.runtime.MessageSender, extensionId: stri
   }
 }
 
+function isRetryableTabPayload(payload: unknown): boolean {
+  if (!isRecord(payload)) return false
+  return payload.code === 'TARGET_CHANGED' || payload.code === 'AUTH_REQUIRED' || payload.httpStatus === 401
+}
+
 export async function handleCnipaHttpMessage(
   message: unknown,
   sender: chrome.runtime.MessageSender,
@@ -403,6 +408,7 @@ export async function handleCnipaHttpMessage(
           error: '未找到已打开的专利审查信息查询标签页（cpquery.cponline.cnipa.gov.cn），请先打开并登录。',
         }
       }
+      let fallbackPayload: unknown = null
       for (const tabId of candidates) {
         try {
           const results = await cnipaHttpExec({
@@ -412,11 +418,17 @@ export async function handleCnipaHttpMessage(
             args: [appNo],
           })
           const payload = results[0]?.result
-          if (payload) return payload
+          if (!payload) continue
+          if (isRetryableTabPayload(payload)) {
+            fallbackPayload = fallbackPayload ?? payload
+            continue
+          }
+          return payload
         } catch {
           // 单个标签页可能已关闭/休眠，继续尝试下一个可用标签页
         }
       }
+      if (fallbackPayload) return fallbackPayload
       return {
         ok: false,
         code: 'TAB_UNAVAILABLE',
@@ -459,6 +471,7 @@ export async function handleCnipaHttpMessage(
           error: '未找到已打开的专利业务办理系统标签页（interactive.cponline.cnipa.gov.cn），请先打开并登录。',
         }
       }
+      let fallbackPayload: unknown = null
       for (const tabId of candidates) {
         try {
           const results = await cnipaHttpExec({
@@ -468,11 +481,17 @@ export async function handleCnipaHttpMessage(
             args: [filerName, idNumber, size, current],
           })
           const payload = results[0]?.result
-          if (payload) return payload
+          if (!payload) continue
+          if (isRetryableTabPayload(payload)) {
+            fallbackPayload = fallbackPayload ?? payload
+            continue
+          }
+          return payload
         } catch {
           // 继续尝试下一个可用标签页
         }
       }
+      if (fallbackPayload) return fallbackPayload
       return {
         ok: false,
         code: 'TAB_UNAVAILABLE',
@@ -524,6 +543,7 @@ export async function handleCnipaHttpMessage(
         error: '未找到已打开的专利缴费服务标签页（interactive.cponline.cnipa.gov.cn），请先打开并登录。',
       }
     }
+    let fallbackPayload: unknown = null
     for (const tabId of candidates) {
       try {
         const results = await cnipaHttpExec({
@@ -533,11 +553,17 @@ export async function handleCnipaHttpMessage(
           args: [applicationNumbers, size, current],
         })
         const payload = results[0]?.result
-        if (payload) return payload
+        if (!payload) continue
+        if (isRetryableTabPayload(payload)) {
+          fallbackPayload = fallbackPayload ?? payload
+          continue
+        }
+        return payload
       } catch {
         // 单个标签页可能已关闭/休眠，继续尝试下一个可用标签页
       }
     }
+    if (fallbackPayload) return fallbackPayload
     return {
       ok: false,
       code: 'TAB_UNAVAILABLE',

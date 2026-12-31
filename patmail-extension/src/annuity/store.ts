@@ -5,6 +5,7 @@ import type {
   BusinessVerdict,
   PatentFeeRecord,
   PatentLegalStatus,
+  PatentSurchargeTier,
   PaymentStatus,
   QueryExecutionStatus,
   SourceCoverageRecord,
@@ -37,6 +38,7 @@ export interface AnnuityCaseResult {
   feeStatus: PaymentStatus
   riskStatus: VerificationRiskStatus
   cnipaFees: PatentFeeRecord[]
+  surchargeSchedule?: PatentSurchargeTier[]
   easyFees: PatentFeeRecord[]
   easyNearestAnnualFee?: EasyNearestAnnualFee | null
   easyCaseMatches?: EasyCaseMatchCandidate[]
@@ -180,16 +182,40 @@ export function listAnnuityTasks(ownerScope: string, storage: Storage = localSto
   }
 }
 
+function isQuotaExceededError(err: unknown): boolean {
+  return (
+    (err instanceof Error && (err.name === 'QuotaExceededError' || /quota/i.test(err.message))) ||
+    (typeof err === 'object' && err !== null && (err as { code?: number }).code === 22)
+  )
+}
+
 export function saveAnnuityTask(task: AnnuityVerificationTask, storage: Storage = localStorage): SaveTaskResult {
+  const storageKey = `${STORAGE_KEY_PREFIX}${task.ownerScope}`
   try {
     const list = listAnnuityTasks(task.ownerScope, storage)
     const next = [task, ...list.filter(item => item.taskId !== task.taskId)].slice(0, MAX_STORED_TASKS)
-    storage.setItem(`${STORAGE_KEY_PREFIX}${task.ownerScope}`, JSON.stringify(next))
-    return { ok: true }
+    try {
+      storage.setItem(storageKey, JSON.stringify(next))
+      return { ok: true }
+    } catch (err) {
+      if (!isQuotaExceededError(err)) throw err
+      // 配额不足时逐级裁剪最旧的历史任务，尽量保留当前任务检查点
+      for (let keep = next.length - 1; keep >= 1; keep -= 1) {
+        try {
+          storage.setItem(storageKey, JSON.stringify(next.slice(0, keep)))
+          return { ok: true }
+        } catch (retryErr) {
+          if (!isQuotaExceededError(retryErr)) throw retryErr
+        }
+      }
+      return {
+        ok: false,
+        code: 'QUOTA_EXCEEDED',
+        message: '检查点未保存：浏览器本地存储配额不足，当前任务可继续但刷新后可能无法恢复。',
+      }
+    }
   } catch (err) {
-    const isQuota =
-      (err instanceof Error && (err.name === 'QuotaExceededError' || /quota/i.test(err.message))) ||
-      (typeof err === 'object' && err !== null && (err as { code?: number }).code === 22)
+    const isQuota = isQuotaExceededError(err)
     return {
       ok: false,
       code: isQuota ? 'QUOTA_EXCEEDED' : 'STORAGE_ERROR',

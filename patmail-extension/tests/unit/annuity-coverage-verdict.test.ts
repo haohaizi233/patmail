@@ -5,6 +5,7 @@ import {
   extractFinishedAnnualFeeYears,
   mapEasyCaseOfficialFeeRowToPatentFeeRecord,
 } from '../../src/annuity/easy-source'
+import { fetchEasyAnnuitySnapshot } from '../../src/annuity/easy-fetcher'
 import { sanitizeSpreadsheetCell } from '../../src/annuity/export'
 import type { PatentFeeRecord, SourceCoverageRecord } from '../../src/annuity/fee-model'
 import { buildIdentityBatch } from '../../src/annuity/identity'
@@ -291,5 +292,26 @@ describe('R01/R02 coverage, verdict, payment facts, and storage isolation', () =
     expect(sanitizeSpreadsheetCell('\r\n@SUM(A1:A2)')).toBe("'\r\n@SUM(A1:A2)")
     expect(sanitizeSpreadsheetCell('911101053182906931')).toBe('911101053182906931')
     expect(sanitizeSpreadsheetCell('13800138000')).toBe('13800138000')
+  })
+
+  it('stops fetchEasyAnnuitySnapshot cleanly when shouldStop returns true', async () => {
+    let feeCalls = 0
+    const snap = await fetchEasyAnnuitySnapshot({
+      appNos: [APP_NO],
+      systems: ['large'],
+      ownerScope: 'http://easy::tester',
+      shouldStop: () => true,
+      adapters: {
+        searchFees: async () => {
+          feeCalls += 1
+          return { ok: true, rows: [], total: 0 }
+        },
+        searchPatents: async () => ({ ok: true, rows: [], total: 0 }),
+        readEasyCaseAnnuity: async () => ({ ok: false, errorMessage: 'should not run' }),
+      },
+    })
+    expect(feeCalls).toBe(0)
+    expect(snap.easyQueryComplete).toBe(false)
+    expect(snap.errors).toContain('已取消或暂停 EASY 预抓取')
   })
 })

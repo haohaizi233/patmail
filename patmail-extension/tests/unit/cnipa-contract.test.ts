@@ -332,4 +332,82 @@ describe('CNIPA contract tests (sanitized live fixtures)', () => {
     })
     expect(rateErr.outcome).toBe('rate_limited')
   })
+
+  it('parses cpquery zhinajin.svZnjList 5-tier live surcharge schedules accurately', () => {
+    const res1 = parseCpqueryFeeDetailResponse({
+      applicationNumber: '2020227705350',
+      httpStatus: 200,
+      body: {
+        code: 200,
+        msg: '成功',
+        data: {
+          yijiaofei: { svYijfList: [], isShow: false },
+          yingjiaofei: {
+            svYingjfList: [
+              { yingjiaoje: '1200', yingjiaoffyzlmc: '实用新型专利第7年年费', jiaofeijzr: '2027-05-25', yingjiaoffyzt: '未缴' },
+            ],
+            isShow: true,
+          },
+          zhinajin: {
+            svZnjList: [
+              { zhinajdqnfje: '1200', zhinajyjznje: '60', zhinajjfsj: '2026年12月26日到2027年01月25日', zhinajzj: '1260' },
+              { zhinajdqnfje: '1200', zhinajyjznje: '120', zhinajjfsj: '2027年01月26日到2027年02月25日', zhinajzj: '1320' },
+              { zhinajdqnfje: '1200', zhinajyjznje: '180', zhinajjfsj: '2027年02月26日到2027年03月25日', zhinajzj: '1380' },
+              { zhinajdqnfje: '1200', zhinajyjznje: '240', zhinajjfsj: '2027年03月26日到2027年04月26日', zhinajzj: '1440' },
+              { zhinajdqnfje: '1200', zhinajyjznje: '300', zhinajjfsj: '2027年04月27日到2027年05月25日', zhinajzj: '1500' },
+            ],
+            isShow: true,
+          },
+        },
+      },
+    })
+    expect(res1.surchargeSchedule).toHaveLength(5)
+    expect(res1.surchargeSchedule?.[0]).toEqual({
+      periodText: '2026年12月26日到2027年01月25日',
+      startDate: '2026-12-26',
+      endDate: '2027-01-25',
+      annualFeeAmount: '1200',
+      surchargeAmount: '60',
+      totalAmount: '1260',
+    })
+    expect(res1.surchargeSchedule?.[4].endDate).toBe('2027-05-25')
+    const surFees1 = res1.fees.filter(f => f.isSurcharge)
+    expect(surFees1).toHaveLength(5)
+    expect(surFees1[0].feeTypeRaw).toBe('年费滞纳金（2026年12月26日到2027年01月25日）')
+    expect(surFees1[0].payableAmount).toBe('60')
+    expect(surFees1[0].dueDate).toBe('2027-01-25')
+    expect(surFees1[0].remark).toBe('总计：1260')
+
+    const res2 = parseCpqueryFeeDetailResponse({
+      applicationNumber: '2023231913932',
+      httpStatus: 200,
+      body: {
+        code: 200,
+        msg: '成功',
+        data: {
+          yijiaofei: { svYijfList: [], isShow: false },
+          yingjiaofei: {
+            svYingjfList: [
+              { yingjiaoje: '135', yingjiaoffyzlmc: '实用新型专利第4年年费', jiaofeijzr: '2027-05-24', yingjiaoffyzt: '未缴' },
+            ],
+            isShow: true,
+          },
+          zhinajin: {
+            svZnjList: [
+              { zhinajdqnfje: '135', zhinajyjznje: '45', zhinajjfsj: '2026年12月25日到2027年01月25日', zhinajzj: '180' },
+              { zhinajdqnfje: '135', zhinajyjznje: '90', zhinajjfsj: '2027年01月26日到2027年02月24日', zhinajzj: '225' },
+              { zhinajdqnfje: '135', zhinajyjznje: '135', zhinajjfsj: '2027年02月25日到2027年03月24日', zhinajzj: '270' },
+              { zhinajdqnfje: '135', zhinajyjznje: '180', zhinajjfsj: '2027年03月25日到2027年04月26日', zhinajzj: '315' },
+              { zhinajdqnfje: '135', zhinajyjznje: '225', zhinajjfsj: '2027年04月27日到2027年05月24日', zhinajzj: '360' },
+            ],
+            isShow: true,
+          },
+        },
+      },
+    })
+    expect(res2.surchargeSchedule).toHaveLength(5)
+    expect(res2.surchargeSchedule?.[0].annualFeeAmount).toBe('135')
+    expect(res2.surchargeSchedule?.[0].surchargeAmount).toBe('45')
+    expect(res2.surchargeSchedule?.[0].totalAmount).toBe('180')
+  })
 })

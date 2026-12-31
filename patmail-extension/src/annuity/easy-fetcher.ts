@@ -67,6 +67,7 @@ export interface FetchEasyAnnuityOptions {
   maxFeeSearchPages?: number
   maxIcSearchPages?: number
   caseConcurrency?: number
+  shouldStop?: () => boolean
 }
 
 function expandAppNoVariants(appNos: readonly string[]): string[] {
@@ -166,6 +167,7 @@ export async function fetchEasyAnnuitySnapshot(
   const targetSet = new Set(targetAppNos)
 
   const feesByCompositeKey = new Map<string, PatentFeeRecord>()
+  const seenOfficialFeeIds = new Set<string>()
   const matchesByAppNo = new Map<
     string,
     Map<string, { easyCaseId: string; caseVolume: string; customerName?: string; system: EasySystemMode; observedAt?: string }>
@@ -175,6 +177,15 @@ export async function fetchEasyAnnuitySnapshot(
   const errors: string[] = []
   let queriedRows = 0
   let globalComplete = true
+  let stoppedEarly = false
+
+  const markStopped = () => {
+    if (!stoppedEarly) {
+      stoppedEarly = true
+      globalComplete = false
+      errors.push('已取消或暂停 EASY 预抓取')
+    }
+  }
 
   const recordMatch = (
     appNo: string,
@@ -226,6 +237,12 @@ export async function fetchEasyAnnuitySnapshot(
       let errorMessage: string | undefined
 
       for (let pageIndex = 1; pageIndex <= maxFeeSearchPages; pageIndex += 1) {
+        if (options.shouldStop?.()) {
+          markStopped()
+          status = 'PARTIAL'
+          completionReason = 'CANCELLED_OR_PAUSED'
+          break
+        }
         requestedPages += 1
         const res = await options.adapters.searchFees(sys, { pageIndex, pageSize, appNos: variants })
         if (!res.ok || !Array.isArray(res.rows)) {
@@ -270,6 +287,9 @@ export async function fetchEasyAnnuitySnapshot(
           }
           chunkSeenFeeIds.add(dedupeKey)
           feesByCompositeKey.set(dedupeKey, mapped)
+          if (row.feeId && row.caseId) {
+            seenOfficialFeeIds.add(`${mapped.applicationNumber}|${sys}|${row.caseId.toLowerCase()}|${row.feeId}`)
+          }
           uniqueRowsByAppNo.set(mapped.applicationNumber, (uniqueRowsByAppNo.get(mapped.applicationNumber) ?? 0) + 1)
           recordMatch(mapped.applicationNumber, sys, row.caseId || `${sys}:${row.caseVolume}`, row.caseVolume || '', row.customerName?.trim() || '')
         }
@@ -335,6 +355,12 @@ export async function fetchEasyAnnuitySnapshot(
       let errorMessage: string | undefined
 
       for (let pageIndex = 1; pageIndex <= maxIcSearchPages; pageIndex += 1) {
+        if (options.shouldStop?.()) {
+          markStopped()
+          status = 'PARTIAL'
+          completionReason = 'CANCELLED_OR_PAUSED'
+          break
+        }
         requestedPages += 1
         const res = await options.adapters.searchPatents(sys, { pageIndex, pageSize, appNos: variants })
         if (!res.ok || !Array.isArray(res.rows)) {
@@ -448,6 +474,10 @@ export async function fetchEasyAnnuitySnapshot(
   let cursor = 0
   const workers = Array.from({ length: Math.min(caseConcurrency, caseTasks.length) }, async () => {
     while (cursor < caseTasks.length) {
+      if (options.shouldStop?.()) {
+        markStopped()
+        break
+      }
       const target = caseTasks[cursor++]
       if (!target) break
       const res = await options.adapters.readEasyCaseAnnuity(target.sys, target.caseId)
@@ -503,17 +533,12 @@ export async function fetchEasyAnnuitySnapshot(
           { ownerScope: options.ownerScope, caseId: target.caseId },
         )
         if (!mapped) continue
-        // 用复合键去重：按 system + caseId + sourceRecordId（不同系统同 feeId 互不覆盖）
-        const alreadyHasOfficialSameFee = row.feeId
-          ? [...feesByCompositeKey.values()].some(
-              f =>
-                f.applicationNumber === target.appNo &&
-                f.system === target.sys &&
-                (f.easyCaseId || '').toLowerCase() === target.caseId.toLowerCase() &&
-                f.sourceRecordId === row.feeId,
-            )
-          : false
-        if (alreadyHasOfficialSameFee) continue
+        // 用 O(1) 复合键去重：按 appNo + system + caseId + feeId（不同系统同 feeId 互不覆盖）
+        const officialFeeKey = row.feeId
+          ? `${target.appNo}|${target.sys}|${target.caseId.toLowerCase()}|${row.feeId}`
+          : null
+        if (officialFeeKey && seenOfficialFeeIds.has(officialFeeKey)) continue
+        if (officialFeeKey) seenOfficialFeeIds.add(officialFeeKey)
         const key = mapped.canonicalKey ?? `${options.ownerScope}|${target.sys}|${target.caseId}|official_fee|${row.feeId}`
         feesByCompositeKey.set(key, mapped)
       }
