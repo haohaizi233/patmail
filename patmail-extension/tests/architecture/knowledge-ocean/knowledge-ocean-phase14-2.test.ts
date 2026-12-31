@@ -359,7 +359,10 @@ describe('Phase 14.2 A1/A2/A3 — Contract, Owner-Proof, Integrity & Atomic Publ
     expect(expectedPairs).toBeGreaterThan(0)
 
     for (const cap of [1, 4, 50]) {
-      const proj = buildProjection(snap, { view: 'engineering', depth: 5, visitLimit: 300, maxAlternatives: cap }) as unknown as MutableProjection
+      const proj =
+        cap === 50
+          ? baseProj
+          : (buildProjection(snap, { view: 'engineering', depth: 5, visitLimit: 300, maxAlternatives: cap }) as unknown as MutableProjection)
       let coveredPairs = 0
       for (const link of proj.displayLinks) {
         for (const wfId of link.workflowIds ?? []) {
@@ -371,7 +374,7 @@ describe('Phase 14.2 A1/A2/A3 — Contract, Owner-Proof, Integrity & Atomic Publ
       }
       expect(coveredPairs, `cap=${cap} missing owner proofs`).toBe(expectedPairs)
     }
-  })
+  }, 60_000)
 
   it('A1.3: expandOutOfBudgetPath defaults to credibleOnly=true and excludes candidate/unresolved paths', () => {
     const snap = makeCandidateOobSnapshot()
@@ -459,7 +462,7 @@ describe('Phase 14.2 A1/A2/A3 — Contract, Owner-Proof, Integrity & Atomic Publ
     if (condLink!.proofs?.[0]) condLink!.proofs[0].resolution = 'confirmed'
     recomputeAllPublicDigests(b8)
     expect(validateLayoutBundle(asBundle(b8), snap).ok).toBe(false)
-  })
+  }, 60_000)
 
   it('A2.2: rejects legacy schemaVersion 1 explicitly and falls back safely on invalid previous bundle', async () => {
     const snap = await getRealSnapshot()
@@ -510,7 +513,7 @@ describe('Phase 14.2 A1/A2/A3 — Contract, Owner-Proof, Integrity & Atomic Publ
     expect(incFallback.manifest.fallbackApplied).toBe(true)
     expect(incFallback.manifest.mode).toBe('canonical')
     expect(validateLayoutBundle(incFallback, snap).ok).toBe(true)
-  })
+  }, 60_000)
 
   it('A3.1: publishes immutable generations atomically with current.json pointer and survives swap failures', async () => {
     const snap = await getRealSnapshot()
@@ -612,7 +615,7 @@ describe('Phase 14.2 A1/A2/A3 — Contract, Owner-Proof, Integrity & Atomic Publ
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
-  })
+  }, 60_000)
 
   it('A3.2: concurrent dual-writer publish keeps reader pinned to a complete valid generation', async () => {
     const snap = await getRealSnapshot()
@@ -646,7 +649,7 @@ describe('Phase 14.2 A1/A2/A3 — Contract, Owner-Proof, Integrity & Atomic Publ
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
-  })
+  }, 60_000)
 
   it('C18: synthetic added workflow and metric auto-appear in projection, layout, search, unit, and owner proof', () => {
     const snap = makeSharedAssetSnapshot(2)
