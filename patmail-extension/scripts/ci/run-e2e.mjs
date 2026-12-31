@@ -59,6 +59,7 @@ const SUITES = {
   'resume-protocol': { file: 'tests/e2e/resume-protocol.e2e.mjs', needs: [] },
   docs: { file: 'tests/e2e/docs.e2e.mjs', needs: [] },
   'workflow-ocean': { file: 'tests/e2e/workflow-ocean.e2e.mjs', needs: [] },
+  'knowledge-ocean-explorer': { file: 'tests/e2e/knowledge-ocean-explorer.e2e.mjs', needs: [] },
   'workflow-scroll': { file: 'tests/e2e/workflow-scroll.e2e.mjs', needs: [] },
   'workflow-center-v3': { file: 'tests/e2e/workflow-center-v3.e2e.mjs', needs: [] },
   'workflow-center-performance': { file: 'tests/e2e/workflow-center-performance.e2e.mjs', needs: [] },
@@ -83,8 +84,8 @@ const SUITES = {
   },
 }
 const GROUPS = {
-  smoke: ['extension', 'limits', 'workflow-center-v3', 'workflow-drag-realtime'],
-  chrome108: ['extension', 'limits', 'workflow-center-v3', 'qihu360-pdf-compat'],
+  smoke: ['extension', 'limits', 'workflow-center-v3', 'workflow-drag-realtime', 'knowledge-ocean-explorer'],
+  chrome108: ['extension', 'limits', 'workflow-center-v3', 'qihu360-pdf-compat', 'knowledge-ocean-explorer'],
   full: [
     'extension',
     'limits',
@@ -103,6 +104,7 @@ const GROUPS = {
     'docs',
     'workflow-scroll',
     'workflow-ocean',
+    'knowledge-ocean-explorer',
     'workflow-center-v3',
     'workflow-drag-realtime',
     'workflow-nav-flicker',

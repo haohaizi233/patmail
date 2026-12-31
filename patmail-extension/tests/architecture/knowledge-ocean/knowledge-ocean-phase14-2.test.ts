@@ -1,15 +1,13 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { buildKnowledgeOceanSnapshot } from '../../../scripts/architecture/knowledge-ocean/ocean-graph-builder.mjs'
 import { sha256HexPure, canonicalJson } from '../../../scripts/architecture/knowledge-ocean/ocean-rules.mjs'
-import {
-  buildProjection,
-  computeProjectionDigest,
-  deriveHighlight,
-  expandOutOfBudgetPath,
-} from '../../../scripts/architecture/knowledge-ocean/layout/ocean-projection.mjs'
+import { buildProjection, computeProjectionDigest, deriveHighlight, expandOutOfBudgetPath } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-projection.mjs'
+import { createOceanDomainView, searchOceanNodes } from '../../../src/knowledge-ocean/ocean-domain-view.mjs'
 import { computeLayout } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-core.mjs'
 import { validateLayoutBundle } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-check.mjs'
 import { publishValidatedLayoutBundle, readLayoutBundle } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-io.mjs'
@@ -512,5 +510,94 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
+  })
+
+  it('A3.2: concurrent dual-writer publish keeps reader pinned to a complete valid generation', async () => {
+    const snap = await getRealSnapshot()
+    const proj = buildProjection(snap, { view: 'business', depth: 5, visitLimit: 300, maxAlternatives: 4 })
+    const bA = computeLayout(proj, { view: 'business', seed: 'conc-a', mode: 'canonical' })
+    const bB = computeLayout(proj, { view: 'business', seed: 'conc-b', mode: 'canonical' })
+    const tmp = mkdtempSync(join(tmpdir(), 'ocean-a3-conc-'))
+    try {
+      const fA = join(tmp, '.in-a.json')
+      const fB = join(tmp, '.in-b.json')
+      writeFileSync(fA, JSON.stringify(bA), 'utf8')
+      writeFileSync(fB, JSON.stringify(bB), 'utf8')
+      expect(publishValidatedLayoutBundle(bA, tmp).ok).toBe(true)
+
+      const ioUrl = pathToFileURL(
+        resolve(extRoot, 'scripts/architecture/knowledge-ocean/layout/ocean-layout-io.mjs'),
+      ).href
+      const runWriter = (inputPath: string) =>
+        new Promise<number>(resolveCode => {
+          const code = `import { readFileSync } from 'node:fs'; import { publishValidatedLayoutBundle } from ${JSON.stringify(ioUrl)}; const b = JSON.parse(readFileSync(${JSON.stringify(inputPath)}, 'utf8')); const r = publishValidatedLayoutBundle(b, ${JSON.stringify(tmp)}); process.exit(r.ok ? 0 : 1);`
+          const child = spawn(process.execPath, ['--input-type=module', '-e', code])
+          child.on('exit', c => resolveCode(c ?? 1))
+        })
+
+      const [cA, cB] = await Promise.all([runWriter(fA), runWriter(fB)])
+      expect(cA).toBe(0)
+      expect(cB).toBe(0)
+      const finalBundle = readLayoutBundle(tmp)
+      expect(validateLayoutBundle(finalBundle, snap).ok).toBe(true)
+      expect([bA.manifest.layoutDigest, bB.manifest.layoutDigest]).toContain(finalBundle.manifest.layoutDigest)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('C18: synthetic added workflow and metric auto-appear in projection, layout, search, unit, and owner proof', () => {
+    const snap = makeSharedAssetSnapshot(2)
+    const evId = snap.evidence[0].id
+    snap.graph.nodes.push(
+      {
+        id: 'workflow:syntheticNewFlow',
+        kind: 'workflow',
+        label: '合成新工作流',
+        provenance: 'synthetic',
+        workflowId: 'syntheticNewFlow',
+        categoryId: 'cat-new',
+        evidenceIds: [evId],
+      },
+      {
+        id: 'metric:syntheticNewFlow:cases@v1',
+        kind: 'metric',
+        label: '合成处理案件数',
+        unit: 'case',
+        provenance: 'synthetic',
+        evidenceIds: [evId],
+      },
+    )
+    snap.graph.edges.push(
+      {
+        id: 'edge:calls:workflow:syntheticNewFlow->parser:src/shared/hub.ts#parse',
+        from: 'workflow:syntheticNewFlow',
+        to: 'parser:src/shared/hub.ts#parse',
+        kind: 'calls',
+        basis: 'synthetic',
+        resolution: 'confirmed',
+        evidenceIds: [evId],
+      },
+      {
+        id: 'edge:measuredBy:workflow:syntheticNewFlow->metric:syntheticNewFlow:cases@v1',
+        from: 'workflow:syntheticNewFlow',
+        to: 'metric:syntheticNewFlow:cases@v1',
+        kind: 'measuredBy',
+        basis: 'synthetic',
+        resolution: 'confirmed',
+        evidenceIds: [evId],
+      },
+    )
+    const proj = buildProjection(snap, { view: 'business', depth: 5, visitLimit: 200, maxAlternatives: 2 })
+    const bundle = computeLayout(proj, { view: 'business', seed: 'c18-seed', mode: 'canonical' })
+    const view = createOceanDomainView(bundle as any)
+    expect(view.categories).toContain('cat-new')
+    expect(searchOceanNodes(view, '合成新工作流').some(n => n.id === 'workflow:syntheticNewFlow')).toBe(true)
+    const metricNode = view.nodeById.get('metric:syntheticNewFlow:cases@v1')
+    expect(metricNode?.unit).toBe('case')
+    const sharedLink = bundle.projection.displayLinks.find(l => l.target === 'external:shared-lib')!
+    const proof = view.getOwnerProof(sharedLink.id, 'workflow:syntheticNewFlow')
+    expect(proof.status).toBe('verified')
+    expect(proof.entry?.grade).toBe('confirmed')
   })
 })
