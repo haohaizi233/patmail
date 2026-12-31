@@ -1,0 +1,45 @@
+{
+  "code": 200,
+  "msg": "成功",
+  "data": {
+    "zhuluxmxx": {
+      "zhuluxmxx": {
+        "zhuanlimc": "一种示例结构",
+        "zhuanlisqh": "2099200000006",
+        "anjianywzt": "专利权维持",
+        "falvzt": "专利权有效",
+        "shenqingr": "2024-01-03",
+        "zhufenlh": "B65D90/08",
+        "zhufenlhbbh": "2006.01",
+        "fufenlh": "B65D90/02",
+        "fufenlhbbh": "2019.01",
+        "fenleirq": "2024-03-05",
+        "fenantjr": ""
+      },
+      "isShow": true
+    },
+    "shenqingren": {
+      "shenqingrenList": [
+        {
+          "shenqingrxm": "示例申请人有限公司",
+          "shenqingrgb": "中国",
+          "shenqingryb": "--",
+          "shenqingrdz": "--"
+        }
+      ],
+      "isShow": true
+    },
+    "famingren": {
+      "famingrenList": [
+        {
+          "famingrxm": "示例发明人"
+        }
+      ],
+      "isShow": true
+    },
+    "lianxiren": {
+      "lianxirenList": [],
+      "isShow": false
+    }
+  }
+}
