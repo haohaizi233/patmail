@@ -16,7 +16,7 @@ interface InspectionPlan {
 
 interface InspectionProgress {
   nextPage: number
-  state: 'running' | 'done' | 'failed'
+  state: 'running' | 'paused' | 'done' | 'failed'
 }
 
 export interface FeeInspectionSnapshot extends InspectionPlan, InspectionProgress {
@@ -52,7 +52,7 @@ export function feeInspectionJournal(journal: Journal, scope: string) {
     const stored = await get(progressKey(plan.id))
     if (isRecord(stored) && typeof stored.nextPage === 'number' && Number.isSafeInteger(stored.nextPage) &&
         stored.nextPage >= 0 && stored.nextPage <= plan.volumes.length &&
-        (stored.state === 'running' || stored.state === 'done' || stored.state === 'failed')) {
+        (stored.state === 'running' || stored.state === 'paused' || stored.state === 'done' || stored.state === 'failed')) {
       return { nextPage: stored.nextPage, state: stored.state }
     }
     return { nextPage: 0, state: 'running' }
@@ -87,7 +87,10 @@ export function feeInspectionJournal(journal: Journal, scope: string) {
       await put(pageKey(plan.id, page), rows)
       await put(progressKey(plan.id), { nextPage: page + 1, state: 'running' })
     },
-    finish(plan: InspectionPlan, nextPage: number, state: 'done' | 'failed') {
+    markRunning(plan: InspectionPlan, nextPage: number) {
+      return put(progressKey(plan.id), { nextPage, state: 'running' })
+    },
+    finish(plan: InspectionPlan, nextPage: number, state: 'done' | 'failed' | 'paused') {
       return put(progressKey(plan.id), { nextPage, state })
     },
     async prune(plan: InspectionPlan) {

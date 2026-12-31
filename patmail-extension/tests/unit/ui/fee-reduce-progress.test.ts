@@ -524,3 +524,119 @@ it('automatically loads primary reviewers when EASY connection becomes authentic
   expect(request).toHaveBeenCalledWith({ type: MessageType.ReadFeeReduceReviewers })
   expect(root.textContent).toContain('王初核 (3)')
 })
+
+it('cancels an in-flight inspection immediately, stays paused on remount, and resumes from the committed checkpoint', async () => {
+  const volumes = Array.from({ length: 49 }, (_, index) => `CASE-${index + 1}`)
+  const secondChunk = deferred()
+  const resumedChunk = deferred()
+  const requested: string[][] = []
+  request.mockReset()
+  request.mockImplementation(message => {
+    if (message.type === MessageType.ReadFeeReduceReviewers) {
+      return Promise.resolve({ type: MessageType.ReadFeeReduceReviewersResult, payload: { ok: true, data: { reviewers: [] } } })
+    }
+    if (message.type !== MessageType.InspectFeeReduceCases) throw new Error('Cancel/resume must only send reads')
+    requested.push(message.payload.caseVolumes)
+    if (message.payload.caseVolumes.length === 48) return Promise.resolve(inspectResponse(message.payload.caseVolumes))
+    return requested.length === 2 ? secondChunk.promise : resumedChunk.promise
+  })
+  mountWorkbench()
+  await settle()
+  const input = root.querySelector('textarea')!
+  input.value = volumes.join('\n')
+  input.dispatchEvent(new Event('input'))
+  await nextTick()
+  const findBtn = (label: string) => [...root.querySelectorAll<HTMLButtonElement>('.fr-actions button')]
+    .find(button => button.textContent?.includes(label))
+  findBtn('检索案件与处理状态')!.click()
+  await settle()
+  expect(progress()?.getAttribute('aria-valuetext')).toContain('检索 48/49')
+  const cancelBtn = findBtn('取消检索')
+  expect(cancelBtn).toBeDefined()
+  cancelBtn!.click()
+  await settle()
+
+  expect(findBtn('取消检索')).toBeUndefined()
+  expect(findBtn('重新检索案件与处理状态')?.disabled).toBe(false)
+  expect(findBtn('继续检索（剩余 1 件）')?.disabled).toBe(false)
+  expect(progress()?.classList.contains('is-hold')).toBe(true)
+  expect(root.textContent).toContain('已取消检索')
+  secondChunk.resolve(inspectResponse(volumes.slice(48)))
+  await settle()
+  expect(requested).toHaveLength(2)
+
+  // Remount must NOT auto-resume a paused inspection, and must still expose resume.
+  app?.unmount()
+  root.remove()
+  mountWorkbench()
+  await settle()
+  expect(requested).toHaveLength(2)
+  expect(progress()?.classList.contains('is-hold')).toBe(true)
+  expect(root.textContent).toContain('上次检索已暂停')
+  const resumeBtn = findBtn('继续检索（剩余 1 件）')!
+  expect(resumeBtn).toBeDefined()
+  resumeBtn.click()
+  await settle()
+  expect(requested).toEqual([volumes.slice(0, 48), volumes.slice(48), volumes.slice(48)])
+  resumedChunk.resolve(inspectResponse(volumes.slice(48)))
+  await settle()
+  expect(progress()?.getAttribute('aria-valuetext')).toContain('检索 49/49')
+  expect(progress()?.classList.contains('is-done')).toBe(true)
+  expect(findBtn('继续检索')).toBeUndefined()
+})
+
+it('supports same-session cancel then resume with submission enabled, and fresh re-search after editing input', async () => {
+  const volumes = Array.from({ length: 49 }, (_, index) => `CASE-${index + 1}`)
+  const pending = deferred()
+  const resumed = deferred()
+  const fresh = deferred()
+  const requested: string[][] = []
+  request.mockReset()
+  request.mockImplementation(message => {
+    if (message.type === MessageType.ReadFeeReduceReviewers) {
+      return Promise.resolve({ type: MessageType.ReadFeeReduceReviewersResult, payload: { ok: true, data: { reviewers: [] } } })
+    }
+    if (message.type !== MessageType.InspectFeeReduceCases) throw new Error('Unexpected write')
+    requested.push(message.payload.caseVolumes)
+    if (message.payload.caseVolumes.length === 48) return Promise.resolve(inspectResponse(message.payload.caseVolumes))
+    if (requested.length === 2) return pending.promise
+    if (requested.length === 3) return resumed.promise
+    return fresh.promise
+  })
+  mountWorkbench()
+  await settle()
+  const input = root.querySelector('textarea')!
+  input.value = volumes.join('\n')
+  input.dispatchEvent(new Event('input'))
+  await nextTick()
+  const findBtn = (label: string) => [...root.querySelectorAll<HTMLButtonElement>('.fr-actions button')]
+    .find(button => button.textContent?.includes(label))
+
+  findBtn('检索案件与处理状态')!.click()
+  await settle()
+  findBtn('取消检索')!.click()
+  await settle()
+  pending.resolve(inspectResponse(volumes.slice(48)))
+  await settle()
+  findBtn('继续检索（剩余 1 件）')!.click()
+  await settle()
+  resumed.resolve(inspectResponse(volumes.slice(48)))
+  await settle()
+  expect(progress()?.classList.contains('is-done')).toBe(true)
+  // 47 ready from chunk 1 + 1 ready from chunk 2 (index 1 in each chunk is not_found -> 47 + 1 = 48)
+  const submitBtn = findBtn('递交已勾选')!
+  expect(submitBtn.disabled).toBe(false)
+  expect(submitBtn.textContent).toContain('48')
+
+  // Cancel then edit input and start a fresh search.
+  input.value = 'NEW-CASE-1'
+  input.dispatchEvent(new Event('input'))
+  await nextTick()
+  findBtn('检索案件与处理状态')!.click()
+  await settle()
+  fresh.resolve(inspectResponse(['NEW-CASE-1']))
+  await settle()
+  expect(requested.at(-1)).toEqual(['NEW-CASE-1'])
+  expect(progress()?.getAttribute('aria-valuetext')).toContain('检索 1/1')
+  expect(progress()?.classList.contains('is-done')).toBe(true)
+})

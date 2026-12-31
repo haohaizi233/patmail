@@ -70,7 +70,40 @@ const restoreFailure = ref('')
 const currentAccount = computed(() => scopeFromConnection(connection.value))
 let disposed = false
 let reviewVolumes = new Set<string>()
-onBeforeUnmount(() => { disposed = true })
+let inspectionController: AbortController | null = null
+const resumableInspection = ref<{ account: ExpectedAccountScope; snapshot: FeeInspectionSnapshot; fromRestore: boolean } | null>(null)
+const remainingInspectionCount = computed(() =>
+  resumableInspection.value
+    ? Math.max(0, resumableInspection.value.snapshot.volumes.length - resumableInspection.value.snapshot.rows.length)
+    : 0
+)
+const canResumeInspection = computed(() =>
+  Boolean(
+    !inspecting.value &&
+    !actionsLocked.value &&
+    resumableInspection.value &&
+    remainingInspectionCount.value > 0 &&
+    accountScopeMatches(connection.value, resumableInspection.value.account)
+  )
+)
+const INSPECT_ABORTED = Symbol('inspect-aborted')
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | typeof INSPECT_ABORTED> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.resolve(INSPECT_ABORTED)
+  return new Promise<T | typeof INSPECT_ABORTED>((resolve, reject) => {
+    const onAbort = () => resolve(INSPECT_ABORTED)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      err => { signal.removeEventListener('abort', onAbort); reject(err instanceof Error ? err : new Error(String(err))) }
+    )
+  })
+}
+onBeforeUnmount(() => {
+  disposed = true
+  inspectionController?.abort()
+  inspectionController = null
+})
 const statusNotice = ref('')
 const errorNotice = ref('')
 const progress = ref<TopProgress>({ visible: false, done: 0, total: 0, percent: 0, eta: '', status: 'idle', label: '', summary: '', detail: '' })
@@ -264,7 +297,7 @@ function stateBadgeClass(row: FeeReduceRowState): string {
   return 'badge-muted'
 }
 
-async function loadReviewers(): Promise<void> {
+async function loadReviewers(signal?: AbortSignal): Promise<void> {
   const account = scopeFromConnection(connection.value)
   if (!account) return
   if (reviewerAccount.value && !accountScopeMatches(connection.value, reviewerAccount.value)) {
@@ -274,8 +307,13 @@ async function loadReviewers(): Promise<void> {
   }
   loadingReviewers.value = true
   try {
-    const res = await bridge.request({ type: MessageType.ReadFeeReduceReviewers })
-    if (disposed || !accountScopeMatches(connection.value, account)) return
+    const res = await raceAbort(
+      signal
+        ? bridge.request({ type: MessageType.ReadFeeReduceReviewers }, signal)
+        : bridge.request({ type: MessageType.ReadFeeReduceReviewers }),
+      signal
+    )
+    if (res === INSPECT_ABORTED || disposed || signal?.aborted || !accountScopeMatches(connection.value, account)) return
     if (res.type === MessageType.ReadFeeReduceReviewersResult && res.payload.ok) {
       reviewerAccount.value = account
       reviewers.value = res.payload.data.reviewers
@@ -338,7 +376,40 @@ function startProgress(label: string, total: number, detail: string) {
   return update
 }
 
-async function inspectAll(recheckPaused = false, resume?: FeeInspectionSnapshot): Promise<void> {
+function cancelInspection(): void {
+  if (!inspecting.value || !inspectionController) return
+  inspectionController.abort()
+}
+
+async function resumeInspection(): Promise<void> {
+  const target = resumableInspection.value
+  if (!target || !canResumeInspection.value) return
+  volumeInput.value = target.snapshot.volumes.join('\n')
+  const needsSync = rows.length !== target.snapshot.rows.length ||
+    rows.some((row, idx) => row.item.caseVolume !== target.snapshot.rows[idx]?.caseVolume)
+  if (needsSync) {
+    const uncertain = new Set(target.snapshot.reviewVolumes.map(v => v.toUpperCase()))
+    for (const item of target.snapshot.rows) {
+      if (item.state === 'completed') uncertain.delete(item.caseVolume.toUpperCase())
+    }
+    rows.splice(0, rows.length, ...target.snapshot.rows.map((item): FeeReduceRowState => {
+      const needsReview = uncertain.has(item.caseVolume.toUpperCase())
+      return {
+        item,
+        checked: false,
+        overrideReviewerId: '',
+        execStatus: needsReview ? 'unconfirmed' : 'idle',
+        execMessage: needsReview ? '上次递交回执未确认，请先到 EASY 核对。' : '',
+        account: target.account,
+        filingId: '',
+        warnings: []
+      }
+    }))
+  }
+  await inspectAll(Boolean(target.snapshot.recheckBatchId && pausedBatch.value), target.snapshot, target.fromRestore)
+}
+
+async function inspectAll(recheckPaused = false, resume?: FeeInspectionSnapshot, fromRestore = true): Promise<void> {
   if (actionsLocked.value) return
   if (pausedBatch.value && (!recheckPaused || !canRecheckPaused.value)) return
   const account = currentAccount.value
@@ -347,17 +418,18 @@ async function inspectAll(recheckPaused = false, resume?: FeeInspectionSnapshot)
   const run = async () => {
     if (disposed || !accountScopeMatches(connection.value, account)) return
     if (!resume) {
-      await runInspection(account, recheckPaused)
+      resumableInspection.value = null
+      await runInspection(account, recheckPaused, undefined, false)
       return
     }
     const latest = await inspectionJournal(account).refresh(resume)
     if (disposed || !accountScopeMatches(connection.value, account)) return
     if (!latest || latest.id !== resume.id) throw new Error('检索检查点已变化，请重新打开费减工作台。')
     if (latest !== resume) showSavedInspection(latest, account)
-    if (latest.state !== 'running') return
+    if (latest.state === 'done') return
     const expected = Math.min(latest.nextPage * FEE_INSPECTION_CHUNK_SIZE, latest.volumes.length)
     if (latest.rows.length !== expected) throw new Error('检索检查点的结果数不一致，请重新检索。')
-    await runInspection(account, recheckPaused, latest)
+    await runInspection(account, recheckPaused, latest, fromRestore)
   }
   try {
     if (navigator.locks) {
@@ -375,9 +447,11 @@ async function inspectAll(recheckPaused = false, resume?: FeeInspectionSnapshot)
   }
 }
 
-async function runInspection(account: ExpectedAccountScope, recheckPaused: boolean, resume?: FeeInspectionSnapshot): Promise<void> {
+async function runInspection(account: ExpectedAccountScope, recheckPaused: boolean, resume?: FeeInspectionSnapshot, fromRestore = true): Promise<void> {
   errorNotice.value = ''
   statusNotice.value = resume ? `已恢复 ${resume.rows.length}/${resume.volumes.length} 件，从检查点继续检索。` : ''
+  const controller = new AbortController()
+  inspectionController = controller
   const recoveryBatch = recheckPaused ? pausedBatch.value : null
   const priorRows = recoveryBatch?.rows
   const overrides = new Map(priorRows?.map(row => [row.item.caseVolume.toUpperCase(), row.overrideReviewerId]))
@@ -390,10 +464,11 @@ async function runInspection(account: ExpectedAccountScope, recheckPaused: boole
   }
   const volumes = resume?.volumes ?? (priorRows ? priorRows.map(row => row.item.caseVolume) : parsedVolumes.value)
   if (!volumes.length) {
+    if (inspectionController === controller) inspectionController = null
     errorNotice.value = '请先输入或导入至少一个我方文号。'
     return
   }
-  const needsFreshReview = Boolean(resume?.rows.length)
+  const needsFreshReview = fromRestore && Boolean(resume?.rows.length)
   restoredInspection.value = needsFreshReview
   if (!resume) {
     showMissingOnly.value = false
@@ -404,30 +479,67 @@ async function runInspection(account: ExpectedAccountScope, recheckPaused: boole
   const updateProgress = startProgress('费减检索', volumes.length, detail)
   const journal = inspectionJournal(account)
   let batch: Awaited<ReturnType<typeof journal.begin>> | undefined = resume ? { plan: resume, previous: null } : undefined
+  const committedItems: FeeReduceCaseInspectItem[] = resume ? [...resume.rows] : []
   let nextPage = resume?.nextPage ?? 0
   let done = resume?.rows.length ?? 0
   let sessionExpired = false
+  const handlePaused = async (): Promise<void> => {
+    if (disposed) return
+    if (batch) await journal.finish(batch.plan, nextPage, 'paused').catch(() => undefined)
+    restoredInspection.value = true
+    if (batch && done < volumes.length) {
+      resumableInspection.value = {
+        account,
+        snapshot: { ...batch.plan, rows: [...committedItems], nextPage, state: 'paused' },
+        fromRestore
+      }
+    } else {
+      resumableInspection.value = null
+    }
+    statusNotice.value = done > 0
+      ? `已取消检索，已保留 ${done}/${volumes.length} 件进度，可点击「继续检索」续检或重新检索。`
+      : '已取消检索。'
+    updateProgress(done, 'hold', statusNotice.value)
+  }
   updateProgress(done, 'run')
   try {
     batch ??= await journal.begin(volumes, [...uncertain], recoveryBatch?.journalId)
+    if (resume && resume.state !== 'running') {
+      await journal.markRunning(batch.plan, nextPage)
+    }
+    if (disposed || controller.signal.aborted) {
+      await handlePaused()
+      return
+    }
     if (!reviewers.value.length || !reviewerAccount.value || !accountScopeMatches(connection.value, reviewerAccount.value)) {
-      await loadReviewers()
+      await loadReviewers(controller.signal)
+    }
+    if (disposed || controller.signal.aborted) {
+      await handlePaused()
+      return
     }
     const chunkSize = FEE_INSPECTION_CHUNK_SIZE
     for (let i = done; i < volumes.length; i += chunkSize) {
-      if (disposed) return
+      if (disposed || controller.signal.aborted) {
+        await handlePaused()
+        return
+      }
       if (!accountScopeMatches(connection.value, account)) throw new Error('EASY 账号已切换，请重新检索。')
       const chunk = volumes.slice(i, i + chunkSize)
-      const res = await bridge.request({
+      const res = await raceAbort(bridge.request({
         type: MessageType.InspectFeeReduceCases,
         payload: { caseVolumes: chunk, expectedScope: account }
-      })
-      if (disposed) return
+      }, controller.signal), controller.signal)
+      if (res === INSPECT_ABORTED || disposed || controller.signal.aborted) {
+        await handlePaused()
+        return
+      }
       if (!accountScopeMatches(connection.value, account)) throw new Error('EASY 账号已切换，请重新检索。')
       if (res.type === MessageType.InspectFeeReduceCasesResult && res.payload.ok) {
         const items = res.payload.data.items
         if (items.length !== chunk.length) throw new Error('费减检索返回的案件数与请求不符，请重新检索。')
         await journal.append(batch.plan, nextPage, items)
+        committedItems.push(...items)
         nextPage++
         if (disposed) return
         rows.push(
@@ -449,6 +561,10 @@ async function runInspection(account: ExpectedAccountScope, recheckPaused: boole
         )
         done += chunk.length
         updateProgress(done, 'run')
+        if (controller.signal.aborted) {
+          await handlePaused()
+          return
+        }
       } else if (res.type === MessageType.InspectFeeReduceCasesResult && !res.payload.ok) {
         sessionExpired = res.payload.error.code === 'SESSION_EXPIRED'
         throw new Error(res.payload.error.message)
@@ -463,23 +579,44 @@ async function runInspection(account: ExpectedAccountScope, recheckPaused: boole
     if (recoveryBatch) await clearBatch(account, recoveryBatch.journalId)
     reviewVolumes = uncertain
     pausedBatch.value = null
+    resumableInspection.value = null
+    restoredInspection.value = needsFreshReview
+    if (!needsFreshReview) {
+      for (const row of rows) {
+        if (row.item.state === 'ready' && !uncertain.has(row.item.caseVolume.toUpperCase()) &&
+            row.execStatus !== 'submitted' && row.execStatus !== 'unconfirmed') {
+          row.checked = true
+        }
+      }
+    }
     statusNotice.value = `检索完成：共 ${counts.value.total} 件，已完成 ${counts.value.completed} 件，待递交（撰写中）${counts.value.ready} 件。`
     if (needsFreshReview) statusNotice.value += '已合并恢复结果，重新检索后可递交。'
     updateProgress(done, 'done', `已完成 ${counts.value.completed} 件，待递交 ${counts.value.ready} 件`)
   } catch (err) {
     if (disposed) return
+    if (controller.signal.aborted) {
+      await handlePaused()
+      return
+    }
     if (batch && (sessionExpired || !accountScopeMatches(connection.value, account))) {
       restoredScope = ''
       restoredInspection.value = true
+      resumableInspection.value = null
       statusNotice.value = '检索进度已保留，确认原 EASY 账号后自动继续。'
       updateProgress(done, 'hold', statusNotice.value)
       return
     }
-    if (batch) await journal.finish(batch.plan, nextPage, 'failed').catch(() => undefined)
+    if (batch) {
+      await journal.finish(batch.plan, nextPage, 'failed').catch(() => undefined)
+      resumableInspection.value = done > 0 && done < volumes.length
+        ? { account, snapshot: { ...batch.plan, rows: [...committedItems], nextPage, state: 'failed' }, fromRestore }
+        : null
+    }
     restoredInspection.value = true
     errorNotice.value = err instanceof Error ? err.message : '检索失败。'
     updateProgress(done, 'fail', errorNotice.value)
   } finally {
+    if (inspectionController === controller) inspectionController = null
     if (batch?.previous) await journal.prune(batch.previous).catch(() => undefined)
   }
 }
@@ -804,9 +941,16 @@ function showSavedInspection(latest: FeeInspectionSnapshot, account: ExpectedAcc
     }
   }))
   restoredInspection.value = true
-  const detail = `已保留 ${latest.rows.length}/${latest.volumes.length} 件检索结果。重新检索后可递交。`
-  const state = latest.state === 'running' ? 'hold' : latest.state === 'done' ? 'done' : 'fail'
-  statusNotice.value = `${state === 'hold' ? '正在准备续跑。' : state === 'done' ? '已恢复上次检索结果。' : '上次检索未完成。'}${detail}`
+  if ((latest.state === 'paused' || latest.state === 'failed') && latest.rows.length < latest.volumes.length) {
+    resumableInspection.value = { account, snapshot: latest, fromRestore: true }
+  } else {
+    resumableInspection.value = null
+  }
+  const detail = latest.state === 'paused'
+    ? `已保留 ${latest.rows.length}/${latest.volumes.length} 件检索结果，可继续检索或重新检索。`
+    : `已保留 ${latest.rows.length}/${latest.volumes.length} 件检索结果。重新检索后可递交。`
+  const state = latest.state === 'running' || latest.state === 'paused' ? 'hold' : latest.state === 'done' ? 'done' : 'fail'
+  statusNotice.value = `${latest.state === 'running' ? '正在准备续跑。' : latest.state === 'paused' ? '上次检索已暂停。' : latest.state === 'done' ? '已恢复上次检索结果。' : '上次检索未完成。'}${detail}`
   const update = startProgress('费减检索', latest.volumes.length, detail)
   update(latest.rows.length, state, statusNotice.value)
 }
@@ -866,6 +1010,7 @@ async function restoreAccount(account: ExpectedAccountScope): Promise<void> {
     statusNotice.value = ''
     errorNotice.value = ''
     restoredInspection.value = false
+    resumableInspection.value = null
     showMissingOnly.value = false
     resultPage.value = 1
     progress.value = { ...progress.value, visible: false }
@@ -962,7 +1107,7 @@ watch([currentAccount, inspecting, executing, restoring, () => props.isActive], 
                 placeholder="选择默认初核人"
                 empty-text="请先登录 EASY 并刷新"
               />
-              <button type="button" class="ghost" :disabled="loadingReviewers" @click="loadReviewers">
+              <button type="button" class="ghost" :disabled="loadingReviewers" @click="() => loadReviewers()">
                 {{ loadingReviewers ? '读取中…' : '刷新' }}
               </button>
             </div>
@@ -989,6 +1134,12 @@ watch([currentAccount, inspecting, executing, restoring, () => props.isActive], 
       </button>
       <button type="button" class="solid" :disabled="actionsLocked || !!pausedBatch" @click="inspectAll()">
         {{ inspecting ? '检索中…' : restoredInspection && !pausedBatch ? '重新检索案件与处理状态' : '检索案件与处理状态' }}
+      </button>
+      <button v-if="inspecting" type="button" class="ghost" @click="cancelInspection">
+        取消检索
+      </button>
+      <button v-else-if="canResumeInspection" type="button" class="ghost" @click="resumeInspection">
+        继续检索（剩余 {{ remainingInspectionCount }} 件）
       </button>
       <button
         type="button"

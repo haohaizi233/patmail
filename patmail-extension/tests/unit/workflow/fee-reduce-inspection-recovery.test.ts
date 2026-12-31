@@ -33,6 +33,10 @@ it('restores only contiguous committed pages and prunes obsolete batches without
   await expect(journal.append(plan, 1, [item('2')])).rejects.toThrow('WAL unavailable')
   expect(await journal.read()).toMatchObject({ rows: [item('1')], state: 'running' })
   denyWrite = ''
+  await journal.finish(plan, 1, 'paused')
+  expect(await journal.read()).toMatchObject({ rows: [item('1')], state: 'paused' })
+  await journal.markRunning(plan, 1)
+  expect(await journal.read()).toMatchObject({ rows: [item('1')], state: 'running' })
   await journal.finish(plan, 1, 'failed')
   expect(await journal.read()).toMatchObject({ rows: [item('1')], state: 'failed' })
   await journal.append(plan, 1, [item('2')])
