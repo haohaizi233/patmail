@@ -3,6 +3,9 @@ import type {
   CnipaApplicationFeeOutcome,
   CnipaBatchFeeQueryResult,
   CnipaErrorClass,
+  CnipaFeeReductionQueryOutcome,
+  CnipaFeeReductionRecord,
+  CnipaPatentBasicInfo,
   CnipaPayableFeeEntry,
   CnipaRawFeeItem,
 } from './types'
@@ -285,10 +288,50 @@ export function parseBatchPayableResponse(input: ParseBatchPayableInput): CnipaB
   }
 }
 
+export function inferPatentTypeFromAppNo(appNo: string): string | null {
+  const digits = appNo.trim().replace(/^[A-Za-z]{2}/, '').replace(/[\W_]/g, '')
+  const typeChar = digits.length === 13 ? digits[4] : digits.length === 9 ? digits[2] : ''
+  if (typeChar === '1' || typeChar === '8') return '发明专利'
+  if (typeChar === '2' || typeChar === '9') return '实用新型'
+  if (typeChar === '3') return '外观设计'
+  return null
+}
+
+export function parseCpqueryBasicInfo(applicationNumber: string, basicBody: unknown): CnipaPatentBasicInfo | undefined {
+  if (!isRecord(basicBody)) return undefined
+  const data = isRecord(basicBody.data) ? basicBody.data : null
+  if (!data) return undefined
+  const zlxSection = isRecord(data.zhuluxmxx) ? data.zhuluxmxx : null
+  const zlx = zlxSection && isRecord(zlxSection.zhuluxmxx) ? zlxSection.zhuluxmxx : null
+  const sqrSection = isRecord(data.shenqingren) ? data.shenqingren : null
+  const sqrList = Array.isArray(sqrSection?.shenqingrenList) ? sqrSection.shenqingrenList : []
+  const applicants = sqrList
+    .map(item => (isRecord(item) ? toStringOrNull(item.shenqingrxm) : null))
+    .filter((name): name is string => Boolean(name))
+  const applicationDateRaw = zlx ? toStringOrNull(zlx.shenqingr) : null
+  const applicationDate = applicationDateRaw ? applicationDateRaw.slice(0, 10).replaceAll('/', '-') : null
+  const patentTitle = zlx ? toStringOrNull(zlx.zhuanlimc) : null
+  const officialCaseStatus = zlx ? toStringOrNull(zlx.anjianywzt) : null
+  const legalStatusText = zlx ? toStringOrNull(zlx.falvzt) : null
+  const patentType = inferPatentTypeFromAppNo(applicationNumber)
+  if (!applicationDate && !patentTitle && applicants.length === 0 && !officialCaseStatus && !legalStatusText && !patentType) {
+    return undefined
+  }
+  return {
+    applicationDate,
+    patentTitle,
+    applicant: applicants.length > 0 ? applicants.join('、') : null,
+    patentType,
+    officialCaseStatus,
+    legalStatusText,
+  }
+}
+
 export interface ParseCpqueryFeeDetailInput {
   applicationNumber: string
   httpStatus: number
   body: unknown
+  basicBody?: unknown
   observedAt?: string
   evidenceRef?: string
 }
@@ -564,11 +607,13 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
 
   const unpaidCount = fees.filter(f => f.paymentStatus === 'UNPAID' || f.paymentStatus === 'PARTIALLY_PAID').length
   const paidCount = fees.filter(f => f.paymentStatus === 'PAID').length
+  const basicInfo = parseCpqueryBasicInfo(appNo, input.basicBody)
 
   return {
     applicationNumber: appNo,
     outcome,
     dataSource: 'cpquery',
+    ...(basicInfo ? { basicInfo } : {}),
     fees,
     message:
       outcome === 'has_payable'
@@ -577,6 +622,147 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
           ? `审查信息查询核验：全部 ${paidCount} 笔费用已缴（费足）`
           : '未查到应缴或已缴费用记录（不代表历史费用已全部缴纳）',
     errorClass: outcome === 'no_payable_record' ? 'empty_business_result' : undefined,
+    httpStatus: input.httpStatus,
+    businessCode,
+    observedAt,
+    evidenceRef,
+  }
+}
+
+export interface ParseFeeReductionFilingInput {
+  filerName: string
+  idNumber: string
+  httpStatus: number
+  body: unknown
+  observedAt?: string
+  evidenceRef?: string
+}
+
+/**
+ * 解析 CNIPA 专利事务服务 `POST /zlswfw/fjba/fjbagzcx/list`（费减备案公共查询）响应。
+ */
+export function parseFeeReductionFilingResponse(
+  input: ParseFeeReductionFilingInput,
+): CnipaFeeReductionQueryOutcome {
+  const observedAt = input.observedAt ?? new Date().toISOString()
+  const evidenceRef = input.evidenceRef ?? `cnipa-fjba-${Date.now()}`
+
+  if (input.httpStatus === 401) {
+    return {
+      filerName: input.filerName,
+      idNumber: input.idNumber,
+      outcome: 'auth_required',
+      records: [],
+      total: null,
+      message: '专利业务办理系统登录已失效，请重新登录。',
+      errorClass: 'manual_intervention',
+      httpStatus: input.httpStatus,
+      businessCode: 401,
+      observedAt,
+      evidenceRef,
+    }
+  }
+  if (input.httpStatus === 429) {
+    return {
+      filerName: input.filerName,
+      idNumber: input.idNumber,
+      outcome: 'rate_limited',
+      records: [],
+      total: null,
+      message: 'CNIPA 费减备案查询触发访问频控（HTTP 429），请稍后重试。',
+      errorClass: 'retryable',
+      httpStatus: input.httpStatus,
+      businessCode: null,
+      observedAt,
+      evidenceRef,
+    }
+  }
+  if (!isRecord(input.body)) {
+    return {
+      filerName: input.filerName,
+      idNumber: input.idNumber,
+      outcome: input.httpStatus === 0 ? 'error' : 'parse_error',
+      records: [],
+      total: null,
+      message: input.httpStatus === 0 ? '请求 CNIPA 费减备案查询网络中断。' : '原站返回非 JSON 响应。',
+      errorClass: input.httpStatus === 0 ? 'retryable' : 'unknown',
+      httpStatus: input.httpStatus,
+      businessCode: null,
+      observedAt,
+      evidenceRef,
+    }
+  }
+
+  const businessCode = (input.body.code ?? null) as number | string | null
+  const message =
+    typeof input.body.message === 'string'
+      ? input.body.message
+      : typeof input.body.msg === 'string'
+        ? input.body.msg
+        : ''
+
+  if (input.httpStatus !== 200 || businessCode !== 200) {
+    const classified = classifyCnipaError(input.httpStatus, businessCode, message)
+    return {
+      filerName: input.filerName,
+      idNumber: input.idNumber,
+      outcome: classified.code === 'AUTH_REQUIRED' ? 'auth_required' : 'error',
+      records: [],
+      total: null,
+      message: message || `费减备案查询异常（HTTP ${input.httpStatus} / code ${String(businessCode)}）`,
+      errorClass: classified.errorClass,
+      httpStatus: input.httpStatus,
+      businessCode,
+      observedAt,
+      evidenceRef,
+    }
+  }
+
+  const result = input.body.result
+  if (!isRecord(result) || !Array.isArray(result.records)) {
+    return {
+      filerName: input.filerName,
+      idNumber: input.idNumber,
+      outcome: 'parse_error',
+      records: [],
+      total: null,
+      message: '费减备案响应缺少 result.records 数组。',
+      errorClass: 'unknown',
+      httpStatus: input.httpStatus,
+      businessCode,
+      observedAt,
+      evidenceRef,
+    }
+  }
+
+  const records: CnipaFeeReductionRecord[] = []
+  for (const row of result.records) {
+    if (!isRecord(row)) continue
+    const filingDateRaw = toStringOrNull(row.beianrq)
+    const statusCodeRaw = typeof row.beianzt === 'number' && Number.isFinite(row.beianzt) ? row.beianzt : null
+    records.push({
+      businessType: toStringOrNull(row.beianlx_),
+      filerType: toStringOrNull(row.beianrlx_),
+      filerName: toStringOrNull(row.beianrmc) ?? input.filerName,
+      idNumber: toStringOrNull(row.zhengjianhm) ?? input.idNumber,
+      idType: toStringOrNull(row.zhengjianlx_),
+      filingDate: filingDateRaw ? filingDateRaw.slice(0, 10).replaceAll('/', '-') : null,
+      filingYear: toStringOrNull(row.beiannd),
+      validUntil: toStringOrNull(row.beianyxr),
+      filingStatus: toStringOrNull(row.beianzt_),
+      filingStatusCode: statusCodeRaw,
+    })
+  }
+
+  const total = typeof result.total === 'number' && Number.isFinite(result.total) ? result.total : records.length
+  return {
+    filerName: input.filerName,
+    idNumber: input.idNumber,
+    outcome: records.length > 0 ? 'has_records' : 'no_record',
+    records,
+    total,
+    message: records.length > 0 ? `查到 ${records.length} 条费减备案记录` : '未查到费减备案记录',
+    errorClass: records.length > 0 ? undefined : 'empty_business_result',
     httpStatus: input.httpStatus,
     businessCode,
     observedAt,

@@ -3,8 +3,10 @@ import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   classifyCnipaError,
+  inferPatentTypeFromAppNo,
   parseBatchPayableResponse,
   parseCpqueryFeeDetailResponse,
+  parseFeeReductionFilingResponse,
 } from '../../src/cnipa/parsers'
 import { CNIPA_CAPABILITIES, CNIPA_READONLY_OPERATION_WHITELIST } from '../../src/cnipa/types'
 
@@ -224,5 +226,110 @@ describe('CNIPA contract tests (sanitized live fixtures)', () => {
     })
     expect(empty.outcome).toBe('no_payable_record')
     expect(empty.fees).toHaveLength(0)
+  })
+
+  it('parses cpquery /api/view/gn/sqxx basic info and infers patent type', () => {
+    expect(inferPatentTypeFromAppNo('2024200107046')).toBe('实用新型')
+    expect(inferPatentTypeFromAppNo('2019100111543')).toBe('发明专利')
+    expect(inferPatentTypeFromAppNo('202130814324X')).toBe('外观设计')
+
+    const res = parseCpqueryFeeDetailResponse({
+      applicationNumber: '2024200107046',
+      httpStatus: 200,
+      body: {
+        code: 200,
+        msg: '成功',
+        data: { yijiaofei: { svYijfList: [] }, yingjiaofei: { svYingjfList: [] }, zhinajin: null },
+      },
+      basicBody: {
+        code: 200,
+        msg: '成功',
+        data: {
+          zhuluxmxx: {
+            zhuluxmxx: {
+              zhuanlimc: '一种集装箱的底板结构',
+              zhuanlisqh: '2024200107046',
+              shenqingr: '2024-01-03',
+              anjianywzt: '专利权维持',
+              falvzt: '专利权有效',
+            },
+          },
+          shenqingren: {
+            shenqingrenList: [{ shenqingrxm: '深圳市科陆电子科技股份有限公司' }],
+          },
+        },
+      },
+    })
+    expect(res.basicInfo).toEqual({
+      applicationDate: '2024-01-03',
+      patentTitle: '一种集装箱的底板结构',
+      applicant: '深圳市科陆电子科技股份有限公司',
+      patentType: '实用新型',
+      officialCaseStatus: '专利权维持',
+      legalStatusText: '专利权有效',
+    })
+  })
+
+  it('parses /zlswfw/fjba/fjbagzcx/list fee-reduction filing records and error states', () => {
+    const res = parseFeeReductionFilingResponse({
+      filerName: '北京璟石知识产权管理有限公司',
+      idNumber: '911101053182906931',
+      httpStatus: 200,
+      body: {
+        code: 200,
+        message: '请求成功',
+        result: {
+          total: 2,
+          records: [
+            {
+              beianlx_: '新备案',
+              beianrlx_: '企业',
+              beianrmc: '北京璟石知识产权管理有限公司',
+              zhengjianhm: '911101053182906931',
+              zhengjianlx_: '统一社会信用代码',
+              beianrq: '2026-10-13',
+              beiannd: '2026',
+              beianyxr: '20261231',
+              beianzt_: '备案通过',
+              beianzt: 1,
+            },
+            {
+              beianlx_: '新备案',
+              beianrlx_: '企业',
+              beianrmc: '北京璟石知识产权管理有限公司',
+              zhengjianhm: '911101053182906931',
+              zhengjianlx_: '统一社会信用代码',
+              beianrq: '2023-08-04',
+              beiannd: '2023',
+              beianyxr: '',
+              beianzt_: '备案不通过',
+              beianzt: 2,
+            },
+          ],
+        },
+      },
+    })
+    expect(res.outcome).toBe('has_records')
+    expect(res.records).toHaveLength(2)
+    expect(res.records[0].filingDate).toBe('2026-10-13')
+    expect(res.records[0].filingYear).toBe('2026')
+    expect(res.records[0].validUntil).toBe('20261231')
+    expect(res.records[0].filingStatus).toBe('备案通过')
+
+    const authErr = parseFeeReductionFilingResponse({
+      filerName: 'A',
+      idNumber: '911101053182906931',
+      httpStatus: 401,
+      body: null,
+    })
+    expect(authErr.outcome).toBe('auth_required')
+
+    const rateErr = parseFeeReductionFilingResponse({
+      filerName: 'A',
+      idNumber: '911101053182906931',
+      httpStatus: 429,
+      body: null,
+    })
+    expect(rateErr.outcome).toBe('rate_limited')
   })
 })

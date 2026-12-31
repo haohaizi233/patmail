@@ -13,6 +13,8 @@ export type CnipaReadOnlyOperation =
   | 'query_batch_payable_fees'
   | 'query_single_payable_fees'
   | 'query_cpquery_fee_detail'
+  | 'query_cpquery_basic_info'
+  | 'query_fee_reduction_filing'
 
 export const CNIPA_READONLY_OPERATION_WHITELIST: ReadonlySet<CnipaReadOnlyOperation> = new Set([
   'check_interactive_session',
@@ -20,6 +22,8 @@ export const CNIPA_READONLY_OPERATION_WHITELIST: ReadonlySet<CnipaReadOnlyOperat
   'query_batch_payable_fees',
   'query_single_payable_fees',
   'query_cpquery_fee_detail',
+  'query_cpquery_basic_info',
+  'query_fee_reduction_filing',
 ])
 
 export const CNIPA_CAPABILITIES = {
@@ -61,6 +65,43 @@ export interface CnipaPayableFeeEntry {
   raw?: CnipaRawFeeItem
 }
 
+export interface CnipaPatentBasicInfo {
+  applicationDate: string | null
+  patentTitle: string | null
+  applicant: string | null
+  patentType: string | null
+  officialCaseStatus: string | null
+  legalStatusText: string | null
+}
+
+export interface CnipaFeeReductionRecord {
+  businessType: string | null
+  filerType: string | null
+  filerName: string
+  idNumber: string
+  idType: string | null
+  filingDate: string | null
+  filingYear: string | null
+  validUntil: string | null
+  filingStatus: string | null
+  filingStatusCode: number | null
+}
+
+export interface CnipaFeeReductionQueryOutcome {
+  filerName: string
+  idNumber: string
+  outcome: 'has_records' | 'no_record' | 'auth_required' | 'rate_limited' | 'parse_error' | 'error'
+  records: CnipaFeeReductionRecord[]
+  total: number | null
+  message: string
+  errorClass?: CnipaErrorClass
+  httpStatus?: number
+  businessCode?: number | string | null
+  retryAfterMs?: number | null
+  observedAt: string
+  evidenceRef: string
+}
+
 export interface CnipaApplicationFeeOutcome {
   applicationNumber: string
   outcome:
@@ -74,11 +115,13 @@ export interface CnipaApplicationFeeOutcome {
     | 'parse_error'
     | 'error'
   dataSource?: 'cpquery' | 'interactive'
+  basicInfo?: CnipaPatentBasicInfo
   fees: CnipaPayableFeeEntry[]
   message: string
   errorClass?: CnipaErrorClass
   httpStatus?: number
   businessCode?: number | string | null
+  retryAfterMs?: number | null
   observedAt: string
   evidenceRef: string
 }
@@ -109,4 +152,19 @@ export interface CnipaPlatformCapabilities {
     options?: { tabId?: number; size?: number; current?: number },
   ): Promise<CnipaBatchFeeQueryResult>
   queryCpqueryFees?(applicationNumber: string, tabId?: number): Promise<CnipaApplicationFeeOutcome>
+  queryCpqueryBasicInfo?(
+    applicationNumber: string,
+    tabId?: number,
+  ): Promise<{
+    ok: boolean
+    rateLimited?: boolean
+    authRequired?: boolean
+    basicInfo?: CnipaPatentBasicInfo
+    retryAfterMs?: number | null
+  }>
+  queryFeeReductionFiling?(
+    filerName: string,
+    idNumber: string,
+    options?: { tabId?: number; size?: number; current?: number },
+  ): Promise<CnipaFeeReductionQueryOutcome>
 }

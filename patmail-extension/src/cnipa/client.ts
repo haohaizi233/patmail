@@ -1,4 +1,9 @@
-import { parseBatchPayableResponse, parseCpqueryFeeDetailResponse } from './parsers'
+import {
+  parseBatchPayableResponse,
+  parseCpqueryBasicInfo,
+  parseCpqueryFeeDetailResponse,
+  parseFeeReductionFilingResponse,
+} from './parsers'
 import {
   CNIPA_HTTP_CHANNEL,
   CNIPA_SESSION_CHANNEL,
@@ -8,6 +13,7 @@ import {
 import type {
   CnipaApplicationFeeOutcome,
   CnipaBatchFeeQueryResult,
+  CnipaFeeReductionQueryOutcome,
   CnipaPlatformCapabilities,
 } from './types'
 
@@ -25,6 +31,8 @@ interface HttpMessageReply {
   ok: boolean
   httpStatus?: number
   body?: unknown
+  basicBody?: unknown
+  retryAfterMs?: number | null
   error?: string
   code?: string
   observedAt?: string
@@ -192,12 +200,87 @@ export class CnipaPlatformClient implements CnipaPlatformCapabilities {
       }
     }
 
-    return parseCpqueryFeeDetailResponse({
+    const parsed = parseCpqueryFeeDetailResponse({
       applicationNumber,
       httpStatus: reply.httpStatus ?? 0,
       body: reply.body,
+      basicBody: reply.basicBody,
       observedAt: reply.observedAt ?? observedAt,
       evidenceRef: `cnipa-cpq-fyxx-${Date.now()}`,
+    })
+    return {
+      ...parsed,
+      ...(reply.retryAfterMs ? { retryAfterMs: reply.retryAfterMs } : {}),
+    }
+  }
+
+  async queryCpqueryBasicInfo(
+    applicationNumber: string,
+    tabId?: number,
+  ): Promise<{
+    ok: boolean
+    rateLimited?: boolean
+    authRequired?: boolean
+    basicInfo?: ReturnType<typeof parseCpqueryBasicInfo>
+    retryAfterMs?: number | null
+  }> {
+    const reply = (await this.sendMessage({
+      channel: CNIPA_HTTP_CHANNEL,
+      operation: 'query_cpquery_basic_info',
+      tabId,
+      applicationNumber,
+    })) as HttpMessageReply | undefined
+
+    if (!reply) return { ok: false }
+    if (reply.httpStatus === 401 || reply.code === 'AUTH_REQUIRED') {
+      return { ok: false, authRequired: true }
+    }
+    if ((reply.httpStatus === 400 && !reply.body) || reply.httpStatus === 429 || reply.httpStatus === 412) {
+      return { ok: false, rateLimited: true, retryAfterMs: reply.retryAfterMs ?? null }
+    }
+    if (!reply.ok || !reply.body) return { ok: false }
+    const basicInfo = parseCpqueryBasicInfo(applicationNumber, reply.body)
+    return { ok: Boolean(basicInfo), ...(basicInfo ? { basicInfo } : {}) }
+  }
+
+  async queryFeeReductionFiling(
+    filerName: string,
+    idNumber: string,
+    options?: { tabId?: number; size?: number; current?: number },
+  ): Promise<CnipaFeeReductionQueryOutcome> {
+    const observedAt = new Date().toISOString()
+    const reply = (await this.sendMessage({
+      channel: CNIPA_HTTP_CHANNEL,
+      operation: 'query_fee_reduction_filing',
+      tabId: options?.tabId,
+      filerName,
+      idNumber,
+      size: options?.size ?? 20,
+      current: options?.current ?? 1,
+    })) as HttpMessageReply | undefined
+
+    if (!reply || (!reply.ok && reply.httpStatus === undefined)) {
+      const message = reply?.error || 'CNIPA 费减备案查询通道未响应或标签页已关闭。'
+      return {
+        filerName,
+        idNumber,
+        outcome: reply?.code === 'AUTH_REQUIRED' ? 'auth_required' : 'error',
+        records: [],
+        total: null,
+        message,
+        errorClass: reply?.code === 'AUTH_REQUIRED' ? 'manual_intervention' : 'retryable',
+        observedAt,
+        evidenceRef: `cnipa-fjba-err-${Date.now()}`,
+      }
+    }
+
+    return parseFeeReductionFilingResponse({
+      filerName,
+      idNumber,
+      httpStatus: reply.httpStatus ?? 0,
+      body: reply.body,
+      observedAt: reply.observedAt ?? observedAt,
+      evidenceRef: `cnipa-fjba-${Date.now()}`,
     })
   }
 }
