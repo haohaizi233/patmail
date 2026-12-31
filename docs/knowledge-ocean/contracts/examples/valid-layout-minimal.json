@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "algorithmVersion": "14.1.0-layered-ocean-v1",
+  "cameraPilot": {
+    "fovDeg": 42,
+    "position": [0, 4.4, 14.5],
+    "lookAt": [0, 1.35, -8],
+    "near": 0.2,
+    "far": 160,
+    "oceanSurfaceY": -1.35,
+    "sceneTransform": { "translate": [0, 0, 0], "scale": 1 }
+  },
+  "clusters": [{ "id": "cluster:official-sync", "categoryId": "official-sync", "center": [0.2, 2.9, -5.2], "nodeCount": 1 }],
+  "anchors": [{ "workflowId": "workflow:alphaFlow", "clusterId": "cluster:official-sync", "position": [0.2, 2.9, -5.2] }],
+  "placements": [{ "nodeId": "workflow:alphaFlow", "clusterId": "cluster:official-sync", "position": [0.2, 2.9, -5.2], "radius": 0.52, "priority": 100 }],
+  "qualityMetrics": {
+    "bounds": { "min": [0.2, 2.9, -5.2], "max": [0.2, 2.9, -5.2], "diagonal": 0 },
+    "workflowAnchorOverlapCount": 0,
+    "minWorkflowDistance": 0,
+    "worldOverlapCount": 0,
+    "minNodeDistance": 0,
+    "clusterCounts": { "cluster:official-sync": 1 },
+    "cameraPilot": {
+      "anchorsTotal": 1,
+      "anchorsVisibleCount": 1,
+      "anchorsBelowOceanCount": 0,
+      "viewport1366x768": { "width": 1366, "height": 768, "visibleAnchorCount": 1, "occludedAnchorCount": 0, "occlusionRate": 0 },
+      "viewport1920x1080": { "width": 1920, "height": 1080, "visibleAnchorCount": 1, "occludedAnchorCount": 0, "occlusionRate": 0 }
+    },
+    "focusPathVisibleRatio": 1
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "manifest": {
+    "schemaVersion": 1,
+    "algorithmVersion": "14.1.0-layered-ocean-v1"
+  },
+  "projection": {
+    "visibleNodes": [{ "id": "workflow:alphaFlow", "kind": "workflow", "label": "Alpha", "categoryId": "official-sync" }],
+    "displayLinks": [
+      {
+        "id": "dlink:dependency:workflow:alphaFlow->parser:missing.ts#fn",
+        "source": "workflow:alphaFlow",
+        "target": "parser:missing.ts#fn",
+        "relation": "dependency",
+        "resolution": "confirmed",
+        "proofs": [{ "workflowId": "workflow:alphaFlow", "sourceEdgeIds": ["edge:missing"], "evidenceIds": [], "resolution": "confirmed", "hiddenNodeCount": 1 }],
+        "alternativesTruncated": false
+      }
+    ],
+    "evidenceRefs": {}
+  },
+  "layout": {
+    "placements": [{ "nodeId": "workflow:alphaFlow", "clusterId": "cluster:official-sync", "position": [0, 0, 0], "radius": 0.52, "priority": 100 }],
+    "anchors": [{ "workflowId": "workflow:alphaFlow", "clusterId": "cluster:official-sync", "position": [0, 0, 0] }]
+  }
+}

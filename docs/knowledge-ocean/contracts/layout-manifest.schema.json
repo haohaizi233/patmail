@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://patmail.local/schemas/knowledge-ocean/layout-manifest.schema.json",
+  "title": "PatMail Knowledge Ocean Layout Manifest v1",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "algorithmVersion",
+    "sourceCommit",
+    "sourceDigest",
+    "projectionDigest",
+    "configDigest",
+    "geometryDigest",
+    "layoutDigest",
+    "view",
+    "seed",
+    "mode",
+    "requestedMode",
+    "fallbackApplied",
+    "coordinateFrame",
+    "counts",
+    "relaxationIterations"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "algorithmVersion": { "type": "string", "minLength": 1 },
+    "sourceCommit": { "type": "string", "minLength": 1 },
+    "sourceDigest": { "type": "string" },
+    "projectionDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "configDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "geometryDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "layoutDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "view": { "type": "string", "enum": ["business", "engineering"] },
+    "seed": { "type": "string", "minLength": 1 },
+    "mode": { "type": "string", "enum": ["canonical", "incremental"] },
+    "requestedMode": { "type": "string", "enum": ["canonical", "incremental"] },
+    "fallbackApplied": { "type": "boolean" },
+    "fallbackReason": { "type": ["string", "null"] },
+    "previousLayoutDigest": { "type": ["string", "null"] },
+    "coordinateFrame": {
+      "type": "object",
+      "required": ["handedness", "upAxis", "forwardAxis", "precisionDecimals", "oceanSurfaceY"],
+      "properties": {
+        "handedness": { "type": "string", "const": "right-handed" },
+        "upAxis": { "type": "string", "const": "+Y" },
+        "forwardAxis": { "type": "string", "const": "-Z" },
+        "precisionDecimals": { "type": "integer", "minimum": 0 },
+        "oceanSurfaceY": { "type": "number" }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "required": ["placements", "anchors", "clusters", "displayLinks", "unverifiedLinks"],
+      "properties": {
+        "placements": { "type": "integer", "minimum": 0 },
+        "anchors": { "type": "integer", "minimum": 0 },
+        "clusters": { "type": "integer", "minimum": 0 },
+        "displayLinks": { "type": "integer", "minimum": 0 },
+        "unverifiedLinks": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "relaxationIterations": { "type": "integer", "minimum": 0 }
+  }
+}

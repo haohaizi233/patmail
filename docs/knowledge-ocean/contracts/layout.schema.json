@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://patmail.local/schemas/knowledge-ocean/layout.schema.json",
+  "title": "PatMail Knowledge Ocean Layout v1",
+  "type": "object",
+  "required": ["schemaVersion", "algorithmVersion", "cameraPilot", "clusters", "anchors", "placements", "qualityMetrics"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "algorithmVersion": { "type": "string", "minLength": 1 },
+    "cameraPilot": {
+      "type": "object",
+      "required": ["fovDeg", "position", "lookAt", "near", "far", "oceanSurfaceY"],
+      "properties": {
+        "fovDeg": { "type": "number", "exclusiveMinimum": 0 },
+        "position": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+        "lookAt": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+        "near": { "type": "number", "exclusiveMinimum": 0 },
+        "far": { "type": "number", "exclusiveMinimum": 0 },
+        "oceanSurfaceY": { "type": "number" }
+      }
+    },
+    "clusters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "categoryId", "center", "nodeCount"],
+        "properties": {
+          "id": { "type": "string" },
+          "categoryId": { "type": "string" },
+          "center": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "nodeCount": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "anchors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["workflowId", "clusterId", "position"],
+        "properties": {
+          "workflowId": { "type": "string" },
+          "clusterId": { "type": "string" },
+          "position": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+        }
+      }
+    },
+    "placements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["nodeId", "clusterId", "position", "radius", "priority"],
+        "properties": {
+          "nodeId": { "type": "string", "minLength": 1 },
+          "clusterId": { "type": "string", "minLength": 1 },
+          "position": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "radius": { "type": "number", "exclusiveMinimum": 0 },
+          "priority": { "type": "number" }
+        }
+      }
+    }
+  }
+}
