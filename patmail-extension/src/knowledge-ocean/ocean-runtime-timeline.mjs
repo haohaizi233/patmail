@@ -1116,8 +1116,8 @@ export function compareRuntimeTimelines(baseTimeline, otherTimeline) {
   const baseMap = sameWorkflow ? buildAlignedStepMap(baseTimeline) : new Map()
   const otherMap = sameWorkflow ? buildAlignedStepMap(otherTimeline) : new Map()
   const allKeys = [...new Set([...baseMap.keys(), ...otherMap.keys()])].sort((ka, kb) => {
-    const oa = Math.min(baseMap.get(ka)?.orderIndex ?? Infinity, otherMap.get(ka)?.orderIndex ?? Infinity)
-    const ob = Math.min(baseMap.get(kb)?.orderIndex ?? Infinity, otherMap.get(kb)?.orderIndex ?? Infinity)
+    const oa = baseMap.get(ka)?.orderIndex ?? otherMap.get(ka)?.orderIndex ?? Infinity
+    const ob = baseMap.get(kb)?.orderIndex ?? otherMap.get(kb)?.orderIndex ?? Infinity
     if (oa !== ob) return oa - ob
     return compareStable(ka, kb)
   })

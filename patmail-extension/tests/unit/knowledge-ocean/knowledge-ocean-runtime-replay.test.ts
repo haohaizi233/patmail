@@ -1,7 +1,5 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
-import { writeFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { TelemetryOutboxStore } from '../../../src/telemetry/persistence/indexed-db'
 import type { TelemetryEventInput, TelemetryEventV1 } from '../../../src/telemetry/contracts/events'
@@ -216,34 +214,28 @@ describe('Phase 14.3 Knowledge Ocean Runtime Replay (T02-T11)', () => {
     const afterHealth = await store.getStorageHealth()
     expect({ ...afterHealth, updatedAtMs: 0 }).toEqual({ ...beforeHealth, updatedAtMs: 0 })
 
-    // Save sanitized acceptance sample for documentation audit (zero PII/secrets)
-    const sampleOut = resolve(import.meta.dirname, '../../../../docs/knowledge-ocean/acceptance/phase14-3-sanitized-sample.json')
-    writeFileSync(
-      sampleOut,
-      JSON.stringify(
-        {
-          schema: 'patmail.knowledge-ocean.replay-sample.v1',
-          workflowId: tl.workflowId,
-          runStatus: tl.runStatus,
-          extensionVersion: tl.extensionVersion,
-          buildId: tl.buildId,
-          mappedCount: tl.mappedCount,
-          unmappedCount: tl.unmappedCount,
-          steps: tl.steps.map(s => ({
-            eventType: s.eventType,
-            phaseKind: s.phaseKind,
-            outcomeStatus: s.outcomeStatus,
-            mapping: s.mapping,
-            mappedNodeId: s.mappedNodeId,
-            mappingBasis: s.mappingBasis,
-            unmappedReason: s.unmappedReason,
-          })),
-        },
-        null,
-        2,
-      ) + '\n',
-      'utf8',
-    )
+    // Verify sanitized sample shape in memory without mutating tracked docs artifacts
+    const sanitizedSample = {
+      schema: 'patmail.knowledge-ocean.replay-sample.v1',
+      workflowId: tl.workflowId,
+      runStatus: tl.runStatus,
+      extensionVersion: tl.extensionVersion,
+      buildId: tl.buildId,
+      mappedCount: tl.mappedCount,
+      unmappedCount: tl.unmappedCount,
+      steps: tl.steps.map(s => ({
+        eventType: s.eventType,
+        phaseKind: s.phaseKind,
+        outcomeStatus: s.outcomeStatus,
+        mapping: s.mapping,
+        mappedNodeId: s.mappedNodeId,
+        mappingBasis: s.mappingBasis,
+        unmappedReason: s.unmappedReason,
+      })),
+    }
+    expect(sanitizedSample.workflowId).toBe('hague')
+    expect(sanitizedSample.steps.length).toBeGreaterThan(0)
+    expect(JSON.stringify(sanitizedSample)).not.toContain('SECRET')
   })
 
   it('T03 & T04: isolates cross-account same runId, keeps cross-terminal runs separate, paginates >200 with snapshotMaxSeq, and enforces A->B->A invalidation', async () => {
@@ -697,5 +689,147 @@ describe('Phase 14.3 Knowledge Ocean Runtime Replay (T02-T11)', () => {
       expect(f.stepIndex).toBe(idx)
     }
     expect(nearestRank(seekTimes, 0.95)).toBeLessThanOrEqual(100)
+  })
+
+  it('CR regressions: IDB reverse-cursor pageSize=2 boundary keeps all 3 runs, chronological firstDifference, and buildId mismatch', async () => {
+    // 1. Reverse-cursor boundary across 3 distinct runs with pageSize=2
+    const store = makeStore('ko-replay-cr-cursor-boundary')
+    await store.setInstallationOrganization('org-a')
+    await store.appendEventsBatch([
+      {
+        eventId: 'cur-r1',
+        eventType: 'workflow.started',
+        severity: 'info',
+        source: 'extension',
+        actor: { subjectRef: 'subj-a', bindingVersion: 1, sourceSystemId: 'easy', attributionState: 'resolved' },
+        workflow: { workflowId: 'publicationIntake', runId: 'run-1', attemptId: 'att-1' },
+        outcome: { status: 'started' },
+        occurredAt: '2026-12-31T06:00:01.000Z',
+      },
+      {
+        eventId: 'cur-r2',
+        eventType: 'workflow.started',
+        severity: 'info',
+        source: 'extension',
+        actor: { subjectRef: 'subj-a', bindingVersion: 1, sourceSystemId: 'easy', attributionState: 'resolved' },
+        workflow: { workflowId: 'publicationIntake', runId: 'run-2', attemptId: 'att-1' },
+        outcome: { status: 'started' },
+        occurredAt: '2026-12-31T06:00:02.000Z',
+      },
+      {
+        eventId: 'cur-r3',
+        eventType: 'workflow.started',
+        severity: 'info',
+        source: 'extension',
+        actor: { subjectRef: 'subj-a', bindingVersion: 1, sourceSystemId: 'easy', attributionState: 'resolved' },
+        workflow: { workflowId: 'publicationIntake', runId: 'run-3', attemptId: 'att-1' },
+        outcome: { status: 'started' },
+        occurredAt: '2026-12-31T06:00:03.000Z',
+      },
+    ])
+    const authScope = { organizationId: 'org-a', subjectRef: 'subj-a', bindingVersion: 1, sourceSystemId: 'easy' }
+    const page1 = await store.listAuthorizedWorkflowRunsPage({ workflowId: 'publicationIntake', authScope, pageSize: 2 })
+    expect(page1.runs.map(r => r.runId)).toEqual(['run-3', 'run-2'])
+    expect(page1.done).toBe(false)
+    const page2 = await store.listAuthorizedWorkflowRunsPage({
+      workflowId: 'publicationIntake',
+      authScope,
+      pageSize: 2,
+      cursorSeq: page1.nextCursorSeq,
+      snapshotMaxSeq: page1.snapshotMaxSeq,
+    })
+    expect(page2.runs.map(r => r.runId)).toEqual(['run-1'])
+    expect(page2.done).toBe(true)
+
+    // 2. Chronological firstDifference (zeta occurs BEFORE alpha, so zeta must win over alphabetical order)
+    const bundle = makeReplayBundle()
+    const baseTl = projectRuntimeTimeline({
+      events: [
+        {
+          schemaVersion: 1,
+          eventId: 'd-b-1',
+          installationId: 'term-1',
+          sequence: 1,
+          occurredAt: '2026-12-31T06:00:01.000Z',
+          eventType: 'step.completed',
+          severity: 'info',
+          source: 'extension',
+          release: { extensionVersion: '2.14.3' },
+          workflow: { workflowId: 'publicationIntake', runId: 'r-diff-a', attemptId: 'att-1' },
+          trace: { traceId: 't-d', stepId: 'zeta-early' },
+          outcome: { status: 'success' },
+        },
+        {
+          schemaVersion: 1,
+          eventId: 'd-b-2',
+          installationId: 'term-1',
+          sequence: 2,
+          occurredAt: '2026-12-31T06:00:02.000Z',
+          eventType: 'step.failed',
+          severity: 'error',
+          source: 'extension',
+          release: { extensionVersion: '2.14.3' },
+          workflow: { workflowId: 'publicationIntake', runId: 'r-diff-a', attemptId: 'att-1' },
+          trace: { traceId: 't-d', stepId: 'alpha-late' },
+          outcome: { status: 'failed' },
+        },
+      ],
+      bundle,
+      workflowId: 'publicationIntake',
+      runId: 'r-diff-a',
+    })
+    const otherTl = projectRuntimeTimeline({
+      events: [
+        {
+          schemaVersion: 1,
+          eventId: 'd-o-1',
+          installationId: 'term-1',
+          sequence: 1,
+          occurredAt: '2026-12-31T06:00:01.000Z',
+          eventType: 'step.completed',
+          severity: 'info',
+          source: 'extension',
+          release: { extensionVersion: '2.14.3' },
+          workflow: { workflowId: 'publicationIntake', runId: 'r-diff-b', attemptId: 'att-1' },
+          trace: { traceId: 't-d2', stepId: 'alpha-late' },
+          outcome: { status: 'success' },
+        },
+      ],
+      bundle,
+      workflowId: 'publicationIntake',
+      runId: 'r-diff-b',
+    })
+    const cmp = compareRuntimeTimelines(baseTl, otherTl)
+    expect(cmp.firstDifference?.stepKey).toBe('zeta-early')
+    expect(cmp.firstDifference?.kind).toBe('only_in_base')
+
+    // 3. buildId mismatch degrades to version_unknown with build_version_mismatch
+    const mismatchBundle = {
+      ...bundle,
+      manifest: { ...bundle.manifest, buildId: 'bundle-build-200' },
+    } as OceanLayoutBundle
+    const mismatchTl = projectRuntimeTimeline({
+      events: [
+        {
+          schemaVersion: 1,
+          eventId: 'mm-1',
+          installationId: 'term-1',
+          sequence: 1,
+          occurredAt: '2026-12-31T06:00:01.000Z',
+          eventType: 'step.completed',
+          severity: 'info',
+          source: 'extension',
+          release: { extensionVersion: '2.14.3', buildId: 'event-build-100' },
+          workflow: { workflowId: 'publicationIntake', runId: 'r-mm', attemptId: 'att-1' },
+          attributes: { assetNodeId: 'capability:cap-parse-pdf' },
+          outcome: { status: 'success' },
+        },
+      ],
+      bundle: mismatchBundle,
+      workflowId: 'publicationIntake',
+      runId: 'r-mm',
+    })
+    expect(mismatchTl.steps[0].mapping).toBe('version_unknown')
+    expect(mismatchTl.steps[0].unmappedReason).toBe('build_version_mismatch')
   })
 })

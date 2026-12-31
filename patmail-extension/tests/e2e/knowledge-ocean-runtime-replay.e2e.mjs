@@ -276,6 +276,26 @@ async function main() {
     assert.ok(barBox && exitBox && barBox.y + barBox.height <= 768, 'Replay bar must fit cleanly inside 1366x768')
     assert.ok(exitBox.y >= barBox.y && exitBox.y + exitBox.height <= barBox.y + barBox.height, 'Exit button must stay visible inside replay bar')
 
+    // 1920x1080 dense engineering view check during replay
+    await page.setViewportSize({ width: 1920, height: 1080 })
+    await page.click('[data-testid="ko-view-engineering"]')
+    await page.waitForFunction(
+      () => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__?.viewMode === 'engineering',
+      undefined,
+      { timeout: 10_000 },
+    )
+    const engDiag = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
+    assert.equal(engDiag.overlapLabelCount, 0, `Expected 0 overlapping labels in engineering replay view, got ${engDiag.overlapLabelCount}`)
+    const barBox1920 = await page.locator('[data-testid="ko-replay-bar"]').boundingBox()
+    assert.ok(barBox1920 && barBox1920.y + barBox1920.height <= 1080, 'Replay bar must fit cleanly inside 1920x1080')
+    await page.click('[data-testid="ko-view-business"]')
+    await page.waitForFunction(
+      () => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__?.viewMode === 'business',
+      undefined,
+      { timeout: 10_000 },
+    )
+    await page.setViewportSize({ width: 1366, height: 768 })
+
     // Keyboard shortcuts: ArrowRight advances step; ignored inside search input
     await page.keyboard.press('ArrowRight')
     let counterText = await page.locator('[data-testid="ko-replay-counter"]').innerText()
