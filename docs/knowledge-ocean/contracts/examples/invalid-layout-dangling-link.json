@@ -1,9 +1,49 @@
 {
   "manifest": {
-    "schemaVersion": 1,
-    "algorithmVersion": "14.1.0-layered-ocean-v1"
+    "schemaVersion": 2,
+    "algorithmVersion": "14.2.0-layered-ocean-v2",
+    "sourceCommit": "example",
+    "view": "business",
+    "seed": "patmail-v1",
+    "mode": "canonical",
+    "requestedMode": "canonical",
+    "projectionDigest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "configDigest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "geometryDigest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "layoutDigest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "coordinateFrame": {
+      "handedness": "right-handed",
+      "upAxis": "+Y",
+      "forwardAxis": "-Z",
+      "precisionDecimals": 3,
+      "oceanSurfaceY": -1.35
+    },
+    "counts": {
+      "placements": 1,
+      "anchors": 1,
+      "clusters": 0,
+      "displayLinks": 1,
+      "unverifiedLinks": 0,
+      "membershipLinks": 0,
+      "proofStore": 0,
+      "evidenceRefs": 0,
+      "outOfBudgetPaths": 0,
+      "workflowSummaries": 0
+    }
   },
   "projection": {
+    "schemaVersion": 2,
+    "algorithmVersion": "14.2.0-layered-ocean-v2",
+    "projectionDigest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "config": {
+      "view": "business",
+      "depth": 5,
+      "visitLimit": 300,
+      "maxAlternatives": 4,
+      "includeTypeOnly": false,
+      "maxHighlightLinks": 60
+    },
+    "categories": ["official-sync"],
     "visibleNodes": [{ "id": "workflow:alphaFlow", "kind": "workflow", "label": "Alpha", "categoryId": "official-sync" }],
     "displayLinks": [
       {
@@ -12,14 +52,38 @@
         "target": "parser:missing.ts#fn",
         "relation": "dependency",
         "resolution": "confirmed",
+        "workflowIds": ["workflow:alphaFlow"],
+        "ownerIndex": {},
         "proofs": [{ "workflowId": "workflow:alphaFlow", "sourceEdgeIds": ["edge:missing"], "evidenceIds": [], "resolution": "confirmed", "hiddenNodeCount": 1 }],
         "alternativesTruncated": false
       }
     ],
-    "evidenceRefs": {}
+    "unverifiedLinks": [],
+    "membershipLinks": [],
+    "unboundCapabilities": [],
+    "workflowSummaries": [],
+    "assetIndex": {},
+    "outOfBudgetPaths": {},
+    "budgetStatus": {},
+    "proofStore": {},
+    "evidenceRefs": {},
+    "diagnostics": [],
+    "stats": {}
   },
   "layout": {
+    "schemaVersion": 2,
+    "algorithmVersion": "14.2.0-layered-ocean-v2",
+    "cameraPilot": {
+      "fovDeg": 42,
+      "position": [0, 4.4, 14.5],
+      "lookAt": [0, 1.35, -8],
+      "near": 0.2,
+      "far": 160,
+      "oceanSurfaceY": -1.35
+    },
+    "clusters": [],
     "placements": [{ "nodeId": "workflow:alphaFlow", "clusterId": "cluster:official-sync", "position": [0, 0, 0], "radius": 0.52, "priority": 100 }],
-    "anchors": [{ "workflowId": "workflow:alphaFlow", "clusterId": "cluster:official-sync", "position": [0, 0, 0] }]
+    "anchors": [{ "workflowId": "workflow:alphaFlow", "clusterId": "cluster:official-sync", "position": [0, 0, 0] }],
+    "qualityMetrics": {}
   }
 }

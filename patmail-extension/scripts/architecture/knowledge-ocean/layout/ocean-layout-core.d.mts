@@ -79,6 +79,7 @@ export interface LayoutQualityMetrics {
 export interface LayoutManifest {
   schemaVersion: number
   algorithmVersion: string
+  contentId: string
   sourceCommit: string
   sourceDigest: string
   projectionDigest: string
@@ -105,6 +106,11 @@ export interface LayoutManifest {
     clusters: number
     displayLinks: number
     unverifiedLinks: number
+    membershipLinks: number
+    proofStore: number
+    evidenceRefs: number
+    outOfBudgetPaths: number
+    workflowSummaries: number
   }
   relaxationIterations: number
 }

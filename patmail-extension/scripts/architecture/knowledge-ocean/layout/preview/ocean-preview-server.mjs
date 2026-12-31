@@ -24,6 +24,7 @@ function resolveModuleDirs() {
       ['/app/ocean-selectors.mjs', resolve(koDir, 'ocean-selectors.mjs')],
       ['/app/ocean-rules.mjs', resolve(koDir, 'ocean-rules.mjs')],
       ['/app/ocean-canonical.mjs', resolve(sharedDir, 'ocean-canonical.mjs')],
+      ['/app/ocean-camera-math.mjs', resolve(sharedDir, 'ocean-camera-math.mjs')],
       ['/app/ocean-domain-view.mjs', resolve(sharedDir, 'ocean-domain-view.mjs')],
       ['/app/ocean-bundle-validator.mjs', resolve(sharedDir, 'ocean-bundle-validator.mjs')],
       ['/app/ocean-interaction-controller.mjs', resolve(sharedDir, 'ocean-interaction-controller.mjs')],
@@ -44,6 +45,7 @@ function rewriteRelativeImports(source, routePath) {
       .replaceAll("'../ocean-rules.mjs'", "'./ocean-rules.mjs'")
       .replaceAll("'../ocean-selectors.mjs'", "'./ocean-selectors.mjs'")
       .replaceAll("'../../../../src/knowledge-ocean/ocean-bundle-validator.mjs'", "'./ocean-bundle-validator.mjs'")
+      .replaceAll("'../../../../src/knowledge-ocean/ocean-camera-math.mjs'", "'./ocean-camera-math.mjs'")
       .replaceAll("'../../../../src/knowledge-ocean/ocean-domain-view.mjs'", "'./ocean-domain-view.mjs'")
   }
   return out

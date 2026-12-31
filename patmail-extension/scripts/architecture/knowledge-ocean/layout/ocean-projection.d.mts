@@ -15,12 +15,30 @@ export interface ProjectionConfig {
   hubFanInThreshold: number
 }
 
+export interface OwnerIndexEntry {
+  grade: OceanResolution
+  rootPathGrade?: OceanResolution
+  segmentGrade?: OceanResolution
+  proofRef: string
+}
+
+export interface ProofStoreEntry {
+  id: string
+  workflowId?: string
+  resolution: OceanResolution
+  sourceEdgeIds: string[]
+  evidenceIds: string[]
+  hiddenNodeCount: number
+}
+
 export interface RouteProof {
   workflowId: string
   sourceEdgeIds: string[]
   evidenceIds: string[]
   resolution: OceanResolution
   hiddenNodeCount: number
+  proofRef?: string
+  rootPathGrade?: OceanResolution
 }
 
 export interface DisplayLink {
@@ -30,9 +48,12 @@ export interface DisplayLink {
   relation: DisplayRelation
   resolution: OceanResolution
   workflowIds: string[]
+  ownerIndex: Record<string, OwnerIndexEntry>
   proofs: RouteProof[]
   representativeOnly: boolean
   alternativesTruncated: boolean
+  observedProofCount?: number
+  displayedProofCount?: number
   omittedProofCount: number
 }
 
@@ -143,6 +164,7 @@ export interface OceanProjection {
   assetIndex: Record<string, AssetIndexEntry>
   outOfBudgetPaths: Record<string, OutOfBudgetPathEntry>
   budgetStatus: ProjectionBudgetStatus
+  proofStore: Record<string, ProofStoreEntry>
   evidenceRefs: Record<string, EvidenceRefCompact>
   directEdgeGapStats: DirectEdgeBaselineStats
   diagnostics: Array<{
@@ -191,6 +213,22 @@ export interface HighlightResult {
   activeNodeIds: string[]
   activeLinkIds: string[]
   conditionalLinkIds: string[]
+  highlightedLinks: Array<{
+    id: string
+    source: string
+    target: string
+    relation: DisplayRelation
+    ownerWorkflowId: string | null
+    ownerGrade: OceanResolution
+    rootPathGrade: OceanResolution
+    segmentGrade: OceanResolution
+    proofRef: string | null
+    proofStatus: string
+    hiddenNodeCount: number
+    isConditional: boolean
+    isMeasurement: boolean
+    isUnverified: boolean
+  }>
   reverseWorkflowIds: string[]
   outOfBudgetWorkflowIds: string[]
   displayedLinkCount: number
@@ -198,6 +236,7 @@ export interface HighlightResult {
   capped: boolean
   truncatedReason: string | null
   evidenceIds: string[]
+  unverifiedLinkIds: string[]
 }
 
 export interface ProjectionSnapshotInput {
@@ -251,6 +290,17 @@ export function buildProjection(
   input: ProjectionSnapshotInput,
   options?: Partial<ProjectionConfig>,
 ): OceanProjection
+
+export function getLinkOwnerProof(
+  projection: OceanProjection,
+  linkId: string,
+  workflowId: string,
+): {
+  status: 'verified' | 'missing-link' | 'not-owner' | 'missing-proof'
+  entry: OwnerIndexEntry | null
+  proof: ProofStoreEntry | null
+  evidence: EvidenceRefCompact[]
+}
 
 export function deriveHighlight(
   projection: OceanProjection,

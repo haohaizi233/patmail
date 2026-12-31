@@ -292,6 +292,16 @@
   border-color: rgba(167, 139, 250, 0.45);
 }
 
+.ko-label.is-category {
+  color: #bae6fd;
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.88;
+  background: rgba(15, 36, 72, 0.72);
+  border-color: rgba(56, 189, 248, 0.35);
+  border-radius: 999px;
+}
+
 .ko-label.is-focus,
 .ko-label.is-locked {
   color: #ffffff;

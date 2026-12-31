@@ -22,6 +22,7 @@ export interface OceanInteractionState {
   showUnverified: boolean
   reducedMotion: boolean
   expandedProof: { linkId: string; workflowId: string | null } | null
+  expandedProofLinkId: string | null
   expandedOobKeys: string[]
   expandedOutOfBudget: Array<Record<string, unknown>>
   layoutSolveCount: number
@@ -45,6 +46,7 @@ export interface OceanInteractionController {
   unpin(): void
   clickNode(nodeId: string, meta?: { dragDistancePx?: number; forcePin?: boolean }): void
   openProof(linkId: string | null, workflowId?: string | null): void
+  toggleProofLink(linkId: string | null): void
   toggleOobKey(key: string): void
   recordExpandedPath(gen: number, workflowId: string, targetAssetId: string, path: Record<string, unknown>): boolean
   escape(): 'cleared-hold' | 'cleared-proof' | 'cleared-lock' | 'noop'

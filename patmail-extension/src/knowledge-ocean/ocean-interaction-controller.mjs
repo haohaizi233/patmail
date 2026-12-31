@@ -55,6 +55,7 @@ export function createOceanInteractionController(initialBundle, options = {}) {
       showUnverified: includeUnverified,
       reducedMotion,
       expandedProof,
+      expandedProofLinkId: expandedProof?.linkId ?? null,
       expandedOobKeys: [...expandedOobKeys],
       expandedOutOfBudget: [...expandedOutOfBudget],
       layoutSolveCount,
@@ -147,6 +148,17 @@ export function createOceanInteractionController(initialBundle, options = {}) {
       expandedProof = null
     } else {
       expandedProof = { linkId: String(linkId), workflowId: workflowId ? String(workflowId) : null }
+    }
+    emit()
+  }
+
+  const toggleProofLink = linkId => {
+    if (!linkId) {
+      expandedProof = null
+    } else if (expandedProof?.linkId === linkId) {
+      expandedProof = null
+    } else {
+      expandedProof = { linkId: String(linkId), workflowId: heldWorkflowId ?? lockedNodeId ?? null }
     }
     emit()
   }
@@ -285,6 +297,7 @@ export function createOceanInteractionController(initialBundle, options = {}) {
     unpin,
     clickNode,
     openProof,
+    toggleProofLink,
     toggleOobKey,
     recordExpandedPath,
     escape,

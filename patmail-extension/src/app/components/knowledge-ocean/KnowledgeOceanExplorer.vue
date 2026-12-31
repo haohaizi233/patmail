@@ -12,6 +12,7 @@ import {
   type OceanCameraState,
   type OceanInteractionState,
 } from '../../../knowledge-ocean/ocean-interaction-controller.mjs'
+import { WORKFLOW_CATEGORIES } from '../../../workflow/registry/metadata'
 import type { OceanQuality } from '../workflow-ocean/rendering/render-scheduler'
 import KnowledgeOceanFallback2D from './KnowledgeOceanFallback2D.vue'
 import { KnowledgeOceanExplorerEngine } from './rendering/explorer-engine'
@@ -56,9 +57,29 @@ let resizeObserver: ResizeObserver | null = null
 let activeAbort: AbortController | null = null
 let activeLoadSeq = 0
 let holdTimer: ReturnType<typeof setTimeout> | null = null
-let pointerDownInfo: { pointerId: number; x: number; y: number; yaw: number; pitch: number; nodeId: string | null } | null = null
+let sidebarHoldTimer: ReturnType<typeof setTimeout> | null = null
+let sidebarHoldPointerId: number | null = null
+let sidebarHoldWorkflowId: string | null = null
+let sidebarHoldTriggered = false
+let suppressNextWorkflowClickId: string | null = null
+let pointerDownInfo: {
+  pointerId: number
+  x: number
+  y: number
+  yaw: number
+  pitch: number
+  panX: number
+  panY: number
+  isPan: boolean
+  nodeId: string | null
+} | null = null
 let pointerMoved = 0
 let reducedMotionMq: MediaQueryList | null = null
+
+const CATEGORY_NAME_MAP = new Map<string, string>(WORKFLOW_CATEGORIES.map(c => [c.id, c.name]))
+function categoryLabel(catId: string): string {
+  return CATEGORY_NAME_MAP.get(catId) ?? catId
+}
 
 const KIND_LABELS: Record<string, string> = {
   workflow: '工作流',
@@ -82,6 +103,14 @@ const searchMatches = computed(() => {
 const searchMatchIds = computed(() => {
   if (!uiState.value?.searchQuery && !uiState.value?.categoryFilter) return []
   return searchMatches.value.map(n => n.id)
+})
+
+const lockedNodeHiddenByFilter = computed(() => {
+  const lockedId = uiState.value?.lockedNodeId
+  if (!lockedId) return false
+  const hasFilter = Boolean(uiState.value?.searchQuery.trim()) || Boolean(uiState.value?.categoryFilter)
+  if (!hasFilter) return false
+  return !searchMatchIds.value.includes(lockedId)
 })
 
 const workflowRows = computed(() => {
@@ -307,6 +336,31 @@ function clearHoldTimer(): void {
   }
 }
 
+function clearSidebarHoldTimer(): void {
+  if (sidebarHoldTimer !== null) {
+    clearTimeout(sidebarHoldTimer)
+    sidebarHoldTimer = null
+  }
+}
+
+function resetSidebarHoldState(): void {
+  clearSidebarHoldTimer()
+  sidebarHoldPointerId = null
+  sidebarHoldWorkflowId = null
+  sidebarHoldTriggered = false
+}
+
+function focusCameraOnNode(nodeId: string): void {
+  if (!controller || !engine) return
+  const patch = engine.computeFocusCameraPatch(nodeId)
+  if (patch) controller.setCamera(patch)
+}
+
+function clearFilters(): void {
+  controller?.setSearchQuery('')
+  controller?.setCategoryFilter('')
+}
+
 function onStagePointerDown(ev: PointerEvent): void {
   if (!controller || !engine) return
   pickCandidates.value = []
@@ -314,17 +368,21 @@ function onStagePointerDown(ev: PointerEvent): void {
   canvas?.setPointerCapture?.(ev.pointerId)
   const hit = engine.pickAtClientPoint(ev.clientX, ev.clientY)
   const cam = controller.getState().camera
+  const isPan = ev.shiftKey || ev.button === 2
   pointerDownInfo = {
     pointerId: ev.pointerId,
     x: ev.clientX,
     y: ev.clientY,
     yaw: cam.yaw,
     pitch: cam.pitch,
-    nodeId: hit.primaryNodeId,
+    panX: cam.panX,
+    panY: cam.panY,
+    isPan,
+    nodeId: isPan ? null : hit.primaryNodeId,
   }
   pointerMoved = 0
   clearHoldTimer()
-  if (hit.primaryNodeId && domainView.value?.nodeById.get(hit.primaryNodeId)?.kind === 'workflow') {
+  if (!isPan && hit.primaryNodeId && domainView.value?.nodeById.get(hit.primaryNodeId)?.kind === 'workflow') {
     const wfId = hit.primaryNodeId
     holdTimer = setTimeout(() => {
       holdTimer = null
@@ -343,10 +401,17 @@ function onStagePointerMove(ev: PointerEvent): void {
     pointerMoved = Math.hypot(dx, dy)
     if (pointerMoved > 6) {
       clearHoldTimer()
-      controller.setCamera({
-        yaw: pointerDownInfo.yaw - dx * 0.0055,
-        pitch: pointerDownInfo.pitch + dy * 0.0045,
-      })
+      if (pointerDownInfo.isPan) {
+        controller.setCamera({
+          panX: pointerDownInfo.panX - dx * 0.025,
+          panY: pointerDownInfo.panY + dy * 0.025,
+        })
+      } else {
+        controller.setCamera({
+          yaw: pointerDownInfo.yaw - dx * 0.0055,
+          pitch: pointerDownInfo.pitch + dy * 0.0045,
+        })
+      }
     }
     return
   }
@@ -357,6 +422,19 @@ function onStagePointerMove(ev: PointerEvent): void {
 function onStagePointerUp(ev: PointerEvent): void {
   if (!controller) return
   clearHoldTimer()
+  if (sidebarHoldPointerId === ev.pointerId) {
+    const heldWfId = sidebarHoldWorkflowId
+    const wasTriggered = sidebarHoldTriggered
+    resetSidebarHoldState()
+    if (wasTriggered && heldWfId) {
+      suppressNextWorkflowClickId = heldWfId
+      setTimeout(() => {
+        if (suppressNextWorkflowClickId === heldWfId) suppressNextWorkflowClickId = null
+      }, 0)
+      controller.releaseHold(ev.pointerId)
+    }
+    return
+  }
   if (!pointerDownInfo || pointerDownInfo.pointerId !== ev.pointerId) {
     if (controller.getState().heldWorkflowId) {
       controller.releaseHold(ev.pointerId)
@@ -387,6 +465,7 @@ function onStagePointerUp(ev: PointerEvent): void {
 
 function onStagePointerCancel(): void {
   clearHoldTimer()
+  resetSidebarHoldState()
   pointerDownInfo = null
   pointerMoved = 0
   controller?.cancelTransient('pointercancel')
@@ -410,6 +489,7 @@ function onWindowKeyDown(ev: KeyboardEvent): void {
 
 function onWindowBlur(): void {
   clearHoldTimer()
+  resetSidebarHoldState()
   pointerDownInfo = null
   controller?.cancelTransient('blur')
 }
@@ -417,6 +497,7 @@ function onWindowBlur(): void {
 function onVisibilityChange(): void {
   if (document.hidden) {
     clearHoldTimer()
+    resetSidebarHoldState()
     pointerDownInfo = null
     controller?.cancelTransient('hidden')
     engine?.pause()
@@ -430,7 +511,42 @@ function onReducedMotionChange(ev: MediaQueryListEvent): void {
 }
 
 function onWorkflowPointerDown(wfId: string, ev: PointerEvent): void {
-  controller?.holdWorkflow(wfId, ev.pointerId)
+  if (ev.pointerType === 'mouse' && ev.button !== 0) return
+  resetSidebarHoldState()
+  sidebarHoldPointerId = ev.pointerId
+  sidebarHoldWorkflowId = wfId
+  sidebarHoldTriggered = false
+  sidebarHoldTimer = setTimeout(() => {
+    sidebarHoldTimer = null
+    if (sidebarHoldPointerId === ev.pointerId && sidebarHoldWorkflowId === wfId) {
+      sidebarHoldTriggered = true
+      controller?.holdWorkflow(wfId, ev.pointerId)
+    }
+  }, 240)
+}
+
+function onWorkflowPointerUp(wfId: string, ev: PointerEvent): void {
+  if (sidebarHoldPointerId !== ev.pointerId) {
+    controller?.releaseHold(ev.pointerId)
+    return
+  }
+  const wasTriggered = sidebarHoldTriggered
+  resetSidebarHoldState()
+  if (wasTriggered) {
+    suppressNextWorkflowClickId = wfId
+    setTimeout(() => {
+      if (suppressNextWorkflowClickId === wfId) suppressNextWorkflowClickId = null
+    }, 0)
+    controller?.releaseHold(ev.pointerId)
+  }
+}
+
+function onWorkflowClick(wfId: string): void {
+  if (suppressNextWorkflowClickId === wfId) {
+    suppressNextWorkflowClickId = null
+    return
+  }
+  controller?.clickNode(wfId)
 }
 
 function onWorkflowKeyDown(wfId: string, ev: KeyboardEvent): void {
@@ -543,6 +659,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   activeAbort?.abort()
   clearHoldTimer()
+  resetSidebarHoldState()
   resizeObserver?.disconnect()
   resizeObserver = null
   reducedMotionMq?.removeEventListener?.('change', onReducedMotionChange)
@@ -656,9 +773,10 @@ onBeforeUnmount(() => {
           :key="cat"
           type="button"
           class="ko-chip"
+          :data-testid="`ko-cat-${cat}`"
           :class="{ 'is-active': uiState?.categoryFilter === cat }"
           @click="controller?.setCategoryFilter(cat)"
-        >{{ cat }}</button>
+        >{{ categoryLabel(cat) }}</button>
       </div>
 
       <div class="ko-section-label">工作流（{{ workflowRows.length }} · 按住预览 / 点击固定）</div>
@@ -677,9 +795,9 @@ onBeforeUnmount(() => {
             class="ko-row-main"
             :data-testid="`ko-wf-${wf.id.replace(/^workflow:/, '')}`"
             @pointerdown="onWorkflowPointerDown(wf.id, $event)"
-            @pointerup="controller?.releaseHold($event.pointerId)"
-            @pointercancel="controller?.cancelTransient('pointercancel')"
-            @click="controller?.clickNode(wf.id)"
+            @pointerup="onWorkflowPointerUp(wf.id, $event)"
+            @pointercancel="onStagePointerCancel()"
+            @click="onWorkflowClick(wf.id)"
             @keydown="onWorkflowKeyDown(wf.id, $event)"
             @keyup="onWorkflowKeyUp"
           >{{ wf.label }}</button>
@@ -724,6 +842,12 @@ onBeforeUnmount(() => {
     <!-- Center 3D / 2D Stage -->
     <main ref="stageRef" class="ko-stage" data-testid="ko-stage">
       <div v-if="loading" class="ko-loading-overlay" role="status">正在校验并加载知识海洋静态依赖包…</div>
+      <div
+        v-else-if="!loadError && domainView && domainView.projection.visibleNodes.length === 0"
+        class="ko-loading-overlay"
+        data-testid="ko-empty-bundle"
+        role="status"
+      >当前静态快照为空（0 个可见节点）</div>
 
       <KnowledgeOceanFallback2D
         v-if="useFallback2D && domainView && uiState"
@@ -752,6 +876,7 @@ onBeforeUnmount(() => {
         @pointerup="onStagePointerUp"
         @pointercancel="onStagePointerCancel"
         @lostpointercapture="onStagePointerCancel"
+        @contextmenu.prevent
         @wheel="onStageWheel"
       />
 
@@ -763,6 +888,7 @@ onBeforeUnmount(() => {
           class="ko-label"
           :class="{
             'is-workflow': lbl.kind === 'workflow',
+            'is-category': lbl.kind === 'category',
             'is-focus': lbl.isFocus,
             'is-locked': lbl.isLocked,
           }"
@@ -783,7 +909,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="ko-hud-bottom">
-        <span>拖拽旋转 · 滚轮缩放 · 短按锁定 · 长按临时光路 · Esc 退出</span>
+        <span>拖拽旋转 · Shift/右键平移 · 滚轮缩放 · 短按锁定 · 长按临时光路 · Esc 退出</span>
         <span v-if="hiddenLabelCount > 0">已折叠 {{ hiddenLabelCount }} 个重叠标签</span>
       </div>
     </main>
@@ -798,6 +924,13 @@ onBeforeUnmount(() => {
 
       <div v-if="uiState?.notice" class="ko-notice-banner">{{ uiState.notice }}</div>
 
+      <div v-if="lockedNodeHiddenByFilter" class="ko-cap-banner" data-testid="ko-locked-hidden-banner" role="status">
+        <div>当前锁定目标已被搜索/分类筛选隐藏</div>
+        <button type="button" class="ko-btn ko-btn-sm" style="margin-top:4px;" data-testid="ko-clear-filters" @click="clearFilters">
+          清除筛选
+        </button>
+      </div>
+
       <template v-if="focusNode && uiState && domainView">
         <div class="ko-card">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
@@ -806,12 +939,17 @@ onBeforeUnmount(() => {
           </div>
           <div class="ko-mono">{{ focusNode.id }}</div>
           <div style="color:#9db4e6;font-size:11px;">
-            状态：{{ uiState.highlight.mode === 'held' ? '临时聚焦' : uiState.highlight.mode === 'locked' ? '已锁定' : '悬停预览' }}
+            分区：{{ categoryLabel(focusNode.categoryId) }} · 状态：{{ uiState.highlight.mode === 'held' ? '临时聚焦' : uiState.highlight.mode === 'locked' ? '已锁定' : '悬停预览' }}
             · 仅静态代码依赖
           </div>
-          <button v-if="uiState.lockedNodeId" type="button" class="ko-btn ko-btn-sm" @click="controller?.unpin()">
-            解除锁定 (Esc)
-          </button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">
+            <button type="button" class="ko-btn ko-btn-sm" data-testid="ko-focus-camera" @click="focusCameraOnNode(focusNode.id)">
+              定位视角
+            </button>
+            <button v-if="uiState.lockedNodeId" type="button" class="ko-btn ko-btn-sm" @click="controller?.unpin()">
+              解除锁定 (Esc)
+            </button>
+          </div>
         </div>
 
         <div v-if="uiState.highlight.capped" class="ko-cap-banner" data-testid="ko-cap-banner">

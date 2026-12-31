@@ -5,4 +5,5 @@ import type { ValidationResult } from '../ocean-validator.mjs'
 export function validateLayoutBundle(
   bundle: OceanLayoutBundle,
   snapshot?: ProjectionSnapshotInput,
+  options?: { maxNodes?: number; maxLinks?: number },
 ): ValidationResult

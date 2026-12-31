@@ -66,8 +66,25 @@
           "target": { "type": "string", "minLength": 1 },
           "relation": { "type": "string", "enum": ["dependency", "measurement", "membership"] },
           "resolution": { "type": "string", "enum": ["confirmed", "conditional", "candidate", "unresolved"] },
+          "workflowIds": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+          "ownerIndex": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": ["grade", "proofRef"],
+              "properties": {
+                "grade": { "type": "string", "enum": ["confirmed", "conditional", "candidate", "unresolved"] },
+                "rootPathGrade": { "type": "string", "enum": ["confirmed", "conditional", "candidate", "unresolved"] },
+                "segmentGrade": { "type": "string", "enum": ["confirmed", "conditional", "candidate", "unresolved"] },
+                "proofRef": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
           "representativeOnly": { "type": "boolean" },
           "alternativesTruncated": { "type": "boolean" },
+          "observedProofCount": { "type": "integer", "minimum": 0 },
+          "displayedProofCount": { "type": "integer", "minimum": 0 },
+          "omittedProofCount": { "type": "integer", "minimum": 0 },
           "proofs": {
             "type": "array",
             "minItems": 1,
@@ -125,6 +142,67 @@
         "alternativesTruncatedLinkCount": { "type": "integer", "minimum": 0 },
         "viewHiddenNodeCount": { "type": "integer", "minimum": 0 }
       }
-    }
+    },
+    "unverifiedLinks": { "type": "array", "items": { "type": "object" } },
+    "membershipLinks": { "type": "array", "items": { "type": "object" } },
+    "unboundCapabilities": { "type": "array", "items": { "type": "string" } },
+    "workflowSummaries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["workflowId", "title", "categoryId"],
+        "properties": {
+          "workflowId": { "type": "string", "minLength": 1 },
+          "title": { "type": "string" },
+          "categoryId": { "type": "string" },
+          "visibleTargetCount": { "type": "integer", "minimum": 0 },
+          "validPathTargets": { "type": "integer", "minimum": 0 },
+          "metricCount": { "type": "integer", "minimum": 0 },
+          "conditionalPathCount": { "type": "integer", "minimum": 0 },
+          "depthReached": { "type": "boolean" },
+          "visitLimitTruncated": { "type": "boolean" },
+          "fullGraphExplored": { "type": "boolean" }
+        }
+      }
+    },
+    "assetIndex": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["id", "kind", "forwardWorkflowIds", "reverseWorkflowIds", "outOfBudgetWorkflowIds"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "minLength": 1 },
+          "forwardWorkflowIds": { "type": "array", "items": { "type": "string" } },
+          "reverseWorkflowIds": { "type": "array", "items": { "type": "string" } },
+          "outOfBudgetWorkflowIds": { "type": "array", "items": { "type": "string" } },
+          "directReferenceCount": { "type": "integer", "minimum": 0 },
+          "reverseTruncated": { "type": "boolean" },
+          "scopeCertainty": { "type": "string", "enum": ["complete", "known-scope-only"] },
+          "isSharedWithinKnownScope": { "type": "boolean" },
+          "isInfrastructureHub": { "type": "boolean" },
+          "unbound": { "type": "boolean" }
+        }
+      }
+    },
+    "proofStore": { "$ref": "./proof-store.schema.json" },
+    "evidenceRefs": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["id", "sourceKind", "repoRelativePath", "symbol", "lineStart", "lineEnd"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "sourceKind": { "type": "string" },
+          "repoRelativePath": { "type": "string", "minLength": 1 },
+          "symbol": { "type": "string" },
+          "lineStart": { "type": "integer", "minimum": 1 },
+          "lineEnd": { "type": "integer", "minimum": 1 },
+          "jsonPointer": { "type": "string" }
+        }
+      }
+    },
+    "diagnostics": { "type": "array", "items": { "type": "object" } },
+    "stats": { "type": "object" }
   }
 }

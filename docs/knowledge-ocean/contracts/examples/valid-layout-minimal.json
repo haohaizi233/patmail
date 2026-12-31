@@ -1,6 +1,6 @@
 {
-  "schemaVersion": 1,
-  "algorithmVersion": "14.1.0-layered-ocean-v1",
+  "schemaVersion": 2,
+  "algorithmVersion": "14.2.0-layered-ocean-v2",
   "cameraPilot": {
     "fovDeg": 42,
     "position": [0, 4.4, 14.5],

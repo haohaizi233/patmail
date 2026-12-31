@@ -29,7 +29,7 @@ let resizeObserver: ResizeObserver | null = null
 let screenPoints: Array<{ nodeId: string; x: number; y: number; r: number }> = []
 let width = 800
 let height = 560
-let dragStart: { x: number; y: number; yaw: number; pitch: number } | null = null
+let dragStart: { x: number; y: number; yaw: number; pitch: number; panX: number; panY: number; isPan: boolean } | null = null
 let dragDist = 0
 
 const KIND_COLOR: Record<string, string> = {
@@ -46,16 +46,17 @@ const KIND_COLOR: Record<string, string> = {
 
 function orbitCamera() {
   const base = props.domainView.layout.cameraPilot
-  const look = base.lookAt
-  const dx = base.position[0] - look[0]
-  const dy = base.position[1] - look[1]
-  const dz = base.position[2] - look[2]
+  const look = [base.lookAt[0] + props.camera.panX, base.lookAt[1] + props.camera.panY, base.lookAt[2]] as [number, number, number]
+  const dx = base.position[0] - base.lookAt[0]
+  const dy = base.position[1] - base.lookAt[1]
+  const dz = base.position[2] - base.lookAt[2]
   const baseDist = Math.hypot(dx, dy, dz)
   const dist = baseDist / Math.max(0.35, Math.min(3.0, props.camera.zoom))
   const yaw = Math.atan2(dx, dz) + props.camera.yaw
   const pitch = Math.max(-0.55, Math.min(0.95, Math.asin(dy / Math.max(0.001, baseDist)) + props.camera.pitch))
   return {
     ...base,
+    lookAt: look,
     position: [
       look[0] + Math.sin(yaw) * Math.cos(pitch) * dist,
       Math.max(base.oceanSurfaceY + 0.6, look[1] + Math.sin(pitch) * dist),
@@ -129,6 +130,29 @@ function draw(): void {
     ctx.quadraticCurveTo((a.x + b.x) / 2, (a.y + b.y) / 2 - 18, b.x, b.y)
     ctx.stroke()
     ctx.restore()
+  }
+
+  // Subdued engineering membership layer
+  if (props.domainView.manifest?.view === 'engineering') {
+    const allMem = props.domainView.projection.membershipLinks ?? []
+    const memToDraw = isFocused
+      ? allMem.filter(m => activeNodes.has(m.source) || activeNodes.has(m.target)).slice(0, 120)
+      : allMem.slice(0, 80)
+    if (memToDraw.length > 0) {
+      ctx.save()
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)'
+      ctx.lineWidth = 0.8
+      for (const m of memToDraw) {
+        const a = posById.get(m.source)
+        const b = posById.get(m.target)
+        if (!a || !b) continue
+        ctx.beginPath()
+        ctx.moveTo(a.x, a.y)
+        ctx.lineTo(b.x, b.y)
+        ctx.stroke()
+      }
+      ctx.restore()
+    }
   }
 
   // Optional unverified dashed links
@@ -218,7 +242,15 @@ function hitTest(clientX: number, clientY: number): string | null {
 }
 
 function onPointerDown(ev: PointerEvent): void {
-  dragStart = { x: ev.clientX, y: ev.clientY, yaw: props.camera.yaw, pitch: props.camera.pitch }
+  dragStart = {
+    x: ev.clientX,
+    y: ev.clientY,
+    yaw: props.camera.yaw,
+    pitch: props.camera.pitch,
+    panX: props.camera.panX,
+    panY: props.camera.panY,
+    isPan: ev.shiftKey || ev.button === 2,
+  }
   dragDist = 0
 }
 
@@ -228,7 +260,11 @@ function onPointerMove(ev: PointerEvent): void {
     const dy = ev.clientY - dragStart.y
     dragDist = Math.hypot(dx, dy)
     if (dragDist > 4) {
-      emit('cameraDelta', { yaw: dragStart.yaw - dx * 0.006, pitch: dragStart.pitch + dy * 0.005 })
+      if (dragStart.isPan) {
+        emit('cameraDelta', { panX: dragStart.panX - dx * 0.025, panY: dragStart.panY + dy * 0.025 })
+      } else {
+        emit('cameraDelta', { yaw: dragStart.yaw - dx * 0.006, pitch: dragStart.pitch + dy * 0.005 })
+      }
     }
     return
   }
@@ -298,6 +334,7 @@ watch(() => [props.domainView, props.highlight, props.camera, props.searchMatchI
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
       @pointercancel="dragStart = null"
+      @contextmenu.prevent
       @wheel="onWheel"
     />
   </div>

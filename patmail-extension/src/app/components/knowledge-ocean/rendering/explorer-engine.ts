@@ -37,12 +37,17 @@ import {
   Vector3,
   WebGLRenderer,
 } from 'three'
+import { OceanCameraRig } from '../../workflow-ocean/rendering/camera'
 import { createOceanSurface } from '../../workflow-ocean/rendering/ocean-surface'
 import { createKnowledgePlanet } from '../../workflow-ocean/rendering/knowledge-planet'
 import { createOceanParticles } from '../../workflow-ocean/rendering/particles'
 import { createOceanLighting } from '../../workflow-ocean/rendering/lighting'
 import { buildOceanCrystalModel } from '../../workflow-ocean/rendering/model-registry'
 import { OceanResourceManager } from '../../workflow-ocean/rendering/resource-manager'
+import type { WorkflowOceanIconId } from '../../workflow-ocean/workflow-ocean.types'
+import { defaultWorkflowCatalog } from '../../../../workflow/catalog'
+import { WORKFLOW_CATEGORIES } from '../../../../workflow/registry/metadata'
+import { buildWorkflowRegistry } from '../../../../workflow/registry/registry'
 import {
   OceanRenderScheduler,
   QUALITY_PROFILES,
@@ -120,8 +125,11 @@ export class KnowledgeOceanExplorerEngine {
 
   private renderer: WebGLRenderer | null = null
   private scene: Scene | null = null
+  private cameraRig: OceanCameraRig | null = null
   private camera: PerspectiveCamera | null = null
   private scheduler: OceanRenderScheduler | null = null
+  private readonly workflowIconById = new Map<string, WorkflowOceanIconId>()
+  private readonly categoryNameById = new Map<string, string>()
   private domainView: OceanDomainView | null = null
   private highlight: OceanHighlightState | null = null
   private reducedMotion = false
@@ -158,7 +166,19 @@ export class KnowledgeOceanExplorerEngine {
   constructor(
     private readonly canvas: HTMLCanvasElement,
     private readonly callbacks: ExplorerEngineCallbacks = {},
-  ) {}
+  ) {
+    try {
+      const reg = buildWorkflowRegistry(defaultWorkflowCatalog().workflows)
+      for (const wf of reg.workflows) {
+        this.workflowIconById.set(`workflow:${wf.metadata.id}`, wf.metadata.icon)
+      }
+    } catch {
+      // Dynamic fallback: unknown workflows use 'custom-crystal'
+    }
+    for (const cat of WORKFLOW_CATEGORIES) {
+      this.categoryNameById.set(cat.id, cat.name)
+    }
+  }
 
   init(domainView: OceanDomainView, preferredQuality: OceanQuality = 'balanced'): boolean {
     this.domainView = domainView
@@ -204,7 +224,12 @@ export class KnowledgeOceanExplorerEngine {
     this.scene.fog = new FogExp2(0x0b1630, 0.017)
 
     const pilot = domainView.layout.cameraPilot
-    this.camera = new PerspectiveCamera(pilot.fovDeg, this.width / Math.max(1, this.height), pilot.near, pilot.far)
+    this.cameraRig = new OceanCameraRig(this.width / Math.max(1, this.height))
+    this.camera = this.cameraRig.camera
+    this.camera.fov = pilot.fovDeg
+    this.camera.near = pilot.near
+    this.camera.far = pilot.far
+    this.camera.updateProjectionMatrix()
     this.scene.add(createOceanLighting())
 
     const effective = this.getEffectiveNonStaticQuality()
@@ -305,10 +330,38 @@ export class KnowledgeOceanExplorerEngine {
     const dpr = Math.min(profile.dprCap, globalThis.devicePixelRatio || 1)
     this.renderer.setPixelRatio(dpr)
     this.renderer.setSize(this.width, this.height, false)
-    this.camera.aspect = this.width / Math.max(1, this.height)
-    this.camera.updateProjectionMatrix()
+    if (this.cameraRig) {
+      this.cameraRig.resize(this.width, this.height)
+    } else {
+      this.camera.aspect = this.width / Math.max(1, this.height)
+      this.camera.updateProjectionMatrix()
+    }
     this.scheduler?.invalidate('resize')
     this.updateLabels(true)
+  }
+
+  computeFocusCameraPatch(nodeId: string): Partial<OceanCameraState> | null {
+    if (!this.domainView) return null
+    const p = this.domainView.placementById.get(nodeId)
+    if (!p) return null
+    const look = this.domainView.layout.cameraPilot.lookAt
+    return {
+      panX: Math.max(-30, Math.min(30, p.position[0] - look[0])),
+      panY: Math.max(-20, Math.min(20, p.position[1] - look[1])),
+      zoom: 1.55,
+    }
+  }
+
+  computeClusterCameraPatch(categoryId: string): Partial<OceanCameraState> | null {
+    if (!this.domainView) return null
+    const cluster = this.domainView.layout.clusters.find(c => c.categoryId === categoryId)
+    if (!cluster) return null
+    const look = this.domainView.layout.cameraPilot.lookAt
+    return {
+      panX: Math.max(-30, Math.min(30, cluster.center[0] - look[0])),
+      panY: Math.max(-20, Math.min(20, cluster.center[1] - look[1])),
+      zoom: 1.28,
+    }
   }
 
   pause(): void {
@@ -418,6 +471,7 @@ export class KnowledgeOceanExplorerEngine {
       this.renderer = null
     }
     this.scene = null
+    this.cameraRig = null
     this.camera = null
     this.stateMachine.transition('disposed')
   }
@@ -496,7 +550,8 @@ export class KnowledgeOceanExplorerEngine {
       this.nodeToPickTarget.set(node.id, { position: posVec, kind: node.kind })
 
       if (node.kind === 'workflow') {
-        const crystal = buildOceanCrystalModel('custom-crystal', this.resources)
+        const iconId: WorkflowOceanIconId = this.workflowIconById.get(node.id) ?? 'custom-crystal'
+        const crystal = buildOceanCrystalModel(iconId, this.resources)
         crystal.position.copy(posVec)
         const scale = Math.max(0.55, p.radius * 1.15)
         crystal.scale.setScalar(scale)
@@ -623,6 +678,31 @@ export class KnowledgeOceanExplorerEngine {
       }
     }
 
+    // Subdued engineering membership layer (distinct slate-indigo, zero pulse particles)
+    if (this.domainView.manifest?.view === 'engineering') {
+      const allMembership = this.domainView.projection.membershipLinks ?? []
+      const activeSet = new Set(this.highlight?.activeNodeIds ?? [])
+      const memToDraw = isFocused
+        ? allMembership.filter(m => activeSet.has(m.source) || activeSet.has(m.target)).slice(0, 120)
+        : allMembership.slice(0, 80)
+      if (memToDraw.length > 0) {
+        const memMat = this.beamResources.track(
+          new LineBasicMaterial({
+            color: 0x64748b,
+            transparent: true,
+            opacity: isFocused ? 0.24 : 0.1,
+          }),
+        )
+        for (const m of memToDraw) {
+          const src = this.nodeToPickTarget.get(m.source)?.position
+          const dst = this.nodeToPickTarget.get(m.target)?.position
+          if (!src || !dst) continue
+          const geo = this.beamResources.track(new BufferGeometry().setFromPoints([src, dst]))
+          this.beamGroup.add(new Line(geo, memMat))
+        }
+      }
+    }
+
     // Optional unverified links (only when user explicitly enables layer, zero pulse particles)
     if (this.includeUnverified) {
       const unvMat = this.beamResources.track(
@@ -730,8 +810,33 @@ export class KnowledgeOceanExplorerEngine {
 
     const activeSet = new Set(this.highlight?.activeNodeIds ?? [])
     const focusId = this.highlight?.focusId ?? null
+    const isFocused = Boolean(this.highlight && this.highlight.mode !== 'idle')
     const projVec = new Vector3()
     const candidates: LabelCandidate[] = []
+
+    // Project category sector headers from layout.clusters using Chinese catalog names
+    if (!isFocused) {
+      const seaY = this.domainView.layout.cameraPilot.oceanSurfaceY
+      for (const cluster of this.domainView.layout.clusters) {
+        const catLabel = this.categoryNameById.get(cluster.categoryId) ?? cluster.categoryId
+        projVec.set(cluster.center[0], seaY + 0.55, cluster.center[2])
+        projVec.project(this.camera)
+        if (projVec.z < -1 || projVec.z > 1) continue
+        const x = (projVec.x * 0.5 + 0.5) * this.width
+        const y = (-projVec.y * 0.5 + 0.5) * this.height
+        candidates.push({
+          nodeId: cluster.id,
+          text: catLabel,
+          disambiguatedText: catLabel,
+          x,
+          y,
+          depth: projVec.z,
+          priority: 520,
+          kind: 'category',
+          categoryId: cluster.categoryId,
+        })
+      }
+    }
 
     for (const p of this.domainView.layout.placements) {
       const node = this.domainView.nodeById.get(p.nodeId)
