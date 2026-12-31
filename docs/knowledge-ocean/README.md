@@ -1,10 +1,11 @@
-# PatMail 知识海洋（Knowledge Ocean）Phase 14.0
+# PatMail 知识海洋（Knowledge Ocean）Phase 14.0 / 14.1
 
-离线资产普查、静态依赖取证、图谱契约 v1、双向查询与只读运行覆盖层工具链。本阶段不包含正式三维渲染开发。
+离线资产普查、静态依赖取证、图谱契约 v1、双向查询、只读运行覆盖层工具链（Phase 14.0），以及浏览器安全的业务投影、确定性三维分层布局、增量稳定更新、性能基准与离线交互预览（Phase 14.1）。
 
 ## 一键命令
 
 ```powershell
+# Phase 14.0：扫描、校验、测试、查询、对比
 pnpm --dir patmail-extension ocean:scan
 pnpm --dir patmail-extension ocean:check
 pnpm --dir patmail-extension ocean:test
@@ -13,6 +14,13 @@ pnpm --dir patmail-extension ocean:query workflow lawArticleRemarks --depth 4
 pnpm --dir patmail-extension ocean:query impact "pdfjs-dist/legacy/build/pdf.mjs"
 pnpm --dir patmail-extension ocean:query workflow qihu360Workspace --depth 3
 pnpm --dir patmail-extension ocean:diff --base <旧快照目录> --head <新快照目录>
+
+# Phase 14.1：确定性布局、校验、对比、基准、离线预览
+pnpm --dir patmail-extension ocean:layout --in ../artifacts/knowledge-ocean/phase14-1/input-a --out ../artifacts/knowledge-ocean/phase14-1/layout-a
+pnpm --dir patmail-extension ocean:layout:check --in ../artifacts/knowledge-ocean/phase14-1/layout-a
+pnpm --dir patmail-extension ocean:layout:diff --base ../artifacts/knowledge-ocean/phase14-1/layout-a --head ../artifacts/knowledge-ocean/phase14-1/layout-b
+pnpm --dir patmail-extension ocean:layout:bench --in ../artifacts/knowledge-ocean/phase14-1/input-a --out ../artifacts/knowledge-ocean/phase14-1/bench
+pnpm --dir patmail-extension ocean:preview --in ../artifacts/knowledge-ocean/phase14-1/layout-a
 ```
 
 ## 产物目录
@@ -28,11 +36,21 @@ pnpm --dir patmail-extension ocean:diff --base <旧快照目录> --head <新快�
 - `report.md` — 含复用排行与工作流摘要的 Markdown 报告
 - `run-report.json` — 非确定性运行元数据（生成时间、Node 版本、平台与耗时）
 
+Phase 14.1 布局产物目录（如 `artifacts/knowledge-ocean/phase14-1/layout-a/`）：
+
+- `layout-manifest.json` — 算法版本、坐标系、双摘要（`geometryDigest` / `layoutDigest`）、数量与回退状态
+- `projection.json` — 业务视图投影、折叠关系（`displayLinks`）、可达证据链（`proofs`）与工作流摘要
+- `layout.json` — 确定性 3D 坐标、工作流锚点与簇边界
+- `layout-check.json` — 布局校验结果
+
 ## 契约与文档
 
-- Schema：[graph.schema.json](contracts/graph.schema.json)、[evidence.schema.json](contracts/evidence.schema.json)、[runtime-overlay.schema.json](contracts/runtime-overlay.schema.json)
-- 样例：[valid-minimal.json](contracts/examples/valid-minimal.json)、[invalid-dangling-edge.json](contracts/examples/invalid-dangling-edge.json)
-- 验收报告：[phase14-0-report.md](acceptance/phase14-0-report.md)
+- Phase 14.0 Schema：[graph.schema.json](contracts/graph.schema.json)、[evidence.schema.json](contracts/evidence.schema.json)、[runtime-overlay.schema.json](contracts/runtime-overlay.schema.json)
+- Phase 14.0 样例：[valid-minimal.json](contracts/examples/valid-minimal.json)、[invalid-dangling-edge.json](contracts/examples/invalid-dangling-edge.json)
+- Phase 14.1 Schema：[layout-manifest.schema.json](contracts/layout-manifest.schema.json)、[projection.schema.json](contracts/projection.schema.json)、[layout.schema.json](contracts/layout.schema.json)
+- Phase 14.1 样例：[valid-layout-minimal.json](contracts/examples/valid-layout-minimal.json)、[invalid-layout-dangling-link.json](contracts/examples/invalid-layout-dangling-link.json)
+- Phase 14.1 迁移说明：[MIGRATION-14.1.md](contracts/MIGRATION-14.1.md)
+- 验收报告：[phase14-0-report.md](acceptance/phase14-0-report.md)、[phase14-1-report.md](acceptance/phase14-1-report.md)
 - 渲染复用矩阵：[rendering-reuse-matrix.md](acceptance/rendering-reuse-matrix.md)
 - 接入模式决策记录：[adr-001-ocean-integration-mode.md](acceptance/adr-001-ocean-integration-mode.md)
 
