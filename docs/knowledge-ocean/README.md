@@ -1,11 +1,13 @@
-# PatMail 知识海洋（Knowledge Ocean）Phase 14.0 / 14.1 / 14.2 / 14.3
+# PatMail 知识海洋（Knowledge Ocean）Phase 14.0 / 14.1 / 14.2 / 14.3 / 14.4
 
-离线资产普查、静态依赖取证、图谱契约 v1、双向查询、只读运行覆盖层工具链（Phase 14.0），浏览器安全的业务投影、确定性三维分层布局、增量稳定更新、性能基准与离线交互预览（Phase 14.1），正式按需加载 Three.js 三维探索模式、v2 所有者级证明契约与原子代次化发布（Phase 14.2），以及默认关闭、严格只读隔离的本地运行回放与时间轴（Phase 14.3 第一期）。
+离线资产普查、静态依赖取证、图谱契约 v1、双向查询、只读运行覆盖层工具链（Phase 14.0），浏览器安全的业务投影、确定性三维分层布局、增量稳定更新、性能基准与离线交互预览（Phase 14.1），正式按需加载 Three.js 三维探索模式、v2 所有者级证明契约与原子代次化发布（Phase 14.2），默认关闭、严格只读隔离的本地运行回放与时间轴（Phase 14.3），以及资产变更影响分析、依赖证据抽屉、复用检索与稀疏回放修复（Phase 14.4）。
 
 - Phase 14.2 验收报告：[phase14-2-report.md](acceptance/phase14-2-report.md)
 - Phase 14.3 运行回放验收报告：[phase14-3-report.md](acceptance/phase14-3-report.md) · [事件能力矩阵](acceptance/phase14-3-event-matrix.md) · [脱敏样例](acceptance/phase14-3-sanitized-sample.json) · [20 轮性能样本](acceptance/phase14-3-perf-samples.json)
+- Phase 14.4 变更影响分析验收报告：[phase14-4-report.md](acceptance/phase14-4-report.md) · [历史样例摘要](acceptance/phase14-4-historical-sample.json) · [20 轮性能样本](acceptance/phase14-4-perf-samples.json)
+- Phase 14.4 契约与迁移：[MIGRATION-14.4.md](contracts/MIGRATION-14.4.md)、[impact-report.schema.json](contracts/impact-report.schema.json)、[impact-summary.schema.json](contracts/impact-summary.schema.json)
 - Phase 14.2 契约迁移：[MIGRATION-14.2.md](contracts/MIGRATION-14.2.md)、[current-pointer.schema.json](contracts/current-pointer.schema.json)
-- 离线构建集成：`pnpm --dir patmail-extension build:ci` 与 `pnpm --dir patmail-extension build:chrome108` 自动编译并缓存验证 `assets/knowledge-ocean/{business,engineering}/`。
+- 离线构建集成：`pnpm --dir patmail-extension build:ci` 与 `pnpm --dir patmail-extension build:chrome108` 自动编译并缓存验证 `assets/knowledge-ocean/{business,engineering}/`（不含 E2E 测试钩子）。专用 E2E 构建命令为 `pnpm --dir patmail-extension build:e2e` 与 `pnpm --dir patmail-extension build:e2e:chrome108`。
 
 ## 一键命令
 
@@ -19,6 +21,11 @@ pnpm --dir patmail-extension ocean:query workflow lawArticleRemarks --depth 4
 pnpm --dir patmail-extension ocean:query impact "pdfjs-dist/legacy/build/pdf.mjs"
 pnpm --dir patmail-extension ocean:query workflow qihu360Workspace --depth 3
 pnpm --dir patmail-extension ocean:diff --base <旧快照目录> --head <新快照目录>
+
+# Phase 14.4：资产反向影响分析、双版本对比与独立校验（退出码：0=正常, 2=输入错误, 3=校验失败, 4=严格完整裁剪）
+pnpm --dir patmail-extension ocean:impact asset "external:pdfjs-dist/legacy/build/pdf.mjs" --in <快照目录> --json
+pnpm --dir patmail-extension ocean:impact compare --base <旧快照目录> --head <新快照目录> --base-ref <BASE_SHA> --head-ref <HEAD_SHA> --out <输出目录>
+pnpm --dir patmail-extension ocean:impact verify --in <输出目录> --base <旧快照目录> --head <新快照目录>
 
 # Phase 14.1：确定性布局、校验、对比、基准、离线预览
 pnpm --dir patmail-extension ocean:layout --in ../artifacts/knowledge-ocean/phase14-1/input-a --out ../artifacts/knowledge-ocean/phase14-1/layout-a

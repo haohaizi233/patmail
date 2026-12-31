@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "comparison": {
+    "baseRef": "d87e8d75",
+    "baseCommit": "d87e8d75218b051212586117c7c7fa44a7457722",
+    "headRef": "a53b8db8",
+    "headCommit": "a53b8db8c4d4d244fe644a198b5c6d41f94ab852",
+    "generatorVersion": "14.0.0",
+    "catalogDigest": "b08edec0891b096a635698adc5ca31d30fffdebd774f26c4c73007b581fa7364",
+    "baseContentDigest": "6c50b0925fdbcd4ae3f4bd64c02ed4da120d8cd4fc8ae1c53b0cb653f57724c2",
+    "headContentDigest": "006680162d58c60402354866210c42c2b1eb61042a5163cca4981497077d938e",
+    "reportDigest": "c6d1c42ff3509cf22987346cebf12b1b37689c3bab75111c4cfa64bc498338e5",
+    "verifyResult": { "ok": true, "errors": [] }
+  },
+  "snapshotCounts": {
+    "base": { "nodes": 2928, "edges": 9434, "evidence": 11641, "diagnostics": 110, "workflows": 21, "scannedFiles": 857, "unresolvedCount": 90 },
+    "head": { "nodes": 2928, "edges": 9434, "evidence": 11643, "diagnostics": 110, "workflows": 21, "scannedFiles": 857, "unresolvedCount": 90 }
+  },
+  "fileSummary": {
+    "fileAnalysisMode": "git",
+    "totalChangedFiles": 24,
+    "changedFilesWithBaseEvidence": 14,
+    "changedFilesWithHeadEvidence": 14,
+    "bucketCounts": {
+      "ci_or_scripts": 1,
+      "config_or_catalog": 0,
+      "docs": 1,
+      "evidence_only_src": 0,
+      "mapped_src_module": 14,
+      "out_of_scan_scope": 0,
+      "tests": 7,
+      "unmapped_other": 1
+    }
+  },
+  "graphDiffSummary": {
+    "semantic": { "addedNodes": 0, "removedNodes": 0, "updatedNodes": 0, "addedEdges": 0, "removedEdges": 0, "updatedEdges": 0 },
+    "displayChangeCount": 0,
+    "locationChangeCount": 187
+  },
+  "keyAssetsObserved": [
+    {
+      "assetId": "external:pdfjs-dist/legacy/build/pdf.mjs",
+      "directReferrerCount": 3,
+      "allCredibleWorkflowIds": ["workflow:lawArticleRemarks", "workflow:publicationIntake", "workflow:qihu360Workspace"],
+      "projectionParity": "business == engineering == full static graph"
+    },
+    {
+      "assetId": "module:src/app/components/FileManageMail.vue",
+      "directReferrerCount": 2,
+      "allCredibleWorkflowIds": ["workflow:file-manage", "workflow:pct-pengcheng", "workflow:pct-reminder"],
+      "note": "directReferrerCount (2) differs from deduplicated upstream workflow count (3) because intermediate shared callers fan out."
+    },
+    {
+      "assetId": "module:src/app/pages/FeeReduceWorkflowPage.vue",
+      "directReferrerCount": 2,
+      "allCredibleWorkflowIds": ["workflow:feeReduce"],
+      "note": "Two incoming references from the same owner workflow deduplicate to 1 workflow."
+    },
+    {
+      "assetId": "module:src/telemetry/persistence/indexed-db.ts",
+      "directReferrerCount": 5,
+      "allCredibleWorkflowIdsCount": 19,
+      "note": "Shared infrastructure module; static reachability does not prove every workflow branch executes IndexedDB at runtime."
+    }
+  ],
+  "byWorkflowSummary": {
+    "count": 19,
+    "priority": "P3_file_level",
+    "reason": "Semantic graph diff is zero; file-level seeds preserve regression visibility without falsely claiming callsite behavior changes."
+  },
+  "controlledDeletedEdgeSample": {
+    "coveredByTest": "patmail-extension/tests/architecture/knowledge-ocean/knowledge-ocean-impact.test.ts",
+    "case": "I11: edge e:shared (entry:alpha -> module:shared) present in base and removed in head",
+    "expectedPresence": "only_in_base",
+    "verifiedAgainstBaseSnapshot": true
+  }
+}

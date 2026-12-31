@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "patmail/knowledge-ocean/impact-report.schema.json",
+  "title": "Knowledge Ocean Phase 14.4 Impact Report",
+  "type": "object",
+  "required": ["schemaVersion", "analysisVersion", "mode", "parameters", "reportDigest"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "analysisVersion": { "type": "string", "minLength": 1 },
+    "mode": { "enum": ["asset", "compare"] },
+    "parameters": { "type": "object" },
+    "reportDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "base": { "type": ["object", "null"] },
+    "head": { "type": ["object", "null"] },
+    "catalogChanged": { "type": "boolean" },
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "fileSummary": { "type": "object" },
+    "graphDiffSummary": { "type": ["object", "null"] },
+    "seeds": { "type": "array" },
+    "seedImpacts": { "type": "array" },
+    "byWorkflow": { "type": "array" },
+    "gaps": { "type": "array", "items": { "type": "string" } },
+    "disclaimer": { "type": "string" }
+  }
+}

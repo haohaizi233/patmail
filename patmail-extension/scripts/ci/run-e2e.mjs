@@ -60,6 +60,7 @@ const SUITES = {
   docs: { file: 'tests/e2e/docs.e2e.mjs', needs: [] },
   'workflow-ocean': { file: 'tests/e2e/workflow-ocean.e2e.mjs', needs: [] },
   'knowledge-ocean-explorer': { file: 'tests/e2e/knowledge-ocean-explorer.e2e.mjs', needs: [] },
+  'knowledge-ocean-impact': { file: 'tests/e2e/knowledge-ocean-impact.e2e.mjs', needs: [] },
   'knowledge-ocean-runtime-replay': {
     file: 'tests/e2e/knowledge-ocean-runtime-replay.e2e.mjs',
     needs: [],
@@ -96,6 +97,7 @@ const GROUPS = {
     'workflow-center-v3',
     'qihu360-pdf-compat',
     'knowledge-ocean-explorer',
+    'knowledge-ocean-impact',
     'knowledge-ocean-runtime-replay',
   ],
   full: [
@@ -117,6 +119,7 @@ const GROUPS = {
     'workflow-scroll',
     'workflow-ocean',
     'knowledge-ocean-explorer',
+    'knowledge-ocean-impact',
     'knowledge-ocean-runtime-replay',
     'workflow-center-v3',
     'workflow-drag-realtime',

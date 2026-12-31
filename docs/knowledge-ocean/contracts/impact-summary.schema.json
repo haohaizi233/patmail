@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "patmail/knowledge-ocean/impact-summary.schema.json",
+  "title": "Knowledge Ocean Phase 14.4 Optional On-Demand Impact Summary",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "analysisVersion",
+    "view",
+    "contentId",
+    "projectionDigest",
+    "sourceDigest",
+    "reportDigest",
+    "summaryDigest",
+    "byWorkflow"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "analysisVersion": { "type": "string", "minLength": 1 },
+    "view": { "enum": ["business", "engineering"] },
+    "contentId": { "type": "string", "pattern": "^v2-[a-f0-9]{24}$" },
+    "projectionDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "sourceDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "reportDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "summaryDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "baseCommit": { "type": ["string", "null"] },
+    "headCommit": { "type": ["string", "null"] },
+    "fileAnalysisMode": { "enum": ["git", "manifest", "graph_only"] },
+    "fileAnalysisNotice": { "type": ["string", "null"] },
+    "totalChangedFiles": { "type": "integer", "minimum": 0 },
+    "graphDiffSummary": { "type": ["object", "null"] },
+    "removedEdges": {
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "required": ["seedId", "edgeId", "fromId", "toId", "baseWorkflowIds"],
+        "properties": {
+          "seedId": { "type": "string" },
+          "edgeId": { "type": "string" },
+          "fromId": { "type": "string" },
+          "toId": { "type": "string" },
+          "baseWorkflowIds": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "byWorkflow": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "required": ["workflowId", "label", "priority", "reasonCount", "reasons", "testStatus"],
+        "properties": {
+          "workflowId": { "type": "string" },
+          "label": { "type": "string" },
+          "priority": { "type": "string" },
+          "reasonCount": { "type": "integer", "minimum": 0 },
+          "reasons": { "type": "array", "maxItems": 50 },
+          "testStatus": { "type": "string" }
+        }
+      }
+    },
+    "gaps": { "type": "array", "items": { "type": "string" } },
+    "disclaimer": { "type": "string" }
+  }
+}

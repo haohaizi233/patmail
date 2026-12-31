@@ -2068,6 +2068,13 @@ onBeforeUnmount(() => {
             <button v-if="uiState.lockedNodeId" type="button" class="ko-btn ko-btn-sm" @click="controller?.unpin()">
               解除锁定 (Esc)
             </button>
+            <button
+              v-if="previousAssetId && !activeAssetImpactDetail"
+              type="button"
+              class="ko-btn ko-btn-sm"
+              data-testid="ko-return-prev-asset"
+              @click="onReturnPreviousAsset"
+            >← 返回原资产</button>
           </div>
         </div>
 
