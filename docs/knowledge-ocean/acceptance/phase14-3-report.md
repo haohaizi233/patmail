@@ -10,13 +10,22 @@
   - `patmail-extension/src/background/cnipa-http.ts`
   - `patmail-extension/src/cnipa/{parsers,types}.ts`
   - `patmail-extension/tests/unit/{annuity-coverage-verdict,annuity-domain,annuity-export-bytes,cnipa-contract}.test.ts`
-- **本轮逻辑提交链（14.2-R → 14.3-A → 14.3-B → 测试/CI → 文档）**：
+- **本轮逻辑提交链（14.2-R → 14.3-A → 14.3-B → 测试/CI → 文档 → CR 修复）**：
   1. `39e2c70d` `fix(ocean): harden bundle loader race invalidation and add O1-O6 qa-reaccept suite`
   2. `d6d4c161` `feat(ocean): default replay flag off and harden scoped readonly telemetry reader`
   3. `ef7f653a` `feat(ocean): add 4-stage timeline pipeline, checkpoints, WAL fidelity, and step-aligned comparator`
   4. `beaebc47` `feat(ocean): add sidebar run list, keyboard/Esc layers, hold preview, and step-aligned comparison UI`
   5. `6e642e0c` `test(ocean): complete T01-T12 replay tests, 20-round bench, and CI shard integration`
-  6. 本报告提交：`docs(ocean): publish Phase 14.3 event matrix, perf samples, sanitized sample, and full acceptance report`
+  6. `3ef9c4f1`（外部提交）`feat(annuity): add cancellation-aware prefetch, O(1) fee dedup, surcharge summary, and CNIPA parser hardening`
+  7. `a223c03a`（外部提交）`fix(lint): remove unused vars and unnecessary type assertions blocking the ESLint ratchet`
+  8. `4531f811` `docs(ocean): add Phase 14.3 event matrix and sanitized replay sample artifacts`
+  9. `acbf8838` `docs(ocean): publish Phase 14.3 event matrix, perf samples, sanitized sample, and full acceptance report`
+  10. `eca107a8` `fix(ocean): resolve repoRoot locally in replay benchmark script`
+  11. `e8ea65c0` `fix(ocean): fix IDB run cursor boundary, run-switch races, chronological diff, and replay drawer evidence`
+  12. `812e3354` `fix(ocean): harden replay timeline diff ordering, E2E evidence, and T-series regression coverage`
+  13. `708f1b94` `fix(tests): stub knowledge-ocean-runtime-replay script in e2e-shards sandbox`
+  14. `959d712d` `chore(observability): refresh benchmark and adapter verification artifacts`
+  15. 本报告提交：`docs(ocean): record Phase 14.3 CR fixes and final verification results`
 
 ## 2. 14.2-R 加载一致性（O1–O6）
 
@@ -68,11 +77,24 @@
 | `$env:SME_SNAPSHOT_STUB='1'; pnpm build:chrome108` | **exit 0** |
 | `pnpm verify:chrome108` | **exit 0**（509 JS files） |
 | `node scripts/ci/run-e2e.mjs knowledge-ocean-explorer` | **exit 0**（`coldEnterMs=2850 workflows=21 externalRequests=0`） |
-| `node scripts/ci/run-e2e.mjs knowledge-ocean-runtime-replay` | **exit 0**（`coldEnterMs=1255.78 warmP50=1582.99 warmP95=1806.97 semP95=83.84 forbidden=0`） |
-| `$env:PATMAIL_BUILD_TARGET='chrome108'; $env:PATMAIL_CHROME108_COMPAT_SHIM='1'; node scripts/ci/run-e2e.mjs knowledge-ocean-runtime-replay` | **exit 0**（`coldEnterMs=1151.8 warmP50=1549.99 warmP95=1603.7 semP95=99.8 forbidden=0`） |
-| `node tests/e2e/knowledge-ocean-replay-bench.mjs` | **exit 0**（原始 20 轮样本见 [phase14-3-perf-samples.json](file:///d:/Users/Administrator/Desktop/插件/docs/knowledge-ocean/acceptance/phase14-3-perf-samples.json)） |
+| `node scripts/ci/run-e2e.mjs knowledge-ocean-runtime-replay` | **exit 0**（CR 后：`coldEnterMs=1296.73 warmP50=1589.71 warmP95=1642.55 warmMax=1668.44 semP95=66.82 forbidden=0`，含 `1920×1080` 工程视图 `overlapLabelCount=0`） |
+| `$env:PATMAIL_BUILD_TARGET='chrome108'; $env:PATMAIL_CHROME108_COMPAT_SHIM='1'; node scripts/ci/run-e2e.mjs knowledge-ocean-runtime-replay` | **exit 0**（CR 后：`coldEnterMs=1029.16 warmP50=580.97 warmP95=657.06 warmMax=663.91 semP95=84.58 forbidden=0`） |
 | `pnpm docs:check` | **exit 0**（0 errors） |
 | `pnpm scan:secrets` | **exit 0**（0 errors） |
+| `pnpm exec vitest run tests/integration/e2e-shards.test.ts tests/unit/qa-reaccept.test.ts tests/unit/knowledge-ocean` | **exit 0**（CR 后 4 files, 24/24 passed） |
+
+## 4.1 全面 CR（CR-01 ~ CR-08）修复与验证汇总
+
+| 编号 | 问题描述 | 修复提交 | 状态 |
+| --- | --- | --- | --- |
+| CR-01 | `e2e-shards.test.ts` 缺少 `knowledge-ocean-runtime-replay` 脚本桩导致 CI 失败 | `708f1b94` | **PASS** |
+| CR-02 | T02 单测每次运行写入已跟踪的 `phase14-3-sanitized-sample.json` | `812e3354` | **PASS** |
+| CR-03 | `listAuthorizedWorkflowRunsPage` 反向游标在 `pageSize` 边界处跳过一条记录 | `e8ea65c0` + `812e3354` | **PASS** |
+| CR-04 | `compareRuntimeTimelines` 按字母序而非时间序计算 `firstDifference` | `e8ea65c0` + `812e3354` | **PASS** |
+| CR-05 | `mapSingleStep` 未拦截 `step.buildId` 与 `bundle.manifest.buildId` 不一致 | `e8ea65c0` + `812e3354` | **PASS** |
+| CR-06 | `loadSelectedRunTimeline` 主/对比通道共享 `replayAbort` 缺少竞态防护 | `e8ea65c0` | **PASS** |
+| CR-07 | 侧栏/证据抽屉/对比面板/标签后缀/1920×1080 工程视图回放覆盖补全 | `e8ea65c0` + `812e3354` | **PASS** |
+| CR-08 | 验收报告提交链与 CR 验证记录同步更新 | 本提交 | **PASS** |
 
 ## 5. 20 轮独立冷启动 / 热重进 / 语义交互性能实测（nearest-rank：`ceil(n×p)−1`）
 
