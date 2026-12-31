@@ -5,7 +5,7 @@ import WDatePicker from '../../shell/components/WDatePicker.vue'
 import { customerMode } from '../../settings/customer-mode'
 import { createCnipaClient } from '../../cnipa/client'
 import { getSharedCnipaScheduler } from '../../cnipa/scheduler'
-import type { CnipaSessionState } from '../../cnipa/session-contract'
+import { deriveCnipaAccountSummary, type CnipaSessionState } from '../../cnipa/session-contract'
 import {
   buildBatchFromManualInput,
   buildBatchFromMappedSheet,
@@ -186,6 +186,132 @@ const interactiveSession = ref<CnipaSessionState | null>(null)
 const cpquerySession = ref<CnipaSessionState | null>(null)
 const checkingSession = ref(false)
 let lastSessionCheckAt = 0
+
+const cnipaAccountSummary = computed(() =>
+  deriveCnipaAccountSummary(interactiveSession.value, cpquerySession.value),
+)
+
+function cnipaSummaryTagClass(): string {
+  const st = cnipaAccountSummary.value.state
+  if (st === 'both_ready') return 'green'
+  if (st === 'partial_shared') return 'blue'
+  if (st === 'degraded_timeout') return 'orange'
+  if (st === 'auth_required') return 'pink'
+  return 'gray'
+}
+
+function cnipaCardClass(session: CnipaSessionState | null): Record<string, boolean> {
+  return {
+    ok: Boolean(session?.authenticated),
+    standby: Boolean(!session?.authenticated && session?.sharedAccountReady),
+  }
+}
+
+function cnipaTagClass(session: CnipaSessionState | null, subsystem: 'interactive' | 'cpquery'): string {
+  if (session?.authenticated) {
+    return 'green'
+  }
+  if (session?.probeErrorKind === 'challenge') return 'orange'
+  if (session?.sharedAccountReady) return 'blue'
+  if (session?.status === 'auth_required') return 'pink'
+  if (subsystem === 'cpquery' && queryType.value === 'fee_reduction' && !session?.tabOpen) return 'gray'
+  return 'orange'
+}
+
+function cnipaTagLabel(session: CnipaSessionState | null, subsystem: 'interactive' | 'cpquery'): string {
+  if (session?.authenticated) {
+    return '已连接'
+  }
+  if (session?.probeErrorKind === 'challenge') return '待刷新校验'
+  if (session?.probeErrorKind === 'http') return '服务异常'
+  if (session?.sharedAccountReady) {
+    return session.status === 'auth_required' && session.tabOpen ? '待自动续期' : '共享已登录'
+  }
+  if (session?.status === 'auth_required') return '需重新登录'
+  if (session?.tabOpen && (session.probeErrorKind === 'timeout' || session.probeErrorKind === 'network')) {
+    return '探测超时'
+  }
+  if (subsystem === 'cpquery' && queryType.value === 'fee_reduction' && !session?.tabOpen) return '按需打开'
+  return session?.tabOpen ? '未连接' : '未打开'
+}
+
+function cnipaFootText(session: CnipaSessionState | null, subsystem: 'interactive' | 'cpquery'): string {
+  const defaultHint =
+    subsystem === 'interactive'
+      ? '用于表一兜底应缴费与表二费减备案查询'
+      : '核验「费足 / 未缴」状态、历史已缴与案件基本信息'
+  if (!session) return defaultHint
+  if (session.authenticated) {
+    return session.displayName ? `当前账号：${session.displayName}` : '已连接'
+  }
+  if (session.probeErrorKind === 'challenge') {
+    const pageLabel = subsystem === 'cpquery' ? '查询页' : '业务页'
+    if (session.sharedAccountReady) {
+      const who = session.sharedDisplayName ? `（${session.sharedDisplayName}）` : ''
+      return `共享账号仍在线${who}，刷新${pageLabel}完成安全校验即可`
+    }
+    return '页面安全校验未完成（HTTP 400/412），刷新即可恢复'
+  }
+  if (session.probeErrorKind === 'http') {
+    return session.message || defaultHint
+  }
+  if (session.sharedAccountReady) {
+    const who = session.sharedDisplayName ? `（${session.sharedDisplayName}）` : ''
+    if (subsystem === 'cpquery' && queryType.value === 'fee_reduction' && !session.tabOpen) {
+      return `共享账号已登录${who}，表二无需此页`
+    }
+    if (session.status === 'auth_required' && session.tabOpen) {
+      return `共享账号仍在线${who}，打开将尝试免密续期`
+    }
+    return `共享账号已登录${who}，按需打开即可免密恢复`
+  }
+  if (session.tabOpen && (session.probeErrorKind === 'timeout' || session.probeErrorKind === 'network')) {
+    return '页面已打开，探测响应超时（不代表已掉线）'
+  }
+  if (subsystem === 'cpquery' && queryType.value === 'fee_reduction' && !session.tabOpen) {
+    return '表二无需此页；仅表一权威核验需要'
+  }
+  return session.message || defaultHint
+}
+
+function cnipaFootTitle(session: CnipaSessionState | null): string | undefined {
+  if (session?.authenticated && session.stale) {
+    return session.message || '网络响应稍慢，暂保留当前有效会话，可点击右上角「刷新连接」重测'
+  }
+  return session?.message
+}
+
+function cnipaActionLabel(session: CnipaSessionState | null, subsystem: 'interactive' | 'cpquery'): string | null {
+  if (session?.authenticated) {
+    return null
+  }
+  if (session?.probeErrorKind === 'challenge') {
+    return subsystem === 'cpquery' ? '刷新查询页' : '刷新业务页'
+  }
+  if (session?.tabOpen && (session.probeErrorKind === 'timeout' || session.probeErrorKind === 'network')) {
+    return '重测连接'
+  }
+  if (session?.status === 'auth_required' && !session.sharedAccountReady) {
+    return '打开并登录'
+  }
+  return subsystem === 'interactive' ? '打开业务页' : '打开查询页'
+}
+
+function handleCnipaCardAction(session: CnipaSessionState | null, subsystem: 'interactive' | 'cpquery'): void {
+  if (session?.probeErrorKind === 'challenge') {
+    void openCnipa(subsystem, { reload: true })
+    return
+  }
+  if (
+    !session?.authenticated &&
+    session?.tabOpen &&
+    (session.probeErrorKind === 'timeout' || session.probeErrorKind === 'network')
+  ) {
+    void refreshSession(true)
+    return
+  }
+  void openCnipa(subsystem)
+}
 
 type SourceTab = 'manual' | 'file' | 'easy' | 'history'
 const sourceTab = ref<SourceTab>('manual')
@@ -442,7 +568,7 @@ async function refreshSession(force = false): Promise<void> {
   checkingSession.value = true
   lastSessionCheckAt = Date.now()
   try {
-    const res = await client.checkSession()
+    const res = await client.checkSession({ force })
     interactiveSession.value = res.interactive
     cpquerySession.value = res.cpquery
   } finally {
@@ -460,8 +586,8 @@ watch(() => props.isActive, active => {
   if (active) void refreshSession(false)
 })
 
-async function openCnipa(target: 'interactive' | 'cpquery'): Promise<void> {
-  await client.openPortal(target)
+async function openCnipa(target: 'interactive' | 'cpquery', options?: { reload?: boolean }): Promise<void> {
+  await client.openPortal(target, options)
 }
 
 function parseManualInput(): void {
@@ -750,6 +876,7 @@ async function startFeeReductionQuery(modeAction: 'new' | 'resume' | 'retry_fail
     if (updated.status === 'AUTH_REQUIRED') {
       fjNoticeTone.value = 'warn'
       fjNotice.value = '专利业务办理系统登录已失效，已安全暂停，请重新登录后点击「继续查询」。'
+      void refreshSession(true)
     } else if (updated.status === 'CANCELLED') {
       fjNoticeTone.value = 'info'
       fjNotice.value = '已取消当前费减备案查询，已核验结果已保留（状态非整批成功）。'
@@ -1227,6 +1354,7 @@ async function startVerification(resume = false): Promise<void> {
     if (updated.status === 'AUTH_REQUIRED') {
       statusTone.value = 'warn'
       statusNotice.value = 'CNIPA 登录已失效或受限，任务已安全暂停。请重新登录后点击“继续核查”。'
+      void refreshSession(true)
     } else if (updated.status === 'PAUSED') {
       const hasRateLimit = Object.values(updated.resultsByAppNo).some(r => r.errorCode === 'rate_limited')
       statusTone.value = 'warn'
@@ -1391,7 +1519,7 @@ function matrixCellClass(result: AnnuityCaseResult, year: number): string {
 onMounted(() => {
   loadHistory()
   loadLatestFeeReductionTask()
-  void refreshSession(true)
+  void refreshSession(false)
   window.addEventListener('focus', onWindowFocusOrVisible)
   document.addEventListener('visibilitychange', onWindowFocusOrVisible)
 })
@@ -1412,9 +1540,17 @@ onUnmounted(() => {
       <div class="card-head">
         <div>
           <h2>1. 平台会话连接</h2>
-          <p class="annuity-sub">纯只读核查，不触发下单或缴费写入；CNIPA 与 EASY 会话相互独立。</p>
+          <p class="annuity-sub">纯只读核查，不触发下单或缴费写入；两个 CNIPA 页面共享同一账号，与 EASY 会话相互独立。</p>
         </div>
         <div class="annuity-head-tools">
+          <span
+            v-if="interactiveSession || cpquerySession"
+            class="tag"
+            :class="cnipaSummaryTagClass()"
+            :title="cnipaAccountSummary.detail"
+          >
+            {{ cnipaAccountSummary.headline }}
+          </span>
           <span class="home-live-tag" :class="{ busy: checkingSession }">
             <i />
             {{ checkingSession ? '正在探测会话…' : '只读安全模式' }}
@@ -1426,38 +1562,48 @@ onUnmounted(() => {
       </div>
 
       <div class="annuity-conn-grid">
-        <article class="annuity-conn-card" :class="{ ok: interactiveSession?.authenticated }">
+        <article class="annuity-conn-card" :class="cnipaCardClass(interactiveSession)">
           <div class="annuity-conn-top">
             <div>
               <strong>CNIPA 专利业务办理系统</strong>
               <small>缴费服务 & 费减备案 · interactive.cponline.cnipa.gov.cn</small>
             </div>
-            <span class="tag" :class="interactiveSession?.authenticated ? 'green' : 'orange'">
-              {{ interactiveSession?.authenticated ? '已连接' : '未连接' }}
+            <span class="tag" :class="cnipaTagClass(interactiveSession, 'interactive')">
+              {{ cnipaTagLabel(interactiveSession, 'interactive') }}
             </span>
           </div>
           <div class="annuity-conn-foot">
-            <span>{{ interactiveSession?.displayName ? `当前账号：${interactiveSession.displayName}` : (interactiveSession?.message || '用于表一兜底应缴费与表二费减备案查询') }}</span>
-            <button v-if="!interactiveSession?.authenticated" type="button" class="home-tool-btn" @click="openCnipa('interactive')">
-              打开业务页
+            <span :title="cnipaFootTitle(interactiveSession)">{{ cnipaFootText(interactiveSession, 'interactive') }}</span>
+            <button
+              v-if="cnipaActionLabel(interactiveSession, 'interactive')"
+              type="button"
+              class="home-tool-btn"
+              @click="handleCnipaCardAction(interactiveSession, 'interactive')"
+            >
+              {{ cnipaActionLabel(interactiveSession, 'interactive') }}
             </button>
           </div>
         </article>
 
-        <article class="annuity-conn-card" :class="{ ok: cpquerySession?.authenticated }">
+        <article class="annuity-conn-card" :class="cnipaCardClass(cpquerySession)">
           <div class="annuity-conn-top">
             <div>
               <strong>CNIPA 审查信息查询</strong>
               <small>表一权威主源 · cpquery.cponline.cnipa.gov.cn</small>
             </div>
-            <span class="tag" :class="cpquerySession?.authenticated ? 'green' : 'orange'">
-              {{ cpquerySession?.authenticated ? '已连接' : '未连接' }}
+            <span class="tag" :class="cnipaTagClass(cpquerySession, 'cpquery')">
+              {{ cnipaTagLabel(cpquerySession, 'cpquery') }}
             </span>
           </div>
           <div class="annuity-conn-foot">
-            <span>{{ cpquerySession?.displayName ? `当前账号：${cpquerySession.displayName}` : (cpquerySession?.message || '核验「费足 / 未缴」状态、历史已缴与案件基本信息') }}</span>
-            <button v-if="!cpquerySession?.authenticated" type="button" class="home-tool-btn" @click="openCnipa('cpquery')">
-              打开查询页
+            <span :title="cnipaFootTitle(cpquerySession)">{{ cnipaFootText(cpquerySession, 'cpquery') }}</span>
+            <button
+              v-if="cnipaActionLabel(cpquerySession, 'cpquery')"
+              type="button"
+              class="home-tool-btn"
+              @click="handleCnipaCardAction(cpquerySession, 'cpquery')"
+            >
+              {{ cnipaActionLabel(cpquerySession, 'cpquery') }}
             </button>
           </div>
         </article>
@@ -2319,11 +2465,14 @@ onUnmounted(() => {
 .annuity-conn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
 .annuity-conn-card { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: 14px; border: 1px solid #f0e2ec; background: linear-gradient(180deg, #fff 0%, #fffbfd 100%); transition: border-color .16s ease, box-shadow .16s ease; }
 .annuity-conn-card.ok { border-color: #cdecd9; background: linear-gradient(180deg, #fff 0%, #f5fcf8 100%); }
+.annuity-conn-card.standby { border-color: #cfe0fb; background: linear-gradient(180deg, #fff 0%, #f5f9ff 100%); }
 .annuity-conn-card:hover { border-color: #f3c4d9; box-shadow: 0 6px 16px #f6d7e530; }
 .annuity-conn-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .annuity-conn-top strong { display: block; font-size: 14px; color: var(--text); }
 .annuity-conn-top small { display: block; margin-top: 2px; font-size: 11.5px; color: var(--sub); }
 .annuity-conn-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: #66758f; margin-top: auto; }
+.annuity-conn-foot > span { min-width: 0; }
+.annuity-conn-foot .home-tool-btn { flex-shrink: 0; white-space: nowrap; }
 .annuity-source-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .annuity-source-head .annuity-tabs { margin-bottom: 0; }
 .annuity-primary-start { min-width: 112px; padding: 0 18px; font-size: 13px; font-weight: 600; }

@@ -160,7 +160,7 @@ export interface CnipaBatchFeeQueryResult {
 }
 
 export interface CnipaPlatformCapabilities {
-  checkSession(): Promise<{
+  checkSession(options?: { force?: boolean }): Promise<{
     interactive: { authenticated: boolean; status: string; message: string; tabId: number | null }
     cpquery: { authenticated: boolean; status: string; message: string; tabId: number | null }
   }>

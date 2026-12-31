@@ -266,6 +266,39 @@ describe('R06 byte-level XLSX export and sanitized evidence ZIP verification', (
       },
     ]
 
+    const latest = filterFeeReductionResultsByYearRange(source, 'latest', 2026)
+    expect(latest[0].records.map(r => r.filingYear)).toEqual(['2027'])
+    expect(latest[0].rawRecordCount).toBe(5)
+    expect(latest[0].filteredOutCount).toBe(4)
+    expect(latest[1].records.map(r => r.filingYear)).toEqual(['2021'])
+    expect(latest[1].filteredOutCount).toBe(0)
+
+    const sameYearTieBreak = filterFeeReductionResultsByYearRange(
+      [
+        {
+          key: 'k-tie',
+          filerName: '同年企业',
+          idNumber: '91000000000000000Z',
+          executionStatus: 'SUCCEEDED',
+          outcome: 'has_records',
+          observedAt: OBS,
+          records: [
+            { ...baseRecord, filingYear: '2026', filingDate: '2026-01-10', validUntil: '20261231' },
+            { ...baseRecord, filingYear: '2026', filingDate: '2026-10-15', validUntil: '20261231' },
+          ],
+        },
+      ],
+      'latest',
+      2026,
+    )
+    expect(sameYearTieBreak[0].records[0].filingDate).toBe('2026-10-15')
+
+    const latestSheets = buildFeeReductionWorkbookSheets(source, { yearRange: 'latest', referenceYear: 2026 })
+    const latestParsed = await readXlsxSheets(xlsxBookBytes(latestSheets))
+    expect(latestParsed[0].rows).toHaveLength(3)
+    expect(latestParsed[0].rows[1][4]).toBe('2027')
+    expect(latestParsed[0].rows[2][4]).toBe('2021')
+
     const thisYear = filterFeeReductionResultsByYearRange(source, 'this_year', 2026)
     expect(thisYear[0].records.map(r => r.filingYear)).toEqual(['2026'])
     expect(thisYear[1].records).toHaveLength(0)

@@ -61,12 +61,13 @@ export function feeReductionKey(filerName: string, idNumber: string): string {
   return `${filerName.trim()}||${idNumber.trim().toUpperCase()}`
 }
 
-export type FeeReductionYearRange = 'this_year' | 'last_3_years' | 'last_5_years' | 'all'
+export type FeeReductionYearRange = 'latest' | 'this_year' | 'last_3_years' | 'last_5_years' | 'all'
 
 export const FEE_REDUCTION_YEAR_RANGE_OPTIONS: ReadonlyArray<{
   value: FeeReductionYearRange
   label: string
 }> = [
+  { value: 'latest', label: '最新一条' },
   { value: 'this_year', label: '今年' },
   { value: 'last_3_years', label: '近三年' },
   { value: 'last_5_years', label: '近五年' },
@@ -92,12 +93,48 @@ export function matchesFeeReductionYearRange(
   range: FeeReductionYearRange,
   referenceYear = new Date().getFullYear(),
 ): boolean {
-  if (range === 'all') return true
+  if (range === 'all' || range === 'latest') return true
   const year = parseFeeReductionYear(record)
   if (year === null) return false
   if (range === 'this_year') return year === referenceYear
   if (range === 'last_3_years') return year >= referenceYear - 2
   return year >= referenceYear - 4
+}
+
+function normalizeDateKey(raw: string | null | undefined): string {
+  const digits = (raw ?? '').replace(/\D+/g, '')
+  if (digits.length >= 8) return digits.slice(0, 8)
+  if (digits.length === 4) return `${digits}0000`
+  return ''
+}
+
+export function selectLatestFeeReductionRecord(
+  records: readonly CnipaFeeReductionRecord[],
+): CnipaFeeReductionRecord | null {
+  if (records.length === 0) return null
+  let best = records[0]
+  let bestYear = parseFeeReductionYear(best) ?? -Infinity
+  let bestDate = normalizeDateKey(best.filingDate)
+  let bestValid = normalizeDateKey(best.validUntil)
+
+  for (let i = 1; i < records.length; i += 1) {
+    const rec = records[i]
+    const year = parseFeeReductionYear(rec) ?? -Infinity
+    const date = normalizeDateKey(rec.filingDate)
+    const valid = normalizeDateKey(rec.validUntil)
+
+    if (
+      year > bestYear ||
+      (year === bestYear && date > bestDate) ||
+      (year === bestYear && date === bestDate && valid > bestValid)
+    ) {
+      best = rec
+      bestYear = year
+      bestDate = date
+      bestValid = valid
+    }
+  }
+  return best
 }
 
 export function filterFeeReductionResultsByYearRange(
@@ -112,6 +149,16 @@ export function filterFeeReductionResultsByYearRange(
         ...item,
         rawRecordCount,
         filteredOutCount: 0,
+      }
+    }
+    if (range === 'latest') {
+      const latest = selectLatestFeeReductionRecord(item.records)
+      const records = latest ? [latest] : []
+      return {
+        ...item,
+        records,
+        rawRecordCount,
+        filteredOutCount: rawRecordCount - records.length,
       }
     }
     const records = item.records.filter(rec => matchesFeeReductionYearRange(rec, range, referenceYear))

@@ -55,21 +55,27 @@ export class CnipaPlatformClient implements CnipaPlatformCapabilities {
     return reply?.ok && Array.isArray(reply.tabs) ? reply.tabs : []
   }
 
-  async openPortal(target: 'interactive' | 'cpquery' = 'interactive'): Promise<void> {
+  async openPortal(
+    target: 'interactive' | 'cpquery' = 'interactive',
+    options?: { activate?: boolean; reload?: boolean },
+  ): Promise<void> {
     await this.sendMessage({
       channel: CNIPA_SESSION_CHANNEL,
       action: 'open',
       target,
+      ...(options?.activate === false ? { activate: false } : {}),
+      ...(options?.reload ? { reload: true } : {}),
     })
   }
 
-  async checkSession(): Promise<{
+  async checkSession(options?: { force?: boolean }): Promise<{
     interactive: CnipaSessionState
     cpquery: CnipaSessionState
   }> {
     const reply = (await this.sendMessage({
       channel: CNIPA_SESSION_CHANNEL,
       action: 'verify',
+      ...(options?.force ? { force: true } : {}),
     })) as SessionMessageReply | undefined
     const now = Date.now()
     if (!reply?.ok || !reply.sessions) {

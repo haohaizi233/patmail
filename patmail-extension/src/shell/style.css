@@ -215,7 +215,7 @@ img { max-width: 100%; }
 .home-live-tag i { width: 7px; height: 7px; border-radius: 50%; background: #2faf6f; box-shadow: 0 0 0 3px #2faf6f24; }
 .home-live-tag.busy i { background: #e0a03a; box-shadow: 0 0 0 3px #e0a03a24; animation: agent-lamp 1s infinite ease-in-out; }
 .home-report-tools { display: flex; align-items: center; gap: 8px; }
-button.home-tool-btn { height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid #f0cde0; background: #fff; color: #c44b7e; font-size: 12px; font-weight: 600; transition: background .15s ease, border-color .15s ease; }
+button.home-tool-btn { height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid #f0cde0; background: #fff; color: #c44b7e; font-size: 12px; font-weight: 600; white-space: nowrap; transition: background .15s ease, border-color .15s ease; }
 button.home-tool-btn:hover:not(:disabled), button.home-tool-btn.on { background: #fff0f6; border-color: #f3a6c7; }
 button.home-tool-btn.on { color: #ff2d78; }
 button.home-tool-btn:disabled { opacity: .5; cursor: not-allowed; }

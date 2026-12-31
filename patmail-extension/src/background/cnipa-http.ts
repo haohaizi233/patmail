@@ -5,6 +5,7 @@ import {
 } from '../cnipa/session-contract'
 import { isRecord } from '../shared/guards'
 import { createSwObservedExecuteScript } from '../telemetry/network/sw-observer'
+import { invalidateCnipaSessionCache } from './cnipa-session'
 
 const MAX_BATCH_SIZE = 50
 const cnipaHttpExec = createSwObservedExecuteScript(CNIPA_HTTP_CHANNEL)
@@ -41,13 +42,36 @@ async function executeBatchPayableQueryInPage(
       error: '所选标签页不是专利缴费服务官方页面。',
     }
   }
-  const rawTok = sessionStorage.getItem('public-token') || ''
-  let tok = ''
-  try {
-    tok = rawTok ? String(JSON.parse(rawTok)) : ''
-  } catch {
-    tok = rawTok
+  const unwrapToken = (raw: string): string => {
+    if (!raw) return ''
+    let value = raw.trim()
+    try {
+      value = decodeURIComponent(value)
+    } catch {
+      // keep raw
+    }
+    try {
+      const parsed: unknown = JSON.parse(value)
+      if (typeof parsed === 'string') value = parsed
+    } catch {
+      value = value.replace(/^"|"$/g, '')
+    }
+    return value.trim()
   }
+  const readCookieToken = (): string => {
+    const parts = document.cookie ? document.cookie.split(';') : []
+    for (const part of parts) {
+      const trimmed = part.trim()
+      if (trimmed.startsWith('public-token=')) {
+        return unwrapToken(trimmed.slice('public-token='.length))
+      }
+    }
+    return ''
+  }
+  const tok =
+    unwrapToken(sessionStorage.getItem('public-token') || '') ||
+    unwrapToken(localStorage.getItem('public-token') || '') ||
+    readCookieToken()
   if (!tok) {
     return {
       ok: false,
@@ -283,13 +307,36 @@ async function executeFeeReductionFilingQueryInPage(
       error: '所选标签页不是专利业务办理系统官方页面。',
     }
   }
-  const rawTok = sessionStorage.getItem('public-token') || localStorage.getItem('public-token') || ''
-  let tok = ''
-  try {
-    tok = rawTok ? String(JSON.parse(rawTok)) : ''
-  } catch {
-    tok = rawTok
+  const unwrapToken = (raw: string): string => {
+    if (!raw) return ''
+    let value = raw.trim()
+    try {
+      value = decodeURIComponent(value)
+    } catch {
+      // keep raw
+    }
+    try {
+      const parsed: unknown = JSON.parse(value)
+      if (typeof parsed === 'string') value = parsed
+    } catch {
+      value = value.replace(/^"|"$/g, '')
+    }
+    return value.trim()
   }
+  const readCookieToken = (): string => {
+    const parts = document.cookie ? document.cookie.split(';') : []
+    for (const part of parts) {
+      const trimmed = part.trim()
+      if (trimmed.startsWith('public-token=')) {
+        return unwrapToken(trimmed.slice('public-token='.length))
+      }
+    }
+    return ''
+  }
+  const tok =
+    unwrapToken(sessionStorage.getItem('public-token') || '') ||
+    unwrapToken(localStorage.getItem('public-token') || '') ||
+    readCookieToken()
   if (!tok) {
     return {
       ok: false,
@@ -428,7 +475,12 @@ export async function handleCnipaHttpMessage(
           // 单个标签页可能已关闭/休眠，继续尝试下一个可用标签页
         }
       }
-      if (fallbackPayload) return fallbackPayload
+      if (fallbackPayload) {
+        if (isRecord(fallbackPayload) && (fallbackPayload.httpStatus === 401 || fallbackPayload.code === 'AUTH_REQUIRED')) {
+          invalidateCnipaSessionCache('cpquery')
+        }
+        return fallbackPayload
+      }
       return {
         ok: false,
         code: 'TAB_UNAVAILABLE',
@@ -491,7 +543,12 @@ export async function handleCnipaHttpMessage(
           // 继续尝试下一个可用标签页
         }
       }
-      if (fallbackPayload) return fallbackPayload
+      if (fallbackPayload) {
+        if (isRecord(fallbackPayload) && (fallbackPayload.httpStatus === 401 || fallbackPayload.code === 'AUTH_REQUIRED')) {
+          invalidateCnipaSessionCache('interactive')
+        }
+        return fallbackPayload
+      }
       return {
         ok: false,
         code: 'TAB_UNAVAILABLE',
@@ -563,7 +620,12 @@ export async function handleCnipaHttpMessage(
         // 单个标签页可能已关闭/休眠，继续尝试下一个可用标签页
       }
     }
-    if (fallbackPayload) return fallbackPayload
+    if (fallbackPayload) {
+      if (isRecord(fallbackPayload) && (fallbackPayload.httpStatus === 401 || fallbackPayload.code === 'AUTH_REQUIRED')) {
+        invalidateCnipaSessionCache('interactive')
+      }
+      return fallbackPayload
+    }
     return {
       ok: false,
       code: 'TAB_UNAVAILABLE',
