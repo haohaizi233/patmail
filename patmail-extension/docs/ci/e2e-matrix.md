@@ -20,9 +20,9 @@ CI 的 `e2e-full` 使用四片 matrix，在独立 runner 上并行，片内仍�
 
 | 组 | 入口 | 场景 | 用途 |
 |---|---|---|---|
-| **smoke** | `pnpm test:e2e:smoke` | extension、limits、workflow-center-v3、workflow-drag-realtime | PR 快速门禁（ci.yml `e2e-smoke`）与 Windows 原生 Smoke（e2e.yml `e2e-windows-smoke`） |
-| **chrome108** | `pnpm test:e2e:chrome108` | extension、limits、workflow-center-v3、qihu360-pdf-compat | Chrome 108 兼容构建 `dist-chrome108` + API 裁剪运行时 E2E（e2e.yml `e2e-chrome108`） |
-| **full** | `pnpm test:e2e:full` | smoke + workspace + download、browser-download、file-pages、download-editor、prewarm-pagination、jihua-upload、billing、browser-download-store、native-stream-lifetime、resume-protocol、docs、workflow-*、law-remarks、qihu360-pdf-compat、workspace-template-v21、dedupe-selection、diy-dedupe、document-export、hague-draft-ui、hague-diagnostics-ui、limit-mail-fallback | main / 手动完整回归（e2e.yml `e2e-full`） |
+| **smoke** | `pnpm test:e2e:smoke` | extension、limits、workflow-center-v3、workflow-drag-realtime、knowledge-ocean-explorer | PR 快速门禁（ci.yml `e2e-smoke`）与 Windows 原生 Smoke（e2e.yml `e2e-windows-smoke`） |
+| **chrome108** | `pnpm test:e2e:chrome108` | extension、limits、workflow-center-v3、qihu360-pdf-compat、knowledge-ocean-explorer、knowledge-ocean-runtime-replay | Chrome 108 兼容构建 `dist-chrome108` + API 裁剪运行时 E2E（e2e.yml `e2e-chrome108`） |
+| **full** | `pnpm test:e2e:full` | smoke + workspace + download、browser-download、file-pages、download-editor、prewarm-pagination、jihua-upload、billing、browser-download-store、native-stream-lifetime、resume-protocol、docs、workflow-*、knowledge-ocean-runtime-replay、law-remarks、qihu360-pdf-compat、workspace-template-v21、dedupe-selection、diy-dedupe、document-export、hague-draft-ui、hague-diagnostics-ui、limit-mail-fallback | main / 手动完整回归（e2e.yml `e2e-full`） |
 | **legacy** | `pnpm test:e2e:legacy` | stream-download、durable-download、stream-bridge-unittest | 旧 Python 桥接下载协议兼容（e2e.yml `e2e-legacy`，需 python） |
 
 单跑：`node scripts/ci/run-e2e.mjs <suite>`；`--bail` 首败即停。产出 `test-results/ci/e2e-<group>.json`。可通过 `--report-name=<name>` 自定义报告名，通过 `--check-id=<id>` 写入版本化步骤证据。

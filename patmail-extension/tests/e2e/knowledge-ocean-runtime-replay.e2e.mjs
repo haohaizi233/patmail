@@ -1,8 +1,8 @@
-// Isolated Playwright browser E2E for PatMail Phase 14.3 Knowledge Ocean Runtime Replay (Stage 1).
+// Isolated Playwright browser E2E for PatMail Phase 14.3 Knowledge Ocean Runtime Replay.
 // Performs REAL local IndexedDB writes into `patmail-telemetry`, reads back via bounded readonly cursors,
-// verifies playback/scrub/jump-to-failure/comparison/exit-restore/account-switch/2D-fallback/empty-state,
-// asserts 0 external/business/telemetry-upload/WAL side effects during replay, and records cold vs warm
-// first-interactive latency plus 500-switch & 20-cycle resource stability.
+// verifies default-OFF gate, toggle-ON, playback/scrub/jump-to-failure/keyboard/Esc/hold-preview/comparison/
+// exit-restore/account-switch/2D-fallback/WebGL-loss/empty-state, asserts 0 forbidden side effects,
+// and records nearest-rank cold/warm/semantic latency + 500-switch & 20-cycle resource stability.
 
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -15,10 +15,22 @@ const isChrome108 = process.env.PATMAIL_BUILD_TARGET === 'chrome108'
 const reportRoot = resultPath(isChrome108 ? 'phase14-3-replay-chrome108' : 'phase14-3-replay')
 mkdirSync(reportRoot, { recursive: true })
 
-function percentile(values, p) {
+function nearestRank(values, p) {
   if (!values.length) return 0
   const s = [...values].sort((a, b) => a - b)
-  return Number(s[Math.min(s.length - 1, Math.floor(s.length * p))].toFixed(2))
+  const idx = Math.max(0, Math.min(s.length - 1, Math.ceil(s.length * p) - 1))
+  return Number(s[idx].toFixed(2))
+}
+
+function stats(values) {
+  if (!values.length) return { p50: 0, p95: 0, max: 0, n: 0 }
+  const s = [...values].sort((a, b) => a - b)
+  return {
+    p50: nearestRank(s, 0.5),
+    p95: nearestRank(s, 0.95),
+    max: Number(s[s.length - 1].toFixed(2)),
+    n: s.length,
+  }
 }
 
 function launchIsolatedBrowser(profileDir) {
@@ -61,13 +73,17 @@ async function seedRealTelemetryDb(page) {
         if (!db.objectStoreNames.contains('installations')) {
           db.createObjectStore('installations', { keyPath: 'id' })
         }
+        if (!db.objectStoreNames.contains('storage_health')) {
+          db.createObjectStore('storage_health', { keyPath: 'id' })
+        }
       }
       openReq.onerror = () => reject(openReq.error)
       openReq.onsuccess = () => {
         const db = openReq.result
-        const tx = db.transaction(['installations', 'events'], 'readwrite')
+        const tx = db.transaction(['installations', 'events', 'storage_health'], 'readwrite')
         const instStore = tx.objectStore('installations')
         const evStore = tx.objectStore('events')
+        const healthStore = tx.objectStore('storage_health')
         instStore.put({
           id: 'singleton',
           installationId: 'term-primary-01',
@@ -77,10 +93,18 @@ async function seedRealTelemetryDb(page) {
           lastOrgSwitchAtMs: 0,
           actorEpoch: 1,
           createdAtMs: Date.now() - 10000,
-          nextSequence: 20,
+          nextSequence: 25,
           extensionVersion: '2.14.3',
           compatibilityTarget: 'chrome114+',
           enrolled: true,
+        })
+        healthStore.put({
+          id: 'singleton',
+          dbVersion: 3,
+          dataGapDetected: false,
+          droppedDebugCount: 0,
+          droppedCriticalCount: 0,
+          updatedAtMs: Date.now(),
         })
 
         const actorA = { subjectRef: 'subj-e2e-a', bindingVersion: 1, sourceSystemId: 'easy', attributionState: 'resolved' }
@@ -156,8 +180,14 @@ async function seedRealTelemetryDb(page) {
           outcome: { status: 'failed', errorCategory: 'AUTHENTICATION' },
         })
 
+        // Cross-terminal event with SAME account and SAME runId (MUST remain separate!)
+        putEv(9, 'e2e-t2-1', 'term-secondary-02', actorA, 'publicationIntake', 'run-pub-fail-retry', 'workflow.started', {
+          occurredAt: '2026-12-31T05:59:00.000Z',
+          outcome: { status: 'started' },
+        })
+
         // Incomplete run on Hague (missing terminal -> MUST show 记录不完整)
-        putEv(9, 'e2e-h-1', 'term-primary-01', actorA, 'hague', 'run-hague-incomplete', 'workflow.started', {
+        putEv(10, 'e2e-h-1', 'term-primary-01', actorA, 'hague', 'run-hague-incomplete', 'workflow.started', {
           outcome: { status: 'started' },
         })
 
@@ -192,14 +222,20 @@ async function main() {
     // Seed real local IndexedDB events
     await seedRealTelemetryDb(page)
 
-    // Cold enter explorer (measure strictly until first interactive frame, NO fixed waitForTimeout)
+    // Cold enter explorer (measure strictly until first interactive frame, NO fixed wait)
     const coldT0 = performance.now()
     await page.click('[data-testid="workflow-ocean-explore-btn"]')
     await page.waitForSelector('[data-testid="ko-wf-publicationIntake"]', { timeout: 15_000 })
     const coldEnterMs = Number((performance.now() - coldT0).toFixed(2))
 
-    // Configure reader identity snapshot to actorA (real IDB store used!)
+    // Verify DEFAULT-OFF: replay button must NOT be rendered before explicit opt-in
+    await page.click('[data-testid="ko-pin-publicationIntake"]')
+    assert.equal(await page.locator('[data-testid="ko-enter-replay"]').count(), 0, 'Replay must be OFF by default')
+
+    // Enable replay flag and configure authorized reader identity (real IDB store used!)
     await page.evaluate(() => {
+      localStorage.setItem('patmail.knowledgeOcean.runtimeReplay.enabled', '1')
+      window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.refreshReplayEnabled()
       window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.configureReplayReaderForTest({
         getOrganizationId: () => 'org-e2e',
         getIdentitySnapshot: () => ({
@@ -216,45 +252,78 @@ async function main() {
 
     inReplayPhase = true
 
-    // Pin publicationIntake and enter runtime replay
-    await page.click('[data-testid="ko-pin-publicationIntake"]')
     await page.waitForSelector('[data-testid="ko-enter-replay"]', { timeout: 5_000 })
     await page.click('[data-testid="ko-enter-replay"]')
     await page.waitForSelector('[data-testid="ko-replay-bar"]', { timeout: 5_000 })
-    await page.waitForSelector('[data-testid="ko-replay-run-select"] option', { state: 'attached', timeout: 5_000 })
+    await page.waitForSelector('[data-testid="ko-sidebar-replay-runs"]', { timeout: 5_000 })
     await page.waitForFunction(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState().firstFailureStepIndex >= 0, undefined, { timeout: 5_000 })
 
-    // Confirm cross-account event was NOT leaked
+    // Confirm cross-account event was NOT leaked AND cross-terminal run remained separate (3 runs total!)
     const initialReplay = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState())
     assert.equal(initialReplay.active, true)
-    assert.equal(initialReplay.runCount, 2, `Expected 2 authorized runs for publicationIntake, got ${initialReplay.runCount}`)
+    assert.equal(initialReplay.runCount, 3, `Expected 3 authorized runs (2 primary + 1 secondary terminal), got ${initialReplay.runCount}`)
     assert.equal(initialReplay.firstFailureStepIndex, 1, 'Expected failure at step index 1')
 
-    // Jump to first failure & verify sanitized runtime evidence + code basis
+    // Jump to first failure & verify sanitized runtime evidence + code basis separated
     await page.click('[data-testid="ko-replay-jump-failure"]')
     const stepText = await page.locator('[data-testid="ko-replay-current-step"]').innerText()
-    assert.ok(stepText.includes('TIMEOUT'), `Expected sanitized TIMEOUT errorCategory in step bar, got ${stepText}`)
+    assert.ok(stepText.includes('TIMEOUT'), `Expected sanitized TIMEOUT errorCategory, got ${stepText}`)
     assert.ok(stepText.includes('失败'), 'Expected explicit 失败 text')
 
-    // Speed change + scrubber + play/pause toggle
-    await page.selectOption('[data-testid="ko-replay-speed"]', '2')
-    await page.click('[data-testid="ko-replay-next"]')
-    const counterText = await page.locator('[data-testid="ko-replay-counter"]').innerText()
-    assert.ok(counterText.startsWith('3 / '), `Expected step 3 after next, got ${counterText}`)
+    // 1366x768 layout sanity: replay bar must not cover topbar or exit button
+    const barBox = await page.locator('[data-testid="ko-replay-bar"]').boundingBox()
+    const exitBox = await page.locator('[data-testid="ko-replay-exit"]').boundingBox()
+    assert.ok(barBox && exitBox && barBox.y + barBox.height <= 768, 'Replay bar must fit cleanly inside 1366x768')
+    assert.ok(exitBox.y >= barBox.y && exitBox.y + exitBox.height <= barBox.y + barBox.height, 'Exit button must stay visible inside replay bar')
+
+    // Keyboard shortcuts: ArrowRight advances step; ignored inside search input
+    await page.keyboard.press('ArrowRight')
+    let counterText = await page.locator('[data-testid="ko-replay-counter"]').innerText()
+    assert.ok(counterText.startsWith('3 / '), `Expected step 3 after ArrowRight, got ${counterText}`)
+    await page.focus('[data-testid="ko-explorer-search"]')
+    await page.keyboard.press('ArrowLeft')
+    counterText = await page.locator('[data-testid="ko-replay-counter"]').innerText()
+    assert.ok(counterText.startsWith('3 / '), `ArrowLeft inside input must NOT change step, got ${counterText}`)
+    await page.click('[data-testid="ko-replay-bar"]')
+
+    // Hold preview during replay yields and restores exact current frame on release
+    await page.evaluate(() => {
+      window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.holdWorkflow('workflow:hague')
+      window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.releaseHold()
+    })
+    assert.equal(await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState().stepIndex), 2)
+
+    // Measure pure semantic replay interactions (scrub/next/prev/jump-failure)
+    const semanticLatencies = []
+    for (let i = 0; i < 12; i += 1) {
+      const t0 = performance.now()
+      await page.click(i % 2 === 0 ? '[data-testid="ko-replay-prev"]' : '[data-testid="ko-replay-next"]')
+      semanticLatencies.push(Number((performance.now() - t0).toFixed(2)))
+    }
 
     // Run comparison against older run
     const compareVal = await page.evaluate(() => {
       const sel = document.querySelector('[data-testid="ko-replay-compare-select"]')
-      return sel && sel.options.length > 1 ? sel.options[1].value : ''
+      if (!sel) return ''
+      for (const opt of sel.options) {
+        if (opt.value.startsWith('run-pub-old-ok')) return opt.value
+      }
+      return sel.options.length > 1 ? sel.options[1].value : ''
     })
     assert.ok(compareVal, 'Expected older run in compare selector')
     await page.selectOption('[data-testid="ko-replay-compare-select"]', compareVal)
     await page.waitForSelector('[data-testid="ko-replay-comparison-panel"]', { timeout: 5_000 })
     const cmpText = await page.locator('[data-testid="ko-replay-comparison-panel"]').innerText()
     assert.ok(cmpText.includes('2.14.2'), 'Comparison must show older version 2.14.2')
-    assert.ok(cmpText.includes('不推断版本差异导致故障'), 'Comparison must include non-causation disclaimer')
+    assert.ok(cmpText.includes('仅 A 观测到'), 'Comparison must show step-aligned onlyInBase section')
+    assert.ok(cmpText.includes('不据两次样本推断版本回归'), 'Comparison must include non-causation disclaimer')
 
-    // Canvas 2D fallback retains replay bar & controls
+    // Switching compare back preserves cursor
+    const stepBeforeUncompare = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState().stepIndex)
+    await page.selectOption('[data-testid="ko-replay-compare-select"]', '')
+    assert.equal(await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState().stepIndex), stepBeforeUncompare)
+
+    // Canvas 2D fallback retains replay bar & controls; WebGL recovery restores 3D cleanly
     await page.selectOption('[data-testid="ko-quality-select"]', 'fallback')
     await page.waitForSelector('[data-testid="ko-fallback-2d"]', { timeout: 5_000 })
     assert.equal(await page.locator('[data-testid="ko-replay-bar"]').isVisible(), true)
@@ -280,6 +349,13 @@ async function main() {
     await page.waitForSelector('[data-testid="ko-replay-auth-error"]', { timeout: 5_000 })
     await page.click('[data-testid="ko-replay-exit"]')
 
+    // Disable replay flag removes ONLY runtime layer
+    await page.evaluate(() => {
+      localStorage.removeItem('patmail.knowledgeOcean.runtimeReplay.enabled')
+      window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.refreshReplayEnabled()
+    })
+    assert.equal(await page.locator('[data-testid="ko-enter-replay"]').count(), 0)
+
     // 500 rapid focus switches -> 0 layout solves, flat trackedResources
     const before500 = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
     await page.evaluate(() => {
@@ -293,7 +369,7 @@ async function main() {
     assert.equal(after500.layoutSolveCount, 0)
     assert.ok(after500.trackedResources <= before500.trackedResources + 2)
 
-    // 20 warm re-enter/exit cycles (measured strictly to first interactive selector, NO fixed wait)
+    // 20 warm re-enter/exit cycles
     const warmReenterMs = []
     await page.click('[data-testid="ko-back-workbench"]')
     await page.waitForSelector('[data-testid="workflow-ocean-explore-btn"]', { timeout: 10_000 })
@@ -308,15 +384,17 @@ async function main() {
 
     assert.equal(forbiddenRequests.length, 0, `Forbidden requests during replay: ${forbiddenRequests.join(', ')}`)
 
+    const warmStats = stats(warmReenterMs)
+    const semStats = stats(semanticLatencies)
     writeFileSync(
       path.join(reportRoot, 'e2e-metrics.json'),
       JSON.stringify(
         {
           target: isChrome108 ? 'chrome108' : 'default',
+          percentileMethod: 'nearest-rank: ceil(n*p)-1',
           coldEnterMs,
-          warmReenterP50Ms: percentile(warmReenterMs, 0.5),
-          warmReenterP95Ms: percentile(warmReenterMs, 0.95),
-          warmReenterSamples: warmReenterMs.length,
+          warmReenter: warmStats,
+          semanticReplayInteraction: semStats,
           trackedResourcesBefore500: before500.trackedResources,
           trackedResourcesAfter500: after500.trackedResources,
           layoutSolveCountAfter500: after500.layoutSolveCount,
@@ -330,7 +408,7 @@ async function main() {
 
     console.log(
       `KNOWLEDGE_OCEAN_REPLAY_E2E_OK target=${isChrome108 ? 'chrome108' : 'default'} ` +
-        `coldEnterMs=${coldEnterMs} warmP50Ms=${percentile(warmReenterMs, 0.5)} warmP95Ms=${percentile(warmReenterMs, 0.95)} forbidden=0`,
+        `coldEnterMs=${coldEnterMs} warmP50=${warmStats.p50} warmP95=${warmStats.p95} warmMax=${warmStats.max} semP95=${semStats.p95} forbidden=0`,
     )
   } finally {
     await context.close()

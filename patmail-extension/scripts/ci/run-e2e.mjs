@@ -86,7 +86,14 @@ const SUITES = {
 }
 const GROUPS = {
   smoke: ['extension', 'limits', 'workflow-center-v3', 'workflow-drag-realtime', 'knowledge-ocean-explorer'],
-  chrome108: ['extension', 'limits', 'workflow-center-v3', 'qihu360-pdf-compat', 'knowledge-ocean-explorer'],
+  chrome108: [
+    'extension',
+    'limits',
+    'workflow-center-v3',
+    'qihu360-pdf-compat',
+    'knowledge-ocean-explorer',
+    'knowledge-ocean-runtime-replay',
+  ],
   full: [
     'extension',
     'limits',
@@ -106,6 +113,7 @@ const GROUPS = {
     'workflow-scroll',
     'workflow-ocean',
     'knowledge-ocean-explorer',
+    'knowledge-ocean-runtime-replay',
     'workflow-center-v3',
     'workflow-drag-realtime',
     'workflow-nav-flicker',

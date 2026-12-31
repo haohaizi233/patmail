@@ -149,15 +149,6 @@ function classifyPhaseKind(ev) {
   if (t === 'step.skipped' || t === 'wal.not_sent' || t === 'business.item.skipped' || outcomeStatus === 'skipped') {
     return 'skipped'
   }
-  if (
-    t === 'wal.pending_verification' ||
-    t === 'business.item.pending' ||
-    t === 'business.item.unknown' ||
-    outcomeStatus === 'waiting_for_confirmation' ||
-    outcomeStatus === 'unknown'
-  ) {
-    return 'pending'
-  }
   if (t === 'wal.intent.persisted') return 'intent_persisted'
   if (t === 'wal.request.dispatched' || t === 'api.request.started' || t === 'agent.request.started') {
     return 'dispatched'
@@ -173,6 +164,15 @@ function classifyPhaseKind(ev) {
     t === 'file.parse.completed'
   ) {
     return 'receipt_received'
+  }
+  if (
+    t === 'wal.pending_verification' ||
+    t === 'business.item.pending' ||
+    t === 'business.item.unknown' ||
+    outcomeStatus === 'waiting_for_confirmation' ||
+    outcomeStatus === 'unknown'
+  ) {
+    return 'pending'
   }
   if (t === 'step.started' || t === 'file.parse.started' || t === 'download.started') {
     return 'step_start'
@@ -735,10 +735,10 @@ function mapSingleStep(step, workflowId, workflowNodeId, graphIndex) {
     const rawPath = attrs.apiPath ? String(attrs.apiPath).trim() : ''
     const pathTemplate = normalizePathTemplate(rawPath)
     const action = attrs.apiAction ? String(attrs.apiAction).trim() : ''
-    const explicitSys = normalizeSystemId(attrs.targetSystem ?? attrs.systemId ?? attrs.sourceSystemId)
+    const explicitSys = normalizeSystemId(attrs.targetSystem ?? attrs.systemId)
     const hostSys = attrs.apiHost ? classifySystemFromHost(String(attrs.apiHost)) : null
     const systemConflict = Boolean(explicitSys && hostSys && explicitSys !== hostSys)
-    const resolvedSys = explicitSys ?? hostSys
+    const resolvedSys = explicitSys ?? hostSys ?? normalizeSystemId(attrs.sourceSystemId)
 
     if (!systemConflict && method && pathTemplate && resolvedSys) {
       const candidates = ownedHttpNodes.filter(n => {

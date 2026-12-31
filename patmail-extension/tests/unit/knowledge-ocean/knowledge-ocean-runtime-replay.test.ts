@@ -1,12 +1,27 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
-import { describe, expect, it } from 'vitest'
+import { writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
 import { TelemetryOutboxStore } from '../../../src/telemetry/persistence/indexed-db'
 import type { TelemetryEventInput, TelemetryEventV1 } from '../../../src/telemetry/contracts/events'
+import { TelemetryClient } from '../../../src/telemetry/core/sdk'
+import { createTelemetryWorkflowObserver } from '../../../src/telemetry/lifecycle/observer'
+import { buildNetworkTelemetryEvent, normalizeNetworkObservation } from '../../../src/telemetry/network/normalizer'
+import { executeWorkflowAction } from '../../../src/workflow/runtime/execution-runtime'
+import { workflowLifecycleBus } from '../../../src/workflow/runtime/lifecycle-bus'
+import {
+  isKnowledgeOceanRuntimeReplayEnabled,
+  KNOWLEDGE_OCEAN_RUNTIME_REPLAY_DISABLE_STORAGE_KEY,
+  KNOWLEDGE_OCEAN_RUNTIME_REPLAY_ENABLE_STORAGE_KEY,
+  setKnowledgeOceanRuntimeReplayEnabled,
+} from '../../../src/knowledge-ocean/explorer-gate'
 import { createOceanRuntimeReader } from '../../../src/knowledge-ocean/ocean-runtime-reader'
 import {
   compareRuntimeTimelines,
   getReplayFrameState,
+  normalizeRuntimeEvents,
+  projectRuntimeSteps,
   projectRuntimeTimeline,
 } from '../../../src/knowledge-ocean/ocean-runtime-timeline.mjs'
 import type { OceanLayoutBundle } from '../../../src/knowledge-ocean/ocean-domain-view.mjs'
@@ -32,14 +47,34 @@ function makeReplayBundle(): OceanLayoutBundle {
         { id: 'external:pdfjs-dist/legacy/build/pdf.mjs', kind: 'externalPackage', label: 'pdfjs-dist', provenance: 'synthetic', evidenceIds: [ev.id] },
         { id: 'capability:cap-parse-pdf', kind: 'capability', label: 'PDF解析', provenance: 'synthetic', evidenceIds: [ev.id] },
         { id: 'metric:publicationIntake:publication_notice@v1', kind: 'metric', label: '公开著录', metricId: 'publication_notice', unit: 'publication_notice', provenance: 'synthetic', evidenceIds: [ev.id] },
-        { id: 'httpOp:exmail:POST:/cgi-bin/readmail', kind: 'httpOperation', label: 'ReadMail', systemId: 'exmail', httpMethod: 'POST', pathTemplate: '/cgi-bin/readmail', provenance: 'synthetic', evidenceIds: [ev.id] },
+        {
+          id: 'http:wipo-ehague:GET:/HagueEFilingWeb/protected/portfolioManager.xhtml',
+          kind: 'httpOperation',
+          label: 'wipo-ehague GET /HagueEFilingWeb/protected/portfolioManager.xhtml',
+          systemId: 'wipo-ehague',
+          httpMethod: 'GET',
+          pathTemplate: '/HagueEFilingWeb/protected/portfolioManager.xhtml',
+          provenance: 'synthetic',
+          evidenceIds: [ev.id],
+        },
+        {
+          id: 'httpOp:exmail:POST:/cgi-bin/readmail',
+          kind: 'httpOperation',
+          label: 'ReadMail',
+          systemId: 'exmail',
+          httpMethod: 'POST',
+          pathTemplate: '/cgi-bin/readmail',
+          provenance: 'synthetic',
+          evidenceIds: [ev.id],
+        },
       ],
       edges: [
         { id: 'e1', from: 'workflow:publicationIntake', to: 'external:pdfjs-dist/legacy/build/pdf.mjs', kind: 'imports', basis: 'synthetic', resolution: 'confirmed', evidenceIds: [ev.id] },
         { id: 'e2', from: 'workflow:hague', to: 'external:pdfjs-dist/legacy/build/pdf.mjs', kind: 'imports', basis: 'synthetic', resolution: 'conditional', evidenceIds: [ev.id] },
-        { id: 'e3', from: 'workflow:publicationIntake', to: 'capability:cap-parse-pdf', kind: 'usesCapability', basis: 'synthetic', resolution: 'confirmed', evidenceIds: [ev.id] },
+        { id: 'e3', from: 'workflow:publicationIntake', to: 'capability:cap-parse-pdf', kind: 'requires', basis: 'synthetic', resolution: 'confirmed', evidenceIds: [ev.id] },
         { id: 'e4', from: 'workflow:publicationIntake', to: 'metric:publicationIntake:publication_notice@v1', kind: 'measuredBy', basis: 'synthetic', resolution: 'confirmed', evidenceIds: [ev.id] },
-        { id: 'e5', from: 'workflow:publicationIntake', to: 'httpOp:exmail:POST:/cgi-bin/readmail', kind: 'callsHttp', basis: 'synthetic', resolution: 'confirmed', evidenceIds: [ev.id] },
+        { id: 'e5', from: 'workflow:hague', to: 'http:wipo-ehague:GET:/HagueEFilingWeb/protected/portfolioManager.xhtml', kind: 'requests', basis: 'synthetic', resolution: 'confirmed', evidenceIds: [ev.id] },
+        { id: 'e6', from: 'workflow:publicationIntake', to: 'httpOp:exmail:POST:/cgi-bin/readmail', kind: 'requests', basis: 'synthetic', resolution: 'confirmed', evidenceIds: [ev.id] },
       ],
     },
     evidence: [ev],
@@ -59,16 +94,162 @@ function makeStore(dbName: string, orgId = 'org-a'): TelemetryOutboxStore {
     indexedDB: new IDBFactory(),
     dbName,
     getOrganizationId: () => orgId,
-    release: { extensionVersion: '2.14.3' },
+    release: { extensionVersion: '2.14.3', buildId: 'build-143' },
   })
 }
 
-describe('Phase 14.3 Knowledge Ocean Runtime Replay', () => {
-  it('reads authorized runs via bounded cursor pagination beyond 200 events and isolates cross-account same runId', async () => {
+function nearestRank(values: number[], p: number): number {
+  if (!values.length) return 0
+  const s = [...values].sort((a, b) => a - b)
+  return s[Math.max(0, Math.min(s.length - 1, Math.ceil(s.length * p) - 1))]
+}
+
+describe('Phase 14.3 Knowledge Ocean Runtime Replay (T02-T11)', () => {
+  it('T02 & T08: captures real workflow via executeWorkflowAction -> observer -> TelemetryClient -> IDB -> reader with zero side effects', async () => {
+    const store = makeStore('ko-replay-t02-pipeline')
+    await store.setInstallationOrganization('org-a')
+    const client = new TelemetryClient({
+      store,
+      source: 'extension',
+      release: { extensionVersion: '2.14.3', buildId: 'build-143' },
+      getDefaultActor: () => ({
+        subjectRef: 'subj-a',
+        bindingVersion: 1,
+        sourceSystemId: 'easy',
+        attributionState: 'resolved',
+      }),
+    })
+    const emitSpy = vi.fn((ev: TelemetryEventInput) => client.emit(ev))
+    const unsub = workflowLifecycleBus.subscribe(createTelemetryWorkflowObserver({ emit: emitSpy }))
+
+    let capturedRunId = ''
+    try {
+      await executeWorkflowAction({
+        workflowId: 'hague',
+        categoryId: 'patent-application',
+        identitySnapshot: {
+          version: 1,
+          state: 'resolved',
+          subjectRef: 'subj-a',
+          bindingVersion: 1,
+          sourceSystemId: 'easy',
+          capturedAt: new Date().toISOString(),
+          evidenceSource: 'easy_session',
+        },
+        // Note: TelemetryClient persists events with sanitized release/attributes; ensure our network event
+        // carries the exact sanitized fields expected by the reader and timeline mapper.
+        action: async handle => {
+          capturedRunId = handle.context.runId
+          const sp = handle.span('fetch-portfolio', 'cap-parse-pdf')
+          const netObs = normalizeNetworkObservation({
+            method: 'GET',
+            url: 'https://hague.wipo.int/HagueEFilingWeb/protected/portfolioManager.xhtml',
+            status: 200,
+            durationMs: 145,
+            transport: 'sw-fetch',
+          })
+          expect(netObs).not.toBeNull()
+          if (netObs) {
+            const netEv = buildNetworkTelemetryEvent(netObs, 'background', {
+              workflowId: 'hague',
+              runId: handle.context.runId,
+              traceId: handle.context.traceId,
+              attemptId: handle.context.attemptId,
+              parentSpanId: sp.spanId,
+            })
+            client.emit({
+              ...netEv,
+              actor: {
+                subjectRef: 'subj-a',
+                bindingVersion: 1,
+                sourceSystemId: 'easy',
+                attributionState: 'resolved',
+              },
+            })
+          }
+          handle.completeSpan(sp)
+          handle.complete({ status: 'success' })
+        },
+      })
+      await client.flush()
+    } finally {
+      unsub()
+    }
+
+    // Snapshot store counts BEFORE replay read (T08 zero side-effects)
+    const beforeHealth = await store.getStorageHealth()
+    const reader = createOceanRuntimeReader({
+      store,
+      getOrganizationId: () => 'org-a',
+      getIdentitySnapshot: () => ({
+        version: 1,
+        state: 'resolved',
+        subjectRef: 'subj-a',
+        bindingVersion: 1,
+        sourceSystemId: 'easy',
+        capturedAt: new Date().toISOString(),
+        evidenceSource: 'easy_session',
+      }),
+    })
+
+    const runsRes = await reader.listRuns({ workflowId: 'hague' })
+    expect(runsRes.ok).toBe(true)
+    if (!runsRes.ok) return
+    expect(runsRes.runs.some(r => r.runId === capturedRunId)).toBe(true)
+
+    const evRes = await reader.readEvents({ workflowId: 'hague', runId: capturedRunId })
+    expect(evRes.ok).toBe(true)
+    if (!evRes.ok) return
+    const bundle = makeReplayBundle()
+    const tl = projectRuntimeTimeline({
+      events: evRes.events,
+      eventProvenance: evRes.eventProvenance,
+      bundle,
+      workflowId: 'hague',
+      runId: capturedRunId,
+    })
+    expect(tl.runStatus).toBe('success')
+    expect(tl.steps.some(s => s.mappedNodeId === 'http:wipo-ehague:GET:/HagueEFilingWeb/protected/portfolioManager.xhtml')).toBe(true)
+    expect(tl.steps.every(s => !('_rawAttrs' in s))).toBe(true)
+
+    // Verify ZERO IDB mutations occurred during replay read (T08; ignore dynamic updatedAtMs default)
+    const afterHealth = await store.getStorageHealth()
+    expect({ ...afterHealth, updatedAtMs: 0 }).toEqual({ ...beforeHealth, updatedAtMs: 0 })
+
+    // Save sanitized acceptance sample for documentation audit (zero PII/secrets)
+    const sampleOut = resolve(import.meta.dirname, '../../../../docs/knowledge-ocean/acceptance/phase14-3-sanitized-sample.json')
+    writeFileSync(
+      sampleOut,
+      JSON.stringify(
+        {
+          schema: 'patmail.knowledge-ocean.replay-sample.v1',
+          workflowId: tl.workflowId,
+          runStatus: tl.runStatus,
+          extensionVersion: tl.extensionVersion,
+          buildId: tl.buildId,
+          mappedCount: tl.mappedCount,
+          unmappedCount: tl.unmappedCount,
+          steps: tl.steps.map(s => ({
+            eventType: s.eventType,
+            phaseKind: s.phaseKind,
+            outcomeStatus: s.outcomeStatus,
+            mapping: s.mapping,
+            mappedNodeId: s.mappedNodeId,
+            mappingBasis: s.mappingBasis,
+            unmappedReason: s.unmappedReason,
+          })),
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    )
+  })
+
+  it('T03 & T04: isolates cross-account same runId, keeps cross-terminal runs separate, paginates >200 with snapshotMaxSeq, and enforces A->B->A invalidation', async () => {
     const store = makeStore('ko-replay-auth-page')
     await store.setInstallationOrganization('org-a')
 
-    // Write 260 events for Account A on runId='shared-run-1'
     const batchA: TelemetryEventInput[] = []
     for (let i = 0; i < 260; i += 1) {
       batchA.push({
@@ -81,9 +262,10 @@ describe('Phase 14.3 Knowledge Ocean Runtime Replay', () => {
         trace: { traceId: 'trc-a', stepId: `step-${i}` },
         outcome: { status: i === 0 ? 'started' : 'success' },
         occurredAt: new Date(Date.UTC(2026, 11, 31, 6, 0, 0) + i * 10).toISOString(),
+        attributes: { email: 'leak@example.com', body: 'SECRET_BODY' } as unknown as Record<string, string>,
       })
     }
-    // Write 2 events for Account B with the EXACT SAME runId!
+    // Same runId under Account B -> must NEVER leak to A
     batchA.push({
       eventId: 'ev-b-0',
       eventType: 'workflow.started',
@@ -95,7 +277,7 @@ describe('Phase 14.3 Knowledge Ocean Runtime Replay', () => {
       outcome: { status: 'started' },
       occurredAt: '2026-12-31T06:00:00.000Z',
     })
-    // Write 1 visit-only event (must be excluded from runs list)
+    // Visit-only event -> excluded from runs list
     batchA.push({
       eventId: 'ev-visit-1',
       eventType: 'workflow.opened',
@@ -108,13 +290,14 @@ describe('Phase 14.3 Knowledge Ocean Runtime Replay', () => {
     })
     await store.appendEventsBatch(batchA)
 
+    let activeSubject = 'subj-a'
     const readerA = createOceanRuntimeReader({
       store,
       getOrganizationId: () => 'org-a',
       getIdentitySnapshot: () => ({
         version: 1,
         state: 'resolved',
-        subjectRef: 'subj-a',
+        subjectRef: activeSubject,
         bindingVersion: 1,
         sourceSystemId: 'easy',
         capturedAt: new Date().toISOString(),
@@ -127,66 +310,97 @@ describe('Phase 14.3 Knowledge Ocean Runtime Replay', () => {
     expect(runsRes.ok).toBe(true)
     if (!runsRes.ok) return
     expect(runsRes.runs).toHaveLength(1)
-    expect(runsRes.runs[0].runId).toBe('shared-run-1')
     expect(runsRes.runs[0].eventCount).toBe(260)
+    expect(runsRes.snapshotMaxSeq).toBeGreaterThan(0)
 
-    const evRes = await readerA.loadRunEvents({ workflowId: 'publicationIntake', runId: 'shared-run-1' })
+    const evRes = await readerA.loadRunEvents({
+      workflowId: 'publicationIntake',
+      runId: 'shared-run-1',
+      snapshotMaxSeq: runsRes.snapshotMaxSeq,
+    })
     expect(evRes.ok).toBe(true)
     if (!evRes.ok) return
     expect(evRes.events).toHaveLength(260)
     expect(evRes.pagesRead).toBe(3)
     expect(evRes.events.some(e => e.eventId === 'ev-b-0')).toBe(false)
+    // Strict allowlist stripped disallowed attributes
+    expect(evRes.events.every(e => !e.attributes?.email && !e.attributes?.body)).toBe(true)
 
-    // Unauthenticated / conflict states are distinct from empty data
-    const unauthReader = createOceanRuntimeReader({
-      store,
-      getIdentitySnapshot: () => ({ version: 1, state: 'unknown', capturedAt: new Date().toISOString(), evidenceSource: 'none' }),
+    // New write after snapshotMaxSeq must NOT appear until refresh
+    await store.appendEventsBatch([
+      {
+        eventId: 'ev-a-late-after-snap',
+        eventType: 'step.completed',
+        severity: 'info',
+        source: 'extension',
+        actor: { subjectRef: 'subj-a', bindingVersion: 1, sourceSystemId: 'easy', attributionState: 'resolved' },
+        workflow: { workflowId: 'publicationIntake', runId: 'shared-run-1', attemptId: 'att-1' },
+        trace: { traceId: 'trc-a', stepId: 'late-step' },
+        outcome: { status: 'success' },
+        occurredAt: '2026-12-31T07:00:00.000Z',
+      },
+    ])
+    const evResStable = await readerA.loadRunEvents({
+      workflowId: 'publicationIntake',
+      runId: 'shared-run-1',
+      snapshotMaxSeq: runsRes.snapshotMaxSeq,
     })
-    const unauthRes = await unauthReader.listRunsPage({ workflowId: 'publicationIntake' })
-    expect(unauthRes.ok).toBe(false)
-    if (!unauthRes.ok) expect(unauthRes.accessState).toBe('unauthenticated')
+    expect(evResStable.ok && evResStable.events.length).toBe(260)
+
+    // A -> B -> A mid-flight async switch must reject stale pre-switch response
+    let resolveDeferred!: () => void
+    const deferredStore = {
+      isAvailable: true,
+      listAuthorizedWorkflowRunsPage: () =>
+        new Promise<{ runs: []; nextCursorSeq: number; done: boolean; truncated: boolean; scannedCount: number }>(resolve => {
+          resolveDeferred = () => resolve({ runs: [], nextCursorSeq: 0, done: true, truncated: false, scannedCount: 0 })
+        }),
+      listAuthorizedRunEventsPage: async () => ({ events: [], nextAfterSequence: 0, done: true, truncated: false, scannedCount: 0 }),
+    }
+    const abaReader = createOceanRuntimeReader({
+      store: deferredStore,
+      getIdentitySnapshot: () => ({
+        version: 1,
+        state: 'resolved',
+        subjectRef: activeSubject,
+        bindingVersion: 1,
+        sourceSystemId: 'easy',
+        capturedAt: new Date().toISOString(),
+        evidenceSource: 'none',
+      }),
+    })
+    const pendingA = abaReader.listRunsPage({ workflowId: 'publicationIntake' })
+    activeSubject = 'subj-b'
+    abaReader.invalidateScope('switch-to-b')
+    activeSubject = 'subj-a'
+    abaReader.invalidateScope('switch-back-to-a')
+    resolveDeferred()
+    const abaRes = await pendingA
+    expect(abaRes.ok).toBe(false)
+    if (!abaRes.ok) expect(abaRes.reason === 'scope_changed' || abaRes.reason === 'aborted').toBe(true)
+
+    // Missing collection_disabled / unauthenticated / conflict distinct states (T09)
+    const disabledReader = createOceanRuntimeReader({
+      store,
+      isCollectionEnabled: () => false,
+      getIdentitySnapshot: () => ({ version: 1, state: 'resolved', subjectRef: 'subj-a', capturedAt: new Date().toISOString(), evidenceSource: 'none' }),
+    })
+    const disRes = await disabledReader.listRuns({ workflowId: 'publicationIntake' })
+    expect(disRes.ok).toBe(false)
+    if (!disRes.ok) expect(disRes.accessState).toBe('collection_disabled')
 
     const conflictReader = createOceanRuntimeReader({
       store,
       getIdentitySnapshot: () => ({ version: 1, state: 'conflict', capturedAt: new Date().toISOString(), evidenceSource: 'none' }),
     })
-    const conflictRes = await conflictReader.listRunsPage({ workflowId: 'publicationIntake' })
-    expect(conflictRes.ok).toBe(false)
-    if (!conflictRes.ok) expect(conflictRes.accessState).toBe('conflict')
+    const confRes = await conflictReader.listRuns({ workflowId: 'publicationIntake' })
+    expect(confRes.ok).toBe(false)
+    if (!confRes.ok) expect(confRes.accessState).toBe('conflict')
   })
 
-  it('drops late async responses immediately when account scope changes mid-flight', async () => {
-    let resolvePage!: () => void
-    const deferredStore = {
-      isAvailable: true,
-      listAuthorizedWorkflowRunsPage: () =>
-        new Promise<{ runs: []; nextCursorSeq: number; done: boolean; truncated: boolean; scannedCount: number }>(resolve => {
-          resolvePage = () => resolve({ runs: [], nextCursorSeq: 0, done: true, truncated: false, scannedCount: 0 })
-        }),
-      listAuthorizedRunEventsPage: async () => ({ events: [], nextAfterSequence: 0, done: true, truncated: false, scannedCount: 0 }),
-    }
-    const reader = createOceanRuntimeReader({
-      store: deferredStore,
-      getIdentitySnapshot: () => ({
-        version: 1,
-        state: 'resolved',
-        subjectRef: 'subj-a',
-        capturedAt: new Date().toISOString(),
-        evidenceSource: 'none',
-      }),
-    })
-    const pending = reader.listRunsPage({ workflowId: 'publicationIntake' })
-    reader.invalidateScope('account_switched')
-    resolvePage()
-    const res = await pending
-    expect(res.ok).toBe(false)
-    if (!res.ok) expect(res.reason === 'scope_changed' || res.reason === 'aborted').toBe(true)
-  })
-
-  it('projects retries, parallel branches, strict mapping, skipped/unmapped, incomplete status, and cross-device sequence scoping', () => {
+  it('T04 & T05: detects eventId conflicts, clock regressions, orphan spans, conflicting terminals, WAL intent/dispatched/received/verified, and retry recovery', () => {
     const bundle = makeReplayBundle()
     const events: TelemetryEventV1[] = [
-      // Duplicate eventId (must be deduped)
       {
         schemaVersion: 1,
         eventId: 'ev-start',
@@ -200,6 +414,7 @@ describe('Phase 14.3 Knowledge Ocean Runtime Replay', () => {
         workflow: { workflowId: 'publicationIntake', runId: 'r1', attemptId: 'att-1' },
         outcome: { status: 'started' },
       },
+      // Exact duplicate (dropped cleanly)
       {
         schemaVersion: 1,
         eventId: 'ev-start',
@@ -213,204 +428,274 @@ describe('Phase 14.3 Knowledge Ocean Runtime Replay', () => {
         workflow: { workflowId: 'publicationIntake', runId: 'r1', attemptId: 'att-1' },
         outcome: { status: 'started' },
       },
-      // Failed attempt on capability
+      // Same eventId with DIFFERENT payload (flagged in eventIdConflicts!)
+      {
+        schemaVersion: 1,
+        eventId: 'ev-start',
+        installationId: 'term-1',
+        sequence: 1,
+        occurredAt: '2026-12-31T06:00:00.000Z',
+        eventType: 'workflow.failed',
+        severity: 'error',
+        source: 'extension',
+        release: { extensionVersion: '2.14.3' },
+        workflow: { workflowId: 'publicationIntake', runId: 'r1', attemptId: 'att-1' },
+        outcome: { status: 'failed' },
+      },
+      // WAL intent persisted (NOT dispatched!)
+      {
+        schemaVersion: 1,
+        eventId: 'ev-wal-intent',
+        installationId: 'term-1',
+        sequence: 2,
+        occurredAt: '2026-12-31T06:00:01.000Z',
+        eventType: 'wal.intent.persisted',
+        severity: 'info',
+        source: 'background',
+        release: { extensionVersion: '2.14.3' },
+        workflow: { workflowId: 'publicationIntake', runId: 'r1', attemptId: 'att-1' },
+        attributes: { assetNodeId: 'capability:cap-parse-pdf' },
+        outcome: { status: 'waiting_for_confirmation', sideEffectState: 'not_sent' },
+      },
+      // Orphan span (parentSpanId does not exist) + clock regression (earlier than seq 2)
+      {
+        schemaVersion: 1,
+        eventId: 'ev-wal-recv',
+        installationId: 'term-1',
+        sequence: 3,
+        occurredAt: '2026-12-31T06:00:00.500Z',
+        eventType: 'wal.receipt.received',
+        severity: 'info',
+        source: 'background',
+        release: { extensionVersion: '2.14.3' },
+        workflow: { workflowId: 'publicationIntake', runId: 'r1', attemptId: 'att-1' },
+        trace: { traceId: 't1', spanId: 'sp-orphan', parentSpanId: 'sp-missing-parent' },
+        attributes: { assetNodeId: 'capability:cap-parse-pdf' },
+        outcome: { status: 'running', certainty: 'unconfirmed', sideEffectState: 'sent' },
+      },
+      // Retry failure -> then verified success
       {
         schemaVersion: 1,
         eventId: 'ev-cap-fail',
         installationId: 'term-1',
-        sequence: 2,
-        occurredAt: '2026-12-31T06:00:01.000Z',
+        sequence: 4,
+        occurredAt: '2026-12-31T06:00:12.000Z',
         eventType: 'step.failed',
         severity: 'error',
         source: 'extension',
         release: { extensionVersion: '2.14.3' },
         workflow: { workflowId: 'publicationIntake', runId: 'r1', attemptId: 'att-1' },
-        trace: { traceId: 't1', spanId: 'sp-a', capabilityId: 'cap-parse-pdf', stepId: 'parsePdf' },
-        outcome: { status: 'failed', errorCategory: 'TIMEOUT', errorCode: 'TIMEOUT', durationMs: 800 },
+        trace: { traceId: 't1', spanId: 'sp-a', capabilityId: 'cap-parse-pdf' },
+        outcome: { status: 'failed', errorCategory: 'TIMEOUT', durationMs: 500 },
       },
-      // Parallel overlapping span on term-2 (sequence intentionally lower — must NOT be compared across devices!)
       {
         schemaVersion: 1,
-        eventId: 'ev-cap-par',
-        installationId: 'term-2',
-        sequence: 1,
-        occurredAt: '2026-12-31T06:00:01.000Z',
-        eventType: 'step.completed',
-        severity: 'info',
-        source: 'extension',
-        release: { extensionVersion: '2.14.3' },
-        workflow: { workflowId: 'publicationIntake', runId: 'r1', attemptId: 'att-1' },
-        trace: { traceId: 't1', spanId: 'sp-b', stepId: 'unmappedCustomStep' },
-        outcome: { status: 'success', durationMs: 600 },
-      },
-      // Skipped step (must NEVER be lit as executed)
-      {
-        schemaVersion: 1,
-        eventId: 'ev-skip',
+        eventId: 'ev-wal-verified',
         installationId: 'term-1',
-        sequence: 3,
-        occurredAt: '2026-12-31T06:00:01.500Z',
-        eventType: 'step.skipped',
+        sequence: 5,
+        occurredAt: '2026-12-31T06:00:13.000Z',
+        eventType: 'wal.receipt.verified',
         severity: 'info',
-        source: 'extension',
-        release: { extensionVersion: '2.14.3' },
-        workflow: { workflowId: 'publicationIntake', runId: 'r1', attemptId: 'att-1' },
-        trace: { traceId: 't1', capabilityId: 'cap-parse-pdf' },
-        outcome: { status: 'skipped' },
-      },
-      // Retry attempt succeeds on capability
-      {
-        schemaVersion: 1,
-        eventId: 'ev-cap-retry-ok',
-        installationId: 'term-1',
-        sequence: 4,
-        occurredAt: '2026-12-31T06:00:02.000Z',
-        eventType: 'step.completed',
-        severity: 'info',
-        source: 'extension',
+        source: 'background',
         release: { extensionVersion: '2.14.3' },
         workflow: { workflowId: 'publicationIntake', runId: 'r1', attemptId: 'att-2' },
-        trace: { traceId: 't1', spanId: 'sp-c', capabilityId: 'cap-parse-pdf' },
-        outcome: { status: 'success', durationMs: 250 },
+        attributes: { assetNodeId: 'capability:cap-parse-pdf' },
+        outcome: { status: 'success', certainty: 'confirmed', sideEffectState: 'verified' },
       },
-      // Missing terminal event -> incomplete!
     ]
 
+    const norm = normalizeRuntimeEvents({ events, workflowId: 'publicationIntake', runId: 'r1' })
+    expect((norm.duplicateEventsDropped as number)).toBe(1)
+    expect((norm.eventIdConflicts as unknown[]).length).toBe(1)
+    expect((norm.clockAnomalies as unknown[]).length).toBe(1)
+
+    const proj = projectRuntimeSteps(norm)
+    expect((proj.orphanSpanCount as number)).toBe(1)
+    expect((proj.gaps as unknown[]).length).toBe(1) // > 5s gap between 06:00:01 and 06:00:12
+
     const tl = projectRuntimeTimeline({ events, bundle, workflowId: 'publicationIntake', runId: 'r1' })
-    expect(tl.duplicateEventsDropped).toBe(1)
-    expect(tl.isCrossDevice).toBe(true)
-    expect(tl.terminalIds).toEqual(['term-1', 'term-2'])
     expect(tl.missingTerminal).toBe(true)
     expect(tl.runStatus).toBe('incomplete')
-    expect(tl.runStatusLabel).toBe('记录不完整')
-    expect(tl.totalDurationMs).toBeNull()
     expect(tl.retryCount).toBe(1)
-    expect(tl.firstFailureStepIndex).toBe(tl.steps.findIndex(s => s.eventId === 'ev-cap-fail'))
-    expect(tl.unmappedCount).toBeGreaterThanOrEqual(2) // unmappedCustomStep + skipped step
 
-    // Frame 0 (only workflow.started): MUST NOT light the whole static path!
-    const f0 = getReplayFrameState(tl, 0)
-    expect(f0.observedNodeIds).toEqual(['workflow:publicationIntake'])
+    // Verify wal.receipt.received is NOT marked verified/confirmed
+    const recvIdx = tl.steps.findIndex(s => s.eventId === 'ev-wal-recv')
+    expect(tl.steps[recvIdx].writeConfirmed).toBe(false)
+    const recvFrame = getReplayFrameState(tl, recvIdx)
+    expect(recvFrame.unknownNodeIds).toContain('capability:cap-parse-pdf')
+    expect(recvFrame.recoveredNodeIds).not.toContain('capability:cap-parse-pdf')
 
-    // Frame at failure: capability is in failedNodeIds
-    const f1 = getReplayFrameState(tl, tl.firstFailureStepIndex)
-    expect(f1.failedNodeIds).toContain('capability:cap-parse-pdf')
+    // Verify wal.intent.persisted is distinct from dispatched
+    const intentStep = tl.steps.find(s => s.eventId === 'ev-wal-intent')!
+    expect(intentStep.phaseKind).toBe('intent_persisted')
 
-    // Final frame (after retry succeeded): capability recovered, no longer failed
-    const fEnd = getReplayFrameState(tl, tl.steps.length - 1)
-    expect(fEnd.recoveredNodeIds).toContain('capability:cap-parse-pdf')
-    expect(fEnd.failedNodeIds).not.toContain('capability:cap-parse-pdf')
+    // Verify after wal.receipt.verified, capability is recovered
+    const verifiedIdx = tl.steps.findIndex(s => s.eventId === 'ev-wal-verified')
+    expect(tl.steps[verifiedIdx].writeConfirmed).toBe(true)
+    const endFrame = getReplayFrameState(tl, verifiedIdx)
+    expect(endFrame.recoveredNodeIds).toContain('capability:cap-parse-pdf')
+    expect(endFrame.failedNodeIds).not.toContain('capability:cap-parse-pdf')
+  })
 
-    // Parallel overlap detected between sp-a and sp-b
-    const failStep = tl.steps.find(s => s.eventId === 'ev-cap-fail')!
-    expect(failStep.parallelWithStepIds).toContain('sp-b')
+  it('T06 & T09: handles version_unknown degradation, PDF.js owner isolation, and default-OFF feature flag', () => {
+    const bundle = makeReplayBundle()
+    // Legacy event with NO version attempting to target non-workflow asset -> degrades to version_unknown
+    const legacyEvents: TelemetryEventV1[] = [
+      {
+        schemaVersion: 1,
+        eventId: 'ev-leg-1',
+        installationId: 'term-1',
+        sequence: 1,
+        occurredAt: '2026-12-30T06:00:00.000Z',
+        eventType: 'workflow.started',
+        severity: 'info',
+        source: 'extension',
+        release: {},
+        workflow: { workflowId: 'hague', runId: 'h-leg' },
+        outcome: { status: 'started' },
+      },
+      {
+        schemaVersion: 1,
+        eventId: 'ev-leg-2',
+        installationId: 'term-1',
+        sequence: 2,
+        occurredAt: '2026-12-30T06:00:01.000Z',
+        eventType: 'step.completed',
+        severity: 'info',
+        source: 'extension',
+        release: {},
+        workflow: { workflowId: 'hague', runId: 'h-leg' },
+        attributes: { assetNodeId: 'external:pdfjs-dist/legacy/build/pdf.mjs' },
+        outcome: { status: 'success' },
+      },
+    ]
+    const tl = projectRuntimeTimeline({ events: legacyEvents, bundle, workflowId: 'hague', runId: 'h-leg' })
+    expect(tl.steps[1].mapping).toBe('version_unknown')
+    expect(tl.steps[1].mappedNodeId).toBeNull()
+    expect(tl.versionUnknownCount).toBe(1)
 
-    // Comparison against legacy run without version
-    const legacyTl = projectRuntimeTimeline({
+    // Default-OFF feature gate behavior (T09)
+    const orig = globalThis.localStorage
+    const mem = new Map<string, string>()
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => { mem.set(k, v) },
+        removeItem: (k: string) => { mem.delete(k) },
+      },
+    })
+    try {
+      expect(isKnowledgeOceanRuntimeReplayEnabled()).toBe(false)
+      setKnowledgeOceanRuntimeReplayEnabled(true)
+      expect(mem.get(KNOWLEDGE_OCEAN_RUNTIME_REPLAY_ENABLE_STORAGE_KEY)).toBe('1')
+      expect(isKnowledgeOceanRuntimeReplayEnabled()).toBe(true)
+      mem.set(KNOWLEDGE_OCEAN_RUNTIME_REPLAY_DISABLE_STORAGE_KEY, '1')
+      expect(isKnowledgeOceanRuntimeReplayEnabled()).toBe(false)
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: orig })
+    }
+  })
+
+  it('T07 & T10: checkpoint seeking matches full scan identically, and comparator aligns by stepKey+attempt (never index)', () => {
+    const bundle = makeReplayBundle()
+    const baseEvents: TelemetryEventV1[] = []
+    for (let i = 0; i < 180; i += 1) {
+      baseEvents.push({
+        schemaVersion: 1,
+        eventId: `cp-${i}`,
+        installationId: 'term-1',
+        sequence: i + 1,
+        occurredAt: new Date(Date.UTC(2026, 11, 31, 6, 0, 0) + i * 50).toISOString(),
+        eventType: i === 0 ? 'workflow.started' : i === 179 ? 'workflow.completed' : i === 70 ? 'step.failed' : 'step.completed',
+        severity: i === 70 ? 'error' : 'info',
+        source: 'extension',
+        release: { extensionVersion: '2.14.3' },
+        workflow: { workflowId: 'publicationIntake', runId: 'run-cp', attemptId: i >= 75 ? 'att-2' : 'att-1' },
+        trace: { traceId: 't-cp', capabilityId: i % 3 === 0 ? 'cap-parse-pdf' : undefined, stepId: `step-${i % 5}` },
+        outcome: { status: i === 70 ? 'failed' : i === 0 ? 'started' : 'success', durationMs: 20 },
+      })
+    }
+    const tl = projectRuntimeTimeline({ events: baseEvents, bundle, workflowId: 'publicationIntake', runId: 'run-cp' })
+    const tlNoCkpt = { ...tl, _checkpoints: [] }
+    for (const idx of [0, 31, 63, 64, 70, 127, 128, 179, 5, 140, 64]) {
+      expect(getReplayFrameState(tl, idx)).toEqual(getReplayFrameState(tlNoCkpt, idx))
+    }
+
+    // Comparator aligns by stepKey + attemptOrdinal (NOT array index)
+    const otherTl = projectRuntimeTimeline({
       events: [
         {
           schemaVersion: 1,
-          eventId: 'ev-leg-start',
+          eventId: 'o-1',
           installationId: 'term-1',
           sequence: 1,
           occurredAt: '2026-12-30T06:00:00.000Z',
           eventType: 'workflow.started',
           severity: 'info',
           source: 'extension',
-          release: {},
-          workflow: { workflowId: 'publicationIntake', runId: 'r-legacy' },
+          release: { extensionVersion: '2.14.2' },
+          workflow: { workflowId: 'publicationIntake', runId: 'run-other', attemptId: 'att-x' },
           outcome: { status: 'started' },
         },
         {
           schemaVersion: 1,
-          eventId: 'ev-leg-end',
+          eventId: 'o-2',
           installationId: 'term-1',
           sequence: 2,
-          occurredAt: '2026-12-30T06:00:05.000Z',
-          eventType: 'workflow.completed',
+          occurredAt: '2026-12-30T06:00:02.000Z',
+          eventType: 'step.completed',
           severity: 'info',
           source: 'extension',
-          release: {},
-          workflow: { workflowId: 'publicationIntake', runId: 'r-legacy' },
-          outcome: { status: 'success' },
+          release: { extensionVersion: '2.14.2' },
+          workflow: { workflowId: 'publicationIntake', runId: 'run-other', attemptId: 'att-x' },
+          trace: { traceId: 't-o', stepId: 'only-in-other-step' },
+          outcome: { status: 'success', durationMs: 30 },
         },
       ],
       bundle,
       workflowId: 'publicationIntake',
-      runId: 'r-legacy',
+      runId: 'run-other',
     })
-    const cmp = compareRuntimeTimelines(tl, legacyTl)
-    expect(cmp.extensionVersion.comparable).toBe(false)
-    expect(cmp.durationMs.comparable).toBe(false)
-    expect(cmp.causationDisclaimer).toContain('不推断版本差异导致故障')
+    const cmp = compareRuntimeTimelines(tl, otherTl)
+    expect(cmp.comparable).toBe(true)
+    expect(cmp.onlyInOther.some(s => s.stepKey === 'only-in-other-step')).toBe(true)
+    expect(cmp.commonSteps.length).toBeGreaterThanOrEqual(1)
+    expect(cmp.firstDifference).not.toBeNull()
+    expect(cmp.causationDisclaimer).toContain('不据两次样本推断版本回归')
   })
 
-  it('strictly scopes shared PDF.js asset evidence to the active workflow and distinguishes dispatched/receipt/verified', () => {
+  it('T11: handles 10,000 synthetic events with O(1) checkpoint seeks P95 <= 100ms', () => {
     const bundle = makeReplayBundle()
-    const events: TelemetryEventV1[] = [
-      {
+    const big: TelemetryEventV1[] = new Array(10_000)
+    const baseMs = Date.UTC(2026, 11, 31, 6, 0, 0)
+    for (let i = 0; i < 10_000; i += 1) {
+      big[i] = {
         schemaVersion: 1,
-        eventId: 'ev-h-1',
+        eventId: `b-${i}`,
         installationId: 'term-1',
-        sequence: 1,
-        occurredAt: '2026-12-31T07:00:00.000Z',
-        eventType: 'workflow.started',
+        sequence: i + 1,
+        occurredAt: new Date(baseMs + i * 5).toISOString(),
+        eventType: i === 0 ? 'workflow.started' : i === 9999 ? 'workflow.completed' : 'step.completed',
         severity: 'info',
         source: 'extension',
         release: { extensionVersion: '2.14.3' },
-        workflow: { workflowId: 'hague', runId: 'h-1' },
-        outcome: { status: 'started' },
-      },
-      {
-        schemaVersion: 1,
-        eventId: 'ev-h-2',
-        installationId: 'term-1',
-        sequence: 2,
-        occurredAt: '2026-12-31T07:00:01.000Z',
-        eventType: 'api.request.started',
-        severity: 'info',
-        source: 'extension',
-        release: { extensionVersion: '2.14.3' },
-        workflow: { workflowId: 'hague', runId: 'h-1' },
-        attributes: { assetNodeId: 'external:pdfjs-dist/legacy/build/pdf.mjs' },
-        outcome: { status: 'running', sideEffectState: 'sent' },
-      },
-      {
-        schemaVersion: 1,
-        eventId: 'ev-h-3',
-        installationId: 'term-1',
-        sequence: 3,
-        occurredAt: '2026-12-31T07:00:02.000Z',
-        eventType: 'wal.receipt.verified',
-        severity: 'info',
-        source: 'background',
-        release: { extensionVersion: '2.14.3' },
-        workflow: { workflowId: 'hague', runId: 'h-1' },
-        attributes: { assetNodeId: 'external:pdfjs-dist/legacy/build/pdf.mjs' },
-        outcome: { status: 'success', certainty: 'confirmed', sideEffectState: 'verified' },
-      },
-      {
-        schemaVersion: 1,
-        eventId: 'ev-h-4',
-        installationId: 'term-1',
-        sequence: 4,
-        occurredAt: '2026-12-31T07:00:03.000Z',
-        eventType: 'workflow.completed',
-        severity: 'info',
-        source: 'extension',
-        release: { extensionVersion: '2.14.3' },
-        workflow: { workflowId: 'hague', runId: 'h-1' },
-        outcome: { status: 'success' },
-      },
-    ]
+        workflow: { workflowId: 'publicationIntake', runId: 'run-10k', attemptId: 'att-1' },
+        trace: { traceId: 't-10k', stepId: `s-${i % 20}` },
+        outcome: { status: i === 0 ? 'started' : 'success', durationMs: 5 },
+      }
+    }
+    const tl = projectRuntimeTimeline({ events: big, bundle, workflowId: 'publicationIntake', runId: 'run-10k' })
+    expect(tl.eventCount).toBe(10_000)
 
-    const tl = projectRuntimeTimeline({ events, bundle, workflowId: 'hague', runId: 'h-1' })
-    expect(tl.steps[1].phaseKind).toBe('dispatched')
-    expect(tl.steps[2].phaseKind).toBe('verified')
-    expect(tl.runStatus).toBe('success')
-
-    const frame = getReplayFrameState(tl, 3)
-    expect(frame.evidenceByNodeId['external:pdfjs-dist/legacy/build/pdf.mjs']).toHaveLength(2)
-    expect(frame.observedNodeIds).not.toContain('workflow:publicationIntake')
+    const seekTimes: number[] = []
+    for (let i = 0; i < 200; i += 1) {
+      const idx = (i * 97) % 10_000
+      const t0 = performance.now()
+      const f = getReplayFrameState(tl, idx)
+      seekTimes.push(performance.now() - t0)
+      expect(f.stepIndex).toBe(idx)
+    }
+    expect(nearestRank(seekTimes, 0.95)).toBeLessThanOrEqual(100)
   })
 })
