@@ -10,3 +10,10 @@
 | 任意 | `429` | — | — | `manual_intervention` (`RATE_LIMITED`) | 暂停队列，提示人工稍后继续 |
 | 任意 | `403` | — | — | `manual_intervention` (`FORBIDDEN_OR_CHALLENGE`) | 暂停队列，禁止规避 |
 | 任意 | `200` | 非 `200` / 缺失 | — | `UNKNOWN` (`UNKNOWN_BUSINESS_CODE`) | 标记解析/业务未知，绝不判定正常 |
+
+## Annuity-R 补充分页与冷却契约（2026-12-31）
+
+- **业务码归一化**：同时兼容数字与字符串形式业务码（如 `200`/`"200"`、`401`/`"401"`、`999998`/`"999998"`）。
+- **四层解码**：HTTP 状态 → 业务 `code` → 响应 schema（`fyxx` 必须同时具备 `yingjiaofei`/`yijiaofei` 且非全 `null`；`sqxx` 非 200 不得单凭本地推断专利类型冒充成功）→ 数组逐元素有效性与未知状态统计。
+- **未知状态与坏行**：存在未识别支付状态（非部分/未缴/费足/已缴）或畸形行时，绝不得判定为 `no_payable_record`、`all_paid` 或 `no_record`；`PARTIAL` 与已确认风险并存。
+- **`Retry-After` 下限**：`interactive` 与 `cpquery` 四个只读执行入口均解析 delta-seconds 与 HTTP-date 两种格式。服务端要求的正等待时间作为绝对下限，绝不被本地 `maxBackoffMs`（30s）截断；超过长等待阈值（60s）时任务安全暂停并持久化 `nextEligibleAt`。

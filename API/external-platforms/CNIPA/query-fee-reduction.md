@@ -89,3 +89,10 @@
 | `q` | `/zlswfw/fjba/file/uploadfjba` | **写（上传附件）** | `UNSUPPORTED`（严禁调用） |
 | `c` | `/zlswfw/fjba/remove` | **写（移除）** | `UNSUPPORTED`（严禁调用） |
 | `m` | `/zlswfw/fjba/fjbagl/rename` | **写（重命名）** | `UNSUPPORTED`（严禁调用） |
+
+## 4. Annuity-R 分页、校验与恢复语义（2026-12-31）
+
+- 费减备案查询由可测试任务服务 `src/annuity/fee-reduction-runner.ts` 执行，按 `ownerScope` 本地隔离并支持 24h TTL 持久化与一键清除。
+- 默认 `size=50`、`maxPages=20` 循环翻页至 `uniqueRows >= total`（无可靠 `total` 时采用受控 continuation：`records.length < size` 结束）；遇坏行、`total>0` 但有效记录为 0、重复页签名、`total` 漂移或到达页上限时，覆盖状态标为 `PARTIAL`（绝不输出 `no_record`）。
+- 首页、翻页与重试统一经过共享 `cnipa:interactive` 令牌桶调度，无损透传 `Retry-After`（delta-seconds 与 HTTP-date）。
+- 操作语义严格分离：新建任务、继续查询（仅 `pendingKeys`）、重试失败项（仅将失败/未知/部分项移回 `pendingKeys`，保留原未执行项）、暂停、取消（保留已核验结果，状态非整批成功）。
