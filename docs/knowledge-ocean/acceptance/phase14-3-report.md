@@ -1,74 +1,96 @@
-# PatMail Phase 14.3 知识海洋运行回放（第一期）验收报告
+# PatMail Phase 14.3 知识海洋 · 运行回放、失败定位和版本对照验收报告
 
 ## 1. 基线与逻辑提交链
 
-- **验收起始基线**：`origin/main` = `cdcd017c176ca9e8fc91239d5a339f0b5ac16128`（保留工作区 11 个既有未提交年费/CNIPA 文件，零触碰、零混入）
-- **逻辑提交链**：
-  1. `96abd6cd` `fix(ocean): enforce pointer, view, and triple-digest consistency in bundle loaders`
-  2. `1010e251` `feat(ocean): add read-only paginated local telemetry reader with account scope isolation`
-  3. `8596bb6c` `feat(ocean): add pure verifiable runtime timeline projection and run comparator`
-  4. `a0e5dfdb` `feat(ocean): integrate runtime replay timeline, 3D/2D overlays, and evidence drawer`
-  5. `test(ocean): add runtime replay unit, integration, and isolated browser E2E suites`
-  6. 本报告提交：`docs(ocean): document Phase 14.3 runtime replay contract, field matrix, and acceptance report`
+- **任务参考基线**：`origin/main` = `cdcd017c176ca9e8fc91239d5a339f0b5ac16128`
+- **接手前本地草稿头**：`96c51b811ab8250f9f3336ce923097dbce6f4bd2`
+- **保留的用户未提交改动（16 个年费/CNIPA 文件，全程零触碰、零混入）**：
+  - `patmail-extension/src/annuity/{easy-fetcher,export,fee-model,fee-reduction-runner,reconciliation,risk-rules,runner,store}.ts`
+  - `patmail-extension/src/app/pages/PatentAnnuityWorkflowPage.vue`
+  - `patmail-extension/src/background/cnipa-http.ts`
+  - `patmail-extension/src/cnipa/{parsers,types}.ts`
+  - `patmail-extension/tests/unit/{annuity-coverage-verdict,annuity-domain,annuity-export-bytes,cnipa-contract}.test.ts`
+- **本轮逻辑提交链（14.2-R → 14.3-A → 14.3-B → 测试/CI → 文档）**：
+  1. `39e2c70d` `fix(ocean): harden bundle loader race invalidation and add O1-O6 qa-reaccept suite`
+  2. `d6d4c161` `feat(ocean): default replay flag off and harden scoped readonly telemetry reader`
+  3. `ef7f653a` `feat(ocean): add 4-stage timeline pipeline, checkpoints, WAL fidelity, and step-aligned comparator`
+  4. `beaebc47` `feat(ocean): add sidebar run list, keyboard/Esc layers, hold preview, and step-aligned comparison UI`
+  5. `6e642e0c` `test(ocean): complete T01-T12 replay tests, 20-round bench, and CI shard integration`
+  6. 本报告提交：`docs(ocean): publish Phase 14.3 event matrix, perf samples, sanitized sample, and full acceptance report`
 
-## 2. Phase 14.2 加载一致性修复（先红后绿）
+## 2. 14.2-R 加载一致性（O1–O6）
 
-统一提取并共用于浏览器 `ocean-bundle-loader.ts` 与 Node `ocean-layout-io.mjs` 的纯校验逻辑（[ocean-bundle-validator.mjs](file:///d:/Users/Administrator/Desktop/插件/patmail-extension/src/knowledge-ocean/ocean-bundle-validator.mjs)）：
+在共用纯校验器 [ocean-bundle-validator.mjs](file:///d:/Users/Administrator/Desktop/插件/patmail-extension/src/knowledge-ocean/ocean-bundle-validator.mjs) 与浏览器加载器 [ocean-bundle-loader.ts](file:///d:/Users/Administrator/Desktop/插件/patmail-extension/src/knowledge-ocean/ocean-bundle-loader.ts) 中加固：
 
-- `validateGenerationPointer(pointer, expectedView)`：严格校验 `schemaVersion === 2`、`contentId` / `generationDir` 格式与对应关系、`view` 与请求视图一致、以及 **`layoutDigest` / `projectionDigest` / `geometryDigest` 三个摘要齐全** 且 `contentId === "v2-" + layoutDigest.slice(0, 24)`。
-- `validatePointerBundleConsistency(...)`：校验目录名、指针、清单、`projection.config.view` 及三项摘要完全一致；缓存 key 包含三项摘要且**缓存命中时同样执行一致性校验**。
-- **并发与取消**：`requestSeqByView` + `isLatestRequest(view, seq)` 防止先发后到覆盖新状态/缓存（过期请求返回 `STALE_REQUEST`）；`AbortController` 取消返回 `ABORTED`；失败时仅允许回退到**同视图**最近一次验证成功的包并显式标记 `rolledBack: true`。
+- `clearCache(view?)` 同步递增 `requestSeqByView`，阻断清理前的在途响应回写缓存或 `lastValid`。
+- `STALE_REQUEST` 与 `ABORTED` 明确 `rolledBack: false`、`fallbackBundle: null`，不产生虚假回退提示。
+- [qa-reaccept.test.ts](file:///d:/Users/Administrator/Desktop/插件/patmail-extension/tests/unit/qa-reaccept.test.ts) 覆盖 O1–O6（含真实 `dist/assets/knowledge-ocean/` 集成校验）：**7/7 PASS**。
 
-## 3. 真实本地遥测事件与字段审计矩阵
-
-基于 `src/telemetry/contracts/events.ts`、`persistence/indexed-db.ts`、`core/run-context.ts`、`adapters/workflow-session.ts`、`lifecycle/observer.ts`、`network/normalizer.ts` 与 `src/workflow/wal.ts` 源码核实（**不凭类型声明猜测线上一定有值**）：
-
-| 事件类型 | 协议声明 | 源码实际采集位置 | 可映射至静态图谱的稳定标识 | 局限 / 说明 |
-| --- | --- | --- | --- | --- |
-| `workflow.opened` | 是 | `workflow-session.ts` / `observer.ts` | 无（仅页面访问） | **不含 `runId`**，仅计入 `visitEvents`，不进入运行步骤 |
-| `workflow.started` | 是 | `observer.ts` / `sdk.ts` | `workflow:${workflowId}` | **只点亮工作流自身节点**，不点亮整条静态下游路径 |
-| `workflow.completed` / `failed` / `cancelled` / `blocked` / `interrupted` / `partially_completed` | 是 | `observer.ts` / `sdk.ts` | `workflow:${workflowId}` | 缺终态时标为 `incomplete`（`记录不完整`），不推断成功或失败 |
-| `step.started` / `completed` / `failed` / `skipped` / `retried` | 是 | `observer.ts` / `workflow-session.ts` | `trace.capabilityId`、`attributes.assetNodeId` 或精确 `trace.stepId`（含 `:` 规范 ID） | 普通自由文本 `stepId` **无法精确映射**，保留在时间轴并标 `no_exact_node_id`；`step.skipped` 永不点亮 |
-| `business.item.*` | 是 | `observer.ts` | `metric:${workflowId}:${metricId}@v${measurementVersion}` | 仅当 `attributes.metricId` 唯一命中当前工作流子图计量节点时映射 |
-| `api.request.*` / `agent.request.*` | 是 | `network/normalizer.ts` | `httpMethod` + `apiPath` + `systemId`/`apiHost`（+ `apiAction`） | 多候选标 `ambiguous`，缺签名或主机冲突标 `unmapped` |
-| `wal.intent.persisted` / `wal.request.dispatched` / `wal.receipt.verified` / `wal.not_sent` / `wal.pending_verification` | 是 | `src/workflow/wal.ts` | 默认无（仅含 `walStep` 文本） | 区分请求发出/收到回执/核验成功/待核验/未发送；**不调用 WAL 恢复或重放** |
-
-## 4. `sequence` 作用域、排序与严格映射规则
-
-- **`sequence` 作用域**：在 `indexed-db.ts` 中由本地 `installations` 单例 `nextSequence` 原子递增，**仅在单个终端 `installationId` 内单调**。跨终端同账号同 `runId` 时间线**绝不比较不同 `installationId` 的 `sequence`**，且保留每步终端来源。
-- **稳定排序**：(1) `occurredAt` 解析毫秒数升序；(2) 同 `installationId` 时按 `sequence` 升序；(3) 生命周期阶段序（`visit < workflow_start < step_start < dispatched < receipt_received < retried < step_completed < verified < pending < skipped < failed < workflow_end`）；(4) `installationId`、`attemptId`、`eventId` 稳定字典序。
-- **只读与隔离**：`TelemetryOutboxStore.listAuthorizedWorkflowRunsPage` / `listAuthorizedRunEventsPage` 全程使用 `'readonly'` 事务与 `by_sequence` 游标分页（禁止全表 `getAll()`）；强制校验 `subjectRef`、`organizationId`、`bindingVersion` 与 `isRecordInActiveOrg`；账号切换/退出/冲突/授权失效时立即停止播放、中止读取并清空旧数据。
-- **默认关闭与回退开关**：
-  - 进入探索页默认处于静态模式（`replayActive = false`），0 次 IndexedDB 读取。
-  - 运行时免发版回退开关：`localStorage.setItem('patmail.knowledgeOcean.runtimeReplay.disabled', '1')`。
-
-## 5. 验证结果与性能/资源实测
-
-| 验证项 | 命令 / 场景 | 结果 |
+| 用例 | 结果 | 依据 |
 | --- | --- | --- |
-| 类型检查 | `pnpm --dir patmail-extension typecheck` | **exit 0** |
-| 架构检查 | `pnpm --dir patmail-extension architecture:check` | **exit 0**（857 文件 / 2,743 边 / 0 环 / 0 错误） |
-| 目录 / 文档 / 密钥 | `observability:catalog:check` / `docs:check` / `scan:secrets` | **全部 exit 0**（21 workflows / 29 metrics，0 errors） |
-| ESLint（本轮修改文件） | `pnpm --dir patmail-extension exec eslint ...` | **exit 0**（0 errors, 0 warnings） |
-| 核心单测与架构测试 | `knowledge-ocean-core` (6/6) / `knowledge-ocean-runtime-replay` (4/4) / `knowledge-ocean-phase14-2` (10/10) / `telemetry-boundaries` (6/6) | **全部 PASS** |
-| 双目标构建与校验 | `build:ci` + `verify:manifest` + `verify:dist` / `build:chrome108` + `verify:chrome108`（509 JS） | **全部 exit 0** |
-| 静态探索 E2E | `node patmail-extension/tests/e2e/knowledge-ocean-explorer.e2e.mjs` | **exit 0**（`coldEnterMs=1317ms, workflows=21, externalRequests=0`） |
-| 运行回放 E2E（默认 `dist/`） | `node patmail-extension/tests/e2e/knowledge-ocean-runtime-replay.e2e.mjs` | **exit 0**（`forbidden=0`） |
-| 运行回放 E2E（`dist-chrome108/`） | `PATMAIL_BUILD_TARGET=chrome108 ... node ...` | **exit 0**（`forbidden=0`） |
+| O1 合法 v2 包连续读取两次（首次校验、二次命中缓存） | **PASS** | `qa-reaccept.test.ts` |
+| O2 缓存后保持 `contentId` 替换摘要 -> 拒绝且不返回缓存成功 | **PASS** | 浏览器与 Node 双端断言 |
+| O3 首次缺 `projectionDigest` / `geometryDigest` / `layoutDigest` | **PASS** | `INVALID_GENERATION_POINTER` |
+| O4 请求/指针为 `engineering`，实际清单为 `business` | **PASS** | `VIEW_MISMATCH`，零跨视图兜底 |
+| O5 同视图可控 Promise A/B 乱序 + 后续坏包 -> 保持 B | **PASS** | `STALE_REQUEST`，仅回退 B |
+| O6 `clearCache()` / `AbortController` 期间迟到响应 | **PASS** | 无缓存/UI/`lastValid` 污染 |
 
-### 隔离浏览器性能与资源稳定性（SwiftShader，终点为首帧可交互，无固定等待）
+## 3. T01–T12 验证矩阵
 
-| 指标 | `dist/` (default) | `dist-chrome108/` |
-| --- | ---: | ---: |
-| 冷进入首帧可交互（`coldEnterMs`） | `1,373.51 ms` | `1,197.35 ms` |
-| 20 轮同页重新进入 P50 / P95 | `2,508.3 ms` / `8,133 ms` | `2,628.06 ms` / `7,963.52 ms` |
-| 500 次快速切换 `trackedResources` | `175 → 175` | `175 → 175` |
-| 500 次切换 `layoutSolveCount` | `0` | `0` |
-| 回放期外网/遥测上传/业务/WAL 副作用 | `0` | `0` |
+| 编号 | 验证项 | 状态 | 关键证据 / 命令 |
+| --- | --- | --- | --- |
+| T01 | O1–O6（Node 与浏览器读取器） | **PASS** | `vitest run tests/unit/qa-reaccept.test.ts -t "generation coherence"` → 7/7 PASS, exit 0 |
+| T02 | 真实采集链路（`executeWorkflowAction` → `observer` → `TelemetryClient` → IDB → `createOceanRuntimeReader`） | **PASS** | `knowledge-ocean-runtime-replay.test.ts`，样例见 [phase14-3-sanitized-sample.json](file:///d:/Users/Administrator/Desktop/插件/docs/knowledge-ocean/acceptance/phase14-3-sanitized-sample.json) |
+| T03 | A/B 同 `runId` 隔离、同账号两终端同 `runId` 分离、A→B→A 延迟响应丢弃 | **PASS** | 单测 + 双目标 E2E（`runCount === 3`） |
+| T04 | 重复、同 ID 冲突、乱序、时钟逆序、并发重叠、孤立 span、缺终态、>200 条分页 + `snapshotMaxSeq` | **PASS** | 单测断言全部通过 |
+| T05 | 失败后重试恢复 + WAL `intent_persisted` / `dispatched` / `receipt_received`（未确认）/ `verified` | **PASS** | `wal.receipt.received` 严格标 `writeConfirmed: false` |
+| T06 | 海牙条件未发生不点亮、PDF.js 按 owner 隔离、无版本退化 `version_unknown` | **PASS** | 单测 + 矩阵 [phase14-3-event-matrix.md](file:///d:/Users/Administrator/Desktop/插件/docs/knowledge-ocean/acceptance/phase14-3-event-matrix.md) |
+| T07 | 64 步检查点随机 seek 等价、快捷键/输入框忽略、分层 `Esc`、按住预览恢复、2D 切换、退出恢复 | **PASS** | 单测 + 双目标 E2E |
+| T08 | 回放零副作用（IDB 快照无变更、外网/遥测上传/业务/WAL 写入均为 0） | **PASS** | 单测 + E2E `forbidden=0` |
+| T09 | 默认关闭开关、显式开启/关闭、`collection_disabled`/`unauthenticated`/`conflict`/空态 | **PASS** | 默认无 `[data-testid="ko-enter-replay"]`，显式开启后可进入 |
+| T10 | 同工作流跨版本、缺版本、按稳定 `stepKey + attemptOrdinal` 对齐（非数组下标） | **PASS** | `onlyInBase`/`onlyInOther`/`commonSteps`/`firstDifference` + 非因果声明 |
+| T11 | 500 次切换、20 次进出、1 万条合成事件（检查点 seek P95 ≤ 100ms） | **PASS** | `layoutSolveCount === 0`，10k seek PASS |
+| T12 | 现代 `dist/` 与 `dist-chrome108/` 构建校验 + 隔离浏览器 E2E（已接入 `run-e2e.mjs` `full` 与 `chrome108` 分片） | **PASS** | 见下表（物理 360/Chrome 108 硬件真机为 **NOT RUN**） |
 
-## 6. 未执行项与第一期剩余限制
+## 4. 命令与退出码记录（`patmail-extension/` 目录执行）
 
-- 未执行物理 Chrome 108 / 360 浏览器硬件 GPU 终端真机回归（当前通过 `build:chrome108` + `verify:chrome108` + Chromium `PATMAIL_CHROME108_COMPAT_SHIM=1` E2E 覆盖）。
-- 未连接真实生产账号与日常 Chrome 浏览器进行线上回放采样。
-- 现有 `step.started` / `wal.*` 多数仅携带自由文本步骤名而非规范图谱节点 ID，第一期严格保持 `unmapped` 呈现并说明原因，不做模糊名称或时间邻近猜测；后续若需提高自动映射率，应在采集端显式写入稳定的 `capabilityId` / `assetNodeId` / 完整 HTTP 签名。
-- 本期不包含自动修复、业务重执行或工作流编排，且**未**推送、打标签或部署生产。
+| 命令 | 退出码 / 结果 |
+| --- | --- |
+| `pnpm architecture:check` | **exit 0**（857 files, 2,743 edges, 0 cycles, 21/21 arch tests / 89/89 passed） |
+| `pnpm observability:catalog:check` | **exit 0**（21 workflows, 29 metrics, 2 legacy aliases, digest `b08edec0891b`） |
+| `pnpm typecheck` | **exit 0** |
+| `pnpm format:check` | **exit 0** |
+| `pnpm exec eslint <9 个 Phase 14.3 文件>` | **exit 0**（0 errors, 0 warnings） |
+| `pnpm exec vitest run tests/unit/knowledge-ocean` | **exit 0**（12/12 passed） |
+| `$env:SME_SNAPSHOT_STUB='1'; pnpm build:ci` | **exit 0** |
+| `pnpm verify:dist` | **exit 0** |
+| `pnpm exec vitest run tests/unit/qa-reaccept.test.ts -t "generation coherence"` | **exit 0**（7/7 passed） |
+| `$env:SME_SNAPSHOT_STUB='1'; pnpm build:chrome108` | **exit 0** |
+| `pnpm verify:chrome108` | **exit 0**（509 JS files） |
+| `node scripts/ci/run-e2e.mjs knowledge-ocean-explorer` | **exit 0**（`coldEnterMs=2850 workflows=21 externalRequests=0`） |
+| `node scripts/ci/run-e2e.mjs knowledge-ocean-runtime-replay` | **exit 0**（`coldEnterMs=1255.78 warmP50=1582.99 warmP95=1806.97 semP95=83.84 forbidden=0`） |
+| `$env:PATMAIL_BUILD_TARGET='chrome108'; $env:PATMAIL_CHROME108_COMPAT_SHIM='1'; node scripts/ci/run-e2e.mjs knowledge-ocean-runtime-replay` | **exit 0**（`coldEnterMs=1151.8 warmP50=1549.99 warmP95=1603.7 semP95=99.8 forbidden=0`） |
+| `node tests/e2e/knowledge-ocean-replay-bench.mjs` | **exit 0**（原始 20 轮样本见 [phase14-3-perf-samples.json](file:///d:/Users/Administrator/Desktop/插件/docs/knowledge-ocean/acceptance/phase14-3-perf-samples.json)） |
+| `pnpm docs:check` | **exit 0**（0 errors） |
+| `pnpm scan:secrets` | **exit 0**（0 errors） |
+
+## 5. 20 轮独立冷启动 / 热重进 / 语义交互性能实测（nearest-rank：`ceil(n×p)−1`）
+
+> **环境声明**：`win32 10.0.19045 x64` · Node `v26.13.0` · Chromium `159.0.8154.6` · `ANGLE (SwiftShader Device (Subzero))` **软件渲染**（不等同于真机 GPU 成绩）。原始 20 样本数组完整保存在 [phase14-3-perf-samples.json](file:///d:/Users/Administrator/Desktop/插件/docs/knowledge-ocean/acceptance/phase14-3-perf-samples.json)。
+
+| 指标（终点：首帧可交互，无固定等待） | 样本数 | P50 | P95 | Max | 预算对照 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 独立冷启动首帧（`coldStartFirstInteractiveMs`） | 20 | `863.05 ms` | `1,193.69 ms` | `1,274.90 ms` | 基线记录 |
+| 同页热重进首帧（`warmReenterFirstInteractiveMs`） | 20 | `519.82 ms` | `607.08 ms` | `809.43 ms` | 基线记录 |
+| 纯语义回放交互（`semanticReplayInteractionMs`） | 20 | `33.97 ms` | `62.25 ms` | `124.31 ms` | **P95 ≤ 100 ms（PASS）** |
+
+## 6. 诚实的 NOT RUN 边界与回滚说明
+
+- **NOT RUN**：
+  - 物理 Chrome 108 / 360 浏览器硬件 GPU 终端真机回归（当前通过 `build:chrome108` + `verify:chrome108` + Chromium `PATMAIL_CHROME108_COMPAT_SHIM=1` 隔离 E2E 模拟覆盖）。
+  - 连接真实生产账号 / 日用 Chrome 浏览器采样（严格遵守隔离安全规则）。
+- **回滚与默认安全开关**：
+  - 运行回放**默认关闭**（`KNOWLEDGE_OCEAN_RUNTIME_REPLAY_ENABLED = false`），未显式开启时零 IDB 读取、零 UI 入口。
+  - 运行时强制关闭（免发版）：`localStorage.setItem('patmail.knowledgeOcean.runtimeReplay.disabled', '1')`。
+  - 显式开启（验收/内部试用）：`localStorage.setItem('patmail.knowledgeOcean.runtimeReplay.enabled', '1')`。
+  - 代码级回滚：按顺序 `git revert` 提交 `6e642e0c` → `beaebc47` → `ef7f653a` → `d6d4c161` → `39e2c70d`。
