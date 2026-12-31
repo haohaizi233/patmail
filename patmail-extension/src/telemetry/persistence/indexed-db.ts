@@ -2601,7 +2601,8 @@ export class TelemetryOutboxStore {
     if (!authScope.subjectRef || !authScope.subjectRef.trim()) return false
     if (!this.isRecordInActiveOrg(inst, rec)) return false
     if (rec.status === 'quarantined') return false
-    if (authScope.organizationId && rec.organizationId && rec.organizationId !== authScope.organizationId) {
+    // Fail closed when organization ownership cannot be proven.
+    if (authScope.organizationId && (!rec.organizationId || rec.organizationId !== authScope.organizationId)) {
       return false
     }
     const actor = rec.event.actor
@@ -2613,17 +2614,16 @@ export class TelemetryOutboxStore {
     ) {
       return false
     }
+    // Fail closed when bindingVersion or sourceSystemId is requested but missing/mismatched.
     if (
       authScope.bindingVersion !== undefined &&
-      actor.bindingVersion !== undefined &&
-      actor.bindingVersion !== authScope.bindingVersion
+      (actor.bindingVersion === undefined || actor.bindingVersion !== authScope.bindingVersion)
     ) {
       return false
     }
     if (
       authScope.sourceSystemId &&
-      actor.sourceSystemId &&
-      actor.sourceSystemId !== authScope.sourceSystemId
+      (!actor.sourceSystemId || actor.sourceSystemId !== authScope.sourceSystemId)
     ) {
       return false
     }
@@ -2633,6 +2633,8 @@ export class TelemetryOutboxStore {
   /**
    * Read-only paginated reverse-cursor scan over `by_sequence` returning authorized run summaries
    * for a single workflowId. Never calls getAll() on `events`, never mutates IDB, never triggers sync.
+   * Establishes a snapshot upper bound (`snapshotMaxSeq`) on the first page so concurrent writes
+   * do not shift pagination until explicit refresh.
    * Preserves per-terminal `installationId` provenance using composite key `(runId, installationId)`.
    */
   async listAuthorizedWorkflowRunsPage(options: {
@@ -2640,25 +2642,41 @@ export class TelemetryOutboxStore {
     authScope: ReplayAuthScope
     installationId?: string
     cursorSeq?: number
+    snapshotMaxSeq?: number
     pageSize?: number
     maxScanRecords?: number
   }): Promise<ReplayRunsPageResult> {
     const db = await this.open()
-    const tx = db.transaction([STORE_EVENTS, STORE_INSTALLATIONS], 'readonly')
+    const tx = db.transaction([STORE_EVENTS, STORE_INSTALLATIONS, STORE_STORAGE_HEALTH], 'readonly')
     const inst = await reqPromise(
       tx.objectStore(STORE_INSTALLATIONS).get('singleton') as IDBRequest<InstallationRecord | undefined>,
+    )
+    const health = await reqPromise(
+      tx.objectStore(STORE_STORAGE_HEALTH).get('singleton') as IDBRequest<StorageHealthRecord | undefined>,
     )
     const index = tx.objectStore(STORE_EVENTS).index('by_sequence')
     const pageSize = Math.max(1, Math.min(options.pageSize ?? 20, 50))
     const maxScan = Math.max(100, Math.min(options.maxScanRecords ?? 5_000, 20_000))
-    const range =
-      typeof IDBKeyRange !== 'undefined' && options.cursorSeq !== undefined && options.cursorSeq > 0
-        ? IDBKeyRange.upperBound(options.cursorSeq, true)
-        : undefined
+    const snapshotMaxSeq =
+      options.snapshotMaxSeq !== undefined && options.snapshotMaxSeq > 0
+        ? options.snapshotMaxSeq
+        : Math.max(0, (inst?.nextSequence ?? 1) - 1)
+
+    let range: IDBKeyRange | undefined
+    if (typeof IDBKeyRange !== 'undefined') {
+      if (options.cursorSeq !== undefined && options.cursorSeq > 0) {
+        const upper = snapshotMaxSeq > 0 ? Math.min(options.cursorSeq, snapshotMaxSeq + 1) : options.cursorSeq
+        const upperExclusive = snapshotMaxSeq > 0 && options.cursorSeq > snapshotMaxSeq ? false : true
+        range = IDBKeyRange.upperBound(upperExclusive ? options.cursorSeq : snapshotMaxSeq, upperExclusive)
+      } else if (snapshotMaxSeq > 0) {
+        range = IDBKeyRange.upperBound(snapshotMaxSeq, false)
+      }
+    }
 
     const byRunKey = new Map<string, ReplayRunSummary>()
     let scannedCount = 0
-    let lastSeq = options.cursorSeq ?? 0
+    let lastSeq = options.cursorSeq ?? snapshotMaxSeq
+    let minSeenSeq = Number.MAX_SAFE_INTEGER
     let hitScanCap = false
     let done = true
 
@@ -2675,6 +2693,7 @@ export class TelemetryOutboxStore {
         scannedCount += 1
         const rec = cursor.value as OutboxRecord
         lastSeq = rec.sequence
+        if (rec.sequence < minSeenSeq) minSeenSeq = rec.sequence
         if (scannedCount > maxScan) {
           hitScanCap = true
           done = false
@@ -2709,6 +2728,7 @@ export class TelemetryOutboxStore {
                 hasStartEvent: false,
                 hasTerminalEvent: false,
                 ...(ev.release?.extensionVersion ? { extensionVersion: ev.release.extensionVersion } : {}),
+                ...(ev.release?.buildId ? { buildId: ev.release.buildId } : {}),
                 ...(rec.catalogRef?.catalogVersion ? { catalogVersion: rec.catalogRef.catalogVersion } : {}),
                 ...(rec.catalogRef?.catalogDigest ? { catalogDigest: rec.catalogRef.catalogDigest } : {}),
                 truncated: false,
@@ -2720,6 +2740,9 @@ export class TelemetryOutboxStore {
             if (ev.occurredAt > summary.latestAt) summary.latestAt = ev.occurredAt
             if (!summary.extensionVersion && ev.release?.extensionVersion) {
               summary.extensionVersion = ev.release.extensionVersion
+            }
+            if (!summary.buildId && ev.release?.buildId) {
+              summary.buildId = ev.release.buildId
             }
             if (!summary.catalogVersion && rec.catalogRef?.catalogVersion) {
               summary.catalogVersion = rec.catalogRef.catalogVersion
@@ -2762,19 +2785,27 @@ export class TelemetryOutboxStore {
     })
     await txDone(tx)
 
+    const dataGapDetected = Boolean(health?.dataGapDetected)
+    const partiallyExpired =
+      dataGapDetected || (done && minSeenSeq !== Number.MAX_SAFE_INTEGER && minSeenSeq > 1)
     const runs = [...byRunKey.values()].sort((a, b) => (a.latestAt > b.latestAt ? -1 : a.latestAt < b.latestAt ? 1 : 0))
     return {
       runs,
       nextCursorSeq: lastSeq,
+      snapshotMaxSeq,
       done,
       truncated: hitScanCap,
       scannedCount,
+      dataGapDetected,
+      ...(health?.dataGapReason ? { dataGapReason: health.dataGapReason } : {}),
+      partiallyExpired,
     }
   }
 
   /**
    * Read-only paginated forward-cursor scan over `by_sequence` returning authorized events
    * for a specific `(workflowId, runId, optional installationId)`.
+   * Respects `snapshotMaxSeq` upper bound established on page 1.
    * Never calls getAll() on `events`, never mutates IDB, never triggers sync/upload/WAL.
    */
   async listAuthorizedRunEventsPage(options: {
@@ -2783,26 +2814,58 @@ export class TelemetryOutboxStore {
     authScope: ReplayAuthScope
     installationId?: string
     afterSequence?: number
+    snapshotMaxSeq?: number
     pageSize?: number
     maxScanRecords?: number
   }): Promise<ReplayEventsPageResult> {
     const db = await this.open()
-    const tx = db.transaction([STORE_EVENTS, STORE_INSTALLATIONS], 'readonly')
+    const tx = db.transaction([STORE_EVENTS, STORE_INSTALLATIONS, STORE_STORAGE_HEALTH], 'readonly')
     const inst = await reqPromise(
       tx.objectStore(STORE_INSTALLATIONS).get('singleton') as IDBRequest<InstallationRecord | undefined>,
+    )
+    const health = await reqPromise(
+      tx.objectStore(STORE_STORAGE_HEALTH).get('singleton') as IDBRequest<StorageHealthRecord | undefined>,
     )
     const index = tx.objectStore(STORE_EVENTS).index('by_sequence')
     const pageSize = Math.max(1, Math.min(options.pageSize ?? 250, 500))
     const maxScan = Math.max(100, Math.min(options.maxScanRecords ?? 10_000, 50_000))
     const startSeq = Math.max(0, options.afterSequence ?? 0)
-    const range =
-      typeof IDBKeyRange !== 'undefined' && startSeq > 0
-        ? IDBKeyRange.lowerBound(startSeq, true)
-        : undefined
+    const snapshotMaxSeq =
+      options.snapshotMaxSeq !== undefined && options.snapshotMaxSeq > 0
+        ? options.snapshotMaxSeq
+        : Math.max(0, (inst?.nextSequence ?? 1) - 1)
+
+    let range: IDBKeyRange | undefined
+    if (typeof IDBKeyRange !== 'undefined') {
+      if (snapshotMaxSeq > 0 && startSeq > snapshotMaxSeq) {
+        await txDone(tx)
+        return {
+          events: [],
+          eventProvenance: {},
+          nextAfterSequence: startSeq,
+          snapshotMaxSeq,
+          done: true,
+          truncated: false,
+          scannedCount: 0,
+          dataGapDetected: Boolean(health?.dataGapDetected),
+          ...(health?.dataGapReason ? { dataGapReason: health.dataGapReason } : {}),
+          partiallyExpired: Boolean(health?.dataGapDetected),
+        }
+      }
+      if (startSeq > 0 && snapshotMaxSeq > 0) {
+        range = IDBKeyRange.bound(startSeq, snapshotMaxSeq, true, false)
+      } else if (startSeq > 0) {
+        range = IDBKeyRange.lowerBound(startSeq, true)
+      } else if (snapshotMaxSeq > 0) {
+        range = IDBKeyRange.upperBound(snapshotMaxSeq, false)
+      }
+    }
 
     const events: TelemetryEventV1[] = []
+    const eventProvenance: Record<string, ReplayEventProvenance> = {}
     let scannedCount = 0
     let lastSeq = startSeq
+    let firstSeenSeq = Number.MAX_SAFE_INTEGER
     let hitScanCap = false
     let done = true
 
@@ -2819,6 +2882,7 @@ export class TelemetryOutboxStore {
         scannedCount += 1
         const rec = cursor.value as OutboxRecord
         lastSeq = rec.sequence
+        if (rec.sequence < firstSeenSeq) firstSeenSeq = rec.sequence
         if (scannedCount > maxScan) {
           hitScanCap = true
           done = false
@@ -2833,6 +2897,13 @@ export class TelemetryOutboxStore {
           this.isRecordAuthorizedForReplay(inst, rec, options.authScope)
         ) {
           events.push(ev)
+          const prov: ReplayEventProvenance = {}
+          if (rec.catalogRef?.catalogVersion) prov.catalogVersion = rec.catalogRef.catalogVersion
+          if (rec.catalogRef?.catalogDigest) prov.catalogDigest = rec.catalogRef.catalogDigest
+          if (ev.release?.buildId) prov.buildId = ev.release.buildId
+          if (prov.catalogVersion || prov.catalogDigest || prov.buildId) {
+            eventProvenance[ev.eventId] = prov
+          }
           if (events.length >= pageSize) {
             done = false
             resolve()
@@ -2844,12 +2915,20 @@ export class TelemetryOutboxStore {
     })
     await txDone(tx)
 
+    const dataGapDetected = Boolean(health?.dataGapDetected)
+    const partiallyExpired =
+      dataGapDetected || (startSeq === 0 && firstSeenSeq !== Number.MAX_SAFE_INTEGER && firstSeenSeq > 1)
     return {
       events,
+      eventProvenance,
       nextAfterSequence: lastSeq,
+      snapshotMaxSeq,
       done,
       truncated: hitScanCap,
       scannedCount,
+      dataGapDetected,
+      ...(health?.dataGapReason ? { dataGapReason: health.dataGapReason } : {}),
+      partiallyExpired,
     }
   }
 }
@@ -2859,6 +2938,12 @@ export interface ReplayAuthScope {
   subjectRef: string
   bindingVersion?: number
   sourceSystemId?: string
+}
+
+export interface ReplayEventProvenance {
+  catalogVersion?: string
+  catalogDigest?: string
+  buildId?: string
 }
 
 export interface ReplayRunSummary {
@@ -2874,6 +2959,7 @@ export interface ReplayRunSummary {
   hasStartEvent: boolean
   hasTerminalEvent: boolean
   extensionVersion?: string
+  buildId?: string
   catalogVersion?: string
   catalogDigest?: string
   truncated: boolean
@@ -2882,15 +2968,24 @@ export interface ReplayRunSummary {
 export interface ReplayRunsPageResult {
   runs: ReplayRunSummary[]
   nextCursorSeq: number
+  snapshotMaxSeq?: number
   done: boolean
   truncated: boolean
   scannedCount: number
+  dataGapDetected?: boolean
+  dataGapReason?: string
+  partiallyExpired?: boolean
 }
 
 export interface ReplayEventsPageResult {
   events: TelemetryEventV1[]
+  eventProvenance?: Record<string, ReplayEventProvenance>
   nextAfterSequence: number
+  snapshotMaxSeq?: number
   done: boolean
   truncated: boolean
   scannedCount: number
+  dataGapDetected?: boolean
+  dataGapReason?: string
+  partiallyExpired?: boolean
 }
