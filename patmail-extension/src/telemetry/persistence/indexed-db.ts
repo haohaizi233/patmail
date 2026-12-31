@@ -2590,4 +2590,307 @@ export class TelemetryOutboxStore {
     this.emitScopeEpochChanged()
     return { quarantinedEvents, clearedBindings: bindings.length }
   }
+
+  // --- Phase 14.3 Read-Only Paginated Local Runtime Replay Queries ---
+
+  private isRecordAuthorizedForReplay(
+    inst: InstallationRecord | undefined,
+    rec: OutboxRecord,
+    authScope: ReplayAuthScope,
+  ): boolean {
+    if (!authScope.subjectRef || !authScope.subjectRef.trim()) return false
+    if (!this.isRecordInActiveOrg(inst, rec)) return false
+    if (rec.status === 'quarantined') return false
+    if (authScope.organizationId && rec.organizationId && rec.organizationId !== authScope.organizationId) {
+      return false
+    }
+    const actor = rec.event.actor
+    if (!actor || !actor.subjectRef || actor.subjectRef !== authScope.subjectRef) return false
+    if (
+      actor.attributionState === 'unknown' ||
+      actor.attributionState === 'conflict' ||
+      actor.attributionState === 'legacy'
+    ) {
+      return false
+    }
+    if (
+      authScope.bindingVersion !== undefined &&
+      actor.bindingVersion !== undefined &&
+      actor.bindingVersion !== authScope.bindingVersion
+    ) {
+      return false
+    }
+    if (
+      authScope.sourceSystemId &&
+      actor.sourceSystemId &&
+      actor.sourceSystemId !== authScope.sourceSystemId
+    ) {
+      return false
+    }
+    return true
+  }
+
+  /**
+   * Read-only paginated reverse-cursor scan over `by_sequence` returning authorized run summaries
+   * for a single workflowId. Never calls getAll() on `events`, never mutates IDB, never triggers sync.
+   * Preserves per-terminal `installationId` provenance using composite key `(runId, installationId)`.
+   */
+  async listAuthorizedWorkflowRunsPage(options: {
+    workflowId: string
+    authScope: ReplayAuthScope
+    installationId?: string
+    cursorSeq?: number
+    pageSize?: number
+    maxScanRecords?: number
+  }): Promise<ReplayRunsPageResult> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS, STORE_INSTALLATIONS], 'readonly')
+    const inst = await reqPromise(
+      tx.objectStore(STORE_INSTALLATIONS).get('singleton') as IDBRequest<InstallationRecord | undefined>,
+    )
+    const index = tx.objectStore(STORE_EVENTS).index('by_sequence')
+    const pageSize = Math.max(1, Math.min(options.pageSize ?? 20, 50))
+    const maxScan = Math.max(100, Math.min(options.maxScanRecords ?? 5_000, 20_000))
+    const range =
+      typeof IDBKeyRange !== 'undefined' && options.cursorSeq !== undefined && options.cursorSeq > 0
+        ? IDBKeyRange.upperBound(options.cursorSeq, true)
+        : undefined
+
+    const byRunKey = new Map<string, ReplayRunSummary>()
+    let scannedCount = 0
+    let lastSeq = options.cursorSeq ?? 0
+    let hitScanCap = false
+    let done = true
+
+    await new Promise<void>((resolve, reject) => {
+      const req = index.openCursor(range, 'prev')
+      req.onerror = () => reject(req.error ?? new Error('replay_runs_cursor_failed'))
+      req.onsuccess = () => {
+        const cursor = req.result
+        if (!cursor) {
+          done = true
+          resolve()
+          return
+        }
+        scannedCount += 1
+        const rec = cursor.value as OutboxRecord
+        lastSeq = rec.sequence
+        if (scannedCount > maxScan) {
+          hitScanCap = true
+          done = false
+          resolve()
+          return
+        }
+        const ev = rec.event
+        if (ev.workflow?.workflowId === options.workflowId && ev.eventType !== 'workflow.opened' && ev.workflow.runId) {
+          const termId = ev.installationId || rec.installationId || 'unknown-terminal'
+          if (
+            (!options.installationId || termId === options.installationId) &&
+            this.isRecordAuthorizedForReplay(inst, rec, options.authScope)
+          ) {
+            const key = `${ev.workflow.runId}\u0000${termId}`
+            let summary = byRunKey.get(key)
+            if (!summary) {
+              if (byRunKey.size >= pageSize) {
+                done = false
+                resolve()
+                return
+              }
+              summary = {
+                runId: ev.workflow.runId,
+                workflowId: options.workflowId,
+                installationId: termId,
+                startedAt: ev.occurredAt,
+                latestAt: ev.occurredAt,
+                eventCount: 0,
+                status: 'incomplete',
+                hasFailure: false,
+                hasRetry: false,
+                hasStartEvent: false,
+                hasTerminalEvent: false,
+                ...(ev.release?.extensionVersion ? { extensionVersion: ev.release.extensionVersion } : {}),
+                ...(rec.catalogRef?.catalogVersion ? { catalogVersion: rec.catalogRef.catalogVersion } : {}),
+                ...(rec.catalogRef?.catalogDigest ? { catalogDigest: rec.catalogRef.catalogDigest } : {}),
+                truncated: false,
+              }
+              byRunKey.set(key, summary)
+            }
+            summary.eventCount += 1
+            if (ev.occurredAt < summary.startedAt) summary.startedAt = ev.occurredAt
+            if (ev.occurredAt > summary.latestAt) summary.latestAt = ev.occurredAt
+            if (!summary.extensionVersion && ev.release?.extensionVersion) {
+              summary.extensionVersion = ev.release.extensionVersion
+            }
+            if (!summary.catalogVersion && rec.catalogRef?.catalogVersion) {
+              summary.catalogVersion = rec.catalogRef.catalogVersion
+            }
+            if (!summary.catalogDigest && rec.catalogRef?.catalogDigest) {
+              summary.catalogDigest = rec.catalogRef.catalogDigest
+            }
+            if (ev.eventType === 'workflow.started') {
+              summary.hasStartEvent = true
+            }
+            if (
+              ev.eventType === 'step.retried' ||
+              ev.eventType === 'agent.model.failover' ||
+              ev.eventType === 'recovery.resumed'
+            ) {
+              summary.hasRetry = true
+            }
+            if (
+              ev.outcome?.status === 'failed' ||
+              ev.eventType.endsWith('.failed') ||
+              ev.eventType.endsWith('.timeout')
+            ) {
+              summary.hasFailure = true
+            }
+            if (
+              ev.eventType === 'workflow.completed' ||
+              ev.eventType === 'workflow.failed' ||
+              ev.eventType === 'workflow.cancelled' ||
+              ev.eventType === 'workflow.interrupted' ||
+              ev.eventType === 'workflow.blocked' ||
+              ev.eventType === 'workflow.partially_completed'
+            ) {
+              summary.hasTerminalEvent = true
+              summary.status = ev.outcome?.status ?? (ev.eventType === 'workflow.failed' ? 'failed' : 'success')
+            }
+          }
+        }
+        cursor.continue()
+      }
+    })
+    await txDone(tx)
+
+    const runs = [...byRunKey.values()].sort((a, b) => (a.latestAt > b.latestAt ? -1 : a.latestAt < b.latestAt ? 1 : 0))
+    return {
+      runs,
+      nextCursorSeq: lastSeq,
+      done,
+      truncated: hitScanCap,
+      scannedCount,
+    }
+  }
+
+  /**
+   * Read-only paginated forward-cursor scan over `by_sequence` returning authorized events
+   * for a specific `(workflowId, runId, optional installationId)`.
+   * Never calls getAll() on `events`, never mutates IDB, never triggers sync/upload/WAL.
+   */
+  async listAuthorizedRunEventsPage(options: {
+    workflowId: string
+    runId: string
+    authScope: ReplayAuthScope
+    installationId?: string
+    afterSequence?: number
+    pageSize?: number
+    maxScanRecords?: number
+  }): Promise<ReplayEventsPageResult> {
+    const db = await this.open()
+    const tx = db.transaction([STORE_EVENTS, STORE_INSTALLATIONS], 'readonly')
+    const inst = await reqPromise(
+      tx.objectStore(STORE_INSTALLATIONS).get('singleton') as IDBRequest<InstallationRecord | undefined>,
+    )
+    const index = tx.objectStore(STORE_EVENTS).index('by_sequence')
+    const pageSize = Math.max(1, Math.min(options.pageSize ?? 250, 500))
+    const maxScan = Math.max(100, Math.min(options.maxScanRecords ?? 10_000, 50_000))
+    const startSeq = Math.max(0, options.afterSequence ?? 0)
+    const range =
+      typeof IDBKeyRange !== 'undefined' && startSeq > 0
+        ? IDBKeyRange.lowerBound(startSeq, true)
+        : undefined
+
+    const events: TelemetryEventV1[] = []
+    let scannedCount = 0
+    let lastSeq = startSeq
+    let hitScanCap = false
+    let done = true
+
+    await new Promise<void>((resolve, reject) => {
+      const req = index.openCursor(range)
+      req.onerror = () => reject(req.error ?? new Error('replay_events_cursor_failed'))
+      req.onsuccess = () => {
+        const cursor = req.result
+        if (!cursor) {
+          done = true
+          resolve()
+          return
+        }
+        scannedCount += 1
+        const rec = cursor.value as OutboxRecord
+        lastSeq = rec.sequence
+        if (scannedCount > maxScan) {
+          hitScanCap = true
+          done = false
+          resolve()
+          return
+        }
+        const ev = rec.event
+        if (
+          ev.workflow?.workflowId === options.workflowId &&
+          ev.workflow?.runId === options.runId &&
+          (!options.installationId || ev.installationId === options.installationId) &&
+          this.isRecordAuthorizedForReplay(inst, rec, options.authScope)
+        ) {
+          events.push(ev)
+          if (events.length >= pageSize) {
+            done = false
+            resolve()
+            return
+          }
+        }
+        cursor.continue()
+      }
+    })
+    await txDone(tx)
+
+    return {
+      events,
+      nextAfterSequence: lastSeq,
+      done,
+      truncated: hitScanCap,
+      scannedCount,
+    }
+  }
+}
+
+export interface ReplayAuthScope {
+  organizationId?: string
+  subjectRef: string
+  bindingVersion?: number
+  sourceSystemId?: string
+}
+
+export interface ReplayRunSummary {
+  runId: string
+  workflowId: string
+  installationId: string
+  startedAt: string
+  latestAt: string
+  eventCount: number
+  status: TelemetryOutcome | 'incomplete'
+  hasFailure: boolean
+  hasRetry: boolean
+  hasStartEvent: boolean
+  hasTerminalEvent: boolean
+  extensionVersion?: string
+  catalogVersion?: string
+  catalogDigest?: string
+  truncated: boolean
+}
+
+export interface ReplayRunsPageResult {
+  runs: ReplayRunSummary[]
+  nextCursorSeq: number
+  done: boolean
+  truncated: boolean
+  scannedCount: number
+}
+
+export interface ReplayEventsPageResult {
+  events: TelemetryEventV1[]
+  nextAfterSequence: number
+  done: boolean
+  truncated: boolean
+  scannedCount: number
 }
