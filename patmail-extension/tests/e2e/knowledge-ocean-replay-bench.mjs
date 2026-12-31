@@ -9,10 +9,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { chromium } from 'playwright'
 import { extensionWorker } from './support/browser.mjs'
-import { distDir, repoRoot, tmpPath } from './support/paths.mjs'
+import { distDir, tmpPath } from './support/paths.mjs'
 
 const isChrome108 = process.env.PATMAIL_BUILD_TARGET === 'chrome108'
 const ROUNDS = Number(process.env.KO_BENCH_ROUNDS || 20)
+const repoRoot = path.resolve(import.meta.dirname, '../../..')
 const outPath = path.join(repoRoot, 'docs/knowledge-ocean/acceptance/phase14-3-perf-samples.json')
 mkdirSync(path.dirname(outPath), { recursive: true })
 
