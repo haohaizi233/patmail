@@ -185,7 +185,8 @@ function validatePreviousLayoutForIncremental(previousLayout, request) {
   }
   const prevManifest = previousLayout.manifest
   const prevPlacements = previousLayout.layout?.placements
-  if (!prevManifest || !Array.isArray(prevPlacements)) {
+  const prevAnchors = previousLayout.layout?.anchors
+  if (!prevManifest || !Array.isArray(prevPlacements) || !Array.isArray(prevAnchors)) {
     return { valid: false, reason: 'previous_layout_malformed' }
   }
   if (prevManifest.schemaVersion !== LAYOUT_SCHEMA_VERSION) {
@@ -204,17 +205,48 @@ function validatePreviousLayoutForIncremental(previousLayout, request) {
     return { valid: false, reason: 'previous_layoutDigest_mismatch' }
   }
   const seen = new Set()
+  const placementPosById = new Map()
   for (const p of prevPlacements) {
     if (!p || typeof p.nodeId !== 'string' || !Array.isArray(p.position) || p.position.length !== 3) {
       return { valid: false, reason: 'previous_placement_invalid' }
     }
-    if (!p.position.every(v => typeof v === 'number' && Number.isFinite(v))) {
+    if (!p.position.every(v => typeof v === 'number' && Number.isFinite(v) && !Object.is(v, -0))) {
       return { valid: false, reason: 'previous_placement_non_finite' }
     }
     if (seen.has(p.nodeId)) {
       return { valid: false, reason: `previous_duplicate_node:${p.nodeId}` }
     }
     seen.add(p.nodeId)
+    placementPosById.set(p.nodeId, p.position)
+  }
+  for (const a of prevAnchors) {
+    if (!a || typeof a.workflowId !== 'string' || !Array.isArray(a.position) || a.position.length !== 3) {
+      return { valid: false, reason: 'previous_anchor_invalid' }
+    }
+    const pPos = placementPosById.get(a.workflowId)
+    if (!pPos || pPos[0] !== a.position[0] || pPos[1] !== a.position[1] || pPos[2] !== a.position[2]) {
+      return { valid: false, reason: `previous_anchor_placement_mismatch:${a.workflowId}` }
+    }
+  }
+  const expectedGeomDigest = sha256HexPure(
+    canonicalJson({
+      schemaVersion: prevManifest.schemaVersion,
+      algorithmVersion: prevManifest.algorithmVersion,
+      view: prevManifest.view,
+      seed: prevManifest.seed,
+      placements: prevPlacements,
+      anchors: prevAnchors,
+    }),
+  )
+  if (prevManifest.geometryDigest !== expectedGeomDigest) {
+    return { valid: false, reason: 'previous_geometryDigest_mismatch' }
+  }
+  const { layoutDigest: prevLayoutDigest, ...prevManifestCore } = prevManifest
+  const expectedLayoutDigest = sha256HexPure(
+    canonicalJson({ manifestCore: prevManifestCore, placements: prevPlacements, anchors: prevAnchors }),
+  )
+  if (prevLayoutDigest !== expectedLayoutDigest) {
+    return { valid: false, reason: 'previous_layoutDigest_integrity_mismatch' }
   }
   return { valid: true, reason: null }
 }
@@ -485,25 +517,47 @@ export function computeLayout(projection, request = {}, previousLayout = undefin
   const placementById = new Map()
   const pinnedIds = new Set()
 
-  // 1) Workflow anchors (pinned in canonical and inherited identically in incremental mode!)
+  // 1) Workflow anchors (2-pass: first inherit all existing anchors so newly added workflows NEVER collide with them)
   const workflows = nodes.filter(n => n.kind === 'workflow')
+  const allUsedAnchors = []
+  const unplacedWorkflows = []
   for (const wf of workflows) {
     const catId = wf.categoryId || 'uncategorized'
     const sector = sectors.get(catId) ?? { id: `cluster:${catId}`, categoryId: catId, center: [0, 2.2, -6] }
     const meta = nodeRadiusAndPriority(wf)
     const prev = prevMap.get(wf.id)
-    let pos
     if (mode === 'incremental' && prev && prev.clusterId === sector.id) {
-      pos = [...prev.position]
-    } else {
+      const pos = [...prev.position]
+      allUsedAnchors.push(pos)
       let used = usedBySector.get(sector.id)
       if (!used) {
         used = []
         usedBySector.set(sector.id, used)
       }
-      pos = anchorSlotPosition(sector.center, wf.id, seed, used)
       used.push(pos)
+      anchorPositions.set(wf.id, pos)
+      pinnedIds.add(wf.id)
+      placementById.set(wf.id, {
+        nodeId: wf.id,
+        clusterId: sector.id,
+        position: pos,
+        radius: meta.radius,
+        priority: meta.priority,
+        pinned: true,
+      })
+    } else {
+      unplacedWorkflows.push({ wf, sector, meta })
     }
+  }
+  for (const { wf, sector, meta } of unplacedWorkflows) {
+    let used = usedBySector.get(sector.id)
+    if (!used) {
+      used = []
+      usedBySector.set(sector.id, used)
+    }
+    const pos = anchorSlotPosition(sector.center, wf.id, seed, allUsedAnchors)
+    allUsedAnchors.push(pos)
+    used.push(pos)
     anchorPositions.set(wf.id, pos)
     pinnedIds.add(wf.id)
     placementById.set(wf.id, {

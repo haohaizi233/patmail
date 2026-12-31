@@ -5,9 +5,13 @@ import {
   LAYOUT_SCHEMA_VERSION,
   RESOLUTION_RANK,
   canonicalJson,
+  compareStable,
   isTraversableDependencyEdge,
   sha256HexPure,
+  worstResolution,
 } from '../ocean-rules.mjs'
+import { createOceanSelectors } from '../ocean-selectors.mjs'
+import { computeProjectionDigest } from './ocean-projection.mjs'
 
 function isFiniteNonNegZero(v) {
   return typeof v === 'number' && Number.isFinite(v) && !Object.is(v, -0)
@@ -47,8 +51,10 @@ export function validateLayoutBundle(bundle, snapshot = undefined) {
     return { ok: false, errors }
   }
 
-  // Validate projection config bounds & projectionDigest linkage
-  if (projection.config && typeof projection.config === 'object') {
+  // Validate projection config bounds (required) & projectionDigest linkage
+  if (!projection.config || typeof projection.config !== 'object') {
+    push('MISSING_PROJECTION_CONFIG', 'projection.config is required', 'projection.config')
+  } else {
     const c = projection.config
     if (!Number.isInteger(c.depth) || c.depth < 1 || c.depth > 64) {
       push('INVALID_CONFIG_DEPTH', `projection.config.depth out of bounds: ${String(c.depth)}`, 'projection.config.depth')
@@ -65,6 +71,12 @@ export function validateLayoutBundle(bundle, snapshot = undefined) {
   }
   if (typeof projection.projectionDigest === 'string' && manifest.projectionDigest !== projection.projectionDigest) {
     push('PROJECTION_DIGEST_MISMATCH', 'manifest.projectionDigest does not match projection.projectionDigest', 'manifest.projectionDigest')
+  }
+  if (projection.stats && Array.isArray(projection.workflowSummaries)) {
+    const expectedProjDigest = computeProjectionDigest(projection)
+    if (projection.projectionDigest !== expectedProjDigest) {
+      push('PROJECTION_PAYLOAD_DIGEST_MISMATCH', 'projection.projectionDigest does not match projection payload', 'projection.projectionDigest')
+    }
   }
 
   const visibleNodeIds = new Set()
@@ -164,6 +176,12 @@ export function validateLayoutBundle(bundle, snapshot = undefined) {
       if (!Object.hasOwn(RESOLUTION_RANK, proof.resolution)) {
         push('INVALID_PROOF_GRADE', `Invalid proof resolution: ${String(proof.resolution)}`, link.id)
       }
+      if (link.source.startsWith('workflow:') && proof.workflowId && proof.workflowId !== link.source) {
+        push('PROOF_OWNER_MISMATCH', `Proof workflowId ${proof.workflowId} does not match source workflow ${link.source}`, link.id)
+      }
+      if (Array.isArray(link.workflowIds) && proof.workflowId && !link.workflowIds.includes(proof.workflowId)) {
+        push('PROOF_OWNER_NOT_IN_LINK', `Proof workflowId ${proof.workflowId} missing from link.workflowIds`, link.id)
+      }
       if (!Array.isArray(proof.evidenceIds) || proof.evidenceIds.length === 0) {
         push('MISSING_PROOF_EVIDENCE', `Proof for ${link.id} missing evidenceIds`, link.id)
       } else {
@@ -173,6 +191,12 @@ export function validateLayoutBundle(bundle, snapshot = undefined) {
           }
         }
       }
+    }
+    const proofsWorst = worstResolution(link.proofs.map(p => p.resolution))
+    if (!link.alternativesTruncated && link.resolution !== proofsWorst) {
+      push('LINK_GRADE_MISMATCH', `Link ${link.id} resolution (${String(link.resolution)}) does not match proofs worst (${proofsWorst})`, link.id)
+    } else if (link.alternativesTruncated && (RESOLUTION_RANK[link.resolution] ?? 3) < (RESOLUTION_RANK[proofsWorst] ?? 3)) {
+      push('LINK_GRADE_INFLATED', `Link ${link.id} resolution (${String(link.resolution)}) inflates proofs worst (${proofsWorst})`, link.id)
     }
   }
 
@@ -204,27 +228,72 @@ export function validateLayoutBundle(bundle, snapshot = undefined) {
     if (snapshot.manifest?.contentDigest && manifest.sourceDigest !== snapshot.manifest.contentDigest) {
       push('SOURCE_DIGEST_MISMATCH', 'manifest.sourceDigest does not match source snapshot contentDigest', 'manifest.sourceDigest')
     }
+    const nodeById = new Map((snapshot.graph.nodes ?? []).map(n => [n.id, n]))
     const edgeById = new Map(snapshot.graph.edges.map(e => [e.id, e]))
+    let selectors = null
+    const impactCache = new Map()
+    const getReachableWorkflows = srcId => {
+      let cached = impactCache.get(srcId)
+      if (!cached) {
+        if (!selectors) selectors = createOceanSelectors(snapshot.graph, snapshot.evidence ?? [])
+        const maxLim = Math.max((snapshot.graph.nodes ?? []).length + 1, 100)
+        cached = new Set(
+          selectors.getImpact(srcId, {
+            includeTypeOnly: projection.config?.includeTypeOnly === true,
+            credibleOnly: true,
+            limit: maxLim,
+            maxDepth: maxLim,
+          }).workflows,
+        )
+        impactCache.set(srcId, cached)
+      }
+      return cached
+    }
     for (const link of projection.displayLinks) {
       for (const proof of link.proofs) {
+        if (proof.workflowId) {
+          const wfNode = nodeById.get(proof.workflowId)
+          if (!wfNode || wfNode.kind !== 'workflow') {
+            push('PROOF_UNKNOWN_WORKFLOW', `Proof workflowId ${proof.workflowId} is not a valid workflow node in snapshot`, link.id)
+          } else if (!link.source.startsWith('workflow:')) {
+            const owners = getReachableWorkflows(link.source)
+            if (!owners.has(proof.workflowId)) {
+              push('PROOF_OWNER_UNREACHABLE', `Proof workflowId ${proof.workflowId} cannot reach source ${link.source}`, link.id)
+            }
+          }
+        }
         if (!Array.isArray(proof.sourceEdgeIds) || proof.sourceEdgeIds.length === 0) {
           push('EMPTY_SOURCE_PROOF', `Proof for ${link.id} has no sourceEdgeIds`, link.id)
           continue
         }
         let cursor = link.source
+        const stepEdges = []
+        let chainOk = true
         for (const eid of proof.sourceEdgeIds) {
           const edge = edgeById.get(eid)
           if (!edge || edge.from !== cursor) {
             push('BROKEN_SOURCE_PROOF', `Source proof chain broken at ${eid} for ${link.id}`, link.id)
+            chainOk = false
             break
           }
           if (link.relation === 'dependency' && !isTraversableDependencyEdge(edge, projection.config?.includeTypeOnly)) {
             push('NON_DEPENDENCY_EDGE_IN_PROOF', `Edge ${eid} (${edge.kind}) is not allowed in dependency proof`, link.id)
           }
+          stepEdges.push(edge)
           cursor = edge.to
         }
         if (cursor !== link.target) {
           push('SOURCE_PROOF_TARGET_MISMATCH', `Source proof for ${link.id} ends at ${cursor}, expected ${link.target}`, link.id)
+        } else if (chainOk && stepEdges.length > 0) {
+          const expectedGrade = worstResolution(stepEdges.map(e => e.resolution))
+          if (proof.resolution !== expectedGrade) {
+            push('PROOF_GRADE_MISMATCH', `Proof resolution (${proof.resolution}) does not match source edges worst (${expectedGrade})`, link.id)
+          }
+          const expectedEv = [...new Set(stepEdges.flatMap(e => e.evidenceIds ?? []))].sort(compareStable)
+          const actualEv = [...new Set(proof.evidenceIds ?? [])].sort(compareStable)
+          if (expectedEv.length !== actualEv.length || expectedEv.some((id, idx) => id !== actualEv[idx])) {
+            push('PROOF_EVIDENCE_MISMATCH', `Proof evidenceIds do not match source edges evidenceIds`, link.id)
+          }
         }
       }
     }

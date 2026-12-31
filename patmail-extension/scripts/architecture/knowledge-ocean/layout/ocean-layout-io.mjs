@@ -120,20 +120,41 @@ export function publishValidatedLayoutBundle(bundle, outDir, options = {}) {
     ['preview/static-summary.html', staticHtml],
   ]
 
+  const backups = new Map()
   const tmpPaths = []
+  const committed = []
   try {
     for (const [rel, content] of files) {
       const destPath = join(absOut, rel)
+      backups.set(destPath, existsSync(destPath) ? readFileSync(destPath) : null)
       const tmpPath = `${destPath}.tmp.${process.pid}`
       writeFileSync(tmpPath, content, 'utf8')
       tmpPaths.push([tmpPath, destPath])
     }
     for (const [tmpPath, destPath] of tmpPaths) {
       renameSync(tmpPath, destPath)
+      committed.push(destPath)
     }
   } catch (err) {
     for (const [tmpPath] of tmpPaths) {
       rmSync(tmpPath, { force: true })
+    }
+    // Transactional rollback of any files already renamed into place
+    for (let i = committed.length - 1; i >= 0; i -= 1) {
+      const destPath = committed[i]
+      const prevBytes = backups.get(destPath)
+      if (prevBytes === null || prevBytes === undefined) {
+        rmSync(destPath, { force: true })
+        continue
+      }
+      const rbPath = `${destPath}.rollback.${process.pid}`
+      try {
+        writeFileSync(rbPath, prevBytes)
+        renameSync(rbPath, destPath)
+      } catch {
+        rmSync(rbPath, { force: true })
+        writeFileSync(destPath, prevBytes)
+      }
     }
     throw err
   }

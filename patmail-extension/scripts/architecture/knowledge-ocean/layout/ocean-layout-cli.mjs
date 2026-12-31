@@ -3,6 +3,7 @@ import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { canonicalJson } from '../ocean-privacy.mjs'
+import { validateKnowledgeOceanSnapshot } from '../ocean-validator.mjs'
 import { buildProjection } from './ocean-projection.mjs'
 import { computeLayout } from './ocean-layout-core.mjs'
 import { compareLayouts } from './ocean-layout-diff.mjs'
@@ -70,7 +71,32 @@ async function main() {
       const maxAlternatives = Number(getFlag(args, '--max-alternatives', '4'))
 
       const snap = readSnapshotBundle(inDir)
-      const previousLayout = mode === 'incremental' && prevDir ? readLayoutBundle(prevDir) : undefined
+      const snapCheck = validateKnowledgeOceanSnapshot(snap)
+      if (!snapCheck.ok) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              ok: false,
+              errors: [
+                { code: 'INVALID_SOURCE_SNAPSHOT', reason: 'Source snapshot failed validation', safeLocation: 'inDir' },
+                ...snapCheck.errors,
+              ],
+            },
+            null,
+            2,
+          )}\n`,
+        )
+        process.exitCode = 1
+        return
+      }
+      let previousLayout
+      if (mode === 'incremental' && prevDir) {
+        try {
+          previousLayout = readLayoutBundle(prevDir)
+        } catch {
+          previousLayout = undefined
+        }
+      }
       const proj = buildProjection(snap, { view, depth, visitLimit, maxAlternatives })
       const bundle = computeLayout(proj, {
         view,
@@ -109,6 +135,13 @@ async function main() {
       const bundle = readLayoutBundle(inDir)
       const snapshot = snapshotDir ? readSnapshotBundle(snapshotDir) : undefined
       const result = validateLayoutBundle(bundle, snapshot)
+      if (snapshot) {
+        const snapCheck = validateKnowledgeOceanSnapshot(snapshot)
+        if (!snapCheck.ok) {
+          result.ok = false
+          result.errors.push(...snapCheck.errors)
+        }
+      }
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
       if (!result.ok) process.exitCode = 1
       return

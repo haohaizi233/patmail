@@ -1,13 +1,15 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { buildKnowledgeOceanSnapshot } from '../../../scripts/architecture/knowledge-ocean/ocean-graph-builder.mjs'
+import { canonicalJson, sha256HexPure } from '../../../scripts/architecture/knowledge-ocean/ocean-rules.mjs'
 import { publishValidatedLayoutBundle } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-io.mjs'
 import { generateReachableScaleGraph } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-bench.mjs'
+import { computeProjectionDigest } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-projection.mjs'
 import type { OceanEdge, OceanEvidence, OceanGraph, OceanNode } from '../../../scripts/architecture/knowledge-ocean/ocean-schema.mjs'
 import type { ProjectionSnapshotInput } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-projection.mjs'
 
@@ -458,16 +460,103 @@ describe('Phase 14.1 Milestone B — Deterministic 3D Layout, Incremental & Vali
     )
     expect(unknownPrevDigest.manifest.fallbackApplied).toBe(true)
 
-    // Invalid bundle publish must preserve pre-existing valid layout-manifest.json
+    // Tampered previous coordinates must trigger explicit fallback (never silently inherit corrupted coordinates)
+    const tamperedCoords = structuredClone(valid)
+    tamperedCoords.layout.placements[0].position[0] += 3
+    const tamperedFallback = computeLayout(
+      proj,
+      { view: 'business', seed: 'patmail-v1', mode: 'incremental', previousLayoutDigest: valid.manifest.layoutDigest },
+      tamperedCoords,
+    )
+    expect(tamperedFallback.manifest.fallbackApplied).toBe(true)
+
+    // Missing projection.config must be rejected by validateLayoutBundle
+    const missingConfig = structuredClone(valid)
+    delete (missingConfig.projection as Partial<typeof missingConfig.projection>).config
+    expect(validateLayoutBundle(missingConfig).ok).toBe(false)
+
+    // Tampered proof grade / owner / evidence must be caught by validateLayoutBundle EVEN AFTER recomputing digests
+    const baseSnap = buildSynthetic100Graph()
+    const recomputeBundleDigests = (b: typeof valid) => {
+      b.projection.projectionDigest = computeProjectionDigest(b.projection)
+      b.manifest.projectionDigest = b.projection.projectionDigest
+      const { layoutDigest: _ld, ...manifestCore } = b.manifest
+      void _ld
+      b.manifest.layoutDigest = sha256HexPure(
+        canonicalJson({ manifestCore, placements: b.layout.placements, anchors: b.layout.anchors }),
+      )
+    }
+    const targetLink = valid.projection.displayLinks.find(l => l.relation === 'dependency' && l.source.startsWith('workflow:'))!
+
+    const tamperedGrade = structuredClone(valid)
+    const gl = tamperedGrade.projection.displayLinks.find(l => l.id === targetLink.id)!
+    const nextGrade = gl.resolution === 'confirmed' ? 'conditional' : 'confirmed'
+    gl.resolution = nextGrade
+    gl.proofs[0].resolution = nextGrade
+    recomputeBundleDigests(tamperedGrade)
+    expect(validateLayoutBundle(tamperedGrade, baseSnap).errors.some(e => e.code === 'PROOF_GRADE_MISMATCH')).toBe(true)
+
+    const tamperedEvidence = structuredClone(valid)
+    const el = tamperedEvidence.projection.displayLinks.find(l => l.id === targetLink.id)!
+    const otherEv = Object.keys(tamperedEvidence.projection.evidenceRefs).find(id => !el.proofs[0].evidenceIds.includes(id)) ?? 'ev:999999999999'
+    el.proofs[0].evidenceIds = [otherEv]
+    recomputeBundleDigests(tamperedEvidence)
+    expect(validateLayoutBundle(tamperedEvidence, baseSnap).ok).toBe(false)
+
+    const tamperedOwner = structuredClone(valid)
+    const ol = tamperedOwner.projection.displayLinks.find(l => l.id === targetLink.id)!
+    ol.proofs[0].workflowId = 'workflow:wf_1_2'
+    recomputeBundleDigests(tamperedOwner)
+    expect(validateLayoutBundle(tamperedOwner, baseSnap).errors.some(e => e.code === 'PROOF_OWNER_MISMATCH')).toBe(true)
+
+    // Invalid bundle publish must preserve pre-existing valid layout-manifest.json AND roll back on EBUSY renameSync
     const tmpOut = mkdtempSync(join(tmpdir(), 'ocean-a11-'))
     try {
       const okPub = publishValidatedLayoutBundle(valid, tmpOut)
       expect(okPub.ok).toBe(true)
-      const before = readFileSync(join(tmpOut, 'layout-manifest.json'), 'utf8')
+      const beforeManifest = readFileSync(join(tmpOut, 'layout-manifest.json'), 'utf8')
+      const beforeProj = readFileSync(join(tmpOut, 'projection.json'), 'utf8')
       const badPub = publishValidatedLayoutBundle(badCoord, tmpOut)
       expect(badPub.ok).toBe(false)
-      expect(readFileSync(join(tmpOut, 'layout-manifest.json'), 'utf8')).toBe(before)
-      // Also verify static-summary.html is present and properly HTML-escaped
+      expect(readFileSync(join(tmpOut, 'layout-manifest.json'), 'utf8')).toBe(beforeManifest)
+
+      // Test transactional rollback in a clean native Node ESM child process (Vitest wraps node:fs named imports)
+      const alt = computeLayout(proj, { view: 'business', seed: 'rollback-alt', mode: 'canonical' })
+      const altFile = join(tmpOut, '.alt-bundle.json')
+      writeFileSync(altFile, JSON.stringify(alt), 'utf8')
+      const ioUrl = pathToFileURL(resolve(extRoot, 'scripts/architecture/knowledge-ocean/layout/ocean-layout-io.mjs')).href
+      const child = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module'; import { join, dirname, resolve } from 'node:path';
+           const { publishValidatedLayoutBundle } = await import(${JSON.stringify(ioUrl)});
+           const outDir = ${JSON.stringify(tmpOut)};
+           const alt = JSON.parse(fs.readFileSync(${JSON.stringify(altFile)}, 'utf8'));
+           const orig = fs.renameSync;
+           let injected = false;
+           fs.renameSync = (a, b) => {
+             if (!injected && resolve(b) === join(outDir, 'layout.json') && dirname(a) === outDir) {
+               injected = true;
+               throw Object.assign(new Error('EBUSY simulated'), { code: 'EBUSY' });
+             }
+             return orig(a, b);
+           };
+           syncBuiltinESMExports();
+           let threw = false;
+           try { publishValidatedLayoutBundle(alt, outDir); } catch { threw = true; }
+           finally { fs.renameSync = orig; syncBuiltinESMExports(); }
+           if (!injected || !threw) process.exit(1);`,
+        ],
+        { encoding: 'utf8' },
+      )
+      expect(child.status).toBe(0)
+      rmSync(altFile, { force: true })
+      expect(readFileSync(join(tmpOut, 'layout-manifest.json'), 'utf8')).toBe(beforeManifest)
+      expect(readFileSync(join(tmpOut, 'projection.json'), 'utf8')).toBe(beforeProj)
+
+      // Also verify sentinel file is preserved
       writeFileSync(join(tmpOut, 'sentinel.txt'), 'keep', 'utf8')
       expect(readFileSync(join(tmpOut, 'sentinel.txt'), 'utf8')).toBe('keep')
     } finally {
