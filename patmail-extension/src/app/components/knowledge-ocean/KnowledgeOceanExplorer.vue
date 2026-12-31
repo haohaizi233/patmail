@@ -111,6 +111,10 @@ let cachedRawCompareEvents: {
 } | null = null
 let replayTimer: ReturnType<typeof setTimeout> | null = null
 let replayAbort: AbortController | null = null
+let runAbort: AbortController | null = null
+let compareAbort: AbortController | null = null
+let runRequestSeq = 0
+let compareRequestSeq = 0
 let runtimeReader = createOceanRuntimeReader()
 let savedStaticSnapshot: {
   camera: OceanCameraState
@@ -269,6 +273,82 @@ const focusedRuntimeEvidence = computed(() => {
   return f.evidenceByNodeId[targetId] ?? []
 })
 
+const UNMAPPED_REASON_LABELS: Record<string, string> = {
+  build_version_mismatch: '构建版本不一致',
+  version_unknown: '缺少版本信息',
+  skipped_step: '已跳过步骤',
+  workflow_not_in_view: '工作流不在当前视图',
+  not_in_workflow_subgraph: '不在工作流子图内',
+  capability_not_in_view: '能力不在当前视图',
+  ambiguous_candidates: '存在多个候选',
+  system_conflict: '系统标识冲突',
+  missing_http_signature: '缺少接口签名',
+  http_op_not_in_workflow_subgraph: '接口不在子图内',
+  no_exact_node_id: '无精确节点ID',
+}
+
+const unmappedReasonSummary = computed(() => {
+  const steps = replayTimeline.value?.steps ?? []
+  const counts = new Map<string, number>()
+  for (const s of steps) {
+    if (s.mapping === 'direct') continue
+    const key = s.unmappedReason || s.mapping
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([reason, count]) => ({
+      reason,
+      label: UNMAPPED_REASON_LABELS[reason] ?? reason,
+      count,
+    }))
+})
+
+const replayTimelinePreviewSteps = computed(() => {
+  const steps = replayTimeline.value?.steps ?? []
+  return steps.slice(0, 40)
+})
+
+function formatRunStartedAt(iso: string): string {
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return iso || '—'
+  const d = new Date(ms)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  const ss = String(d.getSeconds()).padStart(2, '0')
+  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}:${ss}`
+}
+
+function formatRunDuration(r: ReplayRunSummary): string {
+  if (!r.hasStartEvent || !r.hasTerminalEvent) return '—'
+  const start = Date.parse(r.startedAt)
+  const end = Date.parse(r.latestAt)
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return '—'
+  const ms = end - start
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`
+}
+
+function runCompletenessBadge(r: ReplayRunSummary): { text: string; cls: string } {
+  if (r.truncated) return { text: '已截断', cls: 'ko-badge-cond' }
+  if (!r.hasStartEvent) return { text: '缺开始', cls: 'ko-badge-cond' }
+  if (!r.hasTerminalEvent) return { text: '缺终态', cls: 'ko-badge-cond' }
+  return { text: '完整', cls: 'ko-badge-ok' }
+}
+
+function formatCompletenessTags(c: {
+  missingStart: boolean
+  missingTerminal: boolean
+  truncated: boolean
+  partiallyExpired: boolean
+}): string {
+  const tags: string[] = []
+  if (c.truncated) tags.push('已截断')
+  if (c.missingStart) tags.push('缺开始')
+  if (c.missingTerminal) tags.push('缺终态')
+  if (c.partiallyExpired) tags.push('部分过期')
+  return tags.length > 0 ? tags.join('/') : '完整'
+}
+
 function stopReplayPlayback(nextState?: ReplayLifecycleState): void {
   if (replayTimer !== null) {
     clearTimeout(replayTimer)
@@ -321,6 +401,12 @@ function clearReplayData(reason = 'exit'): void {
   stopReplayPlayback('idle')
   replayAbort?.abort()
   replayAbort = null
+  runAbort?.abort()
+  runAbort = null
+  compareAbort?.abort()
+  compareAbort = null
+  runRequestSeq += 1
+  compareRequestSeq += 1
   runtimeReader.invalidateScope(reason)
   cachedRawRunEvents = null
   cachedRawCompareEvents = null
@@ -374,6 +460,14 @@ function reprojectReplayForCurrentBundle(): void {
 }
 
 async function loadSelectedRunTimeline(runKey: string, isCompare = false): Promise<void> {
+  if (isCompare) {
+    compareAbort?.abort()
+    compareAbort = null
+  } else {
+    runAbort?.abort()
+    runAbort = null
+  }
+  const reqSeq = isCompare ? ++compareRequestSeq : ++runRequestSeq
   if (!runKey) {
     if (isCompare) {
       cachedRawCompareEvents = null
@@ -390,8 +484,9 @@ async function loadSelectedRunTimeline(runKey: string, isCompare = false): Promi
   if (!runId || !replayWorkflowId.value) return
   if (!isCompare) replayState.value = 'loading'
   const epoch = runtimeReader.getScopeEpoch()
-  const ac = replayAbort ?? new AbortController()
-  replayAbort = ac
+  const ac = new AbortController()
+  if (isCompare) compareAbort = ac
+  else runAbort = ac
   const res = await runtimeReader.loadRunEvents({
     workflowId: replayWorkflowId.value,
     runId,
@@ -399,7 +494,17 @@ async function loadSelectedRunTimeline(runKey: string, isCompare = false): Promi
     snapshotMaxSeq: replaySnapshotMaxSeq.value,
     signal: ac.signal,
   })
-  if (isDisposed || runtimeReader.getScopeEpoch() !== epoch || !replayActive.value) return
+  const currentSeq = isCompare ? compareRequestSeq : runRequestSeq
+  const currentSelectedKey = isCompare ? replayCompareRunKey.value : replaySelectedRunKey.value
+  if (
+    isDisposed ||
+    reqSeq !== currentSeq ||
+    runtimeReader.getScopeEpoch() !== epoch ||
+    !replayActive.value ||
+    currentSelectedKey !== runKey
+  ) {
+    return
+  }
   if (!res.ok) {
     if (res.reason === 'aborted' || res.reason === 'scope_changed') return
     replayAccessState.value = res.accessState
@@ -1309,9 +1414,15 @@ onBeforeUnmount(() => {
           >
             <div style="display:flex;justify-content:space-between;gap:4px;">
               <strong>{{ r.runId.length > 14 ? `${r.runId.slice(0, 12)}…` : r.runId }}</strong>
-              <span :class="r.hasFailure ? 'ko-badge-err' : r.status === 'incomplete' ? 'ko-badge-cond' : 'ko-badge-ok'">
-                {{ r.status === 'incomplete' ? '不完整' : r.status }}
+              <span style="display:flex;gap:3px;">
+                <span :class="runCompletenessBadge(r).cls">{{ runCompletenessBadge(r).text }}</span>
+                <span :class="r.hasFailure ? 'ko-badge-err' : r.status === 'incomplete' ? 'ko-badge-cond' : 'ko-badge-ok'">
+                  {{ r.status === 'incomplete' ? '不完整' : r.status }}
+                </span>
               </span>
+            </div>
+            <div style="font-size:10px;color:#93b4ec;">
+              {{ formatRunStartedAt(r.startedAt) }} · 耗时 {{ formatRunDuration(r) }}
             </div>
             <div style="font-size:10px;color:#93b4ec;">
               {{ r.extensionVersion ? `v${r.extensionVersion}` : '无版本' }} · {{ r.installationId.slice(0, 8) }} · {{ r.eventCount }}事件
@@ -1587,6 +1698,32 @@ onBeforeUnmount(() => {
             <div style="font-size:11px;color:#93b4ec;">
               已映射 {{ replayTimeline.mappedCount }} · 无法映射 {{ replayTimeline.unmappedCount }} · 重试 {{ replayTimeline.retryCount }} · 失败 {{ replayTimeline.failedCount }}
             </div>
+            <div v-if="unmappedReasonSummary.length" style="font-size:10px;color:#fde68a;display:flex;flex-wrap:wrap;gap:4px;" data-testid="ko-unmapped-reason-summary">
+              <span v-for="item in unmappedReasonSummary" :key="item.reason" class="ko-badge-cond">
+                {{ item.label }}: {{ item.count }}
+              </span>
+            </div>
+            <div v-if="replayTimelinePreviewSteps.length" style="display:flex;flex-direction:column;gap:2px;max-height:140px;overflow:auto;margin-top:4px;" data-testid="ko-runtime-step-timeline">
+              <button
+                v-for="s in replayTimelinePreviewSteps"
+                :key="s.eventId"
+                type="button"
+                class="ko-link-btn"
+                :class="{ 'is-active': replayStepIndex === s.index }"
+                style="padding:3px 6px;font-size:10px;display:flex;justify-content:space-between;gap:4px;"
+                @click="onReplayScrub(s.index)"
+              >
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                  #{{ s.index + 1 }} {{ s.phaseLabel }} · {{ s.eventType }}
+                </span>
+                <span :class="s.phaseKind === 'failed' ? 'ko-badge-err' : s.mapping !== 'direct' ? 'ko-badge-cond' : 'ko-badge-ok'">
+                  {{ s.mapping === 'direct' ? s.outcomeStatus : s.mapping }}
+                </span>
+              </button>
+              <div v-if="replayTimeline.steps.length > 40" style="font-size:10px;color:#94a3b8;">
+                仅展示前 40 / {{ replayTimeline.steps.length }} 步
+              </div>
+            </div>
             <div v-if="focusedRuntimeEvidence.length" style="display:flex;flex-direction:column;gap:4px;margin-top:4px;">
               <div
                 v-for="ev in focusedRuntimeEvidence"
@@ -1619,6 +1756,7 @@ onBeforeUnmount(() => {
           <div class="ko-section-label" style="margin:0;">运行对比（按稳定步骤对齐）</div>
           <div style="font-size:11px;display:flex;flex-direction:column;gap:2px;">
             <div>版本：{{ replayComparison.extensionVersion.base ?? '无' }} vs {{ replayComparison.extensionVersion.other ?? '无' }}</div>
+            <div>完整性：A {{ formatCompletenessTags(replayComparison.completeness.base) }} · B {{ formatCompletenessTags(replayComparison.completeness.other) }}</div>
             <div>样本/状态：{{ replayComparison.eventCount.base }} ({{ replayComparison.runStatus.base }}) vs {{ replayComparison.eventCount.other }} ({{ replayComparison.runStatus.other }})</div>
             <div>可映射比例：{{ Math.round(replayComparison.mappableRatio.base * 100) }}% vs {{ Math.round(replayComparison.mappableRatio.other * 100) }}%</div>
             <div>耗时：{{ replayComparison.durationMs.comparable ? `${replayComparison.durationMs.base}ms vs ${replayComparison.durationMs.other}ms（差值 ${replayComparison.durationMs.deltaMs}ms）` : '缺少完整终态耗时' }}</div>
@@ -1627,6 +1765,33 @@ onBeforeUnmount(() => {
               首次差异：{{ replayComparison.firstDifference.stepKey }}（{{ replayComparison.firstDifference.kind }}）
             </div>
             <div>共同步骤：{{ replayComparison.commonSteps.length }} · 仅 A 观测到：{{ replayComparison.onlyInBase.length }} · 仅 B 观测到：{{ replayComparison.onlyInOther.length }}</div>
+            <div v-if="replayComparison.onlyInBase.length" style="margin-top:4px;font-size:10px;color:#bae6fd;">
+              <div style="font-weight:600;">仅 A 观测到</div>
+              <div v-for="s in replayComparison.onlyInBase.slice(0, 12)" :key="s.alignKey" class="ko-mono">
+                {{ s.stepKey }} · {{ s.outcomeStatus }}
+              </div>
+              <div v-if="replayComparison.onlyInBase.length > 12" style="color:#94a3b8;">
+                …其余 {{ replayComparison.onlyInBase.length - 12 }} 项
+              </div>
+            </div>
+            <div v-if="replayComparison.onlyInOther.length" style="margin-top:4px;font-size:10px;color:#fde68a;">
+              <div style="font-weight:600;">仅 B 观测到</div>
+              <div v-for="s in replayComparison.onlyInOther.slice(0, 12)" :key="s.alignKey" class="ko-mono">
+                {{ s.stepKey }} · {{ s.outcomeStatus }}
+              </div>
+              <div v-if="replayComparison.onlyInOther.length > 12" style="color:#94a3b8;">
+                …其余 {{ replayComparison.onlyInOther.length - 12 }} 项
+              </div>
+            </div>
+            <div v-if="replayComparison.commonSteps.length" style="margin-top:4px;font-size:10px;color:#cbd5e1;">
+              <div style="font-weight:600;">共同步骤</div>
+              <div v-for="s in replayComparison.commonSteps.slice(0, 12)" :key="s.alignKey" class="ko-mono">
+                {{ s.stepKey }} · {{ s.baseStatus }}/{{ s.otherStatus }} · {{ s.baseDurationMs ?? '未知' }}ms/{{ s.otherDurationMs ?? '未知' }}ms
+              </div>
+              <div v-if="replayComparison.commonSteps.length > 12" style="color:#94a3b8;">
+                …其余 {{ replayComparison.commonSteps.length - 12 }} 项
+              </div>
+            </div>
           </div>
           <div style="font-size:10px;color:#94a3b8;">{{ replayComparison.causationDisclaimer }}</div>
         </div>

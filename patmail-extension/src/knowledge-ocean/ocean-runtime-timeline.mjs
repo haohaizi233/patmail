@@ -237,7 +237,12 @@ function buildOwnedGraphIndex(bundle, workflowNodeId) {
     .map(id => nodeById.get(id))
     .filter(n => n && n.kind === 'metric')
 
-  return { nodeById, ownedNodeIds, ownedLinks, ownedHttpNodes, ownedMetricNodes }
+  const bundleBuildId =
+    typeof bundle?.manifest?.buildId === 'string' && bundle.manifest.buildId.trim()
+      ? bundle.manifest.buildId.trim()
+      : null
+
+  return { nodeById, ownedNodeIds, ownedLinks, ownedHttpNodes, ownedMetricNodes, bundleBuildId }
 }
 
 /**
@@ -603,7 +608,18 @@ function mapSingleStep(step, workflowId, workflowNodeId, graphIndex) {
     }
   }
 
-  const { ownedNodeIds, ownedHttpNodes, ownedMetricNodes, nodeById } = graphIndex
+  const { ownedNodeIds, ownedHttpNodes, ownedMetricNodes, nodeById, bundleBuildId } = graphIndex
+  const stepBuildId = typeof step.buildId === 'string' && step.buildId.trim() ? step.buildId.trim() : null
+  if (stepBuildId && bundleBuildId && stepBuildId !== bundleBuildId) {
+    return {
+      mappedNodeId: null,
+      mapping: 'version_unknown',
+      mappingStatus: 'unmapped',
+      mappingBasis: 'none',
+      unmappedReason: 'build_version_mismatch',
+      candidateNodeIds: [],
+    }
+  }
 
   // 1. Workflow lifecycle events always anchor strictly to the workflow node itself.
   if (t.startsWith('workflow.') && t !== 'workflow.opened') {
@@ -1064,6 +1080,7 @@ function buildAlignedStepMap(timeline) {
         stepKey: item.stepKey,
         attemptOrdinal: item.attemptOrdinal,
         occurrenceOrdinal: occ + 1,
+        orderIndex: item.step.index,
         eventId: item.step.eventId,
         eventType: item.step.eventType,
         phaseKind: item.step.phaseKind,
@@ -1098,7 +1115,12 @@ export function compareRuntimeTimelines(baseTimeline, otherTimeline) {
 
   const baseMap = sameWorkflow ? buildAlignedStepMap(baseTimeline) : new Map()
   const otherMap = sameWorkflow ? buildAlignedStepMap(otherTimeline) : new Map()
-  const allKeys = [...new Set([...baseMap.keys(), ...otherMap.keys()])].sort(compareStable)
+  const allKeys = [...new Set([...baseMap.keys(), ...otherMap.keys()])].sort((ka, kb) => {
+    const oa = Math.min(baseMap.get(ka)?.orderIndex ?? Infinity, otherMap.get(ka)?.orderIndex ?? Infinity)
+    const ob = Math.min(baseMap.get(kb)?.orderIndex ?? Infinity, otherMap.get(kb)?.orderIndex ?? Infinity)
+    if (oa !== ob) return oa - ob
+    return compareStable(ka, kb)
+  })
 
   const onlyInBase = []
   const onlyInOther = []

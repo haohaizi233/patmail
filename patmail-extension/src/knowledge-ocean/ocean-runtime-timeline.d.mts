@@ -137,6 +137,7 @@ export interface AlignedStepRecord {
   stepKey: string
   attemptOrdinal: number
   occurrenceOrdinal: number
+  orderIndex?: number
   eventId: string
   eventType: string
   phaseKind: RuntimePhaseKind

@@ -117,6 +117,7 @@ function draw(): void {
   const replay = props.runtimeOverlay?.active ? props.runtimeOverlay : null
   const obsLinks = replay ? new Set(replay.observedLinkIds) : null
   const failNodes = replay ? new Set(replay.failedNodeIds) : null
+  const recNodes = replay ? new Set(replay.recoveredNodeIds) : null
   const unkNodes = replay ? new Set(replay.unknownNodeIds) : null
   const obsNodes = replay ? new Set(replay.observedNodeIds) : null
 
@@ -211,6 +212,7 @@ function draw(): void {
     const isFocus = nodeId === props.highlight.focusId || replay?.currentNodeId === nodeId
     const isFail = Boolean(failNodes?.has(nodeId))
     const isUnk = Boolean(unkNodes?.has(nodeId))
+    const isRec = Boolean(!isFail && !isUnk && recNodes?.has(nodeId))
     const isObs = Boolean(obsNodes?.has(nodeId))
     const isActive = !isFocused || activeNodes.has(nodeId) || searchSet.has(nodeId) || isObs
     const r = node.kind === 'workflow' ? (isFocus ? 13 : 9) : isFocus || isFail ? 9 : 5
@@ -230,7 +232,7 @@ function draw(): void {
     nextPoints.push({ nodeId, x: sp.x, y: sp.y, r: Math.max(10, r + 4) })
 
     if (node.kind === 'workflow' || isFocus || activeNodes.has(nodeId) || searchSet.has(nodeId) || isObs) {
-      const suffix = isFail ? ' ✕失败' : isUnk ? ' ?待核验' : ''
+      const suffix = isFail ? ' ✕失败' : isUnk ? ' ?待核验' : isRec ? ' ✓重试恢复' : ''
       labelCandidates.push({
         nodeId: node.id,
         text: `${node.label}${suffix}`,

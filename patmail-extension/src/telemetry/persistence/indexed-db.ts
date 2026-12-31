@@ -2710,6 +2710,7 @@ export class TelemetryOutboxStore {
             let summary = byRunKey.get(key)
             if (!summary) {
               if (byRunKey.size >= pageSize) {
+                lastSeq = rec.sequence + 1
                 done = false
                 resolve()
                 return

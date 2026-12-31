@@ -898,7 +898,8 @@ export class KnowledgeOceanExplorerEngine {
       const replay = this.runtimeOverlay
       const isFailed = Boolean(replay?.failedNodeIds.includes(node.id))
       const isUnknown = Boolean(replay?.unknownNodeIds.includes(node.id))
-      const statusSuffix = isFailed ? ' ✕失败' : isUnknown ? ' ?待核验' : ''
+      const isRecovered = Boolean(!isFailed && !isUnknown && replay?.recoveredNodeIds.includes(node.id))
+      const statusSuffix = isFailed ? ' ✕失败' : isUnknown ? ' ?待核验' : isRecovered ? ' ✓重试恢复' : ''
       candidates.push({
         nodeId: node.id,
         text: `${node.label}${statusSuffix}`,
