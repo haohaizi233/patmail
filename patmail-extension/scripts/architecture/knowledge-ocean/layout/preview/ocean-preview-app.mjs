@@ -82,28 +82,43 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
 
   // Tracked resources for guaranteed symmetric cleanup (A14)
   const cleanups = []
+  const listCleanups = []
+  const inspectorCleanups = []
   let activeListeners = 0
   let activeObservers = 0
   const activeTimers = new Set()
   const activeRafs = new Set()
+  let pendingRafId = null
   let disposed = false
 
-  const addListener = (target, type, handler, opts) => {
+  const clearScope = scope => {
+    while (scope.length > 0) {
+      const fn = scope.pop()
+      fn?.()
+    }
+  }
+
+  const addScopedListener = (scope, target, type, handler, opts) => {
     if (!target || typeof target.addEventListener !== 'function') return
     target.addEventListener(type, handler, opts)
     activeListeners += 1
-    cleanups.push(() => {
+    scope.push(() => {
       target.removeEventListener(type, handler, opts)
       activeListeners = Math.max(0, activeListeners - 1)
     })
   }
 
+  const addListener = (target, type, handler, opts) => addScopedListener(cleanups, target, type, handler, opts)
+
   const scheduleRaf = fn => {
     if (disposed || typeof win.requestAnimationFrame !== 'function') return
+    if (pendingRafId !== null) return
     const id = win.requestAnimationFrame(ts => {
+      pendingRafId = null
       activeRafs.delete(id)
       if (!disposed) fn(ts)
     })
+    pendingRafId = id
     activeRafs.add(id)
   }
 
@@ -431,7 +446,32 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
     void placementMap
   }
 
+  let lastRenderedBundle = null
+  let lastSearchQuery = null
+  let pointerHeldWorkflowId = null
+  const wfButtonsById = new Map()
+  const assetButtonsById = new Map()
+
+  function updateListHighlights(state) {
+    for (const [id, btn] of wfButtonsById.entries()) {
+      const isHeld = state.heldWorkflowId === id
+      btn.style.borderColor = isHeld ? '#8b7dff' : '#263659'
+      btn.style.background = isHeld ? '#2f2c64' : '#16213a'
+    }
+    for (const [id, btn] of assetButtonsById.entries()) {
+      const isLocked = state.lockedAssetId === id
+      btn.style.borderColor = isLocked ? '#ff6bb2' : '#263659'
+      btn.style.background = isLocked ? '#42203a' : '#16213a'
+    }
+  }
+
   function renderLists(state) {
+    clearScope(listCleanups)
+    wfButtonsById.clear()
+    assetButtonsById.clear()
+    lastRenderedBundle = state.bundle
+    lastSearchQuery = state.searchQuery
+
     const q = state.searchQuery.trim().toLowerCase()
     const match = n => !q || n.label.toLowerCase().includes(q) || n.id.toLowerCase().includes(q)
 
@@ -449,16 +489,20 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
         },
         `${wf.label}`,
       )
-      addListener(btn, 'pointerdown', ev => {
+      addScopedListener(listCleanups, btn, 'pointerdown', ev => {
         if (ev.button !== 0 && ev.pointerType === 'mouse') return
+        pointerHeldWorkflowId = wf.id
         controller.holdWorkflow(wf.id)
       })
-      addListener(btn, 'pointerup', () => controller.releaseHold())
-      addListener(btn, 'pointerleave', () => {
-        if (controller.getState().heldWorkflowId === wf.id) controller.releaseHold()
+      addScopedListener(listCleanups, btn, 'pointerup', () => {
+        if (pointerHeldWorkflowId === wf.id) pointerHeldWorkflowId = null
+        controller.releaseHold()
       })
-      addListener(btn, 'pointercancel', () => controller.cancelTransient('pointercancel'))
-      addListener(btn, 'keydown', ev => {
+      addScopedListener(listCleanups, btn, 'pointercancel', () => {
+        if (pointerHeldWorkflowId === wf.id) pointerHeldWorkflowId = null
+        controller.cancelTransient('pointercancel')
+      })
+      addScopedListener(listCleanups, btn, 'keydown', ev => {
         if (ev.code === 'Space') {
           ev.preventDefault()
           controller.holdWorkflow(wf.id)
@@ -467,9 +511,10 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
           controller.clickNode(wf.id)
         }
       })
-      addListener(btn, 'keyup', ev => {
+      addScopedListener(listCleanups, btn, 'keyup', ev => {
         if (ev.code === 'Space') controller.releaseHold()
       })
+      wfButtonsById.set(wf.id, btn)
       wfList.appendChild(btn)
     }
 
@@ -491,12 +536,14 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
         },
         `${truncateLabel(a.label, 28)} (${idxEntry?.reverseWorkflowIds.length ?? 0} wf)`,
       )
-      addListener(btn, 'click', () => controller.clickNode(a.id))
+      addScopedListener(listCleanups, btn, 'click', () => controller.clickNode(a.id))
+      assetButtonsById.set(a.id, btn)
       assetList.appendChild(btn)
     }
   }
 
   function renderInspector(state) {
+    clearScope(inspectorCleanups)
     const hl = state.highlight
     statusPill.textContent =
       hl.mode === 'held'
@@ -614,7 +661,7 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
             },
             expanded ? '已展开' : '展开路径',
           )
-          addListener(expandBtn, 'click', () => {
+          addScopedListener(inspectorCleanups, expandBtn, 'click', () => {
             const gen = controller.nextGeneration()
             const exp =
               typeof options.onExpandOutOfBudget === 'function'
@@ -680,7 +727,7 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
         },
         `${labelText}（折叠 ${link.proofs[0]?.hiddenNodeCount ?? 0} 节点，${link.proofs[0]?.sourceEdgeIds.length ?? 0} 边）`,
       )
-      addListener(btn, 'click', () => controller.toggleProofLink(link.id))
+      addScopedListener(inspectorCleanups, btn, 'click', () => controller.toggleProofLink(link.id))
       item.appendChild(btn)
       if (state.expandedProofLinkId === link.id) {
         const proofBox = el(doc, 'div', { style: 'margin-top:6px;padding-top:6px;border-top:1px solid #283a61;font-size:11px;color:#a9bce6;line-height:1.5;word-break:break-all;' })
@@ -716,6 +763,11 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
 
   const unsub = controller.subscribe(state => {
     latestState = state
+    if (state.bundle !== lastRenderedBundle || state.searchQuery !== lastSearchQuery) {
+      renderLists(state)
+    } else {
+      updateListHighlights(state)
+    }
     renderInspector(state)
     if (state.reducedMotion) {
       drawScene(state)
@@ -738,7 +790,6 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
 
   addListener(searchInput, 'input', () => {
     controller.setSearchQuery(searchInput.value)
-    renderLists(controller.getState())
   })
   addListener(btnToggleUnverified, 'click', () => controller.setShowUnverified(!controller.getState().showUnverified))
   addListener(btnResetCam, 'click', () => controller.resetCamera())
@@ -753,6 +804,10 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
     dragMovedPx = 0
   })
   addListener(canvas, 'pointermove', ev => {
+    if (dragStart && typeof ev.buttons === 'number' && (ev.buttons & 1) === 0) {
+      dragStart = null
+      dragMovedPx = 0
+    }
     if (dragStart) {
       const dx = ev.clientX - dragStart.x
       const dy = ev.clientY - dragStart.y
@@ -774,6 +829,20 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
       controller.clickNode(hit, { dragDistancePx: moved })
     }
   })
+  addListener(win, 'pointerup', () => {
+    dragStart = null
+    dragMovedPx = 0
+    if (pointerHeldWorkflowId) {
+      pointerHeldWorkflowId = null
+      controller.releaseHold()
+    }
+  })
+  addListener(win, 'pointercancel', () => {
+    dragStart = null
+    dragMovedPx = 0
+    pointerHeldWorkflowId = null
+    controller.cancelTransient('pointercancel')
+  })
   addListener(canvas, 'pointercancel', () => {
     dragStart = null
     dragMovedPx = 0
@@ -781,6 +850,7 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
   })
   addListener(canvas, 'lostpointercapture', () => {
     dragStart = null
+    dragMovedPx = 0
     controller.cancelTransient('lostpointercapture')
   })
   addListener(
@@ -796,7 +866,12 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
   addListener(win, 'keydown', ev => {
     if (ev.key === 'Escape') controller.escape()
   })
-  addListener(win, 'blur', () => controller.cancelTransient('blur'))
+  addListener(win, 'blur', () => {
+    dragStart = null
+    dragMovedPx = 0
+    pointerHeldWorkflowId = null
+    controller.cancelTransient('blur')
+  })
   addListener(doc, 'visibilitychange', () => {
     if (doc.hidden) controller.cancelTransient('hidden')
   })
@@ -839,6 +914,7 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
       if (disposed) return
       disposed = true
       unsub()
+      pendingRafId = null
       for (const id of activeRafs) {
         if (typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(id)
       }
@@ -847,10 +923,11 @@ export function mountOceanPreview(container, initialBundle, options = {}) {
         win.clearTimeout(id)
       }
       activeTimers.clear()
-      while (cleanups.length > 0) {
-        const fn = cleanups.pop()
-        fn?.()
-      }
+      clearScope(inspectorCleanups)
+      clearScope(listCleanups)
+      clearScope(cleanups)
+      wfButtonsById.clear()
+      assetButtonsById.clear()
       container.textContent = ''
     },
   }

@@ -271,7 +271,25 @@ describe('Phase 14.1 Milestone C — Offline Preview Interactions, Lifecycle & I
       expect(unvPanel).toContain('未绑定能力：8 项')
       expect(unvPanel).toContain('capability:proposal.parse-geely')
 
+      // Reload with updated workflow label immediately refreshes sidebar list without leaking listeners
+      const renamedBundle = structuredClone(bundle)
+      const aqNode = renamedBundle.projection.visibleNodes.find(n => n.id === 'workflow:agentQuota')
+      if (aqNode) aqNode.label = 'TemporaryLabel'
+      handle.controller.loadBundle(renamedBundle)
+      expect(host.querySelector('[data-testid="ko-wf-agentQuota"]')?.textContent).toBe('TemporaryLabel')
+
+      // 500 hold/release cycles keep activeListeners flat and coalesce RAFs (<= 1)
+      const baseDiag = handle.getDiagnostics()
+      for (let i = 0; i < 500; i += 1) {
+        handle.controller.holdWorkflow('workflow:agentQuota')
+        handle.controller.releaseHold()
+      }
+      const after500 = handle.getDiagnostics()
+      expect(after500.activeListeners).toBe(baseDiag.activeListeners)
+      expect(after500.activeRafs).toBeLessThanOrEqual(1)
+
       // Reload with empty bundle clears missing lock and renders explicit empty state
+      handle.controller.clickNode('external:vue')
       const emptyProj = buildProjection({ graph: { nodes: [], edges: [] }, evidence: [] }, { view: 'business' })
       const emptyBundle = computeLayout(emptyProj, { view: 'business', seed: 'patmail-v1', mode: 'canonical' })
       handle.controller.loadBundle(emptyBundle, { keepLockIfPresent: true })
