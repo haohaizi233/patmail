@@ -273,26 +273,70 @@ export function reconcileCaseDualSource(input: ReconciliationCaseInput): Reconci
     }
 
     // R004：官费口径金额不一致（定点数比较）
-    const cmp = compareMoney(cnipaFee.payableAmount, easyFee.payableAmount)
+    const cnipaAmount = cnipaFee.payableAmount ?? cnipaFee.paidAmount
+    const easyAmount = easyFee.payableAmount ?? easyFee.paidAmount
+    const cmp = compareMoney(cnipaAmount, easyAmount)
     if (
       cmp !== null &&
       cmp !== 0 &&
       (cnipaFee.currency ?? 'CNY') === (easyFee.currency ?? 'CNY')
     ) {
-      const diff = diffMoney(cnipaFee.payableAmount, easyFee.payableAmount)
+      const diff = diffMoney(cnipaAmount, easyAmount)
+      const feeLabel = cnipaFee.patentYear ? `第${cnipaFee.patentYear}年年费` : (cnipaFee.feeTypeRaw ?? cnipaFee.feeType ?? '官费')
       pushDiff(
         'R004',
         'P1',
         'CONFIRMED',
         '官费金额不一致',
-        `同口径官费金额存在差异（差额 ${diff ?? '未知'} ${cnipaFee.currency ?? 'CNY'}）。`,
-        `${cnipaFee.payableAmount} ${cnipaFee.currency ?? 'CNY'}`,
-        `${easyFee.payableAmount} ${easyFee.currency ?? 'CNY'}`,
+        `「${feeLabel}」官网金额 ${cnipaAmount} ${cnipaFee.currency ?? 'CNY'}，知易通金额 ${easyAmount} ${easyFee.currency ?? 'CNY'}（差额 ${diff ?? '未知'} ${cnipaFee.currency ?? 'CNY'}）。`,
+        `${cnipaAmount} ${cnipaFee.currency ?? 'CNY'}`,
+        `${easyAmount} ${easyFee.currency ?? 'CNY'}`,
         diff ?? '差异',
         [cnipaFee.evidenceRef, easyFee.evidenceRef].filter((x): x is string => Boolean(x)),
-        { cnipaAmount: cnipaFee.payableAmount, easyAmount: easyFee.payableAmount, diff },
+        { cnipaAmount, easyAmount, diff, patentYear: cnipaFee.patentYear },
         '核对是否存在费减比例变化、滞纳金未计入或币种差异。',
       )
+    }
+  }
+
+  // 跨年度费减/金额档位异常检测（R004）：
+  // 专利年费法定金额随年度单调不减。若知易通后续年度金额严格低于官网更早年度金额
+  // （例如官网第 3 年 600 元，而知易通第 6 年 180 元），说明费减状态不一致或金额录入错误。
+  const cnipaAnnuals = input.cnipaFees.filter(
+    f => f.feeCategory === 'ANNUAL_FEE' && f.patentYear !== null && (f.payableAmount || f.paidAmount),
+  )
+  const easyAnnuals = comparableEasy.filter(
+    f => f.feeCategory === 'ANNUAL_FEE' && f.patentYear !== null && (f.payableAmount || f.paidAmount),
+  )
+  const reportedCrossYear = new Set<string>()
+  for (const cnipaFee of cnipaAnnuals) {
+    const cYear = cnipaFee.patentYear!
+    const cAmt = cnipaFee.payableAmount ?? cnipaFee.paidAmount
+    for (const easyFee of easyAnnuals) {
+      const eYear = easyFee.patentYear!
+      if (eYear <= cYear) continue
+      if ((cnipaFee.currency ?? 'CNY') !== (easyFee.currency ?? 'CNY')) continue
+      const eAmt = easyFee.payableAmount ?? easyFee.paidAmount
+      const cmp = compareMoney(eAmt, cAmt)
+      if (cmp !== null && cmp < 0) {
+        const pairKey = `${cYear}->${eYear}`
+        if (reportedCrossYear.has(pairKey)) continue
+        reportedCrossYear.add(pairKey)
+        const cur = cnipaFee.currency ?? 'CNY'
+        pushDiff(
+          'R004',
+          'P1',
+          'CONFIRMED',
+          '官费金额异常（跨年度费减不一致）',
+          `官网第${cYear}年年费为 ${cAmt} ${cur}，而知易通后续第${eYear}年年费仅为 ${eAmt} ${cur}（后续年度金额低于前期年度，疑似费减备案状态或金额错误）。`,
+          `第${cYear}年 ${cAmt} ${cur}`,
+          `第${eYear}年 ${eAmt} ${cur}`,
+          '后续年度金额低于官网前期年度',
+          [cnipaFee.evidenceRef, easyFee.evidenceRef].filter((x): x is string => Boolean(x)),
+          { cnipaYear: cYear, cnipaAmount: cAmt, easyYear: eYear, easyAmount: eAmt, crossYearFeeReductionAnomaly: true },
+          '核实该专利当前有效费减备案比例，并更正知易通中的后续年度官费金额。',
+        )
+      }
     }
   }
 

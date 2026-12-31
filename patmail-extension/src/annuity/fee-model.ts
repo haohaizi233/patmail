@@ -103,7 +103,7 @@ export function classifyFeeType(feeTypeRaw: string | null | undefined): {
   if (/登记费|印花税|公告印刷费/.test(text)) {
     return { feeType: text, feeCategory: 'GRANT_FEE' }
   }
-  if (/申请费|实质审查|实审|复审|恢复权利|著录项目变更|优先权|延长期限/.test(text)) {
+  if (/申请费|公布印刷费|印刷费|附加费|实质审查|实审|复审|恢复权利|著录项目变更|优先权|延长期限/.test(text)) {
     return { feeType: text, feeCategory: 'OTHER' }
   }
   return { feeType: text, feeCategory: 'UNCLASSIFIED' }

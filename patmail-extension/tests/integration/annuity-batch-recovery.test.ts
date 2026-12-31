@@ -450,10 +450,75 @@ describe('annuity batch execution, resume, and account isolation', () => {
       cpqueryDelayMs: 0,
       sleep: async () => {},
     })
-    expect(secondCalls).toBe(2)
+    expect(secondCalls).toBe(7)
     expect(paused.status).toBe('PAUSED')
     expect(paused.completedAppNos).toEqual([appNos[0]])
     expect(paused.resultsByAppNo[appNos[0]].feeStatus).toBe('PAID')
     expect(paused.resultsByAppNo[appNos[1]].errorCode).toBe('rate_limited')
+  })
+
+  it('auto-recovers from transient rate_limited errors using token bucket backoff without pausing', async () => {
+    const appNos = [makeAppNo(20), makeAppNo(21)]
+    const batch = buildIdentityBatch(appNos.map((rawInput, i) => ({ rawInput, source: 'manual' as const, sourceRowIndex: i + 1 })))
+    const task: AnnuityVerificationTask = {
+      taskId: 'cpquery-autorecover',
+      schemaVersion: 1,
+      ownerScope: 'easy::userA',
+      createdAt: '2026-12-31T03:00:00.000Z',
+      updatedAt: '2026-12-31T03:00:00.000Z',
+      inputSummary: '2 件',
+      policy: { mode: 'cnipa_only', annualFeeOnly: true, watchWindowDays: 90, batchSize: 10, saveEvidence: false },
+      status: 'QUEUED',
+      identities: batch.items,
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: [...batch.uniqueValidAppNumbers],
+      telemetry: { totalQueryMs: 0, requestCount: 0, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+    let secondAttempts = 0
+    const waitedAttempts: number[] = []
+    const client: Pick<CnipaPlatformCapabilities, 'queryBatchPayableFees' | 'queryPayableFees' | 'queryCpqueryFees'> = {
+      async queryBatchPayableFees() {
+        throw new Error('unused')
+      },
+      async queryPayableFees() {
+        throw new Error('unused')
+      },
+      async queryCpqueryFees(no) {
+        if (no === appNos[1] && secondAttempts < 2) {
+          secondAttempts += 1
+          return {
+            applicationNumber: no,
+            outcome: 'rate_limited',
+            dataSource: 'cpquery',
+            fees: [],
+            message: 'HTTP 400',
+            errorClass: 'retryable',
+            observedAt: '2026-12-31T03:00:00.000Z',
+            evidenceRef: `ev-rl-${secondAttempts}`,
+          }
+        }
+        return {
+          applicationNumber: no,
+          outcome: 'no_payable_record',
+          dataSource: 'cpquery',
+          fees: [],
+          message: '无应缴记录',
+          observedAt: '2026-12-31T03:00:00.000Z',
+          evidenceRef: 'ev-ok',
+        }
+      },
+    }
+
+    const done = await runAnnuityVerificationTask(task, client, {
+      asOfDate: '2026-12-31',
+      cpqueryDelayMs: 0,
+      sleep: async () => {},
+      onRateLimitWait: info => waitedAttempts.push(info.attempt),
+    })
+    expect(done.status).toBe('SUCCEEDED')
+    expect(waitedAttempts).toEqual([1, 2])
+    expect(done.completedAppNos).toEqual(appNos)
+    expect(done.pendingAppNos).toEqual([])
   })
 })

@@ -1,5 +1,8 @@
 import { readXlsxSheets } from '../customer/xlsx-table'
+import { buildFeeReductionBatch, type FeeReductionBatchSummary } from './fee-reduction-filing'
 import { buildIdentityBatch, splitManualInput, type IdentityBatchSummary, type PatentInputSource } from './identity'
+
+export type AnnuityImportFormat = 'annuity' | 'fee_reduction' | 'unknown'
 
 export type AnnuityExcelColumnKey =
   | 'applicationNumber'
@@ -12,14 +15,18 @@ export type AnnuityExcelColumnKey =
   | 'internalFeeStatus'
   | 'internalStatus'
 
+export type FeeReductionExcelColumnKey = 'filerName' | 'idNumber'
+
 export interface AnnuitySheetPreview {
   availableSheets: string[]
   selectedSheet: string
+  detectedFormat: AnnuityImportFormat
   headers: string[]
   sampleRows: string[][]
   allRows: string[][]
   headerRowIndex: number
   suggestedMapping: Partial<Record<AnnuityExcelColumnKey, number>>
+  suggestedFeeReductionMapping: Partial<Record<FeeReductionExcelColumnKey, number>>
 }
 
 const COLUMN_ALIASES: Record<AnnuityExcelColumnKey, readonly string[]> = {
@@ -34,16 +41,24 @@ const COLUMN_ALIASES: Record<AnnuityExcelColumnKey, readonly string[]> = {
   internalStatus: ['案件状态', '法律状态', 'case_status'],
 }
 
+const FEE_REDUCTION_ALIASES: Record<FeeReductionExcelColumnKey, readonly string[]> = {
+  filerName: ['备案人名称', '备案人', '申请人名称', 'filer_name', 'beianrmc'],
+  idNumber: ['备案证件号码', '备案证件号', '证件号码', '证件号', '统一社会信用代码', 'id_number', 'zhengjianhm'],
+}
+
 function normalizeHeader(value: string): string {
   return value.trim().toLowerCase().replace(/[\s\u3000()（）【】[\]:：/]/g, '')
 }
 
-function suggestMappingFromRow(headerRow: readonly string[]): Partial<Record<AnnuityExcelColumnKey, number>> {
-  const mapping: Partial<Record<AnnuityExcelColumnKey, number>> = {}
+function suggestMappingWithAliases<K extends string>(
+  headerRow: readonly string[],
+  aliasesMap: Record<K, readonly string[]>,
+): Partial<Record<K, number>> {
+  const mapping: Partial<Record<K, number>> = {}
   for (let i = 0; i < headerRow.length; i += 1) {
     const norm = normalizeHeader(headerRow[i] ?? '')
     if (!norm) continue
-    for (const [key, aliases] of Object.entries(COLUMN_ALIASES) as Array<[AnnuityExcelColumnKey, readonly string[]]>) {
+    for (const [key, aliases] of Object.entries(aliasesMap) as Array<[K, readonly string[]]>) {
       if (mapping[key] !== undefined) continue
       if (aliases.some(alias => normalizeHeader(alias) === norm || norm.includes(normalizeHeader(alias)))) {
         mapping[key] = i
@@ -52,6 +67,33 @@ function suggestMappingFromRow(headerRow: readonly string[]): Partial<Record<Ann
     }
   }
   return mapping
+}
+
+function detectFormatFromRows(rows: readonly string[][]): {
+  headerRowIndex: number
+  detectedFormat: AnnuityImportFormat
+  suggestedMapping: Partial<Record<AnnuityExcelColumnKey, number>>
+  suggestedFeeReductionMapping: Partial<Record<FeeReductionExcelColumnKey, number>>
+} {
+  const scanLimit = Math.min(rows.length, 10)
+  for (let i = 0; i < scanLimit; i += 1) {
+    const row = rows[i] ?? []
+    const ann = suggestMappingWithAliases(row, COLUMN_ALIASES)
+    const fj = suggestMappingWithAliases(row, FEE_REDUCTION_ALIASES)
+    if (fj.filerName !== undefined && fj.idNumber !== undefined) {
+      return { headerRowIndex: i, detectedFormat: 'fee_reduction', suggestedMapping: ann, suggestedFeeReductionMapping: fj }
+    }
+    if (ann.applicationNumber !== undefined) {
+      return { headerRowIndex: i, detectedFormat: 'annuity', suggestedMapping: ann, suggestedFeeReductionMapping: fj }
+    }
+  }
+  const firstRow = rows[0] ?? []
+  return {
+    headerRowIndex: 0,
+    detectedFormat: 'unknown',
+    suggestedMapping: suggestMappingWithAliases(firstRow, COLUMN_ALIASES),
+    suggestedFeeReductionMapping: suggestMappingWithAliases(firstRow, FEE_REDUCTION_ALIASES),
+  }
 }
 
 function parseCsvLine(line: string): string[] {
@@ -84,16 +126,18 @@ export function previewCsvText(text: string): AnnuitySheetPreview {
     .split(/\r?\n/)
     .filter(line => line.trim().length > 0)
   const rows = lines.map(parseCsvLine)
-  const headerRowIndex = 0
-  const headers = rows[0] ?? []
+  const detected = detectFormatFromRows(rows)
+  const headers = rows[detected.headerRowIndex] ?? []
   return {
     availableSheets: ['CSV'],
     selectedSheet: 'CSV',
+    detectedFormat: detected.detectedFormat,
     headers,
-    sampleRows: rows.slice(1, 6),
+    sampleRows: rows.slice(detected.headerRowIndex + 1, detected.headerRowIndex + 6),
     allRows: rows,
-    headerRowIndex,
-    suggestedMapping: suggestMappingFromRow(headers),
+    headerRowIndex: detected.headerRowIndex,
+    suggestedMapping: detected.suggestedMapping,
+    suggestedFeeReductionMapping: detected.suggestedFeeReductionMapping,
   }
 }
 
@@ -106,29 +150,30 @@ export async function previewSpreadsheetBuffer(
     return {
       availableSheets: [],
       selectedSheet: '',
+      detectedFormat: 'unknown',
       headers: [],
       sampleRows: [],
       allRows: [],
       headerRowIndex: 0,
       suggestedMapping: {},
+      suggestedFeeReductionMapping: {},
     }
   }
   const availableSheets = sheets.map(s => s.name)
   const chosen = sheets.find(s => s.name === preferredSheet) ?? sheets[0]
   const rows = chosen.rows.map(row => row.map(cell => String(cell ?? '').trim()))
-  const headerRowIndex = Math.max(
-    0,
-    rows.slice(0, 10).findIndex(row => suggestMappingFromRow(row).applicationNumber !== undefined),
-  )
-  const headers = rows[headerRowIndex] ?? []
+  const detected = detectFormatFromRows(rows)
+  const headers = rows[detected.headerRowIndex] ?? []
   return {
     availableSheets,
     selectedSheet: chosen.name,
+    detectedFormat: detected.detectedFormat,
     headers,
-    sampleRows: rows.slice(headerRowIndex + 1, headerRowIndex + 6),
+    sampleRows: rows.slice(detected.headerRowIndex + 1, detected.headerRowIndex + 6),
     allRows: rows,
-    headerRowIndex,
-    suggestedMapping: suggestMappingFromRow(headers),
+    headerRowIndex: detected.headerRowIndex,
+    suggestedMapping: detected.suggestedMapping,
+    suggestedFeeReductionMapping: detected.suggestedFeeReductionMapping,
   }
 }
 
@@ -177,4 +222,32 @@ export function buildBatchFromMappedSheet(
     })
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
   return buildIdentityBatch(entries)
+}
+
+export function buildFeeReductionBatchFromMappedSheet(
+  preview: AnnuitySheetPreview,
+  mapping: Partial<Record<FeeReductionExcelColumnKey, number>>,
+  source: 'excel' | 'csv' = 'excel',
+): FeeReductionBatchSummary {
+  const nameCol = mapping.filerName
+  const idCol = mapping.idNumber
+  if (nameCol === undefined || idCol === undefined) {
+    return buildFeeReductionBatch([])
+  }
+  const dataRows = preview.allRows.slice(preview.headerRowIndex + 1)
+  const entries = dataRows
+    .map((row, idx) => {
+      const filerName = (row[nameCol] ?? '').trim()
+      const idNumber = (row[idCol] ?? '').trim()
+      if (!filerName && !idNumber) return null
+      return {
+        rawInput: `${filerName}\t${idNumber}`,
+        filerName,
+        idNumber,
+        source,
+        sourceRowIndex: preview.headerRowIndex + 2 + idx,
+      }
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+  return buildFeeReductionBatch(entries)
 }

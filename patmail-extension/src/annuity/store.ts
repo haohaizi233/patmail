@@ -1,3 +1,5 @@
+import type { CnipaPatentBasicInfo } from '../cnipa/types'
+import type { EasyNearestAnnualFee } from './easy-source'
 import type { PatentIdentity } from './identity'
 import type {
   PatentFeeRecord,
@@ -18,12 +20,14 @@ export interface AnnuityManualReview {
 export interface AnnuityCaseResult {
   applicationNumber: string
   identity: PatentIdentity
+  basicInfo?: CnipaPatentBasicInfo
   executionStatus: QueryExecutionStatus
   legalStatus: PatentLegalStatus
   feeStatus: PaymentStatus
   riskStatus: VerificationRiskStatus
   cnipaFees: PatentFeeRecord[]
   easyFees: PatentFeeRecord[]
+  easyNearestAnnualFee?: EasyNearestAnnualFee | null
   nearestDueDate: string | null
   daysToDue: number | null
   payableTotal: string | null

@@ -1,0 +1,150 @@
+import type { CnipaFeeReductionQueryOutcome, CnipaFeeReductionRecord } from '../cnipa/types'
+
+export type FeeReductionInputSource = 'manual' | 'excel' | 'csv'
+
+export interface FeeReductionQueryItem {
+  recordKey: string
+  rawInput: string
+  filerName: string
+  idNumber: string
+  validationStatus: 'VALID' | 'MISSING_NAME' | 'MISSING_ID' | 'EMPTY'
+  source: FeeReductionInputSource
+  sourceRowIndex?: number
+  warnings: string[]
+}
+
+export interface FeeReductionBatchSummary {
+  totalRaw: number
+  validUniqueCount: number
+  duplicateCount: number
+  invalidCount: number
+  items: FeeReductionQueryItem[]
+  uniqueValidItems: Array<{ filerName: string; idNumber: string }>
+}
+
+export interface FeeReductionCaseResult {
+  key: string
+  filerName: string
+  idNumber: string
+  executionStatus: 'SUCCEEDED' | 'FAILED' | 'AUTH_REQUIRED' | 'UNKNOWN'
+  outcome: CnipaFeeReductionQueryOutcome['outcome']
+  records: CnipaFeeReductionRecord[]
+  errorMessage?: string
+  observedAt: string
+}
+
+export function feeReductionKey(filerName: string, idNumber: string): string {
+  return `${filerName.trim()}||${idNumber.trim().toUpperCase()}`
+}
+
+/**
+ * 将单行费减备案输入拆分为 `[备案人名称, 备案证件号码]`。
+ * 支持 Tab、中英文逗号、分号，以及末尾空白分隔的 8-24 位证件号/统一社会信用代码。
+ */
+export function splitFeeReductionLine(line: string): { filerName: string; idNumber: string } {
+  const trimmed = line.replace(/\u3000/g, ' ').trim()
+  if (!trimmed) return { filerName: '', idNumber: '' }
+
+  // 1) 优先按制表符 / 逗号 / 分号分隔
+  const sepParts = trimmed.split(/[\t,，;；]+/).map(s => s.trim()).filter(Boolean)
+  if (sepParts.length >= 2) {
+    return { filerName: sepParts[0], idNumber: sepParts[1].toUpperCase() }
+  }
+
+  // 2) 退化为末尾空白 + 字母数字证件号
+  const wsMatch = /^(.*?)\s+([A-Za-z0-9]{8,24})$/.exec(trimmed)
+  if (wsMatch) {
+    return { filerName: wsMatch[1].trim(), idNumber: wsMatch[2].trim().toUpperCase() }
+  }
+
+  // 仅填了一个字段时按是否为证件号区分
+  if (/^[A-Za-z0-9]{8,24}$/.test(trimmed)) {
+    return { filerName: '', idNumber: trimmed.toUpperCase() }
+  }
+  return { filerName: trimmed, idNumber: '' }
+}
+
+export function buildFeeReductionBatch(
+  entries: ReadonlyArray<{
+    rawInput: string
+    filerName: string
+    idNumber: string
+    source: FeeReductionInputSource
+    sourceRowIndex?: number
+  }>,
+): FeeReductionBatchSummary {
+  const items: FeeReductionQueryItem[] = []
+  const seenKeys = new Set<string>()
+  const uniqueValidItems: Array<{ filerName: string; idNumber: string }> = []
+  let duplicateCount = 0
+  let invalidCount = 0
+
+  entries.forEach((entry, idx) => {
+    const filerName = entry.filerName.trim()
+    const idNumber = entry.idNumber.trim().toUpperCase()
+    const warnings: string[] = []
+    let validationStatus: FeeReductionQueryItem['validationStatus'] = 'VALID'
+
+    if (!filerName && !idNumber) {
+      validationStatus = 'EMPTY'
+      invalidCount += 1
+      warnings.push('空行')
+    } else if (!filerName) {
+      validationStatus = 'MISSING_NAME'
+      invalidCount += 1
+      warnings.push('缺少备案人名称')
+    } else if (!idNumber) {
+      validationStatus = 'MISSING_ID'
+      invalidCount += 1
+      warnings.push('缺少备案证件号码')
+    } else {
+      const key = feeReductionKey(filerName, idNumber)
+      if (seenKeys.has(key)) {
+        duplicateCount += 1
+        warnings.push('与批内其他记录重复')
+      } else {
+        seenKeys.add(key)
+        uniqueValidItems.push({ filerName, idNumber })
+      }
+    }
+
+    items.push({
+      recordKey: `${entry.source}:${entry.sourceRowIndex ?? idx}:${idx}`,
+      rawInput: entry.rawInput,
+      filerName,
+      idNumber,
+      validationStatus,
+      source: entry.source,
+      ...(entry.sourceRowIndex !== undefined ? { sourceRowIndex: entry.sourceRowIndex } : {}),
+      warnings,
+    })
+  })
+
+  return {
+    totalRaw: entries.length,
+    validUniqueCount: uniqueValidItems.length,
+    duplicateCount,
+    invalidCount,
+    items,
+    uniqueValidItems,
+  }
+}
+
+export function buildFeeReductionBatchFromManualInput(rawText: string): FeeReductionBatchSummary {
+  const lines = rawText
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean)
+  return buildFeeReductionBatch(
+    lines.map((line, idx) => {
+      const { filerName, idNumber } = splitFeeReductionLine(line)
+      return {
+        rawInput: line,
+        filerName,
+        idNumber,
+        source: 'manual',
+        sourceRowIndex: idx + 1,
+      }
+    }),
+  )
+}

@@ -1,4 +1,6 @@
+import { AdaptiveTokenBucket, interruptibleSleep, type TokenBucketConfig } from '../cnipa/rate-limiter'
 import type { CnipaApplicationFeeOutcome, CnipaPlatformCapabilities } from '../cnipa/types'
+import { mapOfficialCaseStatusToLegalStatus, type EasyNearestAnnualFee } from './easy-source'
 import {
   ANNUITY_PARSER_VERSION,
   classifyFeeType,
@@ -13,6 +15,13 @@ import type { AnnuityCaseResult, AnnuityVerificationTask } from './store'
 export interface AnnuityRunCallbacks {
   onProgress?: (task: AnnuityVerificationTask, etaMs: number | null) => void
   onCheckpoint?: (task: AnnuityVerificationTask) => void | Promise<void>
+  onRateLimitWait?: (info: {
+    appNo: string
+    waitMs: number
+    attempt: number
+    maxAttempts: number
+    currentIntervalMs: number
+  }) => void
   shouldPause?: () => boolean
   shouldCancel?: () => boolean
   sleep?: (ms: number) => Promise<void>
@@ -21,12 +30,15 @@ export interface AnnuityRunCallbacks {
   preferCpquery?: boolean
   allowInteractiveFallback?: boolean
   cpqueryDelayMs?: number
+  cpqueryBucketConfig?: Partial<TokenBucketConfig>
   easyFeesByAppNo?: Record<string, PatentFeeRecord[]>
+  easyNearestByAppNo?: Record<string, EasyNearestAnnualFee>
   easyMatchesByAppNo?: Record<
     string,
     Array<{
       easyCaseId: string
       caseVolume: string
+      customerName?: string
       system: 'large' | 'sme' | 'excel' | 'csv' | 'manual'
       observedAt?: string
     }>
@@ -90,7 +102,7 @@ function todayIsoDate(): string {
  */
 export async function runAnnuityVerificationTask(
   task: AnnuityVerificationTask,
-  client: Pick<CnipaPlatformCapabilities, 'queryBatchPayableFees' | 'queryPayableFees' | 'queryCpqueryFees'>,
+  client: Pick<CnipaPlatformCapabilities, 'queryBatchPayableFees' | 'queryPayableFees' | 'queryCpqueryFees' | 'queryCpqueryBasicInfo'>,
   callbacks: AnnuityRunCallbacks = {},
 ): Promise<AnnuityVerificationTask> {
   const sleep = callbacks.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)))
@@ -99,7 +111,22 @@ export async function runAnnuityVerificationTask(
   const batchSize = Math.min(Math.max(task.policy.batchSize || 10, 1), 50)
   const preferCpquery = callbacks.preferCpquery ?? typeof client.queryCpqueryFees === 'function'
   const allowInteractiveFallback = callbacks.allowInteractiveFallback ?? true
-  const cpqueryDelayMs = callbacks.cpqueryDelayMs ?? 1200
+  const cpqueryDelayMs = callbacks.cpqueryDelayMs ?? 2800
+  const isFastTestMode = cpqueryDelayMs === 0
+  const cpqueryBucket = new AdaptiveTokenBucket({
+    capacity: 1,
+    initialIntervalMs: cpqueryDelayMs,
+    minIntervalMs: isFastTestMode ? 0 : 2000,
+    maxIntervalMs: 15_000,
+    backoffBaseMs: isFastTestMode ? 0 : 3500,
+    backoffFactor: 1.65,
+    maxBackoffMs: 30_000,
+    additiveStepMs: 250,
+    successesToSpeedUp: 4,
+    jitterRatio: isFastTestMode ? 0 : 0.15,
+    sleep,
+    ...callbacks.cpqueryBucketConfig,
+  })
 
   task.status = 'RUNNING'
   task.updatedAt = new Date().toISOString()
@@ -183,6 +210,10 @@ export async function runAnnuityVerificationTask(
       })
     }
 
+    const cnipaLegalStatus = mapOfficialCaseStatusToLegalStatus(
+      outcome.basicInfo?.officialCaseStatus ?? outcome.basicInfo?.legalStatusText,
+    )
+
     const reconciliationDiffs = task.policy.mode === 'dual_easy'
       ? reconcileCaseDualSource({
           applicationNumber: appNo,
@@ -191,7 +222,7 @@ export async function runAnnuityVerificationTask(
           easyCaseMatches: easyMatches,
           cnipaQuerySucceeded: querySucceeded,
           cnipaObservedAt: outcome.observedAt,
-          cnipaLegalStatus: 'UNKNOWN',
+          cnipaLegalStatus,
           cnipaFees,
           easyFees,
           easyQueryComplete: callbacks.easyQueryComplete ?? false,
@@ -203,13 +234,27 @@ export async function runAnnuityVerificationTask(
     const riskStatus =
       !querySucceeded
         ? 'UNKNOWN'
-        : hasReconciliationConflict && riskEval.riskStatus === 'NORMAL'
+        : hasReconciliationConflict && (riskEval.riskStatus === 'NORMAL' || riskEval.riskStatus === 'UPCOMING')
           ? 'RECONCILIATION_CONFLICT'
           : riskEval.riskStatus
 
+    const firstMatch = easyMatches[0]
+    const enrichedIdentity =
+      firstMatch && (
+        (!identity.caseVolume && firstMatch.caseVolume) ||
+        (!identity.clientName && firstMatch.customerName)
+      )
+        ? {
+            ...identity,
+            caseVolume: identity.caseVolume || firstMatch.caseVolume || undefined,
+            clientName: identity.clientName || firstMatch.customerName || undefined,
+          }
+        : identity
+
     const result: AnnuityCaseResult = {
       applicationNumber: appNo,
-      identity,
+      identity: enrichedIdentity,
+      ...(outcome.basicInfo ? { basicInfo: outcome.basicInfo } : {}),
       executionStatus:
         outcome.outcome === 'auth_required'
           ? 'AUTH_REQUIRED'
@@ -218,7 +263,7 @@ export async function runAnnuityVerificationTask(
             : outcome.outcome === 'parse_error'
               ? 'UNKNOWN'
               : 'FAILED',
-      legalStatus: 'UNKNOWN',
+      legalStatus: cnipaLegalStatus,
       feeStatus:
         !querySucceeded
           ? 'UNKNOWN'
@@ -230,6 +275,7 @@ export async function runAnnuityVerificationTask(
       riskStatus,
       cnipaFees,
       easyFees,
+      easyNearestAnnualFee: callbacks.easyNearestByAppNo?.[appNo] ?? null,
       nearestDueDate: riskEval.nearestDueDate,
       daysToDue: riskEval.daysToDue,
       payableTotal: sumMoney(unpaidFees.map(f => f.payableAmount)),
@@ -250,6 +296,9 @@ export async function runAnnuityVerificationTask(
   }
 
   let useCpqueryMode = preferCpquery && typeof client.queryCpqueryFees === 'function'
+  const shouldStop = () => Boolean(callbacks.shouldCancel?.() || callbacks.shouldPause?.())
+  const maxRateLimitAttempts = 6
+
   if (useCpqueryMode && client.queryCpqueryFees) {
     for (let i = 0; i < pending.length; i += 1) {
       if (callbacks.shouldCancel?.()) {
@@ -262,6 +311,13 @@ export async function runAnnuityVerificationTask(
       }
       const appNo = pending[i]
       const t0 = Date.now()
+      const gotToken = await cpqueryBucket.acquire(shouldStop)
+      if (!gotToken) {
+        if (callbacks.shouldCancel?.()) cancelled = true
+        else paused = true
+        break
+      }
+
       task.telemetry.requestCount += 1
       let outcome = await client.queryCpqueryFees(appNo)
       let retryCount = 0
@@ -271,20 +327,79 @@ export async function runAnnuityVerificationTask(
         break
       }
 
-      if (outcome.outcome === 'rate_limited') {
+      // 智能令牌桶退避重试（遇到 429 / 空体 400 不立刻傻停，自动指数退避并乘性降速）
+      let rlAttempt = 0
+      while (outcome.outcome === 'rate_limited' && rlAttempt < maxRateLimitAttempts) {
+        rlAttempt += 1
         retryCount += 1
         task.telemetry.retryCount += 1
-        await sleep(3000)
+        const info = cpqueryBucket.onRateLimit(outcome.retryAfterMs)
+        callbacks.onRateLimitWait?.({
+          appNo,
+          waitMs: info.waitMs,
+          attempt: rlAttempt,
+          maxAttempts: maxRateLimitAttempts,
+          currentIntervalMs: info.currentIntervalMs,
+        })
+        const okWait = await interruptibleSleep(info.waitMs, sleep, shouldStop, Boolean(callbacks.sleep))
+        if (!okWait) {
+          if (callbacks.shouldCancel?.()) cancelled = true
+          else paused = true
+          break
+        }
         task.telemetry.requestCount += 1
         outcome = await client.queryCpqueryFees(appNo)
       }
+      if (cancelled || paused) break
 
       while (outcome.outcome === 'error' && outcome.errorClass === 'retryable' && retryCount < maxRetries) {
         retryCount += 1
         task.telemetry.retryCount += 1
-        await sleep(600 * retryCount)
+        const okWait = await interruptibleSleep(600 * retryCount, sleep, shouldStop, Boolean(callbacks.sleep))
+        if (!okWait) {
+          if (callbacks.shouldCancel?.()) cancelled = true
+          else paused = true
+          break
+        }
         task.telemetry.requestCount += 1
         outcome = await client.queryCpqueryFees(appNo)
+      }
+      if (cancelled || paused) break
+
+      const fyxxOk =
+        outcome.outcome === 'has_payable' ||
+        outcome.outcome === 'all_paid' ||
+        outcome.outcome === 'no_payable_record'
+      if (fyxxOk) {
+        cpqueryBucket.onSuccess()
+        // 独立受令牌桶限速拉取 sqxx 著录项目（软降级：限流或失败不影响 fyxx 主结果）
+        if (typeof client.queryCpqueryBasicInfo === 'function' && !outcome.basicInfo) {
+          const gotBasicToken = await cpqueryBucket.acquire(shouldStop)
+          if (gotBasicToken) {
+            task.telemetry.requestCount += 1
+            let basicRes = await client.queryCpqueryBasicInfo(appNo)
+            let basicRl = 0
+            while (basicRes.rateLimited && basicRl < 2) {
+              basicRl += 1
+              const info = cpqueryBucket.onRateLimit(basicRes.retryAfterMs)
+              callbacks.onRateLimitWait?.({
+                appNo,
+                waitMs: info.waitMs,
+                attempt: basicRl,
+                maxAttempts: 2,
+                currentIntervalMs: info.currentIntervalMs,
+              })
+              const okWait = await interruptibleSleep(info.waitMs, sleep, shouldStop, Boolean(callbacks.sleep))
+              if (!okWait) break
+              task.telemetry.requestCount += 1
+              basicRes = await client.queryCpqueryBasicInfo(appNo)
+            }
+            if (basicRes.ok && basicRes.basicInfo) {
+              cpqueryBucket.onSuccess()
+              outcome = { ...outcome, basicInfo: basicRes.basicInfo }
+            }
+          }
+        }
       }
       task.telemetry.totalQueryMs += Date.now() - t0
 
@@ -312,10 +427,6 @@ export async function runAnnuityVerificationTask(
       const etaMs = processedInRun >= 2 ? Math.round((elapsed / processedInRun) * remaining) : null
       callbacks.onProgress?.(task, etaMs)
       await callbacks.onCheckpoint?.(task)
-
-      if (i < pending.length - 1 && cpqueryDelayMs > 0) {
-        await sleep(cpqueryDelayMs)
-      }
     }
   }
 

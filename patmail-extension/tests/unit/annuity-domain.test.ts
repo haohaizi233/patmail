@@ -1,8 +1,31 @@
 import { describe, expect, it } from 'vitest'
 import { Uint8ArrayReader, ZipReader } from '@zip.js/zip.js'
 import type { FeeSearchRow } from '../../src/api/fee-search-types'
-import { aggregateEasyFeeSnapshots, mapEasyFeeRowToPatentFeeRecord } from '../../src/annuity/easy-source'
-import { buildAnnuityEvidenceZipBlob, buildAnnuityEvidenceZipBytes, buildAnnuityWorkbookSheets, sanitizeSpreadsheetCell } from '../../src/annuity/export'
+import {
+  aggregateEasyFeeSnapshots,
+  extractEasyNearestAnnualFee,
+  mapEasyFeeRowToPatentFeeRecord,
+} from '../../src/annuity/easy-source'
+import {
+  buildAnnuityEvidenceZipBlob,
+  buildAnnuityEvidenceZipBytes,
+  buildAnnuityWorkbookSheets,
+  buildFeeReductionWorkbookSheets,
+  evaluateEasyVsCnipaCheck,
+  sanitizeSpreadsheetCell,
+} from '../../src/annuity/export'
+import {
+  formatCurrencyLabel,
+  formatExecutionStatusLabel,
+  formatFeeCategoryLabel,
+  formatFeeSourceLabel,
+  formatLocalDateTime,
+  formatPaymentStatusLabel,
+  smartMapAnnuityText,
+} from '../../src/annuity/labels'
+import { runAnnuityVerificationTask } from '../../src/annuity/runner'
+import { buildFeeReductionBatchFromManualInput } from '../../src/annuity/fee-reduction-filing'
+import { previewCsvText } from '../../src/annuity/import'
 import { addCalendarMonths, classifyFeeType, extractPatentYear, type PatentFeeRecord } from '../../src/annuity/fee-model'
 import { buildIdentityBatch, computeCnCheckDigit, normalizeApplicationNumber } from '../../src/annuity/identity'
 import { compareMoney, diffMoney, sumMoney } from '../../src/annuity/money'
@@ -160,6 +183,7 @@ describe('risk rules and dual-source reconciliation (R001-R010)', () => {
     }
     const sheets = buildAnnuityWorkbookSheets(task)
     expect(sheets.map(s => s.name)).toEqual([
+      '官网年费核查清单',
       '核查概览',
       '案件总表',
       '费用明细',
@@ -167,6 +191,20 @@ describe('risk rules and dual-source reconciliation (R001-R010)', () => {
       '风险异常',
       '查询失败',
       '数据口径说明',
+    ])
+    expect(sheets[0].rows[0]).toEqual([
+      '序号',
+      '申请号',
+      '申请日',
+      '发明名称',
+      '申请人',
+      '专利类型',
+      '最近一期应缴年度',
+      '最近一期应缴金额',
+      '最近一期缴费截止日',
+      '最近一期费用状态',
+      '距期限天数',
+      '官方案件状态',
     ])
   })
 
@@ -262,5 +300,430 @@ describe('risk rules and dual-source reconciliation (R001-R010)', () => {
     expect(names.some(n => n.endsWith('.xlsx'))).toBe(true)
     expect(names).toContain('sanitized-fee-records.json')
     expect(names).toContain('evidence-index.json')
+  })
+
+  it('extracts patentYear from EASY ctrlProc and flags cross-year fee-reduction amount anomalies (R004)', () => {
+    const easyRow: FeeSearchRow = {
+      feeId: 'easy-y6',
+      caseId: 'case-1',
+      procId: 'proc-1',
+      sn: 1,
+      caseVolume: 'PE2523772CND',
+      caseVolumeCustomer: '',
+      caseStatus: '有效',
+      applyType: '实用新型',
+      businessType: '',
+      noticeStatus: '',
+      requestStatus: '',
+      receiveStatus: '',
+      payStatus: '未缴',
+      amount: 180,
+      currency: 'CNY',
+      rate: 1,
+      targetAmount: 180,
+      targetCurrency: 'CNY',
+      reviewStage: '',
+      feeType: '年费',
+      appNo: '2024200107046',
+      appDate: '2024-01-03',
+      requestNo: '',
+      paymentNo: '',
+      ctrlProc: '缴年费(第6年年费)',
+      feeClassName: '官费',
+      feeClass: 'O',
+      createTime: '',
+      payDueDate: '2029-01-03',
+      caseName: '测试专利',
+      customerName: '测试客户',
+      applicant: '',
+      recieveAmount: '',
+      billNo: '',
+      invoiceNo: '',
+      requestDate: '',
+      payDate: '',
+      receiveDueDate: '',
+      receiveDate: '',
+      finishDate: '',
+      feeCustomer: '',
+      flowUser: '',
+      raw: {},
+    }
+    const mapped = mapEasyFeeRowToPatentFeeRecord(easyRow, '2026-12-31T00:00:00.000Z', 'large')
+    expect(mapped?.patentYear).toBe(6)
+    expect(mapped?.feeType).toBe('第6年年费')
+    expect(mapped?.feeCategory).toBe('ANNUAL_FEE')
+
+    const cnipaY3 = makeFee({
+      recordId: 'cnipa-y3',
+      applicationNumber: '2024200107046',
+      patentYear: 3,
+      payableAmount: '600',
+    })
+    const diffs = reconcileCaseDualSource({
+      applicationNumber: '2024200107046',
+      easyCaseMatches: [{ easyCaseId: 'case-1', caseVolume: 'PE2523772CND', system: 'large' }],
+      cnipaQuerySucceeded: true,
+      cnipaLegalStatus: 'VALID',
+      cnipaFees: [cnipaY3],
+      easyFees: [mapped!],
+      easyQueryComplete: true,
+    })
+    expect(diffs.some(d => d.finding.ruleId === 'R004' && d.finding.title.includes('跨年度费减不一致'))).toBe(true)
+  })
+
+  it('parses dual-format inputs (Table 1 & Table 2) and builds Table 2 Excel workbook sheets', () => {
+    const fjBatch = buildFeeReductionBatchFromManualInput(
+      [
+        '北京璟石知识产权管理有限公司\t911101053182906931',
+        '北京璟石知识产权管理有限公司,911101053182906931',
+        '深圳某科技公司 91440300123456789X',
+        '只有名称没有证件号',
+      ].join('\n'),
+    )
+    expect(fjBatch.totalRaw).toBe(4)
+    expect(fjBatch.validUniqueCount).toBe(2)
+    expect(fjBatch.duplicateCount).toBe(1)
+    expect(fjBatch.invalidCount).toBe(1)
+
+    const csv1 = previewCsvText('申请号,申请人\n2024200107046,深圳市科陆电子科技股份有限公司')
+    expect(csv1.detectedFormat).toBe('annuity')
+    const csv2 = previewCsvText('备案人名称,备案证件号码\n北京璟石知识产权管理有限公司,911101053182906931')
+    expect(csv2.detectedFormat).toBe('fee_reduction')
+
+    const fjSheets = buildFeeReductionWorkbookSheets([
+      {
+        key: 'k1',
+        filerName: '北京璟石知识产权管理有限公司',
+        idNumber: '911101053182906931',
+        executionStatus: 'SUCCEEDED',
+        outcome: 'has_records',
+        observedAt: '2026-12-31T02:00:00.000Z',
+        records: [
+          {
+            businessType: '新备案',
+            filerType: '企业',
+            filerName: '北京璟石知识产权管理有限公司',
+            idNumber: '911101053182906931',
+            idType: '统一社会信用代码',
+            filingDate: '2026-10-13',
+            filingYear: '2026',
+            validUntil: '20261231',
+            filingStatus: '备案通过',
+            filingStatusCode: 1,
+          },
+        ],
+      },
+    ])
+    expect(fjSheets[0].name).toBe('官网费减备案情况清单')
+    expect(fjSheets[0].rows[0]).toEqual(['序号', '备案人名称', '备案证件号码', '备案日期', '备案年度', '备案有效日', '备案状态'])
+    expect(fjSheets[0].rows[1][1]).toBe('北京璟石知识产权管理有限公司')
+  })
+
+  it('classifies 公布印刷费 as OTHER and never emits R_UNCLASSIFIED anomaly', () => {
+    expect(classifyFeeType('公布印刷费')).toEqual({ feeType: '公布印刷费', feeCategory: 'OTHER' })
+    const evalRes = evaluateSingleCaseRisks({
+      applicationNumber: '2019100111543',
+      fees: [
+        makeFee({
+          recordId: 'pub-print-1',
+          feeType: '公布印刷费',
+          feeTypeRaw: '公布印刷费',
+          feeCategory: 'OTHER',
+          patentYear: null,
+          paymentStatus: 'PAID',
+          payableAmount: null,
+          paidAmount: '50',
+          normalDueDate: null,
+        }),
+      ],
+      asOfDate: '2026-12-31',
+      querySucceeded: true,
+    })
+    expect(evalRes.findings.filter(f => f.ruleId === 'R_UNCLASSIFIED')).toEqual([])
+    expect(evalRes.riskStatus).toBe('NORMAL')
+  })
+
+  it('extracts EASY nearest annual fee from GetProcList + GetFeeListByCase and ignores finished years & surcharges', () => {
+    const procs = [
+      { procId: 'p1', ctrlProc: '办理登记手续', reviewStage: '第1年年费', procStatus: '完成', legalDueDate: '2022-05-12', intDueDate: '', finishDate: '2022-03-02' },
+      { procId: 'p2', ctrlProc: '缴年费', reviewStage: '第2年年费', procStatus: '客户自缴', legalDueDate: '2022-12-09', intDueDate: '', finishDate: '2022-11-22' },
+      { procId: 'p5', ctrlProc: '缴年费', reviewStage: '第5年年费', procStatus: '已通知客户', legalDueDate: '2025-12-09', intDueDate: '', finishDate: '2026-01-09' },
+      { procId: 'p6', ctrlProc: '缴年费', reviewStage: '第6年年费', procStatus: '', legalDueDate: '2027-01-11', intDueDate: '2026-09-09', finishDate: '' },
+    ]
+    const officialFees = [
+      { feeId: 'f2', ctrlProc: '缴年费', ctrlProcCaseStatus: '缴年费(第2年年费)', feeName: '年费', feeType: '年费', amount: '600', currency: 'CNY', payDueDate: '2022-12-09', payDate: '', payStatus: '0', feeClass: 'O' },
+      { feeId: 'f6s', ctrlProc: '缴年费', ctrlProcCaseStatus: '缴年费(第6年年费)', feeName: '年费滞纳金', feeType: '年费滞纳金', amount: '225', currency: 'CNY', payDueDate: '2026-12-09', payDate: '', payStatus: '0', feeClass: 'O' },
+      { feeId: 'f6', ctrlProc: '缴年费', ctrlProcCaseStatus: '缴年费(第6年年费)', feeName: '年费', feeType: '年费', amount: '1200', currency: 'CNY', payDueDate: '2026-12-09', payDate: '', payStatus: '0', feeClass: 'O' },
+    ]
+    const nearest = extractEasyNearestAnnualFee(procs, officialFees)
+    expect(nearest).toEqual({
+      patentYear: 6,
+      yearLabel: '第6年年费',
+      amount: '1200.00',
+      dueDate: '2027-01-11',
+      source: 'proc_and_fee',
+    })
+
+    // All procs finished -> fallback skips finished year 2 even though payDate is empty
+    const allFinishedProcs = procs.slice(0, 3)
+    const fallback = extractEasyNearestAnnualFee(allFinishedProcs, officialFees)
+    expect(fallback?.patentYear).toBe(6)
+    expect(fallback?.source).toBe('fee_fallback')
+  })
+
+  it('evaluates Sheet 2 校对 rules and builds exact 18-column 知易通年费核查清单', () => {
+    const baseIdentity = {
+      recordKey: 'k1',
+      rawInput: '2024200107046',
+      normalizedApplicationNumber: '2024200107046',
+      validationStatus: 'VALID' as const,
+      caseVolume: 'CASE-001',
+      clientName: '测试客户A',
+      source: 'manual' as const,
+      sourceRowIndex: 1,
+      warnings: [] as string[],
+    }
+    const mkResult = (easyYear: number | null, easyAmt: string | null, cnipaYear: number | null, cnipaAmt: string | null, status: 'SUCCEEDED' | 'FAILED' = 'SUCCEEDED') => ({
+      applicationNumber: '2024200107046',
+      identity: baseIdentity,
+      basicInfo: {
+        applicationDate: '2024-01-03',
+        patentTitle: '测试发明',
+        applicant: '测试申请人',
+        patentType: '实用新型',
+        officialCaseStatus: '专利权维持',
+        legalStatusText: '专利权维持',
+      },
+      executionStatus: status,
+      legalStatus: 'VALID' as const,
+      feeStatus: 'UNPAID' as const,
+      riskStatus: 'NORMAL' as const,
+      cnipaFees: cnipaYear !== null ? [makeFee({ applicationNumber: '2024200107046', feeType: `第${cnipaYear}年年费`, patentYear: cnipaYear, payableAmount: cnipaAmt, normalDueDate: '2028-02-03' })] : [],
+      easyFees: [],
+      easyNearestAnnualFee: easyYear !== null ? { patentYear: easyYear, yearLabel: `第${easyYear}年年费`, amount: easyAmt, dueDate: '2028-01-11', source: 'proc_and_fee' as const } : null,
+      nearestDueDate: '2028-02-03',
+      daysToDue: 399,
+      payableTotal: cnipaAmt,
+      findings: [],
+      reconciliationDiffs: [],
+      retryCount: 0,
+      observedAt: '2026-12-31T00:00:00.000Z',
+      evidenceRefs: [],
+    })
+
+    expect(evaluateEasyVsCnipaCheck(mkResult(5, '135', 5, '135.00'))).toBe('【正常】')
+    expect(evaluateEasyVsCnipaCheck(mkResult(6, '135', 5, '135.00'))).toBe('【缴费年度不一致】')
+    expect(evaluateEasyVsCnipaCheck(mkResult(5, '600', 5, '135.00'))).toBe('【缴费金额不一致】')
+    expect(evaluateEasyVsCnipaCheck(mkResult(6, '600', 5, '135.00'))).toBe('【缴费年度不一致】【缴费金额不一致】')
+    expect(evaluateEasyVsCnipaCheck(mkResult(null, null, 5, '135.00'))).toBe('【知易通无应缴记录】')
+    expect(evaluateEasyVsCnipaCheck(mkResult(5, '135', null, null))).toBe('【官网无应缴记录】')
+    expect(evaluateEasyVsCnipaCheck(mkResult(5, '135', 5, '135.00', 'FAILED'))).toBe('【待核查】')
+
+    const task: AnnuityVerificationTask = {
+      taskId: 't-dual',
+      schemaVersion: 1,
+      ownerScope: 'local::tester',
+      createdAt: '2026-12-31T00:00:00.000Z',
+      updatedAt: '2026-12-31T00:00:00.000Z',
+      inputSummary: 'test',
+      policy: { mode: 'dual_easy', annualFeeOnly: false, watchWindowDays: 90, batchSize: 10, saveEvidence: true },
+      status: 'SUCCEEDED',
+      identities: [baseIdentity],
+      resultsByAppNo: { '2024200107046': mkResult(6, '600.00', 5, '135.00') },
+      completedAppNos: ['2024200107046'],
+      pendingAppNos: [],
+      telemetry: { totalQueryMs: 10, requestCount: 1, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+    const sheets = buildAnnuityWorkbookSheets(task)
+    expect(sheets[0].name).toBe('知易通年费核查清单')
+    expect(sheets[0].rows[0]).toEqual([
+      '序号',
+      '我方文号',
+      '客户名称',
+      '申请号',
+      '申请日',
+      '发明名称',
+      '申请人',
+      '专利类型',
+      '最近一期应缴年度（知易通）',
+      '最近一期应缴年度',
+      '最近一期应缴金额（知易通）',
+      '最近一期应缴金额',
+      '最近一期缴费截止日（知易通）',
+      '最近一期缴费截止日',
+      '最近一期费用状态',
+      '距期限天数',
+      '官方案件状态',
+      '校对',
+    ])
+    expect(sheets[0].rows[1][1]).toBe('CASE-001')
+    expect(sheets[0].rows[1][2]).toBe('测试客户A')
+    expect(sheets[0].rows[1][8]).toBe('第6年年费')
+    expect(sheets[0].rows[1][10]).toBe('600.00')
+    expect(sheets[0].rows[1][12]).toBe('2028-01-11')
+    expect(sheets[0].rows[1][17]).toBe('【缴费年度不一致】【缴费金额不一致】')
+  })
+
+  it('backfills caseVolume and clientName from easyMatchesByAppNo in dual_easy runner', async () => {
+    const task: AnnuityVerificationTask = {
+      taskId: 't-backfill',
+      schemaVersion: 1,
+      ownerScope: 'local::tester',
+      createdAt: '2026-12-31T00:00:00.000Z',
+      updatedAt: '2026-12-31T00:00:00.000Z',
+      inputSummary: 'manual',
+      policy: { mode: 'dual_easy', annualFeeOnly: false, watchWindowDays: 90, batchSize: 10, saveEvidence: true },
+      status: 'QUEUED',
+      identities: [
+        {
+          recordKey: 'k-manual',
+          rawInput: '2024200107046',
+          normalizedApplicationNumber: '2024200107046',
+          validationStatus: 'VALID' as const,
+          source: 'manual',
+          sourceRowIndex: 1,
+          warnings: [] as string[],
+        },
+      ],
+      resultsByAppNo: {},
+      completedAppNos: [],
+      pendingAppNos: ['2024200107046'],
+      telemetry: { totalQueryMs: 0, requestCount: 0, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+    const stubClient = {
+      queryBatchPayableFees: async () => ({
+        ok: true as const,
+        outcomes: [
+          {
+            applicationNumber: '2024200107046',
+            outcome: 'has_payable' as const,
+            fees: [],
+            observedAt: '2026-12-31T00:00:00.000Z',
+            evidenceRef: 'ev-1',
+            dataSource: 'interactive' as const,
+            message: 'ok',
+          },
+        ],
+        missingApplicationNumbers: [],
+        total: 1,
+        size: 10,
+        current: 1,
+        message: 'ok',
+        observedAt: '2026-12-31T00:00:00.000Z',
+      }),
+      queryPayableFees: async () => ({
+        applicationNumber: '2024200107046',
+        outcome: 'has_payable' as const,
+        fees: [],
+        observedAt: '2026-12-31T00:00:00.000Z',
+        evidenceRef: 'ev-1',
+        dataSource: 'interactive' as const,
+        message: 'ok',
+      }),
+    }
+    const done = await runAnnuityVerificationTask(task, stubClient, {
+      preferCpquery: false,
+      cpqueryDelayMs: 0,
+      easyMatchesByAppNo: {
+        '2024200107046': [{ easyCaseId: 'cid-1', caseVolume: 'CASE-BACKFILL', customerName: '回填客户', system: 'large' }],
+      },
+      easyNearestByAppNo: {
+        '2024200107046': { patentYear: 6, yearLabel: '第6年年费', amount: '1200.00', dueDate: '2027-01-11', source: 'proc_and_fee' },
+      },
+      easyQueryComplete: true,
+    })
+    const res = done.resultsByAppNo['2024200107046']
+    expect(res.identity.caseVolume).toBe('CASE-BACKFILL')
+    expect(res.identity.clientName).toBe('回填客户')
+    expect(res.easyNearestAnnualFee?.patentYear).toBe(6)
+    expect(res.easyNearestAnnualFee?.amount).toBe('1200.00')
+  })
+
+  it('maps English enum codes and ISO timestamps to human-readable Chinese labels in UI and Excel exports', () => {
+    expect(formatFeeSourceLabel('CNIPA')).toBe('国知局官网')
+    expect(formatFeeSourceLabel('EASY')).toBe('知易通')
+    expect(formatFeeCategoryLabel('ANNUAL_FEE')).toBe('年费')
+    expect(formatFeeCategoryLabel('OTHER')).toBe('其他费用')
+    expect(formatCurrencyLabel('CNY')).toBe('人民币')
+    expect(formatPaymentStatusLabel('PAID')).toBe('已缴')
+    expect(formatPaymentStatusLabel('UNPAID')).toBe('未缴')
+    expect(formatExecutionStatusLabel('SUCCEEDED')).toBe('查询成功')
+    expect(smartMapAnnuityText('annual_fee')).toBe('年费')
+    expect(smartMapAnnuityText('专利权维持')).toBe('专利权维持')
+    expect(formatLocalDateTime('2026-12-31T03:07:55.292Z')).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/)
+
+    const baseIdentity = {
+      recordKey: 'k-zh',
+      rawInput: '2024200107046',
+      normalizedApplicationNumber: '2024200107046',
+      validationStatus: 'VALID' as const,
+      source: 'manual' as const,
+      sourceRowIndex: 1,
+      warnings: [] as string[],
+    }
+    const task: AnnuityVerificationTask = {
+      taskId: 't-zh',
+      schemaVersion: 1,
+      ownerScope: 'local::tester',
+      createdAt: '2026-12-31T03:07:55.292Z',
+      updatedAt: '2026-12-31T03:07:55.292Z',
+      inputSummary: 'zh',
+      policy: { mode: 'cnipa_only', annualFeeOnly: false, watchWindowDays: 90, batchSize: 10, saveEvidence: true },
+      status: 'SUCCEEDED',
+      identities: [baseIdentity],
+      resultsByAppNo: {
+        '2024200107046': {
+          applicationNumber: '2024200107046',
+          identity: baseIdentity,
+          executionStatus: 'SUCCEEDED',
+          legalStatus: 'VALID',
+          feeStatus: 'UNPAID',
+          riskStatus: 'NORMAL',
+          cnipaFees: [
+            makeFee({
+              applicationNumber: '2024200107046',
+              source: 'CNIPA',
+              feeCategory: 'ANNUAL_FEE',
+              currency: 'CNY',
+              paymentStatus: 'UNPAID',
+              observedAt: '2026-12-31T03:07:55.292Z',
+            }),
+            makeFee({
+              recordId: 'f2',
+              applicationNumber: '2024200107046',
+              source: 'CNIPA',
+              feeCategory: 'OTHER',
+              currency: 'CNY',
+              paymentStatus: 'PAID',
+              observedAt: '2026-12-31T03:07:55.292Z',
+            }),
+          ],
+          easyFees: [],
+          nearestDueDate: '2028-02-03',
+          daysToDue: 399,
+          payableTotal: '135.00',
+          findings: [],
+          reconciliationDiffs: [],
+          retryCount: 0,
+          observedAt: '2026-12-31T03:07:55.292Z',
+          evidenceRefs: [],
+        },
+      },
+      completedAppNos: ['2024200107046'],
+      pendingAppNos: [],
+      telemetry: { totalQueryMs: 10, requestCount: 1, retryCount: 0, authExpiredCount: 0, exportCount: 0 },
+    }
+    const sheets = buildAnnuityWorkbookSheets(task)
+    const feeSheet = sheets.find(s => s.name === '费用明细')!
+    expect(feeSheet.rows[1][2]).toBe('国知局官网')
+    expect(feeSheet.rows[1][3]).toBe('年费')
+    expect(feeSheet.rows[1][10]).toBe('人民币')
+    expect(feeSheet.rows[1][12]).toBe('未缴')
+    expect(feeSheet.rows[2][3]).toBe('其他费用')
+    expect(feeSheet.rows[2][12]).toBe('已缴')
+    const legendSheet = sheets.find(s => s.name === '数据口径说明')!
+    expect(legendSheet.rows[1][0]).toBe('无应缴记录')
+    expect(legendSheet.rows[2][0]).toBe('状态未知')
+    expect(legendSheet.rows[3][0]).toBe('已逾期')
   })
 })
