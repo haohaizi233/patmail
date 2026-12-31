@@ -83,7 +83,12 @@
     "ocean:check": "node scripts/architecture/knowledge-ocean/ocean-cli.mjs check",
     "ocean:test": "vitest run tests/architecture/knowledge-ocean",
     "ocean:query": "node scripts/architecture/knowledge-ocean/ocean-cli.mjs query",
-    "ocean:diff": "node scripts/architecture/knowledge-ocean/ocean-cli.mjs diff"
+    "ocean:diff": "node scripts/architecture/knowledge-ocean/ocean-cli.mjs diff",
+    "ocean:layout": "node scripts/architecture/knowledge-ocean/layout/ocean-layout-cli.mjs layout",
+    "ocean:layout:check": "node scripts/architecture/knowledge-ocean/layout/ocean-layout-cli.mjs check",
+    "ocean:layout:diff": "node scripts/architecture/knowledge-ocean/layout/ocean-layout-cli.mjs diff",
+    "ocean:layout:bench": "node scripts/architecture/knowledge-ocean/layout/ocean-layout-cli.mjs bench",
+    "ocean:preview": "node scripts/architecture/knowledge-ocean/layout/ocean-layout-cli.mjs preview"
   },
   "dependencies": {
     "@babel/parser": "^8.1.6",
