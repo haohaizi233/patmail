@@ -11,6 +11,15 @@ const props = defineProps<{
   camera: OceanCameraState
   searchMatchIds: readonly string[]
   includeUnverified: boolean
+  runtimeOverlay?: {
+    active: boolean
+    currentNodeId: string | null
+    observedNodeIds: readonly string[]
+    observedLinkIds: readonly string[]
+    failedNodeIds: readonly string[]
+    recoveredNodeIds: readonly string[]
+    unknownNodeIds: readonly string[]
+  } | null
   reason?: string | null
   webglAvailable: boolean
 }>()
@@ -105,6 +114,12 @@ function draw(): void {
   }
 
   // Directed beams
+  const replay = props.runtimeOverlay?.active ? props.runtimeOverlay : null
+  const obsLinks = replay ? new Set(replay.observedLinkIds) : null
+  const failNodes = replay ? new Set(replay.failedNodeIds) : null
+  const unkNodes = replay ? new Set(replay.unknownNodeIds) : null
+  const obsNodes = replay ? new Set(replay.observedNodeIds) : null
+
   const links = isFocused
     ? props.highlight.highlightedLinks
     : props.domainView.projection.displayLinks.slice(0, 40)
@@ -114,17 +129,29 @@ function draw(): void {
     if (!a || !b) continue
     const isCond = 'isConditional' in link ? link.isConditional : link.resolution === 'conditional'
     const isMeas = 'isMeasurement' in link ? link.isMeasurement : link.relation === 'measurement'
+    const isObs = Boolean(obsLinks?.has(link.id))
+    const isFail = Boolean(isObs && (failNodes?.has(link.source) || failNodes?.has(link.target)))
+    const isUnk = Boolean(isObs && (unkNodes?.has(link.source) || unkNodes?.has(link.target)))
     ctx.save()
-    ctx.strokeStyle = isMeas
-      ? 'rgba(251, 191, 36, 0.72)'
-      : isCond
-        ? 'rgba(245, 158, 11, 0.9)'
-        : isFocused
-          ? 'rgba(56, 189, 248, 0.85)'
-          : 'rgba(96, 165, 250, 0.18)'
-    ctx.lineWidth = isFocused ? (isCond ? 2.2 : 1.8) : 1
-    if (isCond) ctx.setLineDash([6, 4])
-    else if (isMeas) ctx.setLineDash([2, 4])
+    ctx.strokeStyle = isFail
+      ? 'rgba(248, 113, 113, 0.95)'
+      : isUnk
+        ? 'rgba(251, 191, 36, 0.9)'
+        : isObs
+          ? 'rgba(52, 211, 153, 0.92)'
+          : replay
+            ? 'rgba(96, 165, 250, 0.14)'
+            : isMeas
+              ? 'rgba(251, 191, 36, 0.72)'
+              : isCond
+                ? 'rgba(245, 158, 11, 0.9)'
+                : isFocused
+                  ? 'rgba(56, 189, 248, 0.85)'
+                  : 'rgba(96, 165, 250, 0.18)'
+    ctx.lineWidth = isObs ? 2.4 : isFocused ? (isCond ? 2.2 : 1.8) : 1
+    if (isUnk) ctx.setLineDash([4, 4])
+    else if (!isObs && isCond) ctx.setLineDash([6, 4])
+    else if (!isObs && isMeas) ctx.setLineDash([2, 4])
     ctx.beginPath()
     ctx.moveTo(a.x, a.y)
     ctx.quadraticCurveTo((a.x + b.x) / 2, (a.y + b.y) / 2 - 18, b.x, b.y)
@@ -181,36 +208,41 @@ function draw(): void {
   for (const [nodeId, sp] of entries) {
     const node = props.domainView.nodeById.get(nodeId)
     if (!node) continue
-    const isFocus = nodeId === props.highlight.focusId
-    const isActive = !isFocused || activeNodes.has(nodeId) || searchSet.has(nodeId)
-    const r = node.kind === 'workflow' ? (isFocus ? 13 : 9) : isFocus ? 9 : 5
+    const isFocus = nodeId === props.highlight.focusId || replay?.currentNodeId === nodeId
+    const isFail = Boolean(failNodes?.has(nodeId))
+    const isUnk = Boolean(unkNodes?.has(nodeId))
+    const isObs = Boolean(obsNodes?.has(nodeId))
+    const isActive = !isFocused || activeNodes.has(nodeId) || searchSet.has(nodeId) || isObs
+    const r = node.kind === 'workflow' ? (isFocus ? 13 : 9) : isFocus || isFail ? 9 : 5
     ctx.save()
     ctx.globalAlpha = isActive ? 1 : 0.24
-    ctx.fillStyle = isFocus ? '#ffffff' : KIND_COLOR[node.kind] ?? '#7dd3fc'
+    ctx.fillStyle = isFail ? '#f87171' : isUnk ? '#fbbf24' : isFocus ? '#ffffff' : isObs ? '#34d399' : KIND_COLOR[node.kind] ?? '#7dd3fc'
     ctx.beginPath()
     ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2)
     ctx.fill()
-    if (node.kind === 'workflow' || isFocus) {
-      ctx.strokeStyle = isFocus ? '#38bdf8' : 'rgba(255,255,255,0.65)'
-      ctx.lineWidth = isFocus ? 2.5 : 1.2
+    if (node.kind === 'workflow' || isFocus || isFail || isUnk) {
+      if (isUnk) ctx.setLineDash([3, 3])
+      ctx.strokeStyle = isFail ? '#fee2e2' : isUnk ? '#fef08a' : isFocus ? '#38bdf8' : 'rgba(255,255,255,0.65)'
+      ctx.lineWidth = isFocus || isFail ? 2.5 : 1.2
       ctx.stroke()
     }
     ctx.restore()
     nextPoints.push({ nodeId, x: sp.x, y: sp.y, r: Math.max(10, r + 4) })
 
-    if (node.kind === 'workflow' || isFocus || activeNodes.has(nodeId) || searchSet.has(nodeId)) {
+    if (node.kind === 'workflow' || isFocus || activeNodes.has(nodeId) || searchSet.has(nodeId) || isObs) {
+      const suffix = isFail ? ' ✕失败' : isUnk ? ' ?待核验' : ''
       labelCandidates.push({
         nodeId: node.id,
-        text: node.label,
-        disambiguatedText: props.domainView.getNodeDisplayLabel(node),
+        text: `${node.label}${suffix}`,
+        disambiguatedText: `${props.domainView.getNodeDisplayLabel(node)}${suffix}`,
         x: sp.x,
         y: sp.y - r - 4,
         depth: sp.depth,
-        priority: props.domainView.placementById.get(nodeId)?.priority ?? 50,
+        priority: isFail ? 1000 : props.domainView.placementById.get(nodeId)?.priority ?? 50,
         kind: node.kind,
         isFocus,
         isLocked: props.highlight.mode === 'locked' && isFocus,
-        isPathEndpoint: activeNodes.has(nodeId),
+        isPathEndpoint: activeNodes.has(nodeId) || isObs,
         isSearchMatch: searchSet.has(nodeId),
         categoryId: node.categoryId,
       })
@@ -309,7 +341,7 @@ onBeforeUnmount(() => {
   resizeObserver = null
 })
 
-watch(() => [props.domainView, props.highlight, props.camera, props.searchMatchIds, props.includeUnverified], draw, { deep: true })
+watch(() => [props.domainView, props.highlight, props.camera, props.searchMatchIds, props.includeUnverified, props.runtimeOverlay], draw, { deep: true })
 </script>
 
 <template>

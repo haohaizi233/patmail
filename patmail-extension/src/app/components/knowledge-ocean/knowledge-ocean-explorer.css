@@ -477,3 +477,127 @@
   color: #dbeafe;
   font-size: 14px;
 }
+
+.ko-badge-err {
+  flex-shrink: 0;
+  align-self: flex-start;
+  white-space: nowrap;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(239, 68, 68, 0.25);
+  border: 1px solid rgba(248, 113, 113, 0.65);
+  color: #fecaca;
+  font-size: 10px;
+}
+
+.ko-replay-bar {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 38px;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(9, 18, 38, 0.94);
+  border: 1px solid rgba(96, 165, 250, 0.42);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  font-size: 11px;
+  color: #e2ebff;
+}
+
+.ko-replay-bar.is-collapsed {
+  padding: 5px 10px;
+}
+
+.ko-replay-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ko-replay-title-group,
+.ko-replay-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ko-replay-title {
+  font-size: 12px;
+  color: #f8fafc;
+  white-space: nowrap;
+}
+
+.ko-replay-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ko-replay-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ko-replay-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #93b4ec;
+  white-space: nowrap;
+}
+
+.ko-replay-select {
+  height: 26px;
+  font-size: 11px;
+  max-width: 390px;
+}
+
+.ko-replay-select-sm {
+  height: 26px;
+  font-size: 11px;
+  max-width: 240px;
+}
+
+.ko-replay-scrubber {
+  flex: 1;
+  min-width: 120px;
+  accent-color: #34d399;
+}
+
+.ko-replay-counter {
+  font-variant-numeric: tabular-nums;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.ko-replay-speed {
+  height: 24px;
+  font-size: 11px;
+  padding: 0 4px;
+}
+
+.ko-replay-step-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(15, 29, 58, 0.85);
+  border: 1px solid rgba(100, 138, 214, 0.25);
+}
+
+.ko-replay-meta {
+  color: #94a3b8;
+  font-size: 10px;
+  margin-left: auto;
+}

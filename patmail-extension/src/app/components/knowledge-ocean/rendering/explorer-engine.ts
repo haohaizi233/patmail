@@ -85,6 +85,16 @@ export interface ExplorerEngineMetrics {
   rafCallbacks: number
 }
 
+export interface ReplayVisualOverlay {
+  active: boolean
+  currentNodeId: string | null
+  observedNodeIds: readonly string[]
+  observedLinkIds: readonly string[]
+  failedNodeIds: readonly string[]
+  recoveredNodeIds: readonly string[]
+  unknownNodeIds: readonly string[]
+}
+
 const ASSET_KIND_COLOR: Record<string, number> = {
   parser: 0x2dd4bf,
   rule: 0xf59e0b,
@@ -135,6 +145,7 @@ export class KnowledgeOceanExplorerEngine {
   private reducedMotion = false
   private includeUnverified = false
   private searchMatchIds = new Set<string>()
+  private runtimeOverlay: ReplayVisualOverlay | null = null
   private cameraState: OceanCameraState = { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0 }
 
   private worldGroup: Group | null = null
@@ -295,6 +306,14 @@ export class KnowledgeOceanExplorerEngine {
     this.highlight = highlight
     this.searchMatchIds = new Set(searchMatchIds)
     this.includeUnverified = includeUnverified
+    this.rebuildBeams()
+    this.applyNodeEmphasis()
+    this.scheduler?.invalidate('scene')
+    this.updateLabels(true)
+  }
+
+  setRuntimeOverlay(overlay: ReplayVisualOverlay | null): void {
+    this.runtimeOverlay = overlay && overlay.active ? overlay : null
     this.rebuildBeams()
     this.applyNodeEmphasis()
     this.scheduler?.invalidate('scene')
@@ -623,13 +642,40 @@ export class KnowledgeOceanExplorerEngine {
 
     const active = this.highlight?.highlightedLinks ?? []
     const isFocused = Boolean(this.highlight && this.highlight.mode !== 'idle')
+    const replay = this.runtimeOverlay
+    const observedLinkSet = replay ? new Set(replay.observedLinkIds) : null
+    const failedNodeSet = replay ? new Set(replay.failedNodeIds) : null
+    const unknownNodeSet = replay ? new Set(replay.unknownNodeIds) : null
     const displayLinks = isFocused ? active : this.domainView.projection.displayLinks.slice(0, 40)
 
     const confirmMat = this.beamResources.track(
       new LineBasicMaterial({
         color: isFocused ? 0x38bdf8 : 0x3b82f6,
         transparent: true,
-        opacity: isFocused ? 0.88 : 0.14,
+        opacity: replay ? 0.14 : isFocused ? 0.88 : 0.14,
+      }),
+    )
+    const observedMat = this.beamResources.track(
+      new LineBasicMaterial({
+        color: 0x34d399,
+        transparent: true,
+        opacity: 0.92,
+      }),
+    )
+    const failedMat = this.beamResources.track(
+      new LineBasicMaterial({
+        color: 0xf87171,
+        transparent: true,
+        opacity: 0.95,
+      }),
+    )
+    const unknownMat = this.beamResources.track(
+      new LineDashedMaterial({
+        color: 0xfbbf24,
+        dashSize: 0.2,
+        gapSize: 0.18,
+        transparent: true,
+        opacity: 0.85,
       }),
     )
     const condMat = this.beamResources.track(
@@ -638,7 +684,7 @@ export class KnowledgeOceanExplorerEngine {
         dashSize: 0.32,
         gapSize: 0.18,
         transparent: true,
-        opacity: isFocused ? 0.95 : 0.22,
+        opacity: replay ? 0.2 : isFocused ? 0.95 : 0.22,
       }),
     )
     const metricMat = this.beamResources.track(
@@ -647,7 +693,7 @@ export class KnowledgeOceanExplorerEngine {
         dashSize: 0.14,
         gapSize: 0.16,
         transparent: true,
-        opacity: isFocused ? 0.82 : 0.12,
+        opacity: replay ? 0.16 : isFocused ? 0.82 : 0.12,
       }),
     )
 
@@ -664,12 +710,31 @@ export class KnowledgeOceanExplorerEngine {
 
       const isCond = 'isConditional' in item ? item.isConditional : item.resolution === 'conditional'
       const isMeas = 'isMeasurement' in item ? item.isMeasurement : item.relation === 'measurement'
-      const mat = isMeas ? metricMat : isCond ? condMat : confirmMat
+      const isObserved = Boolean(observedLinkSet?.has(item.id))
+      const touchesFailed = Boolean(isObserved && (failedNodeSet?.has(item.source) || failedNodeSet?.has(item.target)))
+      const touchesUnknown = Boolean(isObserved && (unknownNodeSet?.has(item.source) || unknownNodeSet?.has(item.target)))
+      const mat = touchesFailed
+        ? failedMat
+        : touchesUnknown
+          ? unknownMat
+          : isObserved
+            ? observedMat
+            : isMeas
+              ? metricMat
+              : isCond
+                ? condMat
+                : confirmMat
       const line = new Line(geo, mat)
-      if (isMeas || isCond) line.computeLineDistances()
+      if (touchesUnknown || (!isObserved && (isMeas || isCond))) line.computeLineDistances()
       this.beamGroup.add(line)
 
-      if (isFocused && !isMeas && !this.reducedMotion) {
+      if (replay && !this.reducedMotion && isObserved && (item.source === replay.currentNodeId || item.target === replay.currentNodeId)) {
+        this.pulseCurves.push({
+          curve,
+          speed: 0.85,
+          phase: 0,
+        })
+      } else if (!replay && isFocused && !isMeas && !this.reducedMotion) {
         this.pulseCurves.push({
           curve,
           speed: isCond ? 0.24 : 0.38,
@@ -749,13 +814,17 @@ export class KnowledgeOceanExplorerEngine {
     const activeSet = new Set(this.highlight?.activeNodeIds ?? [])
     const isFocused = Boolean(this.highlight && this.highlight.mode !== 'idle')
     const focusId = this.highlight?.focusId ?? null
+    const replay = this.runtimeOverlay
+    const obsSet = replay ? new Set(replay.observedNodeIds) : null
+    const failSet = replay ? new Set(replay.failedNodeIds) : null
+    const unkSet = replay ? new Set(replay.unknownNodeIds) : null
 
     for (const [wfId, group] of this.workflowMeshes.entries()) {
       const p = this.domainView?.placementById.get(wfId)
       const baseScale = Math.max(0.55, (p?.radius ?? 0.52) * 1.15)
-      if (wfId === focusId) {
+      if (replay?.currentNodeId === wfId || wfId === focusId) {
         group.scale.setScalar(baseScale * 1.32)
-      } else if (!isFocused || activeSet.has(wfId) || this.searchMatchIds.has(wfId)) {
+      } else if (obsSet?.has(wfId) || !isFocused || activeSet.has(wfId) || this.searchMatchIds.has(wfId)) {
         group.scale.setScalar(baseScale * 1.05)
       } else {
         group.scale.setScalar(baseScale * 0.78)
@@ -769,8 +838,14 @@ export class KnowledgeOceanExplorerEngine {
       const litCol = new Color(baseHex).offsetHSL(0, 0.08, 0.14)
       for (let i = 0; i < entry.nodeIds.length; i += 1) {
         const nid = entry.nodeIds[i]
-        if (nid === focusId) {
+        if (failSet?.has(nid)) {
+          col.setHex(0xf87171)
+        } else if (unkSet?.has(nid)) {
+          col.setHex(0xfbbf24)
+        } else if (replay?.currentNodeId === nid || nid === focusId) {
           col.setHex(0xffffff)
+        } else if (obsSet?.has(nid)) {
+          col.setHex(0x34d399)
         } else if (!isFocused || activeSet.has(nid) || this.searchMatchIds.has(nid)) {
           col.copy(litCol)
         } else {
@@ -852,18 +927,22 @@ export class KnowledgeOceanExplorerEngine {
       if (projVec.z < -1 || projVec.z > 1) continue
       const x = (projVec.x * 0.5 + 0.5) * this.width
       const y = (-projVec.y * 0.5 + 0.5) * this.height
+      const replay = this.runtimeOverlay
+      const isFailed = Boolean(replay?.failedNodeIds.includes(node.id))
+      const isUnknown = Boolean(replay?.unknownNodeIds.includes(node.id))
+      const statusSuffix = isFailed ? ' ✕失败' : isUnknown ? ' ?待核验' : ''
       candidates.push({
         nodeId: node.id,
-        text: node.label,
-        disambiguatedText: this.domainView.getNodeDisplayLabel(node),
+        text: `${node.label}${statusSuffix}`,
+        disambiguatedText: `${this.domainView.getNodeDisplayLabel(node)}${statusSuffix}`,
         x,
         y,
         depth: projVec.z,
-        priority: p.priority,
+        priority: isFailed ? 1000 : p.priority,
         kind: node.kind,
-        isFocus,
+        isFocus: isFocus || replay?.currentNodeId === node.id,
         isLocked: this.highlight?.mode === 'locked' && isFocus,
-        isPathEndpoint,
+        isPathEndpoint: isPathEndpoint || Boolean(replay?.observedNodeIds.includes(node.id)),
         isSearchMatch,
         categoryId: node.categoryId,
       })
