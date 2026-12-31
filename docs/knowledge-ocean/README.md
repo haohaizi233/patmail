@@ -1,8 +1,9 @@
-# PatMail 知识海洋（Knowledge Ocean）Phase 14.0 / 14.1 / 14.2
+# PatMail 知识海洋（Knowledge Ocean）Phase 14.0 / 14.1 / 14.2 / 14.3
 
-离线资产普查、静态依赖取证、图谱契约 v1、双向查询、只读运行覆盖层工具链（Phase 14.0），浏览器安全的业务投影、确定性三维分层布局、增量稳定更新、性能基准与离线交互预览（Phase 14.1），以及正式按需加载 Three.js 三维探索模式、v2 所有者级证明契约与原子代次化发布（Phase 14.2）。
+离线资产普查、静态依赖取证、图谱契约 v1、双向查询、只读运行覆盖层工具链（Phase 14.0），浏览器安全的业务投影、确定性三维分层布局、增量稳定更新、性能基准与离线交互预览（Phase 14.1），正式按需加载 Three.js 三维探索模式、v2 所有者级证明契约与原子代次化发布（Phase 14.2），以及默认关闭、严格只读隔离的本地运行回放与时间轴（Phase 14.3 第一期）。
 
 - Phase 14.2 验收报告：[phase14-2-report.md](acceptance/phase14-2-report.md)
+- Phase 14.3 运行回放验收报告：[phase14-3-report.md](acceptance/phase14-3-report.md)
 - Phase 14.2 契约迁移：[MIGRATION-14.2.md](contracts/MIGRATION-14.2.md)、[current-pointer.schema.json](contracts/current-pointer.schema.json)
 - 离线构建集成：`pnpm --dir patmail-extension build:ci` 与 `pnpm --dir patmail-extension build:chrome108` 自动编译并缓存验证 `assets/knowledge-ocean/{business,engineering}/`。
 
