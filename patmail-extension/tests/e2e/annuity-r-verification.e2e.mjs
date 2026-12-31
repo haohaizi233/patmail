@@ -73,7 +73,7 @@ try {
     return route.fallback()
   })
 
-  await context.route('**/*', async route => {
+  await context.route('**/*', route => {
     const req = route.request()
     const url = req.url()
     if (url.startsWith('chrome-extension://') || url.startsWith('data:') || url.startsWith('blob:')) {
@@ -94,7 +94,7 @@ try {
   await waitForContentScript(worker, easyPage, { attempts: 30, intervalMs: 100 })
 
   const app = await context.newPage()
-  await app.addInitScript(({ app1, app2 }) => {
+  await app.addInitScript(({ app1: _app1, app2 }) => {
     window.__fjCalls = []
     window.__fjShouldPauseOnFirst = true
     window.__easyFail = true

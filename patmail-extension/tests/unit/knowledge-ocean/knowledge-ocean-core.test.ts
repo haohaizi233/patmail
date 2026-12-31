@@ -172,10 +172,11 @@ describe('Phase 14.2 Browser-Safe Knowledge Ocean Core', () => {
       [`./assets/knowledge-ocean/business/${pointer.generationDir}/projection.json`, JSON.stringify(bundle.projection)],
       [`./assets/knowledge-ocean/business/${pointer.generationDir}/layout.json`, JSON.stringify(bundle.layout)],
     ])
-    const mockFetch = vi.fn(async (url: string | URL | Request) => {
-      const body = files.get(String(url))
-      if (!body) return new Response('not found', { status: 404 })
-      return new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } })
+    const mockFetch = vi.fn((url: string | URL | Request) => {
+      const key = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url
+      const body = files.get(key)
+      if (!body) return Promise.resolve(new Response('not found', { status: 404 }))
+      return Promise.resolve(new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } }))
     }) as unknown as typeof fetch
 
     const loader = createOceanBundleLoader({ fetchImpl: mockFetch, baseUrlResolver: v => `./assets/knowledge-ocean/${v}` })
@@ -197,7 +198,7 @@ describe('Phase 14.2 Browser-Safe Knowledge Ocean Core', () => {
     }
 
     // Legacy schemaVersion 1 rejected cleanly
-    const legacy = structuredClone(bundle) as unknown as Record<string, any>
+    const legacy = structuredClone(bundle)
     legacy.manifest.schemaVersion = 1
     const legacyRes = await loader.validateRawBundle(legacy)
     expect(legacyRes.ok).toBe(false)

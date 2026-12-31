@@ -128,7 +128,7 @@ export function migrateAnnuityTask(raw: unknown): AnnuityVerificationTask | null
   const rawResults = obj.resultsByAppNo && typeof obj.resultsByAppNo === 'object' ? obj.resultsByAppNo : {}
   for (const [appNo, val] of Object.entries(rawResults)) {
     if (!val || typeof val !== 'object') continue
-    const rec = val as AnnuityCaseResult
+    const rec = val
     const hasCoverage = Array.isArray(rec.sourceCoverages) && rec.sourceCoverages.length > 0
     resultsByAppNo[appNo] = hasCoverage || rec.legacySchema === false
       ? rec

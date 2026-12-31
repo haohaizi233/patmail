@@ -6,11 +6,21 @@ import { pathToFileURL } from 'node:url'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { buildKnowledgeOceanSnapshot } from '../../../scripts/architecture/knowledge-ocean/ocean-graph-builder.mjs'
 import { sha256HexPure, canonicalJson } from '../../../scripts/architecture/knowledge-ocean/ocean-rules.mjs'
-import { buildProjection, computeProjectionDigest, deriveHighlight, expandOutOfBudgetPath } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-projection.mjs'
-import { createOceanDomainView, searchOceanNodes } from '../../../src/knowledge-ocean/ocean-domain-view.mjs'
-import { computeLayout } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-core.mjs'
+import {
+  buildProjection,
+  computeProjectionDigest,
+  deriveHighlight,
+  expandOutOfBudgetPath,
+  type ProjectionSnapshotInput,
+} from '../../../scripts/architecture/knowledge-ocean/layout/ocean-projection.mjs'
+import { computeLayout, type OceanLayoutBundle } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-core.mjs'
 import { validateLayoutBundle } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-check.mjs'
 import { publishValidatedLayoutBundle, readLayoutBundle } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-io.mjs'
+import {
+  createOceanDomainView,
+  searchOceanNodes,
+  type OceanLayoutBundle as DomainLayoutBundle,
+} from '../../../src/knowledge-ocean/ocean-domain-view.mjs'
 import type { OceanEvidence, OceanGraph } from '../../../scripts/architecture/knowledge-ocean/ocean-schema.mjs'
 
 const extRoot = resolve(import.meta.dirname, '../../..')
@@ -22,6 +32,86 @@ type SnapshotLike = {
   graph: OceanGraph
   evidence: OceanEvidence[]
   diagnostics: unknown[]
+}
+
+interface OwnerIndexRecord {
+  grade: string
+  rootPathGrade: string
+  segmentGrade: string
+  proofRef: string
+  alternativeCount: number
+}
+
+interface ProofStoreRecord {
+  id: string
+  workflowId: string
+  sourceEdgeIds: string[]
+  evidenceIds: string[]
+  resolution: string
+  hiddenNodeCount: number
+}
+
+interface MutableLink {
+  id: string
+  source: string
+  target: string
+  relation: string
+  resolution: string
+  workflowIds?: string[]
+  ownerIndex?: Record<string, OwnerIndexRecord>
+  proofs?: Array<{ resolution: string; workflowId?: string; sourceEdgeIds: string[]; evidenceIds: string[]; hiddenNodeCount: number }>
+}
+
+interface MutableProjection {
+  projectionDigest: string
+  visibleNodes: Array<{ id: string; kind: string; label: string; categoryId: string }>
+  displayLinks: MutableLink[]
+  proofStore?: Record<string, ProofStoreRecord>
+  evidenceRefs: Record<string, { lineStart: number; lineEnd: number; repoRelativePath: string; symbol: string; id: string; sourceKind: string }>
+  assetIndex?: Record<string, { reverseWorkflowIds: string[] }>
+  outOfBudgetPaths: Record<string, Record<string, unknown>>
+  diagnostics?: unknown[]
+  stats?: Record<string, number>
+}
+
+interface MutableBundle {
+  manifest: {
+    schemaVersion: number
+    algorithmVersion: string
+    sourceCommit: string
+    projectionDigest: string
+    geometryDigest: string
+    layoutDigest: string
+    seed: string
+    view: string
+    coordinateFrame: Record<string, unknown>
+    counts: Record<string, number>
+    relaxationIterations: number
+  }
+  projection: MutableProjection
+  layout: {
+    clusters: unknown[]
+    anchors: unknown[]
+    placements: Array<{ nodeId: string; clusterId: string; position: [number, number, number]; radius: number; priority: number }>
+    cameraPilot: Record<string, unknown>
+    qualityMetrics: Record<string, unknown>
+  }
+}
+
+interface HighlightedLinkLike {
+  id: string
+  ownerGrade: string
+  proofRef: string | null
+}
+
+interface HighlightLike {
+  highlightedLinks: HighlightedLinkLike[]
+}
+
+interface PointerLike {
+  contentId: string
+  generationDir: string
+  layoutDigest: string
 }
 
 let cachedSnap: SnapshotLike | null = null
@@ -182,9 +272,17 @@ function makeCandidateOobSnapshot(): SnapshotLike {
   }
 }
 
-function recomputeAllPublicDigests(bundle: Record<string, any>) {
+function asMutable(bundle: OceanLayoutBundle): MutableBundle {
+  return structuredClone(bundle) as unknown as MutableBundle
+}
+
+function asBundle(bundle: MutableBundle): OceanLayoutBundle {
+  return bundle as unknown as OceanLayoutBundle
+}
+
+function recomputeAllPublicDigests(bundle: MutableBundle): MutableBundle {
   const projection = bundle.projection
-  projection.projectionDigest = computeProjectionDigest(projection)
+  projection.projectionDigest = computeProjectionDigest(projection as unknown as Parameters<typeof computeProjectionDigest>[0])
   bundle.manifest.projectionDigest = projection.projectionDigest
   const geometryPayload = {
     seed: bundle.manifest.seed,
@@ -212,7 +310,7 @@ function recomputeAllPublicDigests(bundle: Record<string, any>) {
   return bundle
 }
 
-describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & Atomic Publish Suite', () => {
+describe('Phase 14.2 A1/A2/A3 — Contract, Owner-Proof, Integrity & Atomic Publish Suite', () => {
   beforeAll(async () => {
     await getRealSnapshot()
   }, 120_000)
@@ -221,30 +319,31 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
     for (const wfCount of [2, 5, 50]) {
       const snap = makeSharedAssetSnapshot(wfCount)
       for (const cap of [1, 4, 50]) {
-        const proj = buildProjection(snap, { view: 'business', depth: 5, visitLimit: 300, maxAlternatives: cap }) as Record<string, any>
-        expect(proj.proofStore && typeof proj.proofStore === 'object').toBe(true)
+        const rawProj = buildProjection(snap, { view: 'business', depth: 5, visitLimit: 300, maxAlternatives: cap })
+        const proj = rawProj as unknown as MutableProjection
+        expect(Boolean(proj.proofStore && typeof proj.proofStore === 'object')).toBe(true)
 
-        const sharedLink = proj.displayLinks.find((l: Record<string, any>) => l.target === 'external:shared-lib')
+        const sharedLink = proj.displayLinks.find(l => l.target === 'external:shared-lib')
         expect(sharedLink).toBeDefined()
-        expect(sharedLink.ownerIndex && typeof sharedLink.ownerIndex === 'object').toBe(true)
-        expect(Object.keys(sharedLink.ownerIndex).length).toBe(wfCount)
+        expect(Boolean(sharedLink?.ownerIndex && typeof sharedLink.ownerIndex === 'object')).toBe(true)
+        expect(Object.keys(sharedLink!.ownerIndex!).length).toBe(wfCount)
 
         for (let i = 0; i < wfCount; i += 1) {
           const wfId = `workflow:wf-${String(i).padStart(2, '0')}`
           const expectedGrade = i % 2 === 1 ? 'conditional' : 'confirmed'
-          const ownerEntry = sharedLink.ownerIndex[wfId]
+          const ownerEntry = sharedLink!.ownerIndex![wfId]
           expect(ownerEntry, `missing ownerIndex for ${wfId} at cap=${cap}`).toBeDefined()
           expect(ownerEntry.segmentGrade).toBe('confirmed')
           expect(ownerEntry.rootPathGrade).toBe(expectedGrade)
           expect(ownerEntry.grade).toBe(expectedGrade)
-          expect(proj.proofStore[ownerEntry.proofRef]).toBeDefined()
-          expect(proj.proofStore[ownerEntry.proofRef].workflowId).toBeDefined()
+          expect(proj.proofStore![ownerEntry.proofRef]).toBeDefined()
+          expect(proj.proofStore![ownerEntry.proofRef].workflowId).toBeDefined()
 
-          const hl = deriveHighlight(proj as any, { heldWorkflowId: wfId }) as Record<string, any>
-          const hlLink = hl.highlightedLinks.find((l: Record<string, any>) => l.id === sharedLink.id)
+          const hl = deriveHighlight(rawProj, { heldWorkflowId: wfId }) as unknown as HighlightLike
+          const hlLink = hl.highlightedLinks.find(l => l.id === sharedLink!.id)
           expect(hlLink, `missing highlighted link for ${wfId} at cap=${cap}`).toBeDefined()
-          expect(hlLink.ownerGrade).toBe(expectedGrade)
-          expect(hlLink.proofRef).toBe(ownerEntry.proofRef)
+          expect(hlLink!.ownerGrade).toBe(expectedGrade)
+          expect(hlLink!.proofRef).toBe(ownerEntry.proofRef)
         }
       }
     }
@@ -252,7 +351,7 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
 
   it('A1.2: real engineering view has complete per-owner proofs at maxAlternatives=1/4/50', async () => {
     const snap = await getRealSnapshot()
-    const baseProj = buildProjection(snap, { view: 'engineering', depth: 5, visitLimit: 300, maxAlternatives: 50 }) as Record<string, any>
+    const baseProj = buildProjection(snap, { view: 'engineering', depth: 5, visitLimit: 300, maxAlternatives: 50 }) as unknown as MutableProjection
     let expectedPairs = 0
     for (const link of baseProj.displayLinks) {
       expectedPairs += (link.workflowIds ?? []).length
@@ -260,7 +359,7 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
     expect(expectedPairs).toBeGreaterThan(0)
 
     for (const cap of [1, 4, 50]) {
-      const proj = buildProjection(snap, { view: 'engineering', depth: 5, visitLimit: 300, maxAlternatives: cap }) as Record<string, any>
+      const proj = buildProjection(snap, { view: 'engineering', depth: 5, visitLimit: 300, maxAlternatives: cap }) as unknown as MutableProjection
       let coveredPairs = 0
       for (const link of proj.displayLinks) {
         for (const wfId of link.workflowIds ?? []) {
@@ -294,27 +393,27 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
     expect(validBundle.manifest.schemaVersion).toBe(2)
 
     // 1. Tamper visible node label
-    const b1 = structuredClone(validBundle) as Record<string, any>
+    const b1 = asMutable(validBundle)
     b1.projection.visibleNodes[0].label = 'TAMPERED_LABEL'
-    expect(validateLayoutBundle(b1 as any, snap).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(b1), snap).ok).toBe(false)
 
     // 2. Tamper evidence locator
-    const b2 = structuredClone(validBundle) as Record<string, any>
+    const b2 = asMutable(validBundle)
     const firstEvKey = Object.keys(b2.projection.evidenceRefs)[0]
     b2.projection.evidenceRefs[firstEvKey].lineStart = 999999
-    expect(validateLayoutBundle(b2 as any, snap).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(b2), snap).ok).toBe(false)
 
     // 3. Tamper assetIndex / delete assetIndex
-    const b3a = structuredClone(validBundle) as Record<string, any>
-    const firstAssetKey = Object.keys(b3a.projection.assetIndex)[0]
-    b3a.projection.assetIndex[firstAssetKey].reverseWorkflowIds.push('workflow:fake-owner')
-    expect(validateLayoutBundle(b3a as any, snap).ok).toBe(false)
-    const b3b = structuredClone(validBundle) as Record<string, any>
+    const b3a = asMutable(validBundle)
+    const firstAssetKey = Object.keys(b3a.projection.assetIndex ?? {})[0]
+    b3a.projection.assetIndex![firstAssetKey].reverseWorkflowIds.push('workflow:fake-owner')
+    expect(validateLayoutBundle(asBundle(b3a), snap).ok).toBe(false)
+    const b3b = asMutable(validBundle)
     delete b3b.projection.assetIndex
-    expect(validateLayoutBundle(b3b as any, snap).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(b3b), snap).ok).toBe(false)
 
     // 4. Tamper outOfBudgetPaths
-    const b4 = structuredClone(validBundle) as Record<string, any>
+    const b4 = asMutable(validBundle)
     b4.projection.outOfBudgetPaths['workflow:fake|external:fake'] = {
       workflowId: 'workflow:fake',
       targetAssetId: 'external:fake',
@@ -323,45 +422,43 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
       resolution: 'confirmed',
       hiddenNodeCount: 1,
     }
-    expect(validateLayoutBundle(b4 as any, snap).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(b4), snap).ok).toBe(false)
 
     // 5. Delete stats
-    const b5 = structuredClone(validBundle) as Record<string, any>
+    const b5 = asMutable(validBundle)
     delete b5.projection.stats
-    expect(validateLayoutBundle(b5 as any, snap).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(b5), snap).ok).toBe(false)
 
     // 6. Delete clusters & recompute hashes
-    const b6 = structuredClone(validBundle) as Record<string, any>
+    const b6 = asMutable(validBundle)
     b6.layout.clusters = []
     recomputeAllPublicDigests(b6)
-    expect(validateLayoutBundle(b6 as any, snap).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(b6), snap).ok).toBe(false)
 
     // 7. Inject fake owner into Hague link & recompute ALL public hashes
-    const b7 = structuredClone(validBundle) as Record<string, any>
-    const hagueLink = b7.projection.displayLinks.find((l: Record<string, any>) =>
-      (l.workflowIds ?? []).includes('workflow:hague'),
-    )
+    const b7 = asMutable(validBundle)
+    const hagueLink = b7.projection.displayLinks.find(l => (l.workflowIds ?? []).includes('workflow:hague'))
     expect(hagueLink).toBeDefined()
     const fakeWf = b7.projection.visibleNodes.find(
-      (n: Record<string, any>) => n.kind === 'workflow' && !(hagueLink.workflowIds ?? []).includes(n.id),
+      n => n.kind === 'workflow' && !(hagueLink!.workflowIds ?? []).includes(n.id),
     )
     expect(fakeWf).toBeDefined()
-    hagueLink.workflowIds = [...hagueLink.workflowIds, fakeWf.id].sort()
-    if (hagueLink.ownerIndex) {
-      const sampleEntry = Object.values(hagueLink.ownerIndex)[0]
-      hagueLink.ownerIndex[fakeWf.id] = structuredClone(sampleEntry)
+    hagueLink!.workflowIds = [...(hagueLink!.workflowIds ?? []), fakeWf!.id].sort()
+    if (hagueLink!.ownerIndex) {
+      const sampleEntry = Object.values(hagueLink!.ownerIndex)[0]
+      hagueLink!.ownerIndex[fakeWf!.id] = structuredClone(sampleEntry)
     }
     recomputeAllPublicDigests(b7)
-    expect(validateLayoutBundle(b7 as any, snap).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(b7), snap).ok).toBe(false)
 
     // 8. Tamper conditional proof to confirmed & recompute ALL public hashes
-    const b8 = structuredClone(validBundle) as Record<string, any>
-    const condLink = b8.projection.displayLinks.find((l: Record<string, any>) => l.resolution === 'conditional')
+    const b8 = asMutable(validBundle)
+    const condLink = b8.projection.displayLinks.find(l => l.resolution === 'conditional')
     expect(condLink).toBeDefined()
-    condLink.resolution = 'confirmed'
-    if (condLink.proofs?.[0]) condLink.proofs[0].resolution = 'confirmed'
+    condLink!.resolution = 'confirmed'
+    if (condLink!.proofs?.[0]) condLink!.proofs[0].resolution = 'confirmed'
     recomputeAllPublicDigests(b8)
-    expect(validateLayoutBundle(b8 as any, snap).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(b8), snap).ok).toBe(false)
   })
 
   it('A2.2: rejects legacy schemaVersion 1 explicitly and falls back safely on invalid previous bundle', async () => {
@@ -369,42 +466,46 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
     const proj = buildProjection(snap, { view: 'business', depth: 5, visitLimit: 300, maxAlternatives: 4 })
     const validBundle = computeLayout(proj, { view: 'business', seed: 'patmail-v1', mode: 'canonical' })
 
-    const legacy = structuredClone(validBundle) as Record<string, any>
+    const legacy = asMutable(validBundle)
     legacy.manifest.schemaVersion = 1
-    const legacyCheck = validateLayoutBundle(legacy as any)
+    const legacyCheck = validateLayoutBundle(asBundle(legacy))
     expect(legacyCheck.ok).toBe(false)
     expect(legacyCheck.errors.some(e => e.code === 'LEGACY_SCHEMA_VERSION_UNSUPPORTED')).toBe(true)
 
     // Additional A2 edge cases: null, NaN, -0, missing array vs empty array, oversized string, duplicate ID, invalid snapshot
-    expect(validateLayoutBundle(null as any).ok).toBe(false)
+    expect(validateLayoutBundle(null as unknown as OceanLayoutBundle).ok).toBe(false)
 
-    const badNegZero = structuredClone(validBundle) as Record<string, any>
+    const badNegZero = asMutable(validBundle)
     badNegZero.layout.placements[0].position[0] = -0
-    expect(validateLayoutBundle(badNegZero as any).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(badNegZero)).ok).toBe(false)
 
-    const badNaN = structuredClone(validBundle) as Record<string, any>
+    const badNaN = asMutable(validBundle)
     badNaN.layout.placements[0].position[0] = Number.NaN
-    expect(validateLayoutBundle(badNaN as any).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(badNaN)).ok).toBe(false)
 
-    const missingArray = structuredClone(validBundle) as Record<string, any>
+    const missingArray = asMutable(validBundle)
     delete missingArray.projection.diagnostics
-    expect(validateLayoutBundle(missingArray as any).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(missingArray)).ok).toBe(false)
 
-    const oversizedLabel = structuredClone(validBundle) as Record<string, any>
+    const oversizedLabel = asMutable(validBundle)
     oversizedLabel.projection.visibleNodes[0].label = 'x'.repeat(2500)
-    expect(validateLayoutBundle(oversizedLabel as any).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(oversizedLabel)).ok).toBe(false)
 
-    const dupNode = structuredClone(validBundle) as Record<string, any>
+    const dupNode = asMutable(validBundle)
     dupNode.projection.visibleNodes.push({ ...dupNode.projection.visibleNodes[0] })
-    expect(validateLayoutBundle(dupNode as any).ok).toBe(false)
+    expect(validateLayoutBundle(asBundle(dupNode)).ok).toBe(false)
 
     const invalidSnap = { manifest: { schemaVersion: 1 }, graph: { nodes: 'bad', edges: [] }, evidence: [] }
-    expect(validateLayoutBundle(validBundle, invalidSnap as any).errors.some(e => e.code === 'SOURCE_SNAPSHOT_INVALID')).toBe(true)
+    expect(
+      validateLayoutBundle(validBundle, invalidSnap as unknown as ProjectionSnapshotInput).errors.some(
+        e => e.code === 'SOURCE_SNAPSHOT_INVALID',
+      ),
+    ).toBe(true)
 
     const incFallback = computeLayout(
       proj,
       { view: 'business', seed: 'patmail-v1', mode: 'incremental' },
-      legacy as any,
+      asBundle(legacy),
     )
     expect(incFallback.manifest.fallbackApplied).toBe(true)
     expect(incFallback.manifest.mode).toBe('canonical')
@@ -429,7 +530,7 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
               throw err
             },
           },
-        } as any),
+        }),
       ).toThrow()
       expect(existsSync(join(tmp, 'current.json'))).toBe(false)
 
@@ -437,7 +538,7 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
       const p1 = publishValidatedLayoutBundle(bundleV1, tmp)
       expect(p1.ok).toBe(true)
       expect(existsSync(join(tmp, 'current.json'))).toBe(true)
-      const pointerV1 = JSON.parse(readFileSync(join(tmp, 'current.json'), 'utf8'))
+      const pointerV1 = JSON.parse(readFileSync(join(tmp, 'current.json'), 'utf8')) as PointerLike
       expect(pointerV1.generationDir).toMatch(/^gens\//)
 
       // Interrupted / EBUSY publish of V2 preserves valid V1 pointer and bundle
@@ -450,7 +551,7 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
               throw err
             },
           },
-        } as any),
+        }),
       ).toThrow()
       const readAfterFail = readLayoutBundle(tmp)
       expect(readAfterFail.manifest.layoutDigest).toBe(bundleV1.manifest.layoutDigest)
@@ -465,7 +566,7 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
               if (rel === 'projection.json') throw new Error('Simulated crash during write')
             },
           },
-        } as any),
+        }),
       ).toThrow()
       expect(readLayoutBundle(tmp).manifest.layoutDigest).toBe(bundleV1.manifest.layoutDigest)
 
@@ -479,7 +580,7 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
               throw err
             },
           },
-        } as any),
+        }),
       ).toThrow()
       expect(readLayoutBundle(tmp).manifest.layoutDigest).toBe(bundleV1.manifest.layoutDigest)
 
@@ -494,12 +595,13 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
       expect(validateLayoutBundle(readV2, snap).ok).toBe(true)
       expect(existsSync(join(tmp, pointerV1.generationDir, 'layout-manifest.json'))).toBe(true)
 
-      // Publishing V3 with retainGenerations=1 and no pin prunes V1 but keeps V3
+      // Publishing V3 with retainGenerations=1 and no pin keeps V3
       const bundleV3 = computeLayout(proj, { view: 'business', seed: 'patmail-v3', mode: 'canonical' })
       const p3 = publishValidatedLayoutBundle(bundleV3, tmp, { retainGenerations: 1 })
       expect(p3.ok).toBe(true)
       expect(readLayoutBundle(tmp).manifest.layoutDigest).toBe(bundleV3.manifest.layoutDigest)
-      expect(existsSync(join(tmp, (p3 as any).pointer.generationDir, 'layout-manifest.json'))).toBe(true)
+      const pointerV3 = p3.pointer as unknown as PointerLike
+      expect(existsSync(join(tmp, pointerV3.generationDir, 'layout-manifest.json'))).toBe(true)
 
       // Reject overlapping input/output directory
       const overlapDir = join(tmp, 'overlap')
@@ -590,7 +692,7 @@ describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & A
     )
     const proj = buildProjection(snap, { view: 'business', depth: 5, visitLimit: 200, maxAlternatives: 2 })
     const bundle = computeLayout(proj, { view: 'business', seed: 'c18-seed', mode: 'canonical' })
-    const view = createOceanDomainView(bundle as any)
+    const view = createOceanDomainView(bundle as unknown as DomainLayoutBundle)
     expect(view.categories).toContain('cat-new')
     expect(searchOceanNodes(view, '合成新工作流').some(n => n.id === 'workflow:syntheticNewFlow')).toBe(true)
     const metricNode = view.nodeById.get('metric:syntheticNewFlow:cases@v1')

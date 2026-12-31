@@ -185,7 +185,12 @@ export async function fetchEasyAnnuitySnapshot(
   ) => {
     const cleanId = caseId.trim()
     if (!cleanId) return
-    const map = matchesByAppNo.get(appNo) ?? new Map()
+    const map =
+      matchesByAppNo.get(appNo) ??
+      new Map<
+        string,
+        { easyCaseId: string; caseVolume: string; customerName?: string; system: EasySystemMode; observedAt?: string }
+      >()
     const key = `${sys}:${cleanId.toLowerCase()}`
     const prev = map.get(key)
     if (prev) {
