@@ -144,7 +144,7 @@ describe('risk rules and dual-source reconciliation (R001-R010)', () => {
     expect(ruleIds.has('R004')).toBe(true)
     expect(ruleIds.has('R006')).toBe(true)
 
-    // 一对多歧义 R009
+    // 一对多歧义 R009（S03：命中 R009 后立即阻断自动费用对账，不再产生误合并的 R003 等差异）
     const ambiguous = reconcileCaseDualSource({
       applicationNumber: '2099100000003',
       easyCaseMatches: [
@@ -158,7 +158,19 @@ describe('risk rules and dual-source reconciliation (R001-R010)', () => {
       easyQueryComplete: true,
     })
     expect(ambiguous.some(d => d.finding.ruleId === 'R009')).toBe(true)
-    expect(ambiguous.some(d => d.finding.ruleId === 'R003')).toBe(true)
+    expect(ambiguous.some(d => d.finding.ruleId === 'R003')).toBe(false)
+
+    // 单一匹配案卷且内部缺失时，正常触发 R003
+    const singleMissing = reconcileCaseDualSource({
+      applicationNumber: '2099100000003',
+      easyCaseMatches: [{ easyCaseId: 'e1', caseVolume: 'V1', system: 'large' }],
+      cnipaQuerySucceeded: true,
+      cnipaLegalStatus: 'UNKNOWN',
+      cnipaFees: [makeFee()],
+      easyFees: [],
+      easyQueryComplete: true,
+    })
+    expect(singleMissing.some(d => d.finding.ruleId === 'R003')).toBe(true)
   })
 
   it('protects spreadsheet cells against formula injection and emits 7 worksheets', () => {
@@ -262,12 +274,21 @@ describe('risk rules and dual-source reconciliation (R001-R010)', () => {
     expect(official?.payableAmount).toBe('135.00')
 
     const agency = mapEasyFeeRowToPatentFeeRecord(
-      { ...baseRow, feeId: 'f101', feeClass: 'A', feeClassName: '内所代理费', feeType: '年费代理费', payDate: '2026-12-20' },
+      { ...baseRow, feeId: 'f101', feeClass: 'A', feeClassName: '内所代理费', feeType: '年费代理费', payStatus: '已缴', payDate: '2026-12-20' },
       '2026-12-25T12:00:00.000Z',
       'large',
     )
     expect(agency?.isAgencyFee).toBe(true)
     expect(agency?.paymentStatus).toBe('PAID')
+
+    // 明确未缴但同时有付款日期属于来源矛盾，绝不静默覆盖为 PAID
+    const contradicted = mapEasyFeeRowToPatentFeeRecord(
+      { ...baseRow, feeId: 'f102', payStatus: '未缴', payDate: '2026-12-20' },
+      '2026-12-25T12:00:00.000Z',
+      'large',
+    )
+    expect(contradicted?.paymentStatus).toBe('UNKNOWN')
+    expect(contradicted?.paymentStatusConflict).toBe(true)
 
     const snap = aggregateEasyFeeSnapshots([{ system: 'large', rows: [baseRow] }], '2026-12-25T12:00:00.000Z', [], true)
     expect(snap.easyQueryComplete).toBe(true)
