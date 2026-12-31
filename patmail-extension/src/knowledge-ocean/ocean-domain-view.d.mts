@@ -141,6 +141,10 @@ export interface OceanCameraPilot {
   near: number
   far: number
   oceanSurfaceY: number
+  sceneTransform: {
+    translate: [number, number, number]
+    scale: number
+  }
 }
 
 export interface OceanLayoutBundle {

@@ -1,0 +1,797 @@
+// Three.js 3D Knowledge Ocean Explorer Engine (Phase 14.2 B2).
+// Maximizes reuse of existing src/app/components/workflow-ocean/rendering/* assets:
+// OceanResourceManager, OceanRenderScheduler, OceanAdaptiveQuality, OceanRendererStateMachine,
+// createOceanSurface, createKnowledgePlanet, createOceanParticles, createOceanLighting,
+// buildOceanCrystalModel.
+
+import {
+  BoxGeometry,
+  BufferGeometry,
+  Color,
+  ConeGeometry,
+  CylinderGeometry,
+  DoubleSide,
+  DynamicDrawUsage,
+  Float32BufferAttribute,
+  FogExp2,
+  Group,
+  IcosahedronGeometry,
+  InstancedMesh,
+  Line,
+  LineBasicMaterial,
+  LineDashedMaterial,
+  Mesh,
+  MeshBasicMaterial,
+  MeshStandardMaterial,
+  Object3D,
+  OctahedronGeometry,
+  PerspectiveCamera,
+  Points,
+  PointsMaterial,
+  QuadraticBezierCurve3,
+  Raycaster,
+  RingGeometry,
+  Scene,
+  SphereGeometry,
+  Vector2,
+  Vector3,
+  WebGLRenderer,
+} from 'three'
+import { createOceanSurface } from '../../workflow-ocean/rendering/ocean-surface'
+import { createKnowledgePlanet } from '../../workflow-ocean/rendering/knowledge-planet'
+import { createOceanParticles } from '../../workflow-ocean/rendering/particles'
+import { createOceanLighting } from '../../workflow-ocean/rendering/lighting'
+import { buildOceanCrystalModel } from '../../workflow-ocean/rendering/model-registry'
+import { OceanResourceManager } from '../../workflow-ocean/rendering/resource-manager'
+import {
+  OceanRenderScheduler,
+  QUALITY_PROFILES,
+  type OceanQuality,
+} from '../../workflow-ocean/rendering/render-scheduler'
+import { OceanAdaptiveQuality } from '../../workflow-ocean/rendering/adaptive-quality'
+import { OceanRendererStateMachine } from '../../workflow-ocean/rendering/renderer-state'
+import type {
+  OceanDomainView,
+  OceanHighlightState,
+  OceanVisibleNode,
+} from '../../../../knowledge-ocean/ocean-domain-view.mjs'
+import type { OceanCameraState } from '../../../../knowledge-ocean/ocean-interaction-controller.mjs'
+import { placeScreenLabels, type LabelCandidate, type LabelPlacementResult } from './label-placer'
+
+export interface ExplorerEngineCallbacks {
+  onStateChange?(state: string, reason: string | null): void
+  onLabelsUpdated?(result: LabelPlacementResult): void
+}
+
+export interface PickResult {
+  primaryNodeId: string | null
+  candidates: Array<{ nodeId: string; distance: number }>
+}
+
+export interface ExplorerEngineMetrics {
+  rendererState: string
+  quality: OceanQuality
+  drawCalls: number
+  triangles: number
+  fps: number
+  p95FrameMs: number
+  trackedResources: number
+  renderedFrames: number
+  rafCallbacks: number
+}
+
+const ASSET_KIND_COLOR: Record<string, number> = {
+  parser: 0x2dd4bf,
+  rule: 0xf59e0b,
+  externalPackage: 0xf472b6,
+  httpOperation: 0x38bdf8,
+  capability: 0x34d399,
+  metric: 0xfbbf24,
+  system: 0x94a3b8,
+  module: 0x64748b,
+}
+
+function createAssetGeometry(kind: string): BufferGeometry {
+  switch (kind) {
+    case 'parser':
+      return new OctahedronGeometry(1, 0)
+    case 'rule':
+      return new BoxGeometry(1.35, 1.35, 1.35)
+    case 'externalPackage':
+      return new IcosahedronGeometry(1, 0)
+    case 'httpOperation':
+      return new ConeGeometry(0.95, 1.8, 6)
+    case 'capability':
+      return new CylinderGeometry(0.8, 0.95, 1.2, 6)
+    case 'metric':
+      return new SphereGeometry(0.85, 10, 8)
+    default:
+      return new SphereGeometry(0.75, 8, 6)
+  }
+}
+
+export class KnowledgeOceanExplorerEngine {
+  private readonly resources = new OceanResourceManager()
+  private readonly stateMachine = new OceanRendererStateMachine(2)
+  private readonly adaptive = new OceanAdaptiveQuality('balanced')
+  private readonly raycaster = new Raycaster()
+  private readonly pointerNdc = new Vector2()
+
+  private renderer: WebGLRenderer | null = null
+  private scene: Scene | null = null
+  private camera: PerspectiveCamera | null = null
+  private scheduler: OceanRenderScheduler | null = null
+  private domainView: OceanDomainView | null = null
+  private highlight: OceanHighlightState | null = null
+  private reducedMotion = false
+  private includeUnverified = false
+  private searchMatchIds = new Set<string>()
+  private cameraState: OceanCameraState = { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0 }
+
+  private worldGroup: Group | null = null
+  private sectorGroup: Group | null = null
+  private workflowGroup: Group | null = null
+  private assetGroup: Group | null = null
+  private beamGroup: Group | null = null
+  private pulsePoints: Points | null = null
+  private pulsePositions: Float32Array | null = null
+  private pulseCurves: Array<{ curve: QuadraticBezierCurve3; speed: number; phase: number }> = []
+
+  private workflowMeshes = new Map<string, Group>()
+  private assetInstancedMeshes: Array<{ mesh: InstancedMesh; nodeIds: string[]; kind: string }> = []
+  private nodeToPickTarget = new Map<string, { position: Vector3; kind: string }>()
+  private pickableObjects: Object3D[] = []
+
+  private oceanSurfaceHandle: ReturnType<typeof createOceanSurface> | null = null
+  private planetHandle: ReturnType<typeof createKnowledgePlanet> | null = null
+  private particlesHandle: ReturnType<typeof createOceanParticles> | null = null
+
+  private width = 1280
+  private height = 720
+  private lastLabelUpdateAt = 0
+  private paused = false
+  private disposed = false
+  private boundContextLost: ((ev: Event) => void) | null = null
+  private boundContextRestored: (() => void) | null = null
+
+  constructor(
+    private readonly canvas: HTMLCanvasElement,
+    private readonly callbacks: ExplorerEngineCallbacks = {},
+  ) {}
+
+  init(domainView: OceanDomainView, preferredQuality: OceanQuality = 'balanced'): boolean {
+    this.domainView = domainView
+    this.adaptive.setPreferred(preferredQuality)
+    this.stateMachine.transition('initializing')
+    this.callbacks.onStateChange?.(this.stateMachine.state, null)
+
+    try {
+      this.renderer = new WebGLRenderer({
+        canvas: this.canvas,
+        antialias: true,
+        alpha: false,
+        powerPreference: 'high-performance',
+      })
+    } catch (err) {
+      this.stateMachine.transition('fallback', err instanceof Error ? err.message : 'webgl-init-failed')
+      this.callbacks.onStateChange?.('fallback', this.stateMachine.fallbackReason)
+      return false
+    }
+
+    this.boundContextLost = (ev: Event) => {
+      ev.preventDefault()
+      this.scheduler?.stop()
+      this.stateMachine.transition('context-lost', 'webgl-context-lost')
+      this.callbacks.onStateChange?.('context-lost', 'webgl-context-lost')
+    }
+    this.boundContextRestored = () => {
+      if (this.disposed) return
+      if (this.stateMachine.canAttemptRecovery()) {
+        this.stateMachine.transition('recovering')
+        this.callbacks.onStateChange?.('recovering', null)
+        this.rebuildScene()
+        this.stateMachine.transition('ready')
+        this.callbacks.onStateChange?.('ready', null)
+        if (!this.paused) this.scheduler?.start()
+      }
+    }
+    this.canvas.addEventListener('webglcontextlost', this.boundContextLost)
+    this.canvas.addEventListener('webglcontextrestored', this.boundContextRestored)
+
+    this.scene = new Scene()
+    this.scene.background = new Color(0x0a1428)
+    this.scene.fog = new FogExp2(0x0b1630, 0.017)
+
+    const pilot = domainView.layout.cameraPilot
+    this.camera = new PerspectiveCamera(pilot.fovDeg, this.width / Math.max(1, this.height), pilot.near, pilot.far)
+    this.scene.add(createOceanLighting())
+
+    const effective = this.getEffectiveNonStaticQuality()
+    const profile = QUALITY_PROFILES[effective]
+    this.oceanSurfaceHandle = createOceanSurface(this.resources, profile.oceanSegments, profile.detailLevel)
+    this.oceanSurfaceHandle.mesh.position.y = pilot.oceanSurfaceY
+    this.scene.add(this.oceanSurfaceHandle.mesh)
+
+    this.planetHandle = createKnowledgePlanet(this.resources)
+    this.planetHandle.group.position.set(15.5, 6.2, -26)
+    this.planetHandle.group.scale.setScalar(0.95)
+    this.scene.add(this.planetHandle.group)
+
+    this.particlesHandle = createOceanParticles(this.resources, profile.particleCount)
+    this.scene.add(this.particlesHandle.points)
+
+    this.worldGroup = new Group()
+    this.sectorGroup = new Group()
+    this.workflowGroup = new Group()
+    this.assetGroup = new Group()
+    this.beamGroup = new Group()
+    this.worldGroup.add(this.sectorGroup, this.workflowGroup, this.assetGroup, this.beamGroup)
+    this.scene.add(this.worldGroup)
+
+    this.rebuildDomainLayers()
+    this.applyCameraState()
+    this.applyQuality(effective)
+
+    this.scheduler = new OceanRenderScheduler(
+      (dt, elapsed) => this.renderFrame(dt, elapsed),
+      () => true,
+      (cpuMs, nowMs) => {
+        const next = this.adaptive.recordCpuCost(cpuMs, nowMs)
+        if (next.changed && next.effective !== 'static') {
+          this.applyQuality(next.effective)
+        }
+      },
+    )
+    this.scheduler.setQuality(effective)
+    this.resize(this.width, this.height)
+    this.stateMachine.transition('first-frame-pending')
+    this.scheduler.renderSingleFrame()
+    this.stateMachine.transition('ready')
+    this.callbacks.onStateChange?.('ready', null)
+    if (!this.paused) this.scheduler.start()
+    return true
+  }
+
+  private getEffectiveNonStaticQuality(): Exclude<OceanQuality, 'static'> {
+    const q = this.adaptive.getEffective()
+    return q === 'static' ? 'eco' : q
+  }
+
+  setDomainView(domainView: OceanDomainView): void {
+    this.domainView = domainView
+    this.rebuildDomainLayers()
+    this.applyCameraState()
+    this.scheduler?.invalidate('scene')
+    this.updateLabels(true)
+  }
+
+  setHighlight(highlight: OceanHighlightState, searchMatchIds: readonly string[] = [], includeUnverified = false): void {
+    this.highlight = highlight
+    this.searchMatchIds = new Set(searchMatchIds)
+    this.includeUnverified = includeUnverified
+    this.rebuildBeams()
+    this.applyNodeEmphasis()
+    this.scheduler?.invalidate('scene')
+    this.updateLabels(true)
+  }
+
+  setCameraState(camState: OceanCameraState): void {
+    this.cameraState = { ...camState }
+    this.applyCameraState()
+    this.scheduler?.notifyPointerActivity()
+    this.updateLabels(false)
+  }
+
+  setQuality(quality: OceanQuality): void {
+    this.adaptive.setPreferred(quality)
+    this.applyQuality(this.getEffectiveNonStaticQuality())
+    this.scheduler?.invalidate('quality')
+  }
+
+  setReducedMotion(flag: boolean): void {
+    this.reducedMotion = flag
+    if (this.pulsePoints) {
+      this.pulsePoints.visible = !flag && this.getEffectiveNonStaticQuality() !== 'eco' && this.pulseCurves.length > 0
+    }
+    this.scheduler?.invalidate('scene')
+  }
+
+  resize(width: number, height: number): void {
+    this.width = Math.max(120, Math.floor(width))
+    this.height = Math.max(120, Math.floor(height))
+    if (!this.renderer || !this.camera) return
+    const profile = QUALITY_PROFILES[this.getEffectiveNonStaticQuality()]
+    const dpr = Math.min(profile.dprCap, globalThis.devicePixelRatio || 1)
+    this.renderer.setPixelRatio(dpr)
+    this.renderer.setSize(this.width, this.height, false)
+    this.camera.aspect = this.width / Math.max(1, this.height)
+    this.camera.updateProjectionMatrix()
+    this.scheduler?.invalidate('resize')
+    this.updateLabels(true)
+  }
+
+  pause(): void {
+    this.paused = true
+    this.scheduler?.stop()
+    if (this.stateMachine.state === 'ready') {
+      this.stateMachine.transition('paused')
+    }
+  }
+
+  resume(): void {
+    if (this.disposed) return
+    this.paused = false
+    if (this.stateMachine.state === 'paused') {
+      this.stateMachine.transition('ready')
+    }
+    this.scheduler?.start()
+    this.scheduler?.invalidate('scene')
+  }
+
+  simulateContextLoss(): void {
+    this.scheduler?.stop()
+    this.stateMachine.transition('context-lost', 'simulated-webgl-context-lost')
+    this.callbacks.onStateChange?.('context-lost', 'simulated-webgl-context-lost')
+  }
+
+  pickAtClientPoint(clientX: number, clientY: number): PickResult {
+    if (!this.camera || this.pickableObjects.length === 0) {
+      return { primaryNodeId: null, candidates: [] }
+    }
+    const rect = this.canvas.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) {
+      return { primaryNodeId: null, candidates: [] }
+    }
+    this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1
+    this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera)
+    const hits = this.raycaster.intersectObjects(this.pickableObjects, true)
+    const seen = new Set<string>()
+    const candidates: Array<{ nodeId: string; distance: number }> = []
+    for (const hit of hits) {
+      let nodeId: string | null = null
+      if (hit.object instanceof InstancedMesh && typeof hit.instanceId === 'number') {
+        const entry = this.assetInstancedMeshes.find(m => m.mesh === hit.object)
+        nodeId = entry?.nodeIds[hit.instanceId] ?? null
+      } else {
+        let obj: Object3D | null = hit.object
+        while (obj) {
+          if (typeof obj.userData?.nodeId === 'string') {
+            nodeId = obj.userData.nodeId
+            break
+          }
+          obj = obj.parent
+        }
+      }
+      if (nodeId && !seen.has(nodeId)) {
+        seen.add(nodeId)
+        candidates.push({ nodeId, distance: hit.distance })
+        if (candidates.length >= 6) break
+      }
+    }
+    return {
+      primaryNodeId: candidates[0]?.nodeId ?? null,
+      candidates,
+    }
+  }
+
+  getMetrics(): ExplorerEngineMetrics {
+    const sch = this.scheduler?.getMetrics() ?? {
+      fps: 0,
+      p95FrameMs: 0,
+      cpuRenderCostMs: 0,
+      rafCallbacks: 0,
+      renderedFrames: 0,
+    }
+    const info = this.renderer?.info.render
+    return {
+      rendererState: this.stateMachine.state,
+      quality: this.adaptive.getEffective(),
+      drawCalls: info?.calls ?? 0,
+      triangles: info?.triangles ?? 0,
+      fps: sch.fps,
+      p95FrameMs: sch.p95FrameMs,
+      trackedResources: this.resources.count,
+      renderedFrames: sch.renderedFrames,
+      rafCallbacks: sch.rafCallbacks,
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.scheduler?.stop()
+    if (this.boundContextLost) {
+      this.canvas.removeEventListener('webglcontextlost', this.boundContextLost)
+      this.boundContextLost = null
+    }
+    if (this.boundContextRestored) {
+      this.canvas.removeEventListener('webglcontextrestored', this.boundContextRestored)
+      this.boundContextRestored = null
+    }
+    this.clearDynamicGroups()
+    this.resources.disposeAll()
+    if (this.renderer) {
+      this.renderer.dispose()
+      this.renderer = null
+    }
+    this.scene = null
+    this.camera = null
+    this.stateMachine.transition('disposed')
+  }
+
+  private applyQuality(quality: Exclude<OceanQuality, 'static'>): void {
+    const profile = QUALITY_PROFILES[quality]
+    this.oceanSurfaceHandle?.rebuild(profile.oceanSegments, profile.detailLevel)
+    this.particlesHandle?.rebuild(profile.particleCount)
+    this.scheduler?.setQuality(quality)
+    if (this.pulsePoints) {
+      this.pulsePoints.visible = !this.reducedMotion && quality !== 'eco' && this.pulseCurves.length > 0
+    }
+    this.resize(this.width, this.height)
+  }
+
+  private clearGroup(group: Group | null): void {
+    if (!group) return
+    while (group.children.length > 0) {
+      const child = group.children[0]
+      group.remove(child)
+    }
+  }
+
+  private clearDynamicGroups(): void {
+    this.clearGroup(this.sectorGroup)
+    this.clearGroup(this.workflowGroup)
+    this.clearGroup(this.assetGroup)
+    this.clearGroup(this.beamGroup)
+    this.workflowMeshes.clear()
+    this.assetInstancedMeshes = []
+    this.nodeToPickTarget.clear()
+    this.pickableObjects = []
+    this.pulsePoints = null
+    this.pulsePositions = null
+    this.pulseCurves = []
+  }
+
+  private rebuildScene(): void {
+    this.rebuildDomainLayers()
+    this.applyCameraState()
+  }
+
+  private rebuildDomainLayers(): void {
+    if (!this.domainView || !this.sectorGroup || !this.workflowGroup || !this.assetGroup) return
+    this.clearDynamicGroups()
+
+    const { layout, projection, categoryPalette } = this.domainView
+    const seaY = layout.cameraPilot.oceanSurfaceY
+
+    // 1. Dynamic category sector rings on ocean plane
+    for (const cluster of layout.clusters) {
+      const swatch = categoryPalette[cluster.categoryId] ?? { base: '#38bdf8', soft: 'rgba(56,189,248,0.2)', rim: '#7dd3fc' }
+      const ringGeo = this.resources.track(new RingGeometry(1.15, 1.48, 36))
+      ringGeo.rotateX(-Math.PI / 2)
+      const ringMat = this.resources.track(
+        new MeshBasicMaterial({
+          color: new Color(swatch.base),
+          transparent: true,
+          opacity: 0.28,
+          side: DoubleSide,
+          depthWrite: false,
+        }),
+      )
+      const ring = new Mesh(ringGeo, ringMat)
+      ring.position.set(cluster.center[0], seaY + 0.08, cluster.center[2])
+      this.sectorGroup.add(ring)
+    }
+
+    // 2. Group nodes into workflows vs instanced asset primitives
+    const byAssetKind = new Map<string, Array<{ node: OceanVisibleNode; pos: [number, number, number]; radius: number }>>()
+
+    for (const p of layout.placements) {
+      const node = this.domainView.nodeById.get(p.nodeId)
+      if (!node) continue
+      const posVec = new Vector3(p.position[0], p.position[1], p.position[2])
+      this.nodeToPickTarget.set(node.id, { position: posVec, kind: node.kind })
+
+      if (node.kind === 'workflow') {
+        const crystal = buildOceanCrystalModel('custom-crystal', this.resources)
+        crystal.position.copy(posVec)
+        const scale = Math.max(0.55, p.radius * 1.15)
+        crystal.scale.setScalar(scale)
+        crystal.userData = { nodeId: node.id, kind: 'workflow' }
+        crystal.traverse(obj => {
+          obj.userData = { ...obj.userData, nodeId: node.id, kind: 'workflow' }
+        })
+        this.workflowGroup.add(crystal)
+        this.workflowMeshes.set(node.id, crystal)
+        this.pickableObjects.push(crystal)
+      } else {
+        const list = byAssetKind.get(node.kind) ?? []
+        list.push({ node, pos: p.position, radius: p.radius })
+        byAssetKind.set(node.kind, list)
+      }
+    }
+
+    // 3. InstancedMesh per asset kind (shared geometry + material)
+    const dummy = new Object3D()
+    for (const [kind, items] of byAssetKind.entries()) {
+      if (items.length === 0) continue
+      const geo = this.resources.track(createAssetGeometry(kind))
+      const baseColor = ASSET_KIND_COLOR[kind] ?? 0x7dd3fc
+      const mat = this.resources.track(
+        new MeshStandardMaterial({
+          color: baseColor,
+          emissive: baseColor,
+          emissiveIntensity: 0.25,
+          roughness: 0.35,
+          metalness: 0.2,
+          transparent: true,
+          opacity: kind === 'module' ? 0.55 : 0.9,
+        }),
+      )
+      const mesh = this.resources.track(new InstancedMesh(geo, mat, items.length))
+      const nodeIds: string[] = []
+      const col = new Color(baseColor)
+      for (let i = 0; i < items.length; i += 1) {
+        const it = items[i]
+        dummy.position.set(it.pos[0], it.pos[1], it.pos[2])
+        const s = Math.max(0.12, Math.min(0.45, it.radius * 0.62))
+        dummy.scale.setScalar(s)
+        dummy.updateMatrix()
+        mesh.setMatrixAt(i, dummy.matrix)
+        mesh.setColorAt(i, col)
+        nodeIds.push(it.node.id)
+      }
+      mesh.instanceMatrix.needsUpdate = true
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
+      mesh.userData = { kind, isAssetLayer: true }
+      this.assetGroup.add(mesh)
+      this.assetInstancedMeshes.push({ mesh, nodeIds, kind })
+      this.pickableObjects.push(mesh)
+    }
+
+    // Note: unbound capabilities naturally appear at their layout placements with zero fabricated edges
+    void projection
+    this.rebuildBeams()
+    this.applyNodeEmphasis()
+  }
+
+  private rebuildBeams(): void {
+    if (!this.domainView || !this.beamGroup) return
+    this.clearGroup(this.beamGroup)
+    this.pulsePoints = null
+    this.pulsePositions = null
+    this.pulseCurves = []
+
+    const active = this.highlight?.highlightedLinks ?? []
+    const isFocused = Boolean(this.highlight && this.highlight.mode !== 'idle')
+    const displayLinks = isFocused ? active : this.domainView.projection.displayLinks.slice(0, 40)
+
+    const confirmMat = this.resources.track(
+      new LineBasicMaterial({
+        color: isFocused ? 0x38bdf8 : 0x3b82f6,
+        transparent: true,
+        opacity: isFocused ? 0.88 : 0.14,
+      }),
+    )
+    const condMat = this.resources.track(
+      new LineDashedMaterial({
+        color: 0xf59e0b,
+        dashSize: 0.32,
+        gapSize: 0.18,
+        transparent: true,
+        opacity: isFocused ? 0.95 : 0.22,
+      }),
+    )
+    const metricMat = this.resources.track(
+      new LineDashedMaterial({
+        color: 0xfbbf24,
+        dashSize: 0.14,
+        gapSize: 0.16,
+        transparent: true,
+        opacity: isFocused ? 0.82 : 0.12,
+      }),
+    )
+
+    for (const item of displayLinks) {
+      const src = this.nodeToPickTarget.get(item.source)?.position
+      const dst = this.nodeToPickTarget.get(item.target)?.position
+      if (!src || !dst) continue
+      const mid = new Vector3().addVectors(src, dst).multiplyScalar(0.5)
+      const dist = src.distanceTo(dst)
+      mid.y += Math.min(2.6, Math.max(0.45, dist * 0.16))
+      const curve = new QuadraticBezierCurve3(src, mid, dst)
+      const pts = curve.getPoints(20)
+      const geo = this.resources.track(new BufferGeometry().setFromPoints(pts))
+
+      const isCond = 'isConditional' in item ? item.isConditional : item.resolution === 'conditional'
+      const isMeas = 'isMeasurement' in item ? item.isMeasurement : item.relation === 'measurement'
+      const mat = isMeas ? metricMat : isCond ? condMat : confirmMat
+      const line = new Line(geo, mat)
+      if (isMeas || isCond) line.computeLineDistances()
+      this.beamGroup.add(line)
+
+      if (isFocused && !isMeas && !this.reducedMotion) {
+        this.pulseCurves.push({
+          curve,
+          speed: isCond ? 0.24 : 0.38,
+          phase: (this.pulseCurves.length * 0.17) % 1,
+        })
+      }
+    }
+
+    // Optional unverified links (only when user explicitly enables layer, zero pulse particles)
+    if (this.includeUnverified) {
+      const unvMat = this.resources.track(
+        new LineDashedMaterial({
+          color: 0xe879f9,
+          dashSize: 0.22,
+          gapSize: 0.22,
+          transparent: true,
+          opacity: 0.55,
+        }),
+      )
+      for (const u of (this.domainView.projection.unverifiedLinks ?? []).slice(0, 60)) {
+        const src = this.nodeToPickTarget.get(u.source)?.position
+        const dst = this.nodeToPickTarget.get(u.target)?.position
+        if (!src || !dst) continue
+        const geo = this.resources.track(new BufferGeometry().setFromPoints([src, dst]))
+        const line = new Line(geo, unvMat)
+        line.computeLineDistances()
+        this.beamGroup.add(line)
+      }
+    }
+
+    if (this.pulseCurves.length > 0 && !this.reducedMotion && this.getEffectiveNonStaticQuality() !== 'eco') {
+      this.pulsePositions = new Float32Array(this.pulseCurves.length * 3)
+      const pGeo = this.resources.track(new BufferGeometry())
+      const attr = new Float32BufferAttribute(this.pulsePositions, 3)
+      attr.setUsage(DynamicDrawUsage)
+      pGeo.setAttribute('position', attr)
+      const pMat = this.resources.track(
+        new PointsMaterial({
+          color: 0xe0f2fe,
+          size: 0.26,
+          transparent: true,
+          opacity: 0.95,
+          depthWrite: false,
+        }),
+      )
+      this.pulsePoints = new Points(pGeo, pMat)
+      this.beamGroup.add(this.pulsePoints)
+    }
+  }
+
+  private applyNodeEmphasis(): void {
+    const activeSet = new Set(this.highlight?.activeNodeIds ?? [])
+    const isFocused = Boolean(this.highlight && this.highlight.mode !== 'idle')
+    const focusId = this.highlight?.focusId ?? null
+
+    for (const [wfId, group] of this.workflowMeshes.entries()) {
+      const p = this.domainView?.placementById.get(wfId)
+      const baseScale = Math.max(0.55, (p?.radius ?? 0.52) * 1.15)
+      if (wfId === focusId) {
+        group.scale.setScalar(baseScale * 1.32)
+      } else if (!isFocused || activeSet.has(wfId) || this.searchMatchIds.has(wfId)) {
+        group.scale.setScalar(baseScale * 1.05)
+      } else {
+        group.scale.setScalar(baseScale * 0.78)
+      }
+    }
+
+    const col = new Color()
+    for (const entry of this.assetInstancedMeshes) {
+      const baseHex = ASSET_KIND_COLOR[entry.kind] ?? 0x7dd3fc
+      const dimCol = new Color(baseHex).multiplyScalar(0.28)
+      const litCol = new Color(baseHex).offsetHSL(0, 0.08, 0.14)
+      for (let i = 0; i < entry.nodeIds.length; i += 1) {
+        const nid = entry.nodeIds[i]
+        if (nid === focusId) {
+          col.setHex(0xffffff)
+        } else if (!isFocused || activeSet.has(nid) || this.searchMatchIds.has(nid)) {
+          col.copy(litCol)
+        } else {
+          col.copy(dimCol)
+        }
+        entry.mesh.setColorAt(i, col)
+      }
+      if (entry.mesh.instanceColor) entry.mesh.instanceColor.needsUpdate = true
+    }
+  }
+
+  private applyCameraState(): void {
+    if (!this.camera || !this.domainView) return
+    const pilot = this.domainView.layout.cameraPilot
+    const look = new Vector3(pilot.lookAt[0] + this.cameraState.panX, pilot.lookAt[1] + this.cameraState.panY, pilot.lookAt[2])
+    const baseDx = pilot.position[0] - pilot.lookAt[0]
+    const baseDy = pilot.position[1] - pilot.lookAt[1]
+    const baseDz = pilot.position[2] - pilot.lookAt[2]
+    const baseDist = Math.hypot(baseDx, baseDy, baseDz)
+    const dist = baseDist / Math.max(0.35, Math.min(3.0, this.cameraState.zoom))
+    const baseYaw = Math.atan2(baseDx, baseDz) + this.cameraState.yaw
+    const basePitch = Math.max(-0.55, Math.min(0.95, Math.asin(baseDy / Math.max(0.001, baseDist)) + this.cameraState.pitch))
+
+    this.camera.position.set(
+      look.x + Math.sin(baseYaw) * Math.cos(basePitch) * dist,
+      Math.max(pilot.oceanSurfaceY + 0.6, look.y + Math.sin(basePitch) * dist),
+      look.z + Math.cos(baseYaw) * Math.cos(basePitch) * dist,
+    )
+    this.camera.lookAt(look)
+  }
+
+  private updateLabels(force: boolean): void {
+    if (!this.camera || !this.domainView || !this.callbacks.onLabelsUpdated) return
+    const now = performance.now()
+    if (!force && now - this.lastLabelUpdateAt < 45) return
+    this.lastLabelUpdateAt = now
+
+    const activeSet = new Set(this.highlight?.activeNodeIds ?? [])
+    const focusId = this.highlight?.focusId ?? null
+    const projVec = new Vector3()
+    const candidates: LabelCandidate[] = []
+
+    for (const p of this.domainView.layout.placements) {
+      const node = this.domainView.nodeById.get(p.nodeId)
+      if (!node) continue
+      const isFocus = node.id === focusId
+      const isPathEndpoint = activeSet.has(node.id)
+      const isSearchMatch = this.searchMatchIds.has(node.id)
+      if (node.kind !== 'workflow' && !isFocus && !isPathEndpoint && !isSearchMatch) {
+        continue
+      }
+      projVec.set(p.position[0], p.position[1] + p.radius * 0.85, p.position[2])
+      projVec.project(this.camera)
+      if (projVec.z < -1 || projVec.z > 1) continue
+      const x = (projVec.x * 0.5 + 0.5) * this.width
+      const y = (-projVec.y * 0.5 + 0.5) * this.height
+      candidates.push({
+        nodeId: node.id,
+        text: node.label,
+        disambiguatedText: this.domainView.getNodeDisplayLabel(node),
+        x,
+        y,
+        depth: projVec.z,
+        priority: p.priority,
+        kind: node.kind,
+        isFocus,
+        isLocked: this.highlight?.mode === 'locked' && isFocus,
+        isPathEndpoint,
+        isSearchMatch,
+        categoryId: node.categoryId,
+      })
+    }
+
+    const result = placeScreenLabels(candidates, {
+      width: this.width,
+      height: this.height,
+      padding: 12,
+      maxLabels: this.width >= 1600 ? 44 : 28,
+    })
+    this.callbacks.onLabelsUpdated(result)
+  }
+
+  private renderFrame(dtSeconds: number, elapsedSeconds: number): void {
+    if (!this.renderer || !this.scene || !this.camera || this.disposed) return
+
+    if (!this.reducedMotion) {
+      this.oceanSurfaceHandle?.update(elapsedSeconds, 0.75)
+      this.planetHandle?.update(dtSeconds, elapsedSeconds)
+      this.particlesHandle?.update(elapsedSeconds)
+      if (this.pulsePoints && this.pulsePositions && this.pulseCurves.length > 0) {
+        const tmp = new Vector3()
+        for (let i = 0; i < this.pulseCurves.length; i += 1) {
+          const pc = this.pulseCurves[i]
+          const t = (elapsedSeconds * pc.speed + pc.phase) % 1
+          pc.curve.getPoint(t, tmp)
+          this.pulsePositions[i * 3] = tmp.x
+          this.pulsePositions[i * 3 + 1] = tmp.y
+          this.pulsePositions[i * 3 + 2] = tmp.z
+        }
+        const attr = this.pulsePoints.geometry.getAttribute('position') as Float32BufferAttribute
+        attr.needsUpdate = true
+      }
+    }
+
+    this.renderer.render(this.scene, this.camera)
+  }
+}
