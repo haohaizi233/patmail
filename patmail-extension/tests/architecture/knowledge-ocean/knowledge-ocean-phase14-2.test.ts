@@ -722,4 +722,38 @@ describe('Phase 14.2 A1/A2/A3 — Contract, Owner-Proof, Integrity & Atomic Publ
     expect(codes).toContain('DANGLING_DISPLAY_LINK')
     expect(codes).not.toContain('LEGACY_SCHEMA_VERSION_UNSUPPORTED')
   })
+
+  it('A2.4: Node readLayoutBundle enforces pointer digests and requested view consistency', async () => {
+    const snap = await getRealSnapshot()
+    const bizProj = buildProjection(snap, { view: 'business', depth: 5, visitLimit: 300, maxAlternatives: 4 })
+    const bizBundle = computeLayout(bizProj, { view: 'business', seed: 'ptr-parity', mode: 'canonical' })
+    const tmp = mkdtempSync(join(tmpdir(), 'ocean-node-ptr-'))
+    try {
+      const pub = publishValidatedLayoutBundle(bizBundle, tmp)
+      expect(pub.ok).toBe(true)
+      expect(readLayoutBundle(tmp, { expectedView: 'business' }).manifest.view).toBe('business')
+      expect(() => readLayoutBundle(tmp, { expectedView: 'engineering' })).toThrow(/VIEW_MISMATCH/)
+
+      const ptrPath = join(tmp, 'current.json')
+      const origPtr = JSON.parse(readFileSync(ptrPath, 'utf8')) as Record<string, unknown>
+
+      // Missing projectionDigest / geometryDigest / layoutDigest
+      for (const field of ['projectionDigest', 'geometryDigest', 'layoutDigest']) {
+        const bad = { ...origPtr }
+        delete bad[field]
+        writeFileSync(ptrPath, JSON.stringify(bad), 'utf8')
+        expect(() => readLayoutBundle(tmp)).toThrow(/INVALID_GENERATION_POINTER/)
+      }
+
+      // Pointer claims engineering, generation dir holds business bundle
+      writeFileSync(ptrPath, JSON.stringify({ ...origPtr, view: 'engineering' }), 'utf8')
+      expect(() => readLayoutBundle(tmp, { expectedView: 'engineering' })).toThrow(/VIEW_MISMATCH/)
+
+      // Same contentId, mutated layoutDigest
+      writeFileSync(ptrPath, JSON.stringify({ ...origPtr, layoutDigest: '0'.repeat(64) }), 'utf8')
+      expect(() => readLayoutBundle(tmp)).toThrow(/POINTER_DIGEST_MISMATCH/)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  }, 60_000)
 })

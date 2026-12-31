@@ -31,6 +31,16 @@ export declare function computeLayoutDigestPayload(
   manifest: OceanLayoutBundle['manifest'],
   layout: OceanLayoutBundle['layout'],
 ): Record<string, unknown>
+export declare function validateGenerationPointer(
+  pointer: unknown,
+  expectedView?: 'business' | 'engineering' | null,
+): OceanValidationResult
+export declare function validatePointerBundleConsistency(input: {
+  pointer: unknown
+  bundle: unknown
+  expectedView?: 'business' | 'engineering' | null
+  generationDirName?: string | null
+}): OceanValidationResult
 export declare function validateBundleStructure(
   bundle: unknown,
   options?: { maxNodes?: number; maxLinks?: number },

@@ -1,5 +1,7 @@
 import {
   validateBundleStructure,
+  validateGenerationPointer,
+  validatePointerBundleConsistency,
   verifyBundleDigestsAsync,
   type OceanValidationIssue,
 } from './ocean-bundle-validator.mjs'
@@ -33,6 +35,7 @@ export interface OceanBundleLoadFailure {
   errorMessage: string
   issues: OceanValidationIssue[]
   fallbackBundle: OceanLayoutBundle | null
+  rolledBack: boolean
   canRetry: true
 }
 
@@ -46,8 +49,6 @@ export interface OceanBundleLoaderOptions {
   maxLinks?: number
 }
 
-const CONTENT_ID_RE = /^v2-[a-f0-9]{24}$/
-const GEN_DIR_RE = /^gens\/(v2-[a-f0-9]{24})$/
 const DEFAULT_MAX_JSON_BYTES = 24 * 1024 * 1024
 
 function isSafeLocalAssetUrl(url: string): boolean {
@@ -73,15 +74,8 @@ function defaultResolveBaseUrl(view: OceanViewMode): string {
   return `./${path}`
 }
 
-function isValidPointer(value: unknown, expectedView: OceanViewMode): value is OceanGenerationPointer {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const p = value as Record<string, unknown>
-  if (p.schemaVersion !== 2) return false
-  if (typeof p.contentId !== 'string' || !CONTENT_ID_RE.test(p.contentId)) return false
-  if (typeof p.generationDir !== 'string' || !GEN_DIR_RE.test(p.generationDir)) return false
-  if (p.generationDir !== `gens/${p.contentId}`) return false
-  if (p.view !== expectedView) return false
-  return true
+function pointerCacheKey(view: OceanViewMode, pointer: OceanGenerationPointer): string {
+  return `${view}:${pointer.contentId}:${pointer.layoutDigest}:${pointer.projectionDigest}:${pointer.geometryDigest}`
 }
 
 export function createOceanBundleLoader(options: OceanBundleLoaderOptions = {}) {
@@ -149,77 +143,114 @@ export function createOceanBundleLoader(options: OceanBundleLoaderOptions = {}) 
   ): Promise<OceanBundleLoadResult> {
     const seq = (requestSeqByView.get(view) ?? 0) + 1
     requestSeqByView.set(view, seq)
-    const fallback = lastValidByView.get(view)?.bundle ?? null
+    const fallback = (): OceanLayoutBundle | null => lastValidByView.get(view)?.bundle ?? null
+
+    const fail = (
+      errorCode: string,
+      errorMessage: string,
+      issues: OceanValidationIssue[] = [],
+    ): OceanBundleLoadFailure => {
+      const fb = fallback()
+      return {
+        ok: false,
+        view,
+        errorCode,
+        errorMessage,
+        issues,
+        fallbackBundle: fb,
+        rolledBack: fb !== null,
+        canRetry: true,
+      }
+    }
 
     try {
       const base = resolveBase(view).replace(/\/+$/, '')
       const pointerRaw = await fetchBoundedJson(`${base}/current.json`, loadOpts.signal)
-      if (!isValidPointer(pointerRaw, view)) {
-        return {
-          ok: false,
-          view,
-          errorCode: 'INVALID_GENERATION_POINTER',
-          errorMessage: '知识海洋代次指针格式无效或版本不兼容',
-          issues: [],
-          fallbackBundle: fallback,
-          canRetry: true,
-        }
+      if (!isLatestRequest(view, seq)) {
+        return fail('STALE_REQUEST', '过期加载请求已丢弃')
       }
 
-      const cacheKey = `${view}:${pointerRaw.contentId}`
+      const ptrCheck = validateGenerationPointer(pointerRaw, view)
+      if (!ptrCheck.ok) {
+        const first = ptrCheck.errors[0]
+        return fail(
+          first?.code ?? 'INVALID_GENERATION_POINTER',
+          first?.message ?? '知识海洋代次指针格式无效或版本不兼容',
+          ptrCheck.errors,
+        )
+      }
+      const pointer = pointerRaw as OceanGenerationPointer
+      const cacheKey = pointerCacheKey(view, pointer)
+
       if (!loadOpts.forceReload && generationCache.has(cacheKey)) {
         const hit = generationCache.get(cacheKey)!
-        lastValidByView.set(view, hit)
+        const consistency = validatePointerBundleConsistency({
+          pointer,
+          bundle: hit.bundle,
+          expectedView: view,
+          generationDirName: pointer.contentId,
+        })
+        if (!consistency.ok) {
+          generationCache.delete(cacheKey)
+          const first = consistency.errors[0]
+          return fail(
+            first?.code ?? 'POINTER_DIGEST_MISMATCH',
+            first?.message ?? '缓存包与当前代次指针不一致',
+            consistency.errors,
+          )
+        }
+        lastValidByView.set(view, { pointer, bundle: hit.bundle })
         return {
           ok: true,
           view,
           bundle: hit.bundle,
-          pointer: hit.pointer,
+          pointer,
           fromCache: true,
           rolledBack: false,
         }
       }
 
-      const genBase = `${base}/${pointerRaw.generationDir}`
+      const genBase = `${base}/${pointer.generationDir}`
       const [manifest, projection, layout] = await Promise.all([
         fetchBoundedJson(`${genBase}/layout-manifest.json`, loadOpts.signal),
         fetchBoundedJson(`${genBase}/projection.json`, loadOpts.signal),
         fetchBoundedJson(`${genBase}/layout.json`, loadOpts.signal),
       ])
+      if (!isLatestRequest(view, seq)) {
+        return fail('STALE_REQUEST', '过期加载请求已丢弃')
+      }
 
       const validated = await validateRawBundle({ manifest, projection, layout })
+      if (!isLatestRequest(view, seq)) {
+        return fail('STALE_REQUEST', '过期加载请求已丢弃')
+      }
       if (!validated.ok) {
-        return {
-          ok: false,
-          view,
-          errorCode: validated.code,
-          errorMessage: validated.message,
-          issues: validated.issues,
-          fallbackBundle: fallback,
-          canRetry: true,
-        }
+        return fail(validated.code, validated.message, validated.issues)
       }
 
-      if (validated.bundle.manifest.layoutDigest !== pointerRaw.layoutDigest) {
-        return {
-          ok: false,
-          view,
-          errorCode: 'POINTER_DIGEST_MISMATCH',
-          errorMessage: '知识海洋代次指针摘要与实际包内容不一致',
-          issues: [],
-          fallbackBundle: fallback,
-          canRetry: true,
-        }
+      const consistency = validatePointerBundleConsistency({
+        pointer,
+        bundle: validated.bundle,
+        expectedView: view,
+        generationDirName: pointer.contentId,
+      })
+      if (!consistency.ok) {
+        const first = consistency.errors[0]
+        return fail(
+          first?.code ?? 'POINTER_DIGEST_MISMATCH',
+          first?.message ?? '知识海洋代次指针与实际包内容不一致',
+          consistency.errors,
+        )
       }
 
-      const entry = { pointer: pointerRaw, bundle: validated.bundle }
+      const entry = { pointer, bundle: validated.bundle }
       generationCache.set(cacheKey, entry)
       lastValidByView.set(view, entry)
       return {
         ok: true,
         view,
         bundle: validated.bundle,
-        pointer: pointerRaw,
+        pointer,
         fromCache: false,
         rolledBack: false,
       }
@@ -233,15 +264,7 @@ export function createOceanBundleLoader(options: OceanBundleLoaderOptions = {}) 
               ? 'INVALID_JSON'
               : 'BUNDLE_LOAD_ERROR'
       const message = err instanceof Error ? err.message : String(err)
-      return {
-        ok: false,
-        view,
-        errorCode: code,
-        errorMessage: message,
-        issues: [],
-        fallbackBundle: fallback,
-        canRetry: true,
-      }
+      return fail(code, message)
     }
   }
 

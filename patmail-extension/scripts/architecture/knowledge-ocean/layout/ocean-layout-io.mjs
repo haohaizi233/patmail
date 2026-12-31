@@ -18,6 +18,10 @@ import {
 } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { canonicalJson, scanTextForSensitivePatterns } from '../ocean-privacy.mjs'
+import {
+  validateGenerationPointer,
+  validatePointerBundleConsistency,
+} from '../../../../src/knowledge-ocean/ocean-bundle-validator.mjs'
 import { validateLayoutBundle } from './ocean-layout-check.mjs'
 
 const CONTENT_ID_RE = /^v2-[a-f0-9]{24}$/
@@ -116,16 +120,6 @@ function releasePublishLock(lockPath) {
   }
 }
 
-function validatePointer(pointer) {
-  if (!pointer || typeof pointer !== 'object') return false
-  if (pointer.schemaVersion !== 2) return false
-  if (typeof pointer.contentId !== 'string' || !CONTENT_ID_RE.test(pointer.contentId)) return false
-  if (typeof pointer.generationDir !== 'string' || !GEN_DIR_RE.test(pointer.generationDir)) return false
-  if (pointer.generationDir !== `gens/${pointer.contentId}`) return false
-  if (pointer.view !== 'business' && pointer.view !== 'engineering') return false
-  return true
-}
-
 export function readSnapshotBundle(snapshotDir) {
   const abs = resolve(snapshotDir)
   for (const required of ['manifest.json', 'graph.json', 'evidence.json']) {
@@ -158,15 +152,18 @@ function readBundleFilesFromDir(genDir) {
   }
 }
 
-export function readLayoutBundle(layoutDir) {
+export function readLayoutBundle(layoutDir, options = {}) {
+  const expectedView = options?.expectedView ?? null
   const abs = resolve(layoutDir)
   assertNotSymlink(abs, 'layoutDir')
   const pointerPath = join(abs, 'current.json')
   if (existsSync(pointerPath)) {
     assertNotSymlink(pointerPath, 'current.json')
     const pointer = JSON.parse(readFileSync(pointerPath, 'utf8'))
-    if (!validatePointer(pointer)) {
-      throw new Error(`[OCEAN_INVALID_POINTER] Invalid current.json pointer in ${abs}`)
+    const ptrCheck = validateGenerationPointer(pointer, expectedView)
+    if (!ptrCheck.ok) {
+      const first = ptrCheck.errors[0]
+      throw new Error(`[OCEAN_${first?.code ?? 'INVALID_POINTER'}] ${first?.message ?? `Invalid current.json pointer in ${abs}`}`)
     }
     const gensRoot = join(abs, 'gens')
     assertNotSymlink(gensRoot, 'gens')
@@ -177,6 +174,16 @@ export function readLayoutBundle(layoutDir) {
     }
     assertNotSymlink(genDir, 'generationDir')
     const bundle = readBundleFilesFromDir(genDir)
+    const consistency = validatePointerBundleConsistency({
+      pointer,
+      bundle,
+      expectedView,
+      generationDirName: rel,
+    })
+    if (!consistency.ok) {
+      const first = consistency.errors[0]
+      throw new Error(`[OCEAN_${first?.code ?? 'POINTER_DIGEST_MISMATCH'}] ${first?.message ?? 'Pointer/bundle consistency check failed'}`)
+    }
     return {
       ...bundle,
       pointer,
@@ -185,6 +192,9 @@ export function readLayoutBundle(layoutDir) {
   }
   // Direct generation directory read (e.g., passing outDir/gens/<contentId> directly)
   const bundle = readBundleFilesFromDir(abs)
+  if (expectedView && bundle.manifest?.view !== expectedView) {
+    throw new Error(`[OCEAN_VIEW_MISMATCH] Bundle view (${String(bundle.manifest?.view)}) does not match expectedView (${expectedView})`)
+  }
   return {
     ...bundle,
     pointer: null,

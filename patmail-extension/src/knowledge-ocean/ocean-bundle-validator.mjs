@@ -17,7 +17,135 @@ export const MAX_LINKS = 50_000
 export const MAX_STRING_LENGTH = 2_048
 
 const HEX64_RE = /^[a-f0-9]{64}$/
+const CONTENT_ID_RE = /^v2-[a-f0-9]{24}$/
+const GEN_DIR_RE = /^gens\/(v2-[a-f0-9]{24})$/
+const VALID_VIEWS = new Set(['business', 'engineering'])
 const ABS_PATH_RE = /^(?:[a-zA-Z]:[\\/]|\/Users\/|\/home\/|\/var\/|\\\\)/
+
+export function validateGenerationPointer(pointer, expectedView) {
+  const errors = []
+  const push = (code, layer, path, reason) => {
+    errors.push({ code, layer, path, message: reason, reason, safeLocation: path })
+  }
+  if (!isPlainObject(pointer)) {
+    push('INVALID_GENERATION_POINTER', 'shape', 'current.json', 'Generation pointer must be a plain object')
+    return { ok: false, errors }
+  }
+  if (pointer.schemaVersion !== LAYOUT_SCHEMA_VERSION) {
+    push(
+      'INVALID_GENERATION_POINTER',
+      'shape',
+      'current.json.schemaVersion',
+      `Expected schemaVersion ${LAYOUT_SCHEMA_VERSION}, got ${String(pointer.schemaVersion)}`,
+    )
+  }
+  if (typeof pointer.contentId !== 'string' || !CONTENT_ID_RE.test(pointer.contentId)) {
+    push('INVALID_GENERATION_POINTER', 'shape', 'current.json.contentId', 'Invalid contentId format')
+  }
+  if (typeof pointer.generationDir !== 'string' || !GEN_DIR_RE.test(pointer.generationDir)) {
+    push('INVALID_GENERATION_POINTER', 'shape', 'current.json.generationDir', 'Invalid generationDir format')
+  } else if (typeof pointer.contentId === 'string' && pointer.generationDir !== `gens/${pointer.contentId}`) {
+    push('INVALID_GENERATION_POINTER', 'reference', 'current.json.generationDir', 'generationDir does not match contentId')
+  }
+  if (typeof pointer.view !== 'string' || !VALID_VIEWS.has(pointer.view)) {
+    push('INVALID_GENERATION_POINTER', 'shape', 'current.json.view', `Invalid pointer view: ${String(pointer.view)}`)
+  } else if (expectedView !== undefined && expectedView !== null && pointer.view !== expectedView) {
+    push(
+      'VIEW_MISMATCH',
+      'semantics',
+      'current.json.view',
+      `Pointer view (${pointer.view}) does not match requested view (${String(expectedView)})`,
+    )
+  }
+  for (const field of ['layoutDigest', 'projectionDigest', 'geometryDigest']) {
+    if (typeof pointer[field] !== 'string' || !HEX64_RE.test(pointer[field])) {
+      push('INVALID_GENERATION_POINTER', 'shape', `current.json.${field}`, `Missing or invalid ${field}`)
+    }
+  }
+  if (
+    typeof pointer.contentId === 'string' &&
+    typeof pointer.layoutDigest === 'string' &&
+    HEX64_RE.test(pointer.layoutDigest) &&
+    pointer.contentId !== `v2-${pointer.layoutDigest.slice(0, 24)}`
+  ) {
+    push(
+      'POINTER_DIGEST_MISMATCH',
+      'digest',
+      'current.json.contentId',
+      'Pointer contentId does not match layoutDigest prefix',
+    )
+  }
+  return { ok: errors.length === 0, errors }
+}
+
+export function validatePointerBundleConsistency({ pointer, bundle, expectedView, generationDirName }) {
+  const ptrCheck = validateGenerationPointer(pointer, expectedView)
+  const errors = [...ptrCheck.errors]
+  const push = (code, layer, path, reason) => {
+    errors.push({ code, layer, path, message: reason, reason, safeLocation: path })
+  }
+  if (!isPlainObject(bundle) || !isPlainObject(bundle.manifest) || !isPlainObject(bundle.projection) || !isPlainObject(bundle.layout)) {
+    push('INVALID_BUNDLE', 'shape', 'bundle', 'Bundle missing manifest/projection/layout')
+    return { ok: false, errors }
+  }
+  if (!ptrCheck.ok) {
+    return { ok: false, errors }
+  }
+  if (generationDirName !== undefined && generationDirName !== null && generationDirName !== pointer.contentId) {
+    push(
+      'GENERATION_DIR_MISMATCH',
+      'reference',
+      'generationDir',
+      `Generation directory (${generationDirName}) does not match pointer contentId (${pointer.contentId})`,
+    )
+  }
+  const { manifest, projection } = bundle
+  if (manifest.view !== pointer.view) {
+    push(
+      'VIEW_MISMATCH',
+      'semantics',
+      'manifest.view',
+      `Bundle manifest.view (${String(manifest.view)}) does not match pointer.view (${pointer.view})`,
+    )
+  }
+  if (projection.config?.view !== pointer.view) {
+    push(
+      'VIEW_MISMATCH',
+      'semantics',
+      'projection.config.view',
+      `Bundle projection.config.view (${String(projection.config?.view)}) does not match pointer.view (${pointer.view})`,
+    )
+  }
+  if (expectedView !== undefined && expectedView !== null && manifest.view !== expectedView) {
+    push(
+      'VIEW_MISMATCH',
+      'semantics',
+      'manifest.view',
+      `Bundle manifest.view (${String(manifest.view)}) does not match requested view (${String(expectedView)})`,
+    )
+  }
+  if (manifest.contentId !== pointer.contentId) {
+    push(
+      'CONTENT_ID_MISMATCH',
+      'digest',
+      'manifest.contentId',
+      `Bundle contentId (${String(manifest.contentId)}) does not match pointer.contentId (${pointer.contentId})`,
+    )
+  }
+  if (manifest.layoutDigest !== pointer.layoutDigest) {
+    push('POINTER_DIGEST_MISMATCH', 'digest', 'manifest.layoutDigest', 'manifest.layoutDigest does not match pointer.layoutDigest')
+  }
+  if (manifest.projectionDigest !== pointer.projectionDigest) {
+    push('POINTER_DIGEST_MISMATCH', 'digest', 'manifest.projectionDigest', 'manifest.projectionDigest does not match pointer.projectionDigest')
+  }
+  if (projection.projectionDigest !== pointer.projectionDigest) {
+    push('POINTER_DIGEST_MISMATCH', 'digest', 'projection.projectionDigest', 'projection.projectionDigest does not match pointer.projectionDigest')
+  }
+  if (manifest.geometryDigest !== pointer.geometryDigest) {
+    push('POINTER_DIGEST_MISMATCH', 'digest', 'manifest.geometryDigest', 'manifest.geometryDigest does not match pointer.geometryDigest')
+  }
+  return { ok: errors.length === 0, errors }
+}
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v)
