@@ -67,8 +67,10 @@ const overlapLabelCount = ref(0)
 const pickCandidates = shallowRef<Array<{ nodeId: string; distance: number }>>([])
 
 // Phase 14.3 Runtime Replay state (OFF by default; 0 IDB reads until user clicks 运行回放)
+type ReplayLifecycleState = 'idle' | 'loading' | 'ready' | 'playing' | 'paused' | 'ended' | 'error'
 const replayEnabled = ref(isKnowledgeOceanRuntimeReplayEnabled())
 const replayActive = ref(false)
+const replayState = ref<ReplayLifecycleState>('idle')
 const replayWorkflowId = ref('')
 const replayLoading = ref(false)
 const replayAccessState = ref<ReplayAccessState>('authorized')
@@ -76,7 +78,9 @@ const replayAccessReason = ref('')
 const replayRuns = shallowRef<ReplayRunSummary[]>([])
 const replayRunsDone = ref(true)
 const replayRunsTruncated = ref(false)
+const replayRunsPartiallyExpired = ref(false)
 const replayRunsCursorSeq = ref<number | undefined>(undefined)
+const replaySnapshotMaxSeq = ref<number | undefined>(undefined)
 const replaySelectedRunKey = ref('')
 const replayCompareRunKey = ref('')
 const replayTimeline = shallowRef<RuntimeTimeline | null>(null)
@@ -84,6 +88,27 @@ const replayCompareTimeline = shallowRef<RuntimeTimeline | null>(null)
 const replayStepIndex = ref(0)
 const replayPlaying = ref(false)
 const replaySpeed = ref(1)
+const rolledBackFromNotice = ref('')
+let isDisposed = false
+let scopeInvalidatedDuringReplay = false
+let cachedRawRunEvents: {
+  runKey: string
+  runId: string
+  installationId: string
+  events: import('../../../telemetry/contracts/events').TelemetryEventV1[]
+  eventProvenance: Record<string, import('../../../telemetry/persistence/indexed-db').ReplayEventProvenance>
+  truncated: boolean
+  partiallyExpired: boolean
+} | null = null
+let cachedRawCompareEvents: {
+  runKey: string
+  runId: string
+  installationId: string
+  events: import('../../../telemetry/contracts/events').TelemetryEventV1[]
+  eventProvenance: Record<string, import('../../../telemetry/persistence/indexed-db').ReplayEventProvenance>
+  truncated: boolean
+  partiallyExpired: boolean
+} | null = null
 let replayTimer: ReturnType<typeof setTimeout> | null = null
 let replayAbort: AbortController | null = null
 let runtimeReader = createOceanRuntimeReader()
@@ -217,6 +242,9 @@ const replayFrame = computed(() => {
 const replayVisualOverlay = computed<ReplayVisualOverlay | null>(() => {
   const f = replayFrame.value
   if (!replayActive.value || !f) return null
+  // Temporary hold preview yields cleanly to the held workflow's static dependencies,
+  // and restores the exact replay frame on release.
+  if (uiState.value?.highlight.mode === 'held') return null
   return {
     active: true,
     currentNodeId: f.currentNodeId,
@@ -241,28 +269,34 @@ const focusedRuntimeEvidence = computed(() => {
   return f.evidenceByNodeId[targetId] ?? []
 })
 
-function stopReplayPlayback(): void {
+function stopReplayPlayback(nextState?: ReplayLifecycleState): void {
   if (replayTimer !== null) {
     clearTimeout(replayTimer)
     replayTimer = null
   }
+  const wasPlaying = replayPlaying.value
   replayPlaying.value = false
+  if (nextState) {
+    replayState.value = nextState
+  } else if (wasPlaying && replayActive.value) {
+    replayState.value = 'paused'
+  }
 }
 
 function scheduleReplayTick(): void {
   if (!replayPlaying.value || !replayActive.value || !replayTimeline.value) return
   const total = replayTimeline.value.steps.length
   if (replayStepIndex.value >= total - 1) {
-    stopReplayPlayback()
+    stopReplayPlayback('ended')
     return
   }
   const delayMs = Math.max(80, Math.round(700 / Math.max(0.5, replaySpeed.value)))
   replayTimer = setTimeout(() => {
     replayTimer = null
-    if (!replayPlaying.value || !replayActive.value || !replayTimeline.value) return
+    if (isDisposed || !replayPlaying.value || !replayActive.value || !replayTimeline.value) return
     replayStepIndex.value = Math.min(replayTimeline.value.steps.length - 1, replayStepIndex.value + 1)
     if (replayStepIndex.value >= replayTimeline.value.steps.length - 1) {
-      stopReplayPlayback()
+      stopReplayPlayback('ended')
     } else {
       scheduleReplayTick()
     }
@@ -272,25 +306,30 @@ function scheduleReplayTick(): void {
 function toggleReplayPlay(): void {
   if (!replayTimeline.value?.playable) return
   if (replayPlaying.value) {
-    stopReplayPlayback()
+    stopReplayPlayback('paused')
   } else {
     if (replayStepIndex.value >= replayTimeline.value.steps.length - 1) {
       replayStepIndex.value = 0
     }
     replayPlaying.value = true
+    replayState.value = 'playing'
     scheduleReplayTick()
   }
 }
 
 function clearReplayData(reason = 'exit'): void {
-  stopReplayPlayback()
+  stopReplayPlayback('idle')
   replayAbort?.abort()
   replayAbort = null
   runtimeReader.invalidateScope(reason)
+  cachedRawRunEvents = null
+  cachedRawCompareEvents = null
   replayRuns.value = []
   replayRunsDone.value = true
   replayRunsTruncated.value = false
+  replayRunsPartiallyExpired.value = false
   replayRunsCursorSeq.value = undefined
+  replaySnapshotMaxSeq.value = undefined
   replaySelectedRunKey.value = ''
   replayCompareRunKey.value = ''
   replayTimeline.value = null
@@ -303,17 +342,53 @@ function runKeyOf(r: ReplayRunSummary): string {
   return `${r.runId}\u0000${r.installationId}`
 }
 
+function reprojectReplayForCurrentBundle(): void {
+  if (!replayActive.value || !replayWorkflowId.value) return
+  stopReplayPlayback(replayTimeline.value ? 'paused' : 'ready')
+  const bundle = domainView.value?.bundle ?? null
+  if (cachedRawRunEvents) {
+    replayTimeline.value = projectRuntimeTimeline({
+      events: cachedRawRunEvents.events,
+      eventProvenance: cachedRawRunEvents.eventProvenance,
+      bundle,
+      workflowId: replayWorkflowId.value,
+      runId: cachedRawRunEvents.runId,
+      installationId: cachedRawRunEvents.installationId,
+      truncated: cachedRawRunEvents.truncated,
+      partiallyExpired: cachedRawRunEvents.partiallyExpired,
+    })
+  }
+  if (cachedRawCompareEvents) {
+    replayCompareTimeline.value = projectRuntimeTimeline({
+      events: cachedRawCompareEvents.events,
+      eventProvenance: cachedRawCompareEvents.eventProvenance,
+      bundle,
+      workflowId: replayWorkflowId.value,
+      runId: cachedRawCompareEvents.runId,
+      installationId: cachedRawCompareEvents.installationId,
+      truncated: cachedRawCompareEvents.truncated,
+      partiallyExpired: cachedRawCompareEvents.partiallyExpired,
+    })
+  }
+  engine?.setRuntimeOverlay(replayVisualOverlay.value)
+}
+
 async function loadSelectedRunTimeline(runKey: string, isCompare = false): Promise<void> {
   if (!runKey) {
-    if (isCompare) replayCompareTimeline.value = null
-    else {
+    if (isCompare) {
+      cachedRawCompareEvents = null
+      replayCompareTimeline.value = null
+    } else {
+      cachedRawRunEvents = null
       replayTimeline.value = null
       replayStepIndex.value = 0
+      replayState.value = replayRuns.value.length > 0 ? 'ready' : 'idle'
     }
     return
   }
   const [runId, installationId] = runKey.split('\u0000')
   if (!runId || !replayWorkflowId.value) return
+  if (!isCompare) replayState.value = 'loading'
   const epoch = runtimeReader.getScopeEpoch()
   const ac = replayAbort ?? new AbortController()
   replayAbort = ac
@@ -321,53 +396,76 @@ async function loadSelectedRunTimeline(runKey: string, isCompare = false): Promi
     workflowId: replayWorkflowId.value,
     runId,
     installationId,
+    snapshotMaxSeq: replaySnapshotMaxSeq.value,
     signal: ac.signal,
   })
-  if (runtimeReader.getScopeEpoch() !== epoch || !replayActive.value) return
+  if (isDisposed || runtimeReader.getScopeEpoch() !== epoch || !replayActive.value) return
   if (!res.ok) {
     if (res.reason === 'aborted' || res.reason === 'scope_changed') return
     replayAccessState.value = res.accessState
     replayAccessReason.value = res.reason
     if (!isCompare) {
+      cachedRawRunEvents = null
       replayTimeline.value = null
       replayStepIndex.value = 0
+      replayState.value = 'error'
     }
     return
   }
+  if (replaySnapshotMaxSeq.value === undefined && res.snapshotMaxSeq !== undefined) {
+    replaySnapshotMaxSeq.value = res.snapshotMaxSeq
+  }
+  const rawEnvelope = {
+    runKey,
+    runId,
+    installationId,
+    events: res.events,
+    eventProvenance: res.eventProvenance,
+    truncated: res.truncated,
+    partiallyExpired: res.partiallyExpired,
+  }
   const tl = projectRuntimeTimeline({
     events: res.events,
+    eventProvenance: res.eventProvenance,
     bundle: domainView.value?.bundle ?? null,
     workflowId: replayWorkflowId.value,
     runId,
     installationId,
     truncated: res.truncated,
+    partiallyExpired: res.partiallyExpired,
   })
   if (isCompare) {
+    cachedRawCompareEvents = rawEnvelope
     replayCompareTimeline.value = tl
   } else {
+    cachedRawRunEvents = rawEnvelope
     replayTimeline.value = tl
     replayStepIndex.value = 0
+    replayState.value = 'ready'
   }
 }
 
 async function fetchReplayRuns(append = false): Promise<void> {
   if (!replayWorkflowId.value) return
   replayLoading.value = true
+  replayState.value = 'loading'
   const epoch = runtimeReader.getScopeEpoch()
   replayAbort?.abort()
   replayAbort = new AbortController()
   const res = await runtimeReader.listRunsPage({
     workflowId: replayWorkflowId.value,
     cursorSeq: append ? replayRunsCursorSeq.value : undefined,
+    snapshotMaxSeq: append ? replaySnapshotMaxSeq.value : undefined,
     pageSize: 20,
     signal: replayAbort.signal,
   })
-  if (runtimeReader.getScopeEpoch() !== epoch || !replayActive.value) return
+  if (isDisposed || runtimeReader.getScopeEpoch() !== epoch || !replayActive.value) return
   replayLoading.value = false
   if (!res.ok) {
     if (res.reason === 'aborted' || res.reason === 'scope_changed') return
     replayAccessState.value = res.accessState
     replayAccessReason.value = res.reason
+    replayState.value = 'error'
     if (!append) replayRuns.value = []
     return
   }
@@ -376,12 +474,26 @@ async function fetchReplayRuns(append = false): Promise<void> {
   replayRuns.value = append ? [...replayRuns.value, ...res.runs] : res.runs
   replayRunsDone.value = res.done
   replayRunsTruncated.value = res.truncated
+  replayRunsPartiallyExpired.value = res.partiallyExpired
   replayRunsCursorSeq.value = res.nextCursorSeq
+  if (!append || replaySnapshotMaxSeq.value === undefined) {
+    replaySnapshotMaxSeq.value = res.snapshotMaxSeq
+  }
   if (!append && res.runs.length > 0) {
     const firstKey = runKeyOf(res.runs[0])
     replaySelectedRunKey.value = firstKey
     await loadSelectedRunTimeline(firstKey, false)
+  } else if (!append) {
+    replayState.value = 'ready'
   }
+}
+
+async function refreshReplayRuns(): Promise<void> {
+  if (!replayActive.value || !replayWorkflowId.value) return
+  replaySnapshotMaxSeq.value = undefined
+  replayRunsCursorSeq.value = undefined
+  runtimeReader.invalidateScope('manual_refresh')
+  await fetchReplayRuns(false)
 }
 
 async function enterReplay(workflowIdRaw?: string): Promise<void> {
@@ -399,6 +511,7 @@ async function enterReplay(workflowIdRaw?: string): Promise<void> {
       includeUnverified: uiState.value.includeUnverified,
     }
   }
+  scopeInvalidatedDuringReplay = false
   clearReplayData('enter-replay')
   replayActive.value = true
   replayWorkflowId.value = bareWfId
@@ -413,7 +526,9 @@ function exitReplay(): void {
   clearReplayData('exit-replay')
   const snap = savedStaticSnapshot
   savedStaticSnapshot = null
-  if (snap && controller) {
+  const wasInvalidated = scopeInvalidatedDuringReplay
+  scopeInvalidatedDuringReplay = false
+  if (snap && controller && !wasInvalidated) {
     controller.setSearchQuery(snap.searchQuery)
     controller.setCategoryFilter(snap.categoryFilter)
     controller.setIncludeUnverified(snap.includeUnverified)
@@ -421,6 +536,9 @@ function exitReplay(): void {
     else controller.unpin()
     if (snap.expandedProof) controller.openProof(snap.expandedProof.linkId, snap.expandedProof.workflowId)
     controller.setCamera(snap.camera)
+  } else if (wasInvalidated && controller) {
+    controller.unpin()
+    controller.resetCamera()
   }
   syncDiagnostics()
 }
@@ -437,13 +555,13 @@ function onReplaySelectCompare(key: string): void {
 }
 
 function onReplayScrub(idx: number): void {
-  stopReplayPlayback()
+  stopReplayPlayback('paused')
   if (!replayTimeline.value) return
   replayStepIndex.value = Math.max(0, Math.min(idx, Math.max(0, replayTimeline.value.steps.length - 1)))
 }
 
 function onReplayJumpFailure(): void {
-  stopReplayPlayback()
+  stopReplayPlayback('paused')
   if (!replayTimeline.value || replayTimeline.value.firstFailureStepIndex < 0) return
   replayStepIndex.value = replayTimeline.value.firstFailureStepIndex
 }
@@ -453,7 +571,9 @@ function handleAccountScopeInvalidation(reason: string): void {
     runtimeReader.invalidateScope(reason)
     return
   }
+  scopeInvalidatedDuringReplay = true
   clearReplayData(reason)
+  replayState.value = 'error'
   replayAccessState.value = 'unauthenticated'
   replayAccessReason.value = '账号已切换或授权失效，已立即停止回放并清空旧数据。'
   syncDiagnostics()
@@ -497,10 +617,12 @@ function syncDiagnostics(): void {
     visibleNodeCount: domainView.value?.projection.visibleNodes.length ?? 0,
     displayLinkCount: domainView.value?.projection.displayLinks.length ?? 0,
     replayActive: replayActive.value,
+    replayState: replayState.value,
     replayPlaying: replayPlaying.value,
     replayStepIndex: replayStepIndex.value,
     replayRunCount: replayRuns.value.length,
     replayAccessState: replayAccessState.value,
+    replayEnabled: replayEnabled.value,
   }
 }
 
@@ -550,6 +672,9 @@ function initEngineIfReady(): void {
     engine.setCameraState(uiState.value.camera)
     engine.setHighlight(uiState.value.highlight, searchMatchIds.value, uiState.value.includeUnverified)
   }
+  if (replayActive.value && replayVisualOverlay.value) {
+    engine.setRuntimeOverlay(replayVisualOverlay.value)
+  }
   syncDiagnostics()
 }
 
@@ -575,6 +700,9 @@ function applyLoadedBundle(bundle: OceanLayoutBundle): void {
     if (engine) engine.setDomainView(nextView)
   }
   initEngineIfReady()
+  if (replayActive.value) {
+    reprojectReplayForCurrentBundle()
+  }
   syncDiagnostics()
 }
 
@@ -586,19 +714,22 @@ async function loadOceanView(targetView: OceanViewMode, forceReload = false): Pr
   loading.value = true
   loadError.value = ''
   loadErrorCode.value = ''
+  rolledBackFromNotice.value = ''
 
   const res = await loader.loadView(targetView, {
     signal: activeAbort.signal,
     forceReload,
   })
-  if (seq !== activeLoadSeq) return
+  if (isDisposed || seq !== activeLoadSeq) return
   loading.value = false
 
   if (!res.ok) {
-    if (res.errorCode === 'ABORTED') return
+    if (res.errorCode === 'ABORTED' || res.errorCode === 'STALE_REQUEST') return
     loadErrorCode.value = res.errorCode
     loadError.value = res.errorMessage
     if (res.fallbackBundle) {
+      const fbId = res.fallbackBundle.manifest.contentId ?? res.fallbackBundle.manifest.layoutDigest.slice(0, 12)
+      rolledBackFromNotice.value = `已回退至同视图上一已验证代次（${fbId}）`
       applyLoadedBundle(res.fallbackBundle)
     }
     syncDiagnostics()
@@ -780,12 +911,46 @@ function onStageWheel(ev: WheelEvent): void {
   controller.setCamera({ zoom: controller.getState().camera.zoom * factor })
 }
 
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!target || !(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
+}
+
 function onWindowKeyDown(ev: KeyboardEvent): void {
   if (ev.key === 'Escape') {
-    const action = controller?.escape()
-    if (action === 'noop' && pickCandidates.value.length > 0) {
-      pickCandidates.value = []
+    if (uiState.value?.heldWorkflowId) {
+      controller?.releaseHold()
+      return
     }
+    if (uiState.value?.expandedProof) {
+      controller?.escape()
+      return
+    }
+    if (pickCandidates.value.length > 0) {
+      pickCandidates.value = []
+      return
+    }
+    if (replayActive.value) {
+      exitReplay()
+      return
+    }
+    controller?.escape()
+    return
+  }
+  if (!replayActive.value || isEditableEventTarget(ev.target)) return
+  if (ev.code === 'Space') {
+    ev.preventDefault()
+    toggleReplayPlay()
+  } else if (ev.key === 'ArrowLeft') {
+    ev.preventDefault()
+    onReplayScrub(replayStepIndex.value - 1)
+  } else if (ev.key === 'ArrowRight') {
+    ev.preventDefault()
+    onReplayScrub(replayStepIndex.value + 1)
+  } else if (ev.key === 'f' || ev.key === 'F') {
+    ev.preventDefault()
+    onReplayJumpFailure()
   }
 }
 
@@ -802,6 +967,9 @@ function onVisibilityChange(): void {
     resetSidebarHoldState()
     pointerDownInfo = null
     controller?.cancelTransient('hidden')
+    if (replayPlaying.value) {
+      stopReplayPlayback('paused')
+    }
     engine?.pause()
   } else if (props.active) {
     engine?.resume()
@@ -971,20 +1139,34 @@ onMounted(() => {
     exitReplayForTest: () => exitReplay(),
     getReplayState: () => ({
       active: replayActive.value,
+      replayState: replayState.value,
       workflowId: replayWorkflowId.value,
       accessState: replayAccessState.value,
       accessReason: replayAccessReason.value,
       runCount: replayRuns.value.length,
       selectedRunKey: replaySelectedRunKey.value,
+      compareRunKey: replayCompareRunKey.value,
       stepIndex: replayStepIndex.value,
       playing: replayPlaying.value,
       runStatus: replayTimeline.value?.runStatus ?? null,
       missingTerminal: replayTimeline.value?.missingTerminal ?? false,
+      conflictingTerminals: replayTimeline.value?.conflictingTerminals ?? false,
       firstFailureStepIndex: replayTimeline.value?.firstFailureStepIndex ?? -1,
+      unmappedCount: replayTimeline.value?.unmappedCount ?? 0,
+      versionUnknownCount: replayTimeline.value?.versionUnknownCount ?? 0,
+      orphanSpanCount: replayTimeline.value?.orphanSpanCount ?? 0,
+      clockAnomalyCount: replayTimeline.value?.clockAnomalies?.length ?? 0,
       observedNodeIds: replayFrame.value?.observedNodeIds ?? [],
       failedNodeIds: replayFrame.value?.failedNodeIds ?? [],
+      unknownNodeIds: replayFrame.value?.unknownNodeIds ?? [],
       comparisonAvailable: Boolean(replayComparison.value),
     }),
+    getComparisonState: () => replayComparison.value,
+    refreshReplayEnabled: () => {
+      replayEnabled.value = isKnowledgeOceanRuntimeReplayEnabled()
+      if (!replayEnabled.value && replayActive.value) exitReplay()
+      return replayEnabled.value
+    },
     loadRawBundleForTest: async (raw: unknown) => {
       const res = await loader.validateRawBundle(raw)
       if (!res.ok) {
@@ -1001,6 +1183,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isDisposed = true
   activeAbort?.abort()
   clearReplayData('unmount')
   if (storageChangeListener && typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
@@ -1109,6 +1292,37 @@ onBeforeUnmount(() => {
 
     <!-- Left Sidebar -->
     <aside v-show="!leftCollapsed" class="ko-sidebar" data-testid="ko-sidebar">
+      <div v-if="replayActive" class="ko-card" data-testid="ko-sidebar-replay-runs">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+          <div class="ko-section-label" style="margin:0;">授权运行记录（仅本机）</div>
+          <button type="button" class="ko-btn ko-btn-sm" :disabled="replayLoading" @click="refreshReplayRuns">刷新</button>
+        </div>
+        <div v-if="replayRuns.length" class="ko-replay-run-list">
+          <button
+            v-for="r in replayRuns"
+            :key="runKeyOf(r)"
+            type="button"
+            class="ko-replay-run-item"
+            :class="{ 'is-active': replaySelectedRunKey === runKeyOf(r) }"
+            :data-testid="`ko-sidebar-run-${r.runId}`"
+            @click="onReplaySelectRun(runKeyOf(r))"
+          >
+            <div style="display:flex;justify-content:space-between;gap:4px;">
+              <strong>{{ r.runId.length > 14 ? `${r.runId.slice(0, 12)}…` : r.runId }}</strong>
+              <span :class="r.hasFailure ? 'ko-badge-err' : r.status === 'incomplete' ? 'ko-badge-cond' : 'ko-badge-ok'">
+                {{ r.status === 'incomplete' ? '不完整' : r.status }}
+              </span>
+            </div>
+            <div style="font-size:10px;color:#93b4ec;">
+              {{ r.extensionVersion ? `v${r.extensionVersion}` : '无版本' }} · {{ r.installationId.slice(0, 8) }} · {{ r.eventCount }}事件
+            </div>
+          </button>
+        </div>
+        <div v-else style="font-size:11px;color:#94a3b8;">
+          {{ replayAccessState !== 'authorized' ? replayAccessReason : '暂无记录' }}
+        </div>
+      </div>
+
       <div v-if="domainView && domainView.categories.length" class="ko-section-label">业务分区</div>
       <div v-if="domainView" class="ko-chip-row">
         <button
@@ -1192,6 +1406,21 @@ onBeforeUnmount(() => {
     <main ref="stageRef" class="ko-stage" data-testid="ko-stage">
       <div v-if="loading" class="ko-loading-overlay" role="status">正在校验并加载知识海洋静态依赖包…</div>
       <div
+        v-else-if="loadError && !domainView"
+        class="ko-loading-overlay"
+        data-testid="ko-stage-load-error"
+        role="alert"
+      >
+        <div class="ko-card" style="max-width:420px;gap:8px;">
+          <strong>加载失败（{{ loadErrorCode }}）</strong>
+          <div>{{ loadError }}</div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="ko-btn ko-btn-sm" @click="loadOceanView(viewMode, true)">重试加载</button>
+            <button type="button" class="ko-btn ko-btn-sm ko-btn-back" @click="emit('back')">返回工作台</button>
+          </div>
+        </div>
+      </div>
+      <div
         v-else-if="!loadError && domainView && domainView.projection.visibleNodes.length === 0"
         class="ko-loading-overlay"
         data-testid="ko-empty-bundle"
@@ -1261,32 +1490,36 @@ onBeforeUnmount(() => {
       <KnowledgeOceanReplayBar
         v-if="replayActive"
         :workflow-id="replayWorkflowId"
+        :replay-state="replayState"
         :access-state="replayAccessState"
         :access-reason="replayAccessReason"
         :loading="replayLoading"
         :runs="replayRuns"
         :runs-done="replayRunsDone"
         :runs-truncated="replayRunsTruncated"
+        :partially-expired="replayRunsPartiallyExpired"
         :selected-run-key="replaySelectedRunKey"
         :compare-run-key="replayCompareRunKey"
         :timeline="replayTimeline"
         :step-index="replayStepIndex"
         :current-step="replayFrame?.currentStep ?? null"
+        :gap-before-current-ms="replayFrame?.gapBeforeCurrentMs ?? 0"
         :playing="replayPlaying"
         :speed="replaySpeed"
         @select-run="onReplaySelectRun"
         @select-compare="onReplaySelectCompare"
         @load-more-runs="fetchReplayRuns(true)"
+        @refresh="refreshReplayRuns"
         @toggle-play="toggleReplayPlay"
         @prev="onReplayScrub(replayStepIndex - 1)"
         @next="onReplayScrub(replayStepIndex + 1)"
         @scrub="onReplayScrub"
-        @set-speed="s => { replaySpeed = s; if (replayPlaying) { stopReplayPlayback(); replayPlaying = true; scheduleReplayTick() } }"
+        @set-speed="s => { replaySpeed = s; if (replayPlaying) { stopReplayPlayback(); replayPlaying = true; replayState = 'playing'; scheduleReplayTick() } }"
         @jump-failure="onReplayJumpFailure"
         @exit="exitReplay"
       />
 
-      <div class="ko-hud-bottom">
+      <div v-show="!replayActive" class="ko-hud-bottom">
         <span>拖拽旋转 · Shift/右键平移 · 滚轮缩放 · 短按锁定 · 长按临时光路 · Esc 退出</span>
         <span v-if="hiddenLabelCount > 0">已折叠 {{ hiddenLabelCount }} 个重叠标签</span>
       </div>
@@ -1297,7 +1530,11 @@ onBeforeUnmount(() => {
       <div v-if="loadError" class="ko-error-banner" data-testid="ko-load-error" role="alert">
         <div><strong>加载/校验失败（{{ loadErrorCode }}）</strong></div>
         <div>{{ loadError }}</div>
-        <button type="button" class="ko-btn ko-btn-sm" style="margin-top:6px;" @click="loadOceanView(viewMode, true)">重试加载</button>
+        <div v-if="rolledBackFromNotice" style="margin-top:4px;color:#fde68a;">{{ rolledBackFromNotice }}</div>
+        <div style="display:flex;gap:6px;margin-top:6px;">
+          <button type="button" class="ko-btn ko-btn-sm" @click="loadOceanView(viewMode, true)">重试加载</button>
+          <button type="button" class="ko-btn ko-btn-sm ko-btn-back" @click="emit('back')">返回工作台</button>
+        </div>
       </div>
 
       <div v-if="uiState?.notice" class="ko-notice-banner">{{ uiState.notice }}</div>
@@ -1377,15 +1614,19 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Phase 14.3 Run Comparison -->
+        <!-- Phase 14.3 Run Comparison (step-aligned, never array index) -->
         <div v-if="replayActive && replayComparison" class="ko-card" data-testid="ko-replay-comparison-panel">
-          <div class="ko-section-label" style="margin:0;">运行对比</div>
-          <div style="font-size:11px;">
+          <div class="ko-section-label" style="margin:0;">运行对比（按稳定步骤对齐）</div>
+          <div style="font-size:11px;display:flex;flex-direction:column;gap:2px;">
             <div>版本：{{ replayComparison.extensionVersion.base ?? '无' }} vs {{ replayComparison.extensionVersion.other ?? '无' }}</div>
+            <div>样本/状态：{{ replayComparison.eventCount.base }} ({{ replayComparison.runStatus.base }}) vs {{ replayComparison.eventCount.other }} ({{ replayComparison.runStatus.other }})</div>
+            <div>可映射比例：{{ Math.round(replayComparison.mappableRatio.base * 100) }}% vs {{ Math.round(replayComparison.mappableRatio.other * 100) }}%</div>
             <div>耗时：{{ replayComparison.durationMs.comparable ? `${replayComparison.durationMs.base}ms vs ${replayComparison.durationMs.other}ms（差值 ${replayComparison.durationMs.deltaMs}ms）` : '缺少完整终态耗时' }}</div>
-            <div>失败数：{{ replayComparison.failedCount.base }} vs {{ replayComparison.failedCount.other }}</div>
-            <div>重试数：{{ replayComparison.retryCount.base }} vs {{ replayComparison.retryCount.other }}</div>
-            <div>未映射数：{{ replayComparison.unmappedCount.base }} vs {{ replayComparison.unmappedCount.other }}</div>
+            <div>失败/重试/未映射：{{ replayComparison.failedCount.base }}/{{ replayComparison.retryCount.base }}/{{ replayComparison.unmappedCount.base }} vs {{ replayComparison.failedCount.other }}/{{ replayComparison.retryCount.other }}/{{ replayComparison.unmappedCount.other }}</div>
+            <div v-if="replayComparison.firstDifference" style="color:#fde68a;">
+              首次差异：{{ replayComparison.firstDifference.stepKey }}（{{ replayComparison.firstDifference.kind }}）
+            </div>
+            <div>共同步骤：{{ replayComparison.commonSteps.length }} · 仅 A 观测到：{{ replayComparison.onlyInBase.length }} · 仅 B 观测到：{{ replayComparison.onlyInOther.length }}</div>
           </div>
           <div style="font-size:10px;color:#94a3b8;">{{ replayComparison.causationDisclaimer }}</div>
         </div>

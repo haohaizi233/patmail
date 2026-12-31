@@ -162,6 +162,23 @@ export class KnowledgeOceanExplorerEngine {
   private nodeToPickTarget = new Map<string, { position: Vector3; kind: string }>()
   private pickableObjects: Object3D[] = []
 
+  // Reusable persistent beam materials (avoid recreating/disposing materials per scrub frame).
+  private reusableBeamMats: {
+    confirmFocused: LineBasicMaterial
+    confirmIdle: LineBasicMaterial
+    observed: LineBasicMaterial
+    failed: LineBasicMaterial
+    unknown: LineDashedMaterial
+    condFocused: LineDashedMaterial
+    condIdle: LineDashedMaterial
+    metricFocused: LineDashedMaterial
+    metricIdle: LineDashedMaterial
+    membershipFocused: LineBasicMaterial
+    membershipIdle: LineBasicMaterial
+    unverified: LineDashedMaterial
+    pulse: PointsMaterial
+  } | null = null
+
   private oceanSurfaceHandle: ReturnType<typeof createOceanSurface> | null = null
   private planetHandle: ReturnType<typeof createKnowledgePlanet> | null = null
   private particlesHandle: ReturnType<typeof createOceanParticles> | null = null
@@ -264,6 +281,22 @@ export class KnowledgeOceanExplorerEngine {
     this.beamGroup = new Group()
     this.worldGroup.add(this.sectorGroup, this.workflowGroup, this.assetGroup, this.beamGroup)
     this.scene.add(this.worldGroup)
+
+    this.reusableBeamMats = {
+      confirmFocused: this.resources.track(new LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.88 })),
+      confirmIdle: this.resources.track(new LineBasicMaterial({ color: 0x3b82f6, transparent: true, opacity: 0.14 })),
+      observed: this.resources.track(new LineBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.92 })),
+      failed: this.resources.track(new LineBasicMaterial({ color: 0xf87171, transparent: true, opacity: 0.95 })),
+      unknown: this.resources.track(new LineDashedMaterial({ color: 0xfbbf24, dashSize: 0.2, gapSize: 0.18, transparent: true, opacity: 0.85 })),
+      condFocused: this.resources.track(new LineDashedMaterial({ color: 0xf59e0b, dashSize: 0.32, gapSize: 0.18, transparent: true, opacity: 0.95 })),
+      condIdle: this.resources.track(new LineDashedMaterial({ color: 0xf59e0b, dashSize: 0.32, gapSize: 0.18, transparent: true, opacity: 0.22 })),
+      metricFocused: this.resources.track(new LineDashedMaterial({ color: 0xfbbf24, dashSize: 0.14, gapSize: 0.16, transparent: true, opacity: 0.82 })),
+      metricIdle: this.resources.track(new LineDashedMaterial({ color: 0xfbbf24, dashSize: 0.14, gapSize: 0.16, transparent: true, opacity: 0.12 })),
+      membershipFocused: this.resources.track(new LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.24 })),
+      membershipIdle: this.resources.track(new LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.1 })),
+      unverified: this.resources.track(new LineDashedMaterial({ color: 0xe879f9, dashSize: 0.22, gapSize: 0.22, transparent: true, opacity: 0.55 })),
+      pulse: this.resources.track(new PointsMaterial({ color: 0xe0f2fe, size: 0.26, transparent: true, opacity: 0.95, depthWrite: false })),
+    }
 
     this.rebuildDomainLayers()
     this.applyCameraState()
@@ -633,13 +666,14 @@ export class KnowledgeOceanExplorerEngine {
   }
 
   private rebuildBeams(): void {
-    if (!this.domainView || !this.beamGroup) return
+    if (!this.domainView || !this.beamGroup || !this.reusableBeamMats) return
     this.clearGroup(this.beamGroup)
     this.beamResources.disposeAll()
     this.pulsePoints = null
     this.pulsePositions = null
     this.pulseCurves = []
 
+    const mats = this.reusableBeamMats
     const active = this.highlight?.highlightedLinks ?? []
     const isFocused = Boolean(this.highlight && this.highlight.mode !== 'idle')
     const replay = this.runtimeOverlay
@@ -648,54 +682,12 @@ export class KnowledgeOceanExplorerEngine {
     const unknownNodeSet = replay ? new Set(replay.unknownNodeIds) : null
     const displayLinks = isFocused ? active : this.domainView.projection.displayLinks.slice(0, 40)
 
-    const confirmMat = this.beamResources.track(
-      new LineBasicMaterial({
-        color: isFocused ? 0x38bdf8 : 0x3b82f6,
-        transparent: true,
-        opacity: replay ? 0.14 : isFocused ? 0.88 : 0.14,
-      }),
-    )
-    const observedMat = this.beamResources.track(
-      new LineBasicMaterial({
-        color: 0x34d399,
-        transparent: true,
-        opacity: 0.92,
-      }),
-    )
-    const failedMat = this.beamResources.track(
-      new LineBasicMaterial({
-        color: 0xf87171,
-        transparent: true,
-        opacity: 0.95,
-      }),
-    )
-    const unknownMat = this.beamResources.track(
-      new LineDashedMaterial({
-        color: 0xfbbf24,
-        dashSize: 0.2,
-        gapSize: 0.18,
-        transparent: true,
-        opacity: 0.85,
-      }),
-    )
-    const condMat = this.beamResources.track(
-      new LineDashedMaterial({
-        color: 0xf59e0b,
-        dashSize: 0.32,
-        gapSize: 0.18,
-        transparent: true,
-        opacity: replay ? 0.2 : isFocused ? 0.95 : 0.22,
-      }),
-    )
-    const metricMat = this.beamResources.track(
-      new LineDashedMaterial({
-        color: 0xfbbf24,
-        dashSize: 0.14,
-        gapSize: 0.16,
-        transparent: true,
-        opacity: replay ? 0.16 : isFocused ? 0.82 : 0.12,
-      }),
-    )
+    const confirmMat = replay ? mats.confirmIdle : isFocused ? mats.confirmFocused : mats.confirmIdle
+    const observedMat = mats.observed
+    const failedMat = mats.failed
+    const unknownMat = mats.unknown
+    const condMat = replay ? mats.condIdle : isFocused ? mats.condFocused : mats.condIdle
+    const metricMat = replay ? mats.metricIdle : isFocused ? mats.metricFocused : mats.metricIdle
 
     for (const item of displayLinks) {
       const src = this.nodeToPickTarget.get(item.source)?.position
@@ -751,13 +743,7 @@ export class KnowledgeOceanExplorerEngine {
         ? allMembership.filter(m => activeSet.has(m.source) || activeSet.has(m.target)).slice(0, 120)
         : allMembership.slice(0, 80)
       if (memToDraw.length > 0) {
-        const memMat = this.beamResources.track(
-          new LineBasicMaterial({
-            color: 0x64748b,
-            transparent: true,
-            opacity: isFocused ? 0.24 : 0.1,
-          }),
-        )
+        const memMat = isFocused ? mats.membershipFocused : mats.membershipIdle
         for (const m of memToDraw) {
           const src = this.nodeToPickTarget.get(m.source)?.position
           const dst = this.nodeToPickTarget.get(m.target)?.position
@@ -770,21 +756,12 @@ export class KnowledgeOceanExplorerEngine {
 
     // Optional unverified links (only when user explicitly enables layer, zero pulse particles)
     if (this.includeUnverified) {
-      const unvMat = this.beamResources.track(
-        new LineDashedMaterial({
-          color: 0xe879f9,
-          dashSize: 0.22,
-          gapSize: 0.22,
-          transparent: true,
-          opacity: 0.55,
-        }),
-      )
       for (const u of (this.domainView.projection.unverifiedLinks ?? []).slice(0, 60)) {
         const src = this.nodeToPickTarget.get(u.source)?.position
         const dst = this.nodeToPickTarget.get(u.target)?.position
         if (!src || !dst) continue
         const geo = this.beamResources.track(new BufferGeometry().setFromPoints([src, dst]))
-        const line = new Line(geo, unvMat)
+        const line = new Line(geo, mats.unverified)
         line.computeLineDistances()
         this.beamGroup.add(line)
       }
@@ -796,16 +773,7 @@ export class KnowledgeOceanExplorerEngine {
       const attr = new Float32BufferAttribute(this.pulsePositions, 3)
       attr.setUsage(DynamicDrawUsage)
       pGeo.setAttribute('position', attr)
-      const pMat = this.beamResources.track(
-        new PointsMaterial({
-          color: 0xe0f2fe,
-          size: 0.26,
-          transparent: true,
-          opacity: 0.95,
-          depthWrite: false,
-        }),
-      )
-      this.pulsePoints = new Points(pGeo, pMat)
+      this.pulsePoints = new Points(pGeo, mats.pulse)
       this.beamGroup.add(this.pulsePoints)
     }
   }

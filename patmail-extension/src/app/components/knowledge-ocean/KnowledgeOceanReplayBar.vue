@@ -6,17 +6,20 @@ import type { RuntimeStep, RuntimeTimeline } from '../../../knowledge-ocean/ocea
 
 const props = defineProps<{
   workflowId: string
+  replayState: 'idle' | 'loading' | 'ready' | 'playing' | 'paused' | 'ended' | 'error'
   accessState: ReplayAccessState
   accessReason: string
   loading: boolean
   runs: readonly ReplayRunSummary[]
   runsDone: boolean
   runsTruncated: boolean
+  partiallyExpired: boolean
   selectedRunKey: string
   compareRunKey: string
   timeline: RuntimeTimeline | null
   stepIndex: number
   currentStep: RuntimeStep | null
+  gapBeforeCurrentMs: number
   playing: boolean
   speed: number
 }>()
@@ -25,6 +28,7 @@ const emit = defineEmits<{
   'select-run': [runKey: string]
   'select-compare': [runKey: string]
   'load-more-runs': []
+  refresh: []
   'toggle-play': []
   prev: []
   next: []
@@ -61,6 +65,12 @@ function formatRunOption(r: ReplayRunSummary): string {
   return `[${st}] ${shortRun} · 终端:${shortTerm} · ${ver} · ${r.eventCount}事件 · ${ts}`
 }
 
+function formatDuration(ms: number): string {
+  if (ms >= 60_000) return `${(ms / 60_000).toFixed(1)}min`
+  if (ms >= 1_000) return `${(ms / 1_000).toFixed(1)}s`
+  return `${ms}ms`
+}
+
 const compareOptions = computed(() => props.runs.filter(r => runKey(r) !== props.selectedRunKey))
 const maxStepIndex = computed(() => Math.max(0, (props.timeline?.steps.length ?? 1) - 1))
 const hasFailure = computed(() => Boolean(props.timeline && props.timeline.firstFailureStepIndex >= 0))
@@ -68,10 +78,16 @@ const hasFailure = computed(() => Boolean(props.timeline && props.timeline.first
 const stepMappingText = computed(() => {
   const s = props.currentStep
   if (!s) return ''
-  if (s.mappingStatus === 'mapped') return '本次已观测'
-  if (s.mappingStatus === 'ambiguous') return `候选歧义（${s.unmappedReason || 'ambiguous'}）`
-  if (s.unmappedReason === 'skipped_step') return '已跳过（未执行）'
-  return `无法映射（${s.unmappedReason || 'no_exact_node_id'}）`
+  if (s.mapping === 'direct') return '直接定位'
+  if (s.mapping === 'version_unknown') return '版本未知（未定位资产）'
+  if (s.mapping === 'ambiguous') return `候选歧义（${s.unmappedReason || 'ambiguous'}）`
+  if (s.unmappedReason === 'skipped_step') return '未发送/已跳过（未执行）'
+  return `未映射（${s.unmappedReason || 'no_exact_node_id'}）`
+})
+
+const authMessage = computed(() => {
+  if (props.accessState === 'collection_disabled') return props.accessReason || '当前已禁用本地遥测采集，无法读取运行记录。'
+  return props.accessReason || '当前账号未授权或未登录，无法读取本地回放记录。'
 })
 </script>
 
@@ -86,17 +102,34 @@ const stepMappingText = computed(() => {
       <div class="ko-replay-title-group">
         <strong class="ko-replay-title">运行回放</strong>
         <span class="ko-mono">{{ workflowId }}</span>
+        <span class="ko-badge-ok" data-testid="ko-replay-scope-badge">仅本机记录</span>
         <span v-if="timeline?.missingTerminal" class="ko-badge-cond" data-testid="ko-replay-incomplete-badge">
           记录不完整（缺少终态）
         </span>
+        <span v-if="timeline?.conflictingTerminals" class="ko-badge-err" data-testid="ko-replay-conflict-terminal-badge">
+          终态冲突
+        </span>
         <span v-if="timeline?.truncated || runsTruncated" class="ko-badge-cond" data-testid="ko-replay-truncated-badge">
           事件已截断
+        </span>
+        <span v-if="partiallyExpired || timeline?.partiallyExpired" class="ko-badge-cond" data-testid="ko-replay-expired-badge">
+          部分记录可能已过期
+        </span>
+        <span v-if="timeline && timeline.unmappedCount > 0" class="ko-badge-unv" data-testid="ko-replay-unmapped-badge">
+          未映射 {{ timeline.unmappedCount }} 步
         </span>
         <span v-if="timeline?.isCrossDevice" class="ko-badge-ok">
           跨终端 ({{ timeline.terminalIds.length }})
         </span>
       </div>
       <div class="ko-replay-header-actions">
+        <button
+          type="button"
+          class="ko-btn ko-btn-sm"
+          data-testid="ko-replay-refresh"
+          :disabled="loading"
+          @click="emit('refresh')"
+        >刷新</button>
         <button
           type="button"
           class="ko-btn ko-btn-sm"
@@ -113,14 +146,13 @@ const stepMappingText = computed(() => {
     </div>
 
     <div v-show="!collapsed" class="ko-replay-body">
-      <!-- Non-authorized / conflict / empty states -->
       <div
         v-if="accessState !== 'authorized'"
         class="ko-error-banner"
         data-testid="ko-replay-auth-error"
         role="alert"
       >
-        {{ accessReason || '当前账号未授权或未登录，无法读取本地回放记录。' }}
+        {{ authMessage }}
       </div>
       <div
         v-else-if="!loading && runs.length === 0"
@@ -231,15 +263,19 @@ const stepMappingText = computed(() => {
           <span
             :class="currentStep.phaseKind === 'failed'
               ? 'ko-badge-err'
-              : currentStep.phaseKind === 'pending' || currentStep.phaseKind === 'skipped'
+              : currentStep.phaseKind === 'pending' || currentStep.phaseKind === 'skipped' || currentStep.phaseKind === 'intent_persisted' || currentStep.eventType === 'wal.receipt.received'
                 ? 'ko-badge-cond'
                 : 'ko-badge-ok'"
           >
             {{ currentStep.phaseKind === 'failed' ? '✕ ' : currentStep.phaseKind === 'pending' ? '? ' : '' }}{{ currentStep.phaseLabel }}
           </span>
+          <span v-if="gapBeforeCurrentMs > 0" class="ko-badge-cond" data-testid="ko-replay-gap-badge">
+            真实间隔 {{ formatDuration(gapBeforeCurrentMs) }}
+          </span>
           <span class="ko-mono">{{ currentStep.occurredAt.replace('T', ' ').slice(0, 23) }}</span>
           <span>{{ currentStep.eventType }}</span>
           <span v-if="currentStep.errorCategory" class="ko-badge-err">{{ currentStep.errorCategory }}</span>
+          <span v-if="currentStep.isOrphanSpan" class="ko-badge-cond">孤立 span</span>
           <span class="ko-badge-unv">{{ stepMappingText }}</span>
           <span class="ko-replay-meta">终端:{{ currentStep.installationId.slice(0, 8) }} · {{ currentStep.attemptId }}</span>
         </div>
