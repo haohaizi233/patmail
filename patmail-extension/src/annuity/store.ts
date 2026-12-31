@@ -2,10 +2,12 @@ import type { CnipaPatentBasicInfo } from '../cnipa/types'
 import type { EasyNearestAnnualFee } from './easy-source'
 import type { PatentIdentity } from './identity'
 import type {
+  BusinessVerdict,
   PatentFeeRecord,
   PatentLegalStatus,
   PaymentStatus,
   QueryExecutionStatus,
+  SourceCoverageRecord,
   VerificationRiskStatus,
 } from './fee-model'
 import type { ReconciliationDiffItem } from './reconciliation'
@@ -15,6 +17,15 @@ export interface AnnuityManualReview {
   status: 'PENDING' | 'CONFIRMED_ANOMALY' | 'ACCEPTED_DIFF' | 'MANUAL_FOLLOWUP'
   note: string
   reviewedAt: string
+}
+
+export interface EasyCaseMatchCandidate {
+  easyCaseId: string
+  caseVolume: string
+  customerName?: string
+  system: 'large' | 'sme' | 'excel' | 'csv' | 'manual'
+  legalStatus?: PatentLegalStatus
+  observedAt?: string
 }
 
 export interface AnnuityCaseResult {
@@ -28,6 +39,13 @@ export interface AnnuityCaseResult {
   cnipaFees: PatentFeeRecord[]
   easyFees: PatentFeeRecord[]
   easyNearestAnnualFee?: EasyNearestAnnualFee | null
+  easyCaseMatches?: EasyCaseMatchCandidate[]
+  sourceCoverages?: SourceCoverageRecord[]
+  businessVerdict?: BusinessVerdict
+  verdictLabel?: string
+  verdictReasons?: string[]
+  latestHistoricalPaidAnnualFee?: PatentFeeRecord | null
+  legacySchema?: boolean
   nearestDueDate: string | null
   daysToDue: number | null
   payableTotal: string | null
@@ -51,7 +69,7 @@ export interface AnnuityTaskPolicy {
 
 export interface AnnuityVerificationTask {
   taskId: string
-  schemaVersion: 1
+  schemaVersion: 1 | 2
   ownerScope: string
   createdAt: string
   updatedAt: string
@@ -62,6 +80,9 @@ export interface AnnuityVerificationTask {
   resultsByAppNo: Record<string, AnnuityCaseResult>
   completedAppNos: string[]
   pendingAppNos: string[]
+  nextEligibleAt?: string | null
+  selectedEasySystems?: Array<'large' | 'sme'>
+  storageWarning?: string | null
   telemetry: {
     totalQueryMs: number
     requestCount: number
@@ -70,6 +91,10 @@ export interface AnnuityVerificationTask {
     exportCount: number
   }
 }
+
+export type SaveTaskResult =
+  | { ok: true }
+  | { ok: false; code: 'QUOTA_EXCEEDED' | 'STORAGE_ERROR'; message: string }
 
 const STORAGE_KEY_PREFIX = 'patmail.annuity.tasks.v1:'
 const MAX_STORED_TASKS = 20
@@ -83,28 +108,95 @@ export function buildAnnuityOwnerScope(easyOrigin: string | undefined, operatorI
   return `${site}::${user}`
 }
 
+export function canAccessAnnuityTask(task: Pick<AnnuityVerificationTask, 'ownerScope'>, currentOwnerScope: string): boolean {
+  if (!currentOwnerScope || !task.ownerScope) return false
+  if (currentOwnerScope.endsWith('::anonymous') && !task.ownerScope.endsWith('::anonymous')) return false
+  return task.ownerScope === currentOwnerScope
+}
+
+/**
+ * 非破坏性、幂等迁移 v1 历史任务记录。
+ * 缺失 sourceCoverages 的历史记录显式标记 legacySchema: true，绝不擅自重算为完整/正常。
+ */
+export function migrateAnnuityTask(raw: unknown): AnnuityVerificationTask | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Partial<AnnuityVerificationTask>
+  if (typeof obj.taskId !== 'string' || !obj.taskId || typeof obj.ownerScope !== 'string' || !obj.ownerScope) {
+    return null
+  }
+  const resultsByAppNo: Record<string, AnnuityCaseResult> = {}
+  const rawResults = obj.resultsByAppNo && typeof obj.resultsByAppNo === 'object' ? obj.resultsByAppNo : {}
+  for (const [appNo, val] of Object.entries(rawResults)) {
+    if (!val || typeof val !== 'object') continue
+    const rec = val as AnnuityCaseResult
+    const hasCoverage = Array.isArray(rec.sourceCoverages) && rec.sourceCoverages.length > 0
+    resultsByAppNo[appNo] = hasCoverage || rec.legacySchema === false
+      ? rec
+      : { ...rec, legacySchema: true }
+  }
+  return {
+    ...obj,
+    taskId: obj.taskId,
+    ownerScope: obj.ownerScope,
+    schemaVersion: obj.schemaVersion === 2 ? 2 : 1,
+    createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : '',
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : '',
+    inputSummary: typeof obj.inputSummary === 'string' ? obj.inputSummary : '',
+    policy: obj.policy ?? { mode: 'cnipa_only', annualFeeOnly: false, watchWindowDays: 90, batchSize: 10, saveEvidence: true },
+    status: obj.status ?? 'UNKNOWN',
+    identities: Array.isArray(obj.identities) ? obj.identities : [],
+    resultsByAppNo,
+    completedAppNos: Array.isArray(obj.completedAppNos) ? obj.completedAppNos : [],
+    pendingAppNos: Array.isArray(obj.pendingAppNos) ? obj.pendingAppNos : [],
+    nextEligibleAt: typeof obj.nextEligibleAt === 'string' ? obj.nextEligibleAt : null,
+    selectedEasySystems: Array.isArray(obj.selectedEasySystems) ? obj.selectedEasySystems : undefined,
+    storageWarning: typeof obj.storageWarning === 'string' ? obj.storageWarning : null,
+    telemetry: obj.telemetry ?? {
+      totalQueryMs: 0,
+      requestCount: 0,
+      retryCount: 0,
+      authExpiredCount: 0,
+      exportCount: 0,
+    },
+  }
+}
+
 export function listAnnuityTasks(ownerScope: string, storage: Storage = localStorage): AnnuityVerificationTask[] {
   try {
     const raw = storage.getItem(`${STORAGE_KEY_PREFIX}${ownerScope}`)
     if (!raw) return []
     const parsed = JSON.parse(raw) as unknown
     if (!Array.isArray(parsed)) return []
-    return parsed.filter(
-      (item): item is AnnuityVerificationTask =>
-        Boolean(item) && typeof item === 'object' && (item as AnnuityVerificationTask).ownerScope === ownerScope,
-    )
+    const out: AnnuityVerificationTask[] = []
+    for (const item of parsed) {
+      const migrated = migrateAnnuityTask(item)
+      if (migrated && canAccessAnnuityTask(migrated, ownerScope)) {
+        out.push(migrated)
+      }
+    }
+    return out
   } catch {
     return []
   }
 }
 
-export function saveAnnuityTask(task: AnnuityVerificationTask, storage: Storage = localStorage): void {
+export function saveAnnuityTask(task: AnnuityVerificationTask, storage: Storage = localStorage): SaveTaskResult {
   try {
     const list = listAnnuityTasks(task.ownerScope, storage)
     const next = [task, ...list.filter(item => item.taskId !== task.taskId)].slice(0, MAX_STORED_TASKS)
     storage.setItem(`${STORAGE_KEY_PREFIX}${task.ownerScope}`, JSON.stringify(next))
-  } catch {
-    // 存储配额不足时忽略本地镜像异常，不中断当前核查任务
+    return { ok: true }
+  } catch (err) {
+    const isQuota =
+      (err instanceof Error && (err.name === 'QuotaExceededError' || /quota/i.test(err.message))) ||
+      (typeof err === 'object' && err !== null && (err as { code?: number }).code === 22)
+    return {
+      ok: false,
+      code: isQuota ? 'QUOTA_EXCEEDED' : 'STORAGE_ERROR',
+      message: isQuota
+        ? '检查点未保存：浏览器本地存储配额不足，当前任务可继续但刷新后可能无法恢复。'
+        : '检查点未保存：本地存储写入失败，当前任务可继续但刷新后可能无法恢复。',
+    }
   }
 }
 

@@ -19,6 +19,7 @@
  * - Never emits 0-count items.
  */
 import type { AnnuityCaseResult, AnnuityVerificationTask } from './store'
+import { deriveCoverage } from './verdict'
 
 export interface AnnuityMappedMeasurementItem {
   readonly metricId: 'annuity_verified' | 'annuity_risk_detected'
@@ -104,6 +105,24 @@ export function mapAnnuityRunResults(
     const businessItemId = opaqueAnnuityId('anit', itemSeed)
 
     if (result.executionStatus === 'SUCCEEDED') {
+      const cov = deriveCoverage(result, task.policy.mode)
+      const isIdentityConflict =
+        task.policy.mode === 'dual_easy' &&
+        (result.businessVerdict === 'IDENTITY_CONFLICT' || result.findings.some(f => f.ruleId === 'R009'))
+      if ((task.policy.mode === 'dual_easy' && !cov.complete) || isIdentityConflict) {
+        pending += 1
+        items.push({
+          metricId: 'annuity_verified',
+          unit: 'checked_record',
+          status: 'pending',
+          count: 1,
+          operationId: baseOpId,
+          businessItemId,
+          measurementVersion: 2,
+          reasonCode: isIdentityConflict ? 'identity_conflict' : 'coverage_incomplete',
+        })
+        continue
+      }
       newlyVerified += 1
       items.push({
         metricId: 'annuity_verified',

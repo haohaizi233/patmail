@@ -35,6 +35,58 @@ export type VerificationRiskStatus =
   | 'MANUAL_REVIEW_REQUIRED'
   | 'UNKNOWN'
 
+export type SourceCoverageStatus =
+  | 'NOT_REQUESTED'
+  | 'PENDING'
+  | 'COMPLETE'
+  | 'EXPLICIT_EMPTY'
+  | 'PARTIAL'
+  | 'UNKNOWN'
+  | 'ERROR'
+  | 'AUTH_REQUIRED'
+  | 'PERMISSION_DENIED'
+  | 'RATE_LIMITED'
+
+export type SourceSubqueryKind =
+  | 'cnipa_cpquery_fyxx'
+  | 'cnipa_cpquery_sqxx'
+  | 'cnipa_interactive_batch'
+  | 'cnipa_fjba'
+  | 'easy_fee_search'
+  | 'easy_ic_search'
+  | 'easy_case_proc'
+  | 'easy_case_official_fee'
+
+export interface SourceCoverageRecord {
+  source: 'CNIPA' | 'EASY'
+  system?: 'large' | 'sme' | 'cpquery' | 'interactive'
+  subquery: SourceSubqueryKind
+  caseId?: string
+  status: SourceCoverageStatus
+  requestedPages: number
+  retrievedPages: number
+  reportedTotal: number | null
+  uniqueRows: number
+  invalidRows: number
+  deduplicatedRows: number
+  completionReason: string
+  errorCode?: string
+  errorMessage?: string
+  observedAt: string
+  evidenceRefs: string[]
+}
+
+export type BusinessVerdict =
+  | 'MATCHED'
+  | 'MISMATCH'
+  | 'NEEDS_REVIEW'
+  | 'NOT_APPLICABLE'
+  | 'IDENTITY_CONFLICT'
+
+export function isCoverageComplete(status: SourceCoverageStatus): boolean {
+  return status === 'COMPLETE' || status === 'EXPLICIT_EMPTY'
+}
+
 export interface PatentFeeRecord {
   recordId: string
   applicationNumber: string
@@ -53,6 +105,12 @@ export interface PatentFeeRecord {
   paymentStatus: PaymentStatus
   sourceRecordId: string | null
   isAgencyFee?: boolean
+  canonicalKey?: string
+  weakIdentity?: boolean
+  rawPaymentStatus?: string | null
+  paymentStatusConflict?: boolean
+  system?: 'large' | 'sme'
+  easyCaseId?: string
   observedAt: string
   evidenceRef: string | null
   parserVersion: string

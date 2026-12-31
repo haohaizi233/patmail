@@ -18,11 +18,19 @@ import {
   formatRiskStatusLabel,
   formatSeverityLabel,
 } from './labels'
-import { compareMoney } from './money'
+import { ANNUITY_RULE_VERSION } from './risk-rules'
 import type { AnnuityCaseResult, AnnuityVerificationTask } from './store'
+import {
+  deriveCoverage,
+  deriveTaskSummary,
+  deriveVerdict,
+  pickEasyNearestCandidate,
+  selectLatestHistoricalPaidAnnualFee,
+  selectNearestPayableAnnualFee,
+} from './verdict'
 
 /**
- * CSV / Excel 公式注入防护：以 = + - @ \t \r 开头的值前加单引号。
+ * CSV / Excel 公式注入防护：以空白/控制字符后的 = + - @ \t \r 开头的值前加单引号。
  */
 export function sanitizeSpreadsheetCell(value: unknown): string {
   if (value === null || value === undefined) return ''
@@ -32,7 +40,7 @@ export function sanitizeSpreadsheetCell(value: unknown): string {
       ? String(value)
       : JSON.stringify(value)
   if (!str) return ''
-  if (/^[=+\-@\t\r]/.test(str)) {
+  if (/^[\s\u0000-\u001F]*[=+\-@\t\r]/.test(str)) {
     return `'${str}`
   }
   return str
@@ -42,20 +50,24 @@ function asTextCell(value: unknown): string {
   return sanitizeSpreadsheetCell(value)
 }
 
+/**
+ * 选择最近一期应缴年费（A10/A11）：
+ * 委托给领域单一事实源 selectNearestPayableAnnualFee，
+ * 严禁返回滞纳金/其他费用或历史已缴记录。
+ */
 export function pickNearestAnnualFee(result: AnnuityCaseResult): PatentFeeRecord | null {
-  const unpaid = result.cnipaFees
-    .filter(f => f.paymentStatus === 'UNPAID' || f.paymentStatus === 'PARTIALLY_PAID')
-    .sort((a, b) => (a.normalDueDate ?? '9999-99-99').localeCompare(b.normalDueDate ?? '9999-99-99'))
-  if (unpaid.length > 0) return unpaid[0]
-  const paid = result.cnipaFees
-    .filter(f => f.paymentStatus === 'PAID')
-    .sort((a, b) => (b.patentYear ?? 0) - (a.patentYear ?? 0))
-  return paid[0] ?? null
+  return selectNearestPayableAnnualFee(result.cnipaFees).selected
 }
 
 function formatNearestFeeStatus(result: AnnuityCaseResult, fee: PatentFeeRecord | null): string {
   if (!fee) {
     if (result.executionStatus === 'FAILED' || result.executionStatus === 'UNKNOWN') return '查询失败'
+    if (result.executionStatus === 'AUTH_REQUIRED') return '需重新登录'
+    const sel = selectNearestPayableAnnualFee(result.cnipaFees)
+    if (sel.unknownCandidates.length > 0) return '未知'
+    if (result.feeStatus === 'PAID' || selectLatestHistoricalPaidAnnualFee(result.cnipaFees)) {
+      return '历史已缴（无待缴）'
+    }
     return result.feeStatus === 'NO_PAYABLE_RECORD' ? '无应缴记录' : '未知'
   }
   if (fee.paymentStatus === 'UNPAID') return '未缴'
@@ -65,63 +77,31 @@ function formatNearestFeeStatus(result: AnnuityCaseResult, fee: PatentFeeRecord 
 }
 
 export function pickNearestEasyAnnualFee(result: AnnuityCaseResult): EasyNearestAnnualFee | null {
-  if (result.easyNearestAnnualFee) return result.easyNearestAnnualFee
-  const easyOfficial = result.easyFees.filter(f => !f.isAgencyFee && f.feeCategory === 'ANNUAL_FEE')
-  if (easyOfficial.length === 0) return null
-  const unpaid = easyOfficial
-    .filter(f => f.paymentStatus === 'UNPAID' || f.paymentStatus === 'PARTIALLY_PAID')
-    .sort((a, b) => {
-      const ya = a.patentYear ?? 999
-      const yb = b.patentYear ?? 999
-      if (ya !== yb) return ya - yb
-      return (a.normalDueDate ?? '9999-99-99').localeCompare(b.normalDueDate ?? '9999-99-99')
-    })
-  const picked = unpaid[0]
-  if (!picked) return null
-  return {
-    patentYear: picked.patentYear,
-    yearLabel: picked.patentYear !== null ? `第${picked.patentYear}年年费` : (picked.feeType ?? picked.feeTypeRaw ?? null),
-    amount: picked.payableAmount ?? picked.paidAmount ?? null,
-    dueDate: picked.normalDueDate ?? null,
-    source: 'fee_fallback',
-  }
+  return pickEasyNearestCandidate(result).fee
 }
 
 /**
- * 知易通与官网最近一期应缴年费校对（对齐导出清单 Sheet 2 C13 规则）：
- * - 一致 -> 【正常】
- * - 年度不一致 -> 【缴费年度不一致】
- * - 金额不一致 -> 【缴费金额不一致】
- * - 均不一致 -> 【缴费年度不一致】【缴费金额不一致】
+ * 知易通与官网最近一期应缴年费校对（单一事实源 deriveVerdict）。
+ * 修复 A09（金额缺失不可正常）、A12（R010 不可正常）、S03（R009 多案卷冲突）。
  */
 export function evaluateEasyVsCnipaCheck(result: AnnuityCaseResult): string {
-  if (result.executionStatus !== 'SUCCEEDED') return '【待核查】'
-  const cnipa = pickNearestAnnualFee(result)
-  const easy = pickNearestEasyAnnualFee(result)
-  if (!easy && !cnipa) return '【正常】'
-  if (!easy && cnipa) return '【知易通无应缴记录】'
-  if (easy && !cnipa) return '【官网无应缴记录】'
-  if (!easy || !cnipa) return '【待核查】'
+  return deriveVerdict(result, 'dual_easy').label
+}
 
-  const tags: string[] = []
-  const yearMismatch =
-    easy.patentYear !== null && cnipa.patentYear !== null
-      ? easy.patentYear !== cnipa.patentYear
-      : (easy.yearLabel || '') !== (cnipa.feeType || cnipa.feeTypeRaw || '')
-  if (yearMismatch) tags.push('【缴费年度不一致】')
-
-  const cmp = compareMoney(easy.amount, cnipa.payableAmount ?? cnipa.paidAmount)
-  if (cmp !== null && cmp !== 0) tags.push('【缴费金额不一致】')
-
-  return tags.length > 0 ? tags.join('') : '【正常】'
+export interface AnnuityExportOptions {
+  scopeLabel?: string
+  asOfDate?: string
 }
 
 export function buildAnnuityWorkbookSheets(
   task: AnnuityVerificationTask,
   filteredResults?: readonly AnnuityCaseResult[],
+  options?: AnnuityExportOptions,
 ): XlsxSheet[] {
   const results = filteredResults ? [...filteredResults] : Object.values(task.resultsByAppNo)
   const isDual = task.policy.mode === 'dual_easy'
+  const summary = deriveTaskSummary(task)
+  const scopeLabel = options?.scopeLabel ?? (filteredResults ? `筛选导出（${results.length} / ${summary.processedCount}）` : `全量导出（${results.length}）`)
 
   const officialListHeaders = [
     '序号',
@@ -218,18 +198,29 @@ export function buildAnnuityWorkbookSheets(
     name: '核查概览',
     rows: [
       ['指标', '数值'],
+      ...(summary.isPartialTask && summary.bannerLabel ? [['完整性警告', asTextCell(summary.bannerLabel)]] : []),
       ['任务 ID', asTextCell(task.taskId)],
       ['核查模式', task.policy.mode === 'dual_easy' ? '知易通 × 官网双源核查' : '仅查官网年费'],
+      ['导出范围', asTextCell(scopeLabel)],
+      ['规则版本', ANNUITY_RULE_VERSION],
+      ...(options?.asOfDate ? [['核查基准日', asTextCell(options.asOfDate)]] : []),
       ['关注周期（天）', String(task.policy.watchWindowDays)],
       ['任务状态', asTextCell(formatExecutionStatusLabel(task.status))],
-      ['总案件数（去重）', String(results.length)],
-      ['查询成功数', String(results.filter(r => r.executionStatus === 'SUCCEEDED').length)],
-      ['查询失败/未知数', String(results.filter(r => r.executionStatus === 'FAILED' || r.executionStatus === 'UNKNOWN').length)],
-      ['有应缴记录案件数', String(results.filter(r => r.feeStatus === 'UNPAID').length)],
-      ['无应缴记录案件数', String(results.filter(r => r.feeStatus === 'NO_PAYABLE_RECORD').length)],
-      ['严重风险发现数', String(results.flatMap(r => r.findings).filter(f => f.severity === 'P0').length)],
-      ['高风险发现数', String(results.flatMap(r => r.findings).filter(f => f.severity === 'P1').length)],
-      ['双源异常数', String(results.flatMap(r => r.reconciliationDiffs).length)],
+      ['总案件数（去重）', String(summary.totalCases)],
+      ['已处理案件数', String(summary.processedCount)],
+      ['完整核验数', String(summary.verifiedCompleteCount)],
+      ['待核查/覆盖不足数', String(summary.needsReviewCount)],
+      ['待处理/未执行数', String(summary.pendingCount)],
+      ['查询失败/未知数', String(summary.failedCount + summary.unknownCount + summary.blockedCount)],
+      ['有应缴记录案件数', String(summary.unpaidCount)],
+      ['仅历史已缴案件数', String(summary.paidOnlyCount)],
+      ['无应缴记录案件数', String(summary.noPayableCount)],
+      ['双源一致数', String(summary.matchedCount)],
+      ['双源不一致数', String(summary.mismatchCount)],
+      ['多案卷冲突数', String(summary.identityConflictCount)],
+      ['严重风险发现数', String(summary.p0Count)],
+      ['高风险发现数', String(summary.p1Count)],
+      ['双源异常数', String(summary.reconciliationDiffCount)],
       ['请求次数', String(task.telemetry.requestCount)],
       ['更新时间', asTextCell(formatLocalDateTime(task.updatedAt))],
     ],
@@ -238,24 +229,38 @@ export function buildAnnuityWorkbookSheets(
   const casesSheet: XlsxSheet = {
     name: '案件总表',
     rows: [
-      ['序号', '我方文号', '申请号', '专利名称', '客户', '专利类型', '官方法律状态', '当前费用状态', '应缴合计', '最近正常期限', '距期限天数', '风险级别', '查询状态', '查询时间', '人工复核'],
-      ...results.map((r, idx) => [
-        String(idx + 1),
-        asTextCell(r.identity.caseVolume ?? ''),
-        asTextCell(r.applicationNumber),
-        asTextCell(r.identity.patentTitle ?? ''),
-        asTextCell(r.identity.clientName ?? ''),
-        asTextCell(r.identity.patentType ?? ''),
-        asTextCell(formatLegalStatusLabel(r.basicInfo?.officialCaseStatus ?? r.basicInfo?.legalStatusText ?? r.legalStatus)),
-        asTextCell(formatPaymentStatusLabel(r.feeStatus)),
-        r.payableTotal ?? '', // 未知留空，绝不导 0
-        asTextCell(r.nearestDueDate ?? ''),
-        r.daysToDue === null ? '' : String(r.daysToDue),
-        asTextCell(formatRiskStatusLabel(r.riskStatus)),
-        asTextCell(formatExecutionStatusLabel(r.executionStatus)),
-        asTextCell(formatLocalDateTime(r.observedAt)),
-        asTextCell(r.manualReview ? `${formatManualReviewStatusLabel(r.manualReview.status)}：${r.manualReview.note}` : ''),
-      ]),
+      [
+        '序号', '我方文号', '申请号', '专利名称', '客户', '专利类型', '官方法律状态', '当前费用状态',
+        '应缴合计', '最近正常期限', '距期限天数', '风险级别', '查询状态', '查询时间', '人工复核',
+        '最近历史已缴', '滞纳金', '来源覆盖', '核查结论',
+      ],
+      ...results.map((r, idx) => {
+        const latestPaid = r.latestHistoricalPaidAnnualFee ?? selectLatestHistoricalPaidAnnualFee(r.cnipaFees)
+        const surcharges = selectNearestPayableAnnualFee(r.cnipaFees).surcharges
+        const cov = deriveCoverage(r, task.policy.mode, task.selectedEasySystems)
+        const verdict = deriveVerdict(r, task.policy.mode)
+        return [
+          String(idx + 1),
+          asTextCell(r.identity.caseVolume ?? ''),
+          asTextCell(r.applicationNumber),
+          asTextCell(r.identity.patentTitle ?? ''),
+          asTextCell(r.identity.clientName ?? ''),
+          asTextCell(r.identity.patentType ?? ''),
+          asTextCell(formatLegalStatusLabel(r.basicInfo?.officialCaseStatus ?? r.basicInfo?.legalStatusText ?? r.legalStatus)),
+          asTextCell(formatPaymentStatusLabel(r.feeStatus)),
+          r.payableTotal ?? '', // 未知留空，绝不导 0
+          asTextCell(r.nearestDueDate ?? ''),
+          r.daysToDue === null ? '' : String(r.daysToDue),
+          asTextCell(formatRiskStatusLabel(r.riskStatus)),
+          asTextCell(formatExecutionStatusLabel(r.executionStatus)),
+          asTextCell(formatLocalDateTime(r.observedAt)),
+          asTextCell(r.manualReview ? `${formatManualReviewStatusLabel(r.manualReview.status)}：${r.manualReview.note}` : ''),
+          asTextCell(latestPaid ? `${latestPaid.feeType ?? latestPaid.feeTypeRaw ?? ''} ${latestPaid.paidAmount ?? ''}`.trim() : ''),
+          asTextCell(surcharges.length > 0 ? surcharges.map(s => `${s.feeTypeRaw ?? '滞纳金'}:${s.payableAmount ?? '未知'}`).join('; ') : ''),
+          asTextCell(cov.complete ? '完整' : `不完整(${cov.missingSources.join('/') || '待核查'})`),
+          asTextCell(verdict.label),
+        ]
+      }),
     ],
   }
 
@@ -327,20 +332,35 @@ export function buildAnnuityWorkbookSheets(
   }
   const risksSheet: XlsxSheet = { name: '风险异常', rows: riskRows }
 
+  const failedOrAuthRows = results
+    .filter(r => r.executionStatus === 'FAILED' || r.executionStatus === 'UNKNOWN' || r.executionStatus === 'AUTH_REQUIRED')
+    .map(r => [
+      asTextCell(r.identity.rawInput),
+      asTextCell(r.applicationNumber),
+      String(r.identity.sourceRowIndex ?? ''),
+      asTextCell(formatExecutionStatusLabel(r.executionStatus)),
+      asTextCell(formatErrorCodeLabel(r.errorCode)),
+      asTextCell(r.errorMessage ?? ''),
+      String(r.retryCount),
+      r.errorCode === 'invalid_number' ? '否' : '是',
+    ])
+  const alreadyListedAppNos = new Set(failedOrAuthRows.map(row => row[1]))
+  const pendingRows = task.pendingAppNos
+    .filter(no => !alreadyListedAppNos.has(no))
+    .map(no => [
+      asTextCell(no),
+      asTextCell(no),
+      '',
+      '未执行/待续查',
+      'PENDING',
+      '任务暂停、取消或尚未处理到此项目',
+      '0',
+      '是',
+    ])
   const failRows: string[][] = [
     ['原始输入', '标准化申请号', '输入行号', '失败阶段', '错误分类', '错误摘要', '重试次数', '可重试'],
-    ...results
-      .filter(r => r.executionStatus === 'FAILED' || r.executionStatus === 'UNKNOWN' || r.executionStatus === 'AUTH_REQUIRED')
-      .map(r => [
-        asTextCell(r.identity.rawInput),
-        asTextCell(r.applicationNumber),
-        String(r.identity.sourceRowIndex ?? ''),
-        asTextCell(formatExecutionStatusLabel(r.executionStatus)),
-        asTextCell(formatErrorCodeLabel(r.errorCode)),
-        asTextCell(r.errorMessage ?? ''),
-        String(r.retryCount),
-        r.errorCode === 'invalid_number' ? '否' : '是',
-      ]),
+    ...failedOrAuthRows,
+    ...pendingRows,
   ]
   const failsSheet: XlsxSheet = { name: '查询失败', rows: failRows }
 
@@ -451,46 +471,60 @@ export async function buildAnnuityEvidenceZipBytes(
   const sheets = buildAnnuityWorkbookSheets(task, results)
   const xlsxBytes = new Uint8Array(xlsxBookBytes(sheets))
 
-  const sanitizedRecords = results.map(r => ({
-    applicationNumber: r.applicationNumber,
-    caseVolume: r.identity.caseVolume ?? null,
-    executionStatus: r.executionStatus,
-    legalStatus: r.legalStatus,
-    feeStatus: r.feeStatus,
-    riskStatus: r.riskStatus,
-    payableTotal: r.payableTotal,
-    nearestDueDate: r.nearestDueDate,
-    observedAt: r.observedAt,
-    evidenceRefs: r.evidenceRefs,
-    cnipaFees: r.cnipaFees.map(f => ({
-      feeTypeRaw: f.feeTypeRaw,
-      feeCategory: f.feeCategory,
-      patentYear: f.patentYear,
-      payableAmount: f.payableAmount,
-      currency: f.currency,
-      normalDueDate: f.normalDueDate,
-      paymentStatus: f.paymentStatus,
-    })),
-    findings: r.findings.map(f => ({
-      ruleId: f.ruleId,
-      severity: f.severity,
-      confidence: f.confidence,
-      title: f.title,
-      description: f.description,
-    })),
-    manualReview: r.manualReview ?? null,
-  }))
+    const sanitizedRecords = results.map(r => {
+    const cov = deriveCoverage(r, task.policy.mode, task.selectedEasySystems)
+    const verdict = deriveVerdict(r, task.policy.mode)
+    return {
+      applicationNumber: r.applicationNumber,
+      caseVolume: r.identity.caseVolume ?? null,
+      executionStatus: r.executionStatus,
+      legalStatus: r.legalStatus,
+      feeStatus: r.feeStatus,
+      riskStatus: r.riskStatus,
+      businessVerdict: verdict.verdict,
+      verdictLabel: verdict.label,
+      coverageComplete: cov.complete,
+      missingSources: cov.missingSources,
+      payableTotal: r.payableTotal,
+      nearestDueDate: r.nearestDueDate,
+      observedAt: r.observedAt,
+      evidenceRefs: r.evidenceRefs,
+      cnipaFees: r.cnipaFees.map(f => ({
+        feeTypeRaw: f.feeTypeRaw,
+        feeCategory: f.feeCategory,
+        patentYear: f.patentYear,
+        payableAmount: f.payableAmount,
+        currency: f.currency,
+        normalDueDate: f.normalDueDate,
+        paymentStatus: f.paymentStatus,
+      })),
+      findings: r.findings.map(f => ({
+        ruleId: f.ruleId,
+        severity: f.severity,
+        confidence: f.confidence,
+        title: f.title,
+        description: f.description,
+      })),
+      manualReview: r.manualReview ?? null,
+    }
+  })
 
+  const summary = deriveTaskSummary(task)
   const evidenceIndex = {
-    schemaVersion: 1,
+    schemaVersion: 2,
+    ruleVersion: ANNUITY_RULE_VERSION,
     taskId: task.taskId,
     generatedAt: new Date().toISOString(),
     policy: task.policy,
     status: task.status,
+    isPartialTask: summary.isPartialTask,
     counts: {
       total: results.length,
+      verifiedComplete: summary.verifiedCompleteCount,
+      needsReview: summary.needsReviewCount,
       succeeded: results.filter(r => r.executionStatus === 'SUCCEEDED').length,
       failedOrUnknown: results.filter(r => r.executionStatus === 'FAILED' || r.executionStatus === 'UNKNOWN').length,
+      pending: summary.pendingCount,
       unpaid: results.filter(r => r.feeStatus === 'UNPAID').length,
       noPayableRecord: results.filter(r => r.feeStatus === 'NO_PAYABLE_RECORD').length,
     },
@@ -499,7 +533,7 @@ export async function buildAnnuityEvidenceZipBytes(
       'sanitized-fee-records.json',
       'evidence-index.json',
     ],
-    securityNote: '本证据包不包含任何 Cookie、SESSION、Authorization 或令牌字段。',
+    securityNote: '本证据包不包含任何 Cookie、SESSION、Authorization、证件号、付款人姓名或令牌字段。',
   }
 
   const writer = new ZipWriter(new Uint8ArrayWriter(), { useWebWorkers: false })
