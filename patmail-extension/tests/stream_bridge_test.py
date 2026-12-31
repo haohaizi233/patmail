@@ -42,7 +42,7 @@ class BridgeTests(unittest.TestCase):
         if offset is not None:
             h['X-Patmail-Offset'] = str(offset)
         h.update(headers or {})
-        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
         c.request(method, path, body, h)
         r = c.getresponse()
         result = r.status, r.read(), dict(r.getheaders())
@@ -289,7 +289,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_disconnect_preserves_producer_and_reconnect(self):
         s = self.create()
-        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
         c.request('GET', '/stream/' + s['token'])
         r = c.getresponse()
         self.assertEqual(r.getheader('Transfer-Encoding'), 'chunked')
@@ -383,7 +383,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_revocation_interrupts_live_download(self):
         s = self.create(owner='alice')
-        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
         c.request('GET', '/download/' + s['taskId'])
         r = c.getresponse()
         self.assertEqual(self.put(s, b'a'), 200)

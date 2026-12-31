@@ -114,7 +114,8 @@ def main() -> int:
     discovery_errors = list(loader.errors)
     discovered = suite.countTestCases()
 
-    runner = unittest.TextTestRunner(stream=io.StringIO(), resultclass=StructuredResult, verbosity=1)
+    runner_stream = io.StringIO()
+    runner = unittest.TextTestRunner(stream=runner_stream, resultclass=StructuredResult, verbosity=1)
     result: StructuredResult = runner.run(suite)
 
     executed = result.testsRun - result.whole_test_skips
@@ -173,8 +174,11 @@ def main() -> int:
     Path(args.report).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if problems:
+        details = runner_stream.getvalue()
+        if details.strip():
+            print(details, file=sys.stderr, end='' if details.endswith('\n') else '\n')
         for problem in problems:
-            print(f"✗ {problem}", file=sys.stderr)
+            print(f'✗ {problem}', file=sys.stderr)
         return 1
     print(f"结构化测试通过：{executed} 项执行 / {passed} 通过 / {skipped} 跳过 / {expected_failures} 预期失败")
     return 0
