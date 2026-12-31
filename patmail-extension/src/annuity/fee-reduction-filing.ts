@@ -1,4 +1,5 @@
 import type { CnipaFeeReductionQueryOutcome, CnipaFeeReductionRecord } from '../cnipa/types'
+import type { QueryExecutionStatus, SourceCoverageRecord } from './fee-model'
 
 export type FeeReductionInputSource = 'manual' | 'excel' | 'csv'
 
@@ -31,6 +32,29 @@ export interface FeeReductionCaseResult {
   records: CnipaFeeReductionRecord[]
   errorMessage?: string
   observedAt: string
+  coverage?: SourceCoverageRecord
+  pagesFetched?: number
+  reportedTotal?: number | null
+}
+
+export interface FeeReductionTask {
+  taskId: string
+  schemaVersion: 1
+  ownerScope: string
+  createdAt: string
+  updatedAt: string
+  status: QueryExecutionStatus
+  items: Array<{ filerName: string; idNumber: string }>
+  resultsByKey: Record<string, FeeReductionCaseResult>
+  completedKeys: string[]
+  pendingKeys: string[]
+  nextEligibleAt?: string | null
+  storageWarning?: string | null
+  telemetry: {
+    requestCount: number
+    retryCount: number
+    authExpiredCount: number
+  }
 }
 
 export function feeReductionKey(filerName: string, idNumber: string): string {

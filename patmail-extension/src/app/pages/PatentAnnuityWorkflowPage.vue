@@ -4,7 +4,7 @@ import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
 import { customerMode } from '../../settings/customer-mode'
 import { createCnipaClient } from '../../cnipa/client'
-import { AdaptiveTokenBucket, interruptibleSleep } from '../../cnipa/rate-limiter'
+import { getSharedCnipaScheduler } from '../../cnipa/scheduler'
 import type { CnipaSessionState } from '../../cnipa/session-contract'
 import {
   buildBatchFromManualInput,
@@ -18,21 +18,25 @@ import {
 } from '../../annuity/import'
 import {
   buildFeeReductionBatchFromManualInput,
-  feeReductionKey,
   type FeeReductionBatchSummary,
   type FeeReductionCaseResult,
+  type FeeReductionTask,
 } from '../../annuity/fee-reduction-filing'
+import {
+  clearFeeReductionTasks,
+  createFeeReductionTask,
+  listFeeReductionTasks,
+  requeueFailedFeeReductionItems,
+  runFeeReductionTask,
+  saveFeeReductionTask,
+} from '../../annuity/fee-reduction-runner'
 import { readEasyCaseAnnuity, searchFees, searchPatents } from '../../query/query-requests'
 import { MessageType } from '../../shared/message'
 import type { FeeSearchRow } from '../../api/fee-search-types'
+import { fetchEasyAnnuitySnapshot } from '../../annuity/easy-fetcher'
 import {
-  aggregateEasyFeeSnapshots,
   buildIdentityBatchFromEasyFeeRows,
-  extractEasyNearestAnnualFee,
-  extractFinishedAnnualFeeYears,
-  mapEasyCaseOfficialFeeRowToPatentFeeRecord,
   type EasyAnnuityFeeSnapshot,
-  type EasyNearestAnnualFee,
   type EasySystemMode,
 } from '../../annuity/easy-source'
 import {
@@ -48,22 +52,30 @@ import {
   formatFeeCategoryLabel,
   formatFeeSourceLabel,
   formatLegalStatusLabel,
+  formatLocalDateTime,
   formatPaymentStatusLabel,
   formatSeverityLabel,
 } from '../../annuity/labels'
-import { normalizeApplicationNumber, type IdentityBatchSummary, type PatentIdentity } from '../../annuity/identity'
-import { sumMoney } from '../../annuity/money'
+import type { IdentityBatchSummary, PatentIdentity } from '../../annuity/identity'
 import type { ReconciliationDiffItem } from '../../annuity/reconciliation'
 import type { AnnuityRiskFinding } from '../../annuity/risk-rules'
 import { runAnnuityVerificationTask } from '../../annuity/runner'
 import { mapAnnuityRunResults } from '../../annuity/telemetry-mapper'
 import {
   buildAnnuityOwnerScope,
+  canAccessAnnuityTask,
   listAnnuityTasks,
   saveAnnuityTask,
   type AnnuityCaseResult,
   type AnnuityVerificationTask,
 } from '../../annuity/store'
+import {
+  deriveCoverage,
+  deriveTaskSummary,
+  deriveVerdict,
+  selectLatestHistoricalPaidAnnualFee,
+  selectNearestPayableAnnualFee,
+} from '../../annuity/verdict'
 import { executeWorkflowAction } from '../../workflow/runtime/execution-runtime'
 import { useTopProgress, type TopProgress } from '../composables/useTopProgress'
 import { createWorkflowBridge } from '../services/full-page-bridge'
@@ -135,6 +147,7 @@ const queryType = ref<QueryType>('annuity')
 const fjManualText = ref('')
 const fjColumnMapping = ref<Partial<Record<FeeReductionExcelColumnKey, number>>>({})
 const fjBatchSummary = shallowRef<FeeReductionBatchSummary | null>(null)
+const fjTask = ref<FeeReductionTask | null>(null)
 const fjResults = ref<FeeReductionCaseResult[]>([])
 const fjRunning = ref(false)
 const fjPauseRequested = ref(false)
@@ -142,6 +155,7 @@ const fjCancelRequested = ref(false)
 const fjCompletedCount = ref(0)
 const fjNotice = ref('')
 const fjNoticeTone = ref<'info' | 'ok' | 'warn' | 'error'>('info')
+const storageWarning = ref<string | null>(null)
 const uploadedFileBuffer = shallowRef<ArrayBuffer | null>(null)
 const uploadedFileText = ref<string | null>(null)
 
@@ -290,24 +304,37 @@ const anomalyRows = computed<AnomalyRow[]>(() =>
   ),
 )
 
+const taskSummary = computed(() => (currentTask.value ? deriveTaskSummary(currentTask.value) : null))
+
 const kpiStats = computed(() => {
-  const rows = allResults.value
-  const unpaidCases = rows.filter(r => r.feeStatus === 'UNPAID')
-  const noPayableCases = rows.filter(r => r.feeStatus === 'NO_PAYABLE_RECORD')
-  const failCases = rows.filter(r => r.executionStatus === 'FAILED' || r.executionStatus === 'UNKNOWN')
-  const allFindings = rows.flatMap(r => r.findings)
-  const p0Count = allFindings.filter(f => f.severity === 'P0').length
-  const p1Count = allFindings.filter(f => f.severity === 'P1').length
-  const payableSum = sumMoney(unpaidCases.map(r => r.payableTotal))
+  const s = taskSummary.value
+  if (!s) {
+    return {
+      total: 0,
+      failCount: 0,
+      unpaidCount: 0,
+      payableSum: null as string | null,
+      noPayableCount: 0,
+      riskTotal: 0,
+      p0Count: 0,
+      p1Count: 0,
+      verifiedCompleteCount: 0,
+      needsReviewCount: 0,
+      pendingCount: 0,
+    }
+  }
   return {
-    total: rows.length,
-    failCount: failCases.length,
-    unpaidCount: unpaidCases.length,
-    payableSum,
-    noPayableCount: noPayableCases.length,
-    riskTotal: allFindings.length,
-    p0Count,
-    p1Count,
+    total: s.totalCases,
+    failCount: s.failedCount + s.unknownCount + s.blockedCount,
+    unpaidCount: s.unpaidCount,
+    payableSum: s.payableSum,
+    noPayableCount: s.noPayableCount,
+    riskTotal: s.riskTotal,
+    p0Count: s.p0Count,
+    p1Count: s.p1Count,
+    verifiedCompleteCount: s.verifiedCompleteCount,
+    needsReviewCount: s.needsReviewCount,
+    pendingCount: s.pendingCount,
   }
 })
 
@@ -593,99 +620,134 @@ const fjDisplayRows = computed(() => {
   return rows
 })
 
-async function startFeeReductionQuery(onlyFailed = false): Promise<void> {
-  if (fjRunning.value) return
-  importError.value = ''
-  fjNotice.value = ''
-  const targets = onlyFailed
-    ? fjResults.value
-        .filter(r => r.executionStatus === 'FAILED' || r.executionStatus === 'AUTH_REQUIRED' || r.executionStatus === 'UNKNOWN')
-        .map(r => ({ filerName: r.filerName, idNumber: r.idNumber }))
-    : (fjBatchSummary.value?.uniqueValidItems ?? [])
-
-  if (targets.length === 0) {
-    importError.value = '请先输入或导入至少 1 行有效的“备案人名称 + 备案证件号码”。'
-    return
-  }
-
-  fjRunning.value = true
-  fjPauseRequested.value = false
-  fjCancelRequested.value = false
-  if (!onlyFailed) {
+function loadLatestFeeReductionTask(): void {
+  const saved = listFeeReductionTasks(ownerScope.value)
+  if (saved.length > 0 && !fjRunning.value) {
+    fjTask.value = saved[0]
+    fjResults.value = Object.values(saved[0].resultsByKey)
+    fjCompletedCount.value = saved[0].completedKeys.length
+  } else if (saved.length === 0 && fjTask.value && fjTask.value.ownerScope !== ownerScope.value) {
+    fjTask.value = null
     fjResults.value = []
     fjCompletedCount.value = 0
   }
-  const resultMap = new Map(fjResults.value.map(r => [r.key, r]))
-  const fjBucket = new AdaptiveTokenBucket({
-    capacity: 1,
-    initialIntervalMs: 600,
-    minIntervalMs: 400,
-    maxIntervalMs: 8000,
-    backoffBaseMs: 2500,
-    backoffFactor: 1.6,
-    maxBackoffMs: 20_000,
-  })
-  const shouldStopFj = () => fjCancelRequested.value || fjPauseRequested.value
-  const sleepFj = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
-  let authPaused = false
+}
+
+function clearLocalFeeReductionRecords(): void {
+  clearFeeReductionTasks(ownerScope.value)
+  fjTask.value = null
+  fjResults.value = []
+  fjCompletedCount.value = 0
+  fjNoticeTone.value = 'info'
+  fjNotice.value = '已清除当前账号下的本地费减备案缓存记录。'
+}
+
+function requestAnnuityPause(): void {
+  pauseRequested.value = true
+  statusTone.value = 'info'
+  statusNotice.value = '正在请求暂停（等待当前在途请求安全收口后保存检查点）…'
+}
+
+function requestFjPause(): void {
+  fjPauseRequested.value = true
+  fjNoticeTone.value = 'info'
+  fjNotice.value = '正在请求暂停（等待当前在途请求安全收口后保存检查点）…'
+}
+
+async function startFeeReductionQuery(modeAction: 'new' | 'resume' | 'retry_failed' = 'new'): Promise<void> {
+  if (fjRunning.value) return
+  importError.value = ''
+  fjNotice.value = ''
+
+  let task: FeeReductionTask | null = null
+  if (modeAction === 'resume' && fjTask.value) {
+    if (fjTask.value.ownerScope !== ownerScope.value) {
+      importError.value = '账号已切换，已阻止续跑上一账号的费减备案任务。'
+      return
+    }
+    task = fjTask.value
+  } else if (modeAction === 'retry_failed' && fjTask.value) {
+    if (fjTask.value.ownerScope !== ownerScope.value) {
+      importError.value = '账号已切换，已阻止重试上一账号的费减备案任务。'
+      return
+    }
+    task = requeueFailedFeeReductionItems(fjTask.value)
+  } else {
+    const targets = fjBatchSummary.value?.uniqueValidItems ?? []
+    if (targets.length === 0) {
+      importError.value = '请先输入或导入至少 1 行有效的“备案人名称 + 备案证件号码”。'
+      return
+    }
+    task = createFeeReductionTask(ownerScope.value, targets)
+  }
+
+  if (task.pendingKeys.length === 0) {
+    fjNoticeTone.value = 'info'
+    fjNotice.value = '当前没有待查询或待重试的备案人项目。'
+    return
+  }
+
+  fjTask.value = task
+  fjResults.value = Object.values(task.resultsByKey)
+  fjCompletedCount.value = task.completedKeys.length
+  fjRunning.value = true
+  fjPauseRequested.value = false
+  fjCancelRequested.value = false
+
   try {
-    for (let i = 0; i < targets.length; i += 1) {
-      if (shouldStopFj()) break
-      const item = targets[i]
-      const key = feeReductionKey(item.filerName, item.idNumber)
-      if (!onlyFailed && resultMap.get(key)?.executionStatus === 'SUCCEEDED') {
-        fjCompletedCount.value = i + 1
-        continue
-      }
-      const gotToken = await fjBucket.acquire(shouldStopFj)
-      if (!gotToken) break
-      let outcome = await client.queryFeeReductionFiling(item.filerName, item.idNumber, { size: 50, current: 1 })
-      let rlAttempt = 0
-      while (outcome.outcome === 'rate_limited' && rlAttempt < 4) {
-        rlAttempt += 1
-        const info = fjBucket.onRateLimit(outcome.retryAfterMs)
+    const updated = await runFeeReductionTask(task, client, {
+      currentOwnerScope: ownerScope.value,
+      pageSize: 50,
+      maxPages: 20,
+      shouldPause: () => fjPauseRequested.value,
+      shouldCancel: () => fjCancelRequested.value,
+      onProgress: (t, completed) => {
+        fjTask.value = { ...t }
+        fjResults.value = Object.values(t.resultsByKey)
+        fjCompletedCount.value = completed
+      },
+      onRateLimitWait: info => {
         fjNoticeTone.value = 'warn'
-        fjNotice.value = `CNIPA 触发频控，令牌桶退避等待 ${Math.max(1, Math.round(info.waitMs / 1000))} 秒后自动继续（第 ${rlAttempt}/4 次）…`
-        const okWait = await interruptibleSleep(info.waitMs, sleepFj, shouldStopFj)
-        if (!okWait) break
-        outcome = await client.queryFeeReductionFiling(item.filerName, item.idNumber, { size: 50, current: 1 })
-      }
-      if (shouldStopFj()) break
-      const ok = outcome.outcome === 'has_records' || outcome.outcome === 'no_record'
-      if (ok) fjBucket.onSuccess()
-      resultMap.set(key, {
-        key,
-        filerName: item.filerName,
-        idNumber: item.idNumber,
-        executionStatus: outcome.outcome === 'auth_required' ? 'AUTH_REQUIRED' : ok ? 'SUCCEEDED' : 'FAILED',
-        outcome: outcome.outcome,
-        records: outcome.records,
-        ...(ok ? {} : { errorMessage: outcome.message }),
-        observedAt: outcome.observedAt,
-      })
-      fjResults.value = [...resultMap.values()]
-      fjCompletedCount.value = i + 1
-      if (outcome.outcome === 'auth_required') {
-        authPaused = true
-        break
-      }
-    }
-    if (authPaused) {
+        fjNotice.value = `CNIPA 触发频控，令牌桶退避等待 ${Math.max(1, Math.round(info.waitMs / 1000))} 秒后自动继续（第 ${info.attempt}/${info.maxAttempts} 次）…`
+      },
+      onPausedForCooldown: (nextEligibleAt, waitMs) => {
+        fjNoticeTone.value = 'warn'
+        fjNotice.value = `服务器要求冷却约 ${Math.max(1, Math.round(waitMs / 1000))} 秒，已安全暂停。下一次可请求时间：${formatLocalDateTime(nextEligibleAt)}`
+      },
+      onCheckpoint: t => {
+        const saved = saveFeeReductionTask(t)
+        if (!saved.ok) {
+          storageWarning.value = saved.message
+          t.storageWarning = saved.message
+        }
+      },
+    })
+    fjTask.value = { ...updated }
+    fjResults.value = Object.values(updated.resultsByKey)
+    fjCompletedCount.value = updated.completedKeys.length
+
+    if (updated.status === 'AUTH_REQUIRED') {
       fjNoticeTone.value = 'warn'
-      fjNotice.value = '专利业务办理系统登录已失效，已安全暂停，请重新登录后重试。'
-    } else if (fjCancelRequested.value) {
+      fjNotice.value = '专利业务办理系统登录已失效，已安全暂停，请重新登录后点击「继续查询」。'
+    } else if (updated.status === 'CANCELLED') {
       fjNoticeTone.value = 'info'
-      fjNotice.value = '已取消当前费减备案查询，已查询结果已保留。'
-    } else if (fjPauseRequested.value) {
-      fjNoticeTone.value = 'info'
-      fjNotice.value = '已暂停当前费减备案查询。'
-    } else {
+      fjNotice.value = '已取消当前费减备案查询，已核验结果已保留（状态非整批成功）。'
+    } else if (updated.status === 'PAUSED') {
+      fjNoticeTone.value = 'warn'
+      fjNotice.value = updated.nextEligibleAt
+        ? `已暂停，下一次可请求时间：${formatLocalDateTime(updated.nextEligibleAt)}`
+        : '已暂停当前费减备案查询，已完成项将在续跑时自动跳过。'
+    } else if (updated.status === 'PARTIAL') {
       const failCount = fjResults.value.filter(r => r.executionStatus !== 'SUCCEEDED').length
-      fjNoticeTone.value = failCount > 0 ? 'warn' : 'ok'
-      fjNotice.value = failCount > 0
-        ? `费减备案查询完成，其中 ${failCount} 项失败或待重试。`
-        : `费减备案查询完成，共返回 ${fjDisplayRows.value.length} 条记录。`
+      fjNoticeTone.value = 'warn'
+      fjNotice.value = `费减备案查询部分完成，其中 ${failCount} 项失败或分页不完整，请核查或点击「重试失败项」。`
+    } else {
+      fjNoticeTone.value = 'ok'
+      fjNotice.value = `费减备案查询完成，共返回 ${fjDisplayRows.value.length} 条记录。`
     }
+  } catch (err) {
+    fjNoticeTone.value = 'error'
+    fjNotice.value = err instanceof Error ? err.message : '费减备案查询异常。'
   } finally {
     fjRunning.value = false
   }
@@ -698,7 +760,16 @@ function exportFeeReductionExcel(): void {
 
 function loadHistory(): void {
   historyTasks.value = listAnnuityTasks(ownerScope.value)
+  if (currentTask.value && !canAccessAnnuityTask(currentTask.value, ownerScope.value)) {
+    currentTask.value = null
+    selectedCase.value = null
+  }
 }
+
+watch(ownerScope, () => {
+  loadHistory()
+  loadLatestFeeReductionTask()
+})
 
 function toggleEasySystem(sys: EasySystemMode): void {
   if (easySelectedSystems.value.includes(sys)) {
@@ -817,158 +888,85 @@ async function importFromEasyOnline(): Promise<void> {
   }
 }
 
-function expandAppNoVariants(appNos: readonly string[]): string[] {
-  const out = new Set<string>()
-  for (const raw of appNos) {
-    const clean = raw.trim().toUpperCase()
-    if (!clean) continue
-    out.add(clean)
-    const noDot = clean.replace(/\./g, '')
-    out.add(noDot)
-    if (/^\d{12}[0-9X]$/.test(noDot)) {
-      out.add(`${noDot.slice(0, 12)}.${noDot[12]}`)
-    }
-  }
-  return [...out]
-}
-
 async function fetchEasyFeesForAppNos(appNos: readonly string[]): Promise<EasyAnnuityFeeSnapshot> {
-  const observedAt = new Date().toISOString()
-  const systems = easySelectedSystems.value.length > 0 ? easySelectedSystems.value : (['large', 'sme'] as EasySystemMode[])
-  const rowsBySystem: Array<{ system: EasySystemMode; rows: FeeSearchRow[] }> = []
-  const errors: string[] = []
-  let complete = true
-
-  for (const sys of systems) {
-    const collectedById = new Map<string, FeeSearchRow>()
-    for (let i = 0; i < appNos.length; i += 10) {
-      const chunk = expandAppNoVariants(appNos.slice(i, i + 10))
-      const pageSize = 100
-      let pageIndex = 1
-      let total = Infinity
-      const maxPages = 10
-      while (pageIndex <= maxPages) {
+  const systems = easySelectedSystems.value.length > 0 ? [...easySelectedSystems.value] : (['large', 'sme'] as EasySystemMode[])
+  return fetchEasyAnnuitySnapshot({
+    appNos,
+    systems,
+    ownerScope: ownerScope.value,
+    maxFeeSearchPages: 10,
+    maxIcSearchPages: 10,
+    caseConcurrency: 3,
+    adapters: {
+      async searchFees(sys, { pageIndex, pageSize, appNos: variants }) {
         const res = await searchFees(easyBridges[sys], {
           query: {
             pageIndex,
             pageSize,
             fee_class: 'O',
-            app_no: chunk.join(';'),
+            app_no: variants.join(';'),
             is_fuzzy_query_app_no: false,
           },
         })
         if (res.type === MessageType.SearchFeeResult && res.payload.ok) {
-          total = res.payload.data.total
-          for (const row of res.payload.data.rows) {
-            collectedById.set(row.feeId, row)
-          }
-          if (res.payload.data.rows.length < pageSize || pageIndex * pageSize >= total) break
-          pageIndex += 1
-        } else {
-          complete = false
-          const msg =
+          return { ok: true, rows: res.payload.data.rows, total: res.payload.data.total }
+        }
+        return {
+          ok: false,
+          errorCode:
+            res.type === MessageType.SearchFeeResult && !res.payload.ok ? res.payload.error.code : 'ERROR',
+          errorMessage:
             res.type === MessageType.Error
               ? res.payload.message
               : res.type === MessageType.SearchFeeResult && !res.payload.ok
                 ? res.payload.error.message
-                : 'EASY 未返回有效费用列表'
-          errors.push(`${sys === 'large' ? '大客户' : '中小客户'}费用拉取失败：${msg}`)
-          break
+                : 'EASY 未返回有效费用列表',
         }
-      }
-    }
-    rowsBySystem.push({ system: sys, rows: [...collectedById.values()] })
-  }
-  const snapshot = aggregateEasyFeeSnapshots(rowsBySystem, observedAt, errors, complete)
-  const easyNearestByAppNo: Record<string, EasyNearestAnnualFee> = {}
-  const resolvedCases = new Map<string, { sys: EasySystemMode; caseId: string; appNo: string; caseVolume: string; customerName: string }>()
-
-  for (const [appNo, matches] of Object.entries(snapshot.easyMatchesByAppNo)) {
-    const first = matches[0]
-    if (first && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(first.easyCaseId)) {
-      resolvedCases.set(`${first.system}:${appNo}`, {
-        sys: first.system,
-        caseId: first.easyCaseId,
-        appNo,
-        caseVolume: first.caseVolume,
-        customerName: first.customerName ?? '',
-      })
-    }
-  }
-
-  // 对手动粘贴或 FeeSearch 未命中的申请号，补查 ICSearchList 获取 case_id / 我方文号 / 客户名称
-  const missingMetaAppNos = appNos.filter(no => {
-    const existing = snapshot.easyMatchesByAppNo[no]?.[0]
-    return !existing || !existing.caseVolume || !existing.customerName || !/^[0-9a-f-]{36}$/i.test(existing.easyCaseId)
+      },
+      async searchPatents(sys, { pageIndex, pageSize, appNos: variants }) {
+        const res = await searchPatents(easyBridges[sys], {
+          query: {
+            pageIndex,
+            pageSize,
+            is_fuzzy_query_app_no: false,
+            fields: { app_no: variants.join(';') },
+          },
+          batch: true,
+        })
+        if (res.type === MessageType.SearchPatentResult && res.payload.ok) {
+          return { ok: true, rows: res.payload.data.rows, total: res.payload.data.total }
+        }
+        return {
+          ok: false,
+          errorCode:
+            res.type === MessageType.SearchPatentResult && !res.payload.ok ? res.payload.error.code : 'ERROR',
+          errorMessage:
+            res.type === MessageType.Error
+              ? res.payload.message
+              : res.type === MessageType.SearchPatentResult && !res.payload.ok
+                ? res.payload.error.message
+                : 'EASY 未返回有效案件列表',
+        }
+      },
+      async readEasyCaseAnnuity(sys, caseId) {
+        const res = await readEasyCaseAnnuity(easyBridges[sys], { caseId })
+        if (res.type === MessageType.ReadEasyCaseAnnuityResult && res.payload.ok) {
+          return { ok: true, data: res.payload.data }
+        }
+        return {
+          ok: false,
+          errorCode:
+            res.type === MessageType.ReadEasyCaseAnnuityResult && !res.payload.ok ? res.payload.error.code : 'ERROR',
+          errorMessage:
+            res.type === MessageType.Error
+              ? res.payload.message
+              : res.type === MessageType.ReadEasyCaseAnnuityResult && !res.payload.ok
+                ? res.payload.error.message
+                : '案件处理事项与官费详情查询失败',
+        }
+      },
+    },
   })
-  for (const sys of systems) {
-    for (let i = 0; i < missingMetaAppNos.length; i += 8) {
-      const chunk = expandAppNoVariants(missingMetaAppNos.slice(i, i + 8))
-      if (chunk.length === 0) continue
-      const res = await searchPatents(easyBridges[sys], {
-        query: {
-          pageIndex: 1,
-          pageSize: 100,
-          is_fuzzy_query_app_no: false,
-          fields: { app_no: chunk.join(';') },
-        },
-        batch: true,
-      })
-      if (res.type === MessageType.SearchPatentResult && res.payload.ok) {
-        for (const row of res.payload.data.rows) {
-          const norm = normalizeApplicationNumber(row.appNo || '').normalized
-          if (!norm || !row.caseId) continue
-          const caseVolume = row.caseVolume?.trim() || ''
-          const customerName = row.raw?.customer_name?.trim() || ''
-          const matches = snapshot.easyMatchesByAppNo[norm] ?? []
-          const exists = matches.find(m => m.system === sys && m.easyCaseId.toLowerCase() === row.caseId.toLowerCase())
-          if (exists) {
-            if (!exists.caseVolume && caseVolume) exists.caseVolume = caseVolume
-            if (!exists.customerName && customerName) exists.customerName = customerName
-          } else {
-            matches.push({ easyCaseId: row.caseId, caseVolume, customerName: customerName || undefined, system: sys, observedAt })
-            snapshot.easyMatchesByAppNo[norm] = matches
-          }
-          if (!resolvedCases.has(`${sys}:${norm}`)) {
-            resolvedCases.set(`${sys}:${norm}`, { sys, caseId: row.caseId, appNo: norm, caseVolume, customerName })
-          }
-        }
-      }
-    }
-  }
-
-  // 按案件并发（上限 3）拉取 GetProcList + GetFeeListByCase(fee_class=O) 精确提取最近一期应缴年度/金额/截止日
-  const caseTasks = [...resolvedCases.values()]
-  let cursor = 0
-  const workers = Array.from({ length: Math.min(3, caseTasks.length) }, async () => {
-    while (cursor < caseTasks.length) {
-      const target = caseTasks[cursor++]
-      if (!target) break
-      const res = await readEasyCaseAnnuity(easyBridges[target.sys], { caseId: target.caseId })
-      if (res.type === MessageType.ReadEasyCaseAnnuityResult && res.payload.ok) {
-        const { procs, officialFees } = res.payload.data
-        const nearest = extractEasyNearestAnnualFee(procs, officialFees)
-        if (nearest && !easyNearestByAppNo[target.appNo]) {
-          easyNearestByAppNo[target.appNo] = nearest
-        }
-        const finishedYears = extractFinishedAnnualFeeYears(procs)
-        const existingFees = snapshot.easyFeesByAppNo[target.appNo] ?? []
-        const existingIds = new Set(existingFees.map(f => f.sourceRecordId).filter(Boolean))
-        for (const row of officialFees) {
-          if (row.feeId && existingIds.has(row.feeId)) continue
-          const mapped = mapEasyCaseOfficialFeeRowToPatentFeeRecord(target.appNo, row, observedAt, target.sys, finishedYears)
-          if (mapped) existingFees.push(mapped)
-        }
-        if (existingFees.length > 0) snapshot.easyFeesByAppNo[target.appNo] = existingFees
-      }
-    }
-  })
-  await Promise.all(workers)
-
-  return {
-    ...snapshot,
-    easyNearestByAppNo,
-  }
 }
 
 function selectHistoryTask(task: AnnuityVerificationTask, subset: 'all' | 'failed' | 'anomaly' | 'unpaid' = 'all'): void {
@@ -1041,7 +1039,7 @@ async function runPrimaryAction(): Promise<void> {
     confirmSheetMapping()
     if (!fjBatchSummary.value || fjBatchSummary.value.uniqueValidItems.length === 0) return
   }
-  await startFeeReductionQuery(false)
+  await startFeeReductionQuery('new')
 }
 
 async function startVerification(resume = false): Promise<void> {
@@ -1058,11 +1056,12 @@ async function startVerification(resume = false): Promise<void> {
     const now = new Date().toISOString()
     task = {
       taskId: `annuity_${Date.now()}`,
-      schemaVersion: 1,
+      schemaVersion: 2,
       ownerScope: ownerScope.value,
       createdAt: now,
       updatedAt: now,
       inputSummary: `${batchSummary.value.uniqueValidAppNumbers.length} 件去重专利`,
+      selectedEasySystems: [...easySelectedSystems.value],
       policy: {
         mode: mode.value,
         annualFeeOnly: annualFeeOnly.value,
@@ -1075,6 +1074,8 @@ async function startVerification(resume = false): Promise<void> {
       resultsByAppNo: {},
       completedAppNos: [],
       pendingAppNos: [...batchSummary.value.uniqueValidAppNumbers],
+      nextEligibleAt: null,
+      storageWarning: null,
       telemetry: {
         totalQueryMs: 0,
         requestCount: 0,
@@ -1084,6 +1085,9 @@ async function startVerification(resume = false): Promise<void> {
       },
     }
     currentTask.value = task
+  } else if (!canAccessAnnuityTask(task, ownerScope.value)) {
+    importError.value = '账号范围已变更，已禁止续跑上一账号的历史任务。'
+    return
   }
 
   running.value = true
@@ -1114,6 +1118,9 @@ async function startVerification(resume = false): Promise<void> {
           easyFeesByAppNo: easySnapshot?.easyFeesByAppNo,
           easyNearestByAppNo: easySnapshot?.easyNearestByAppNo,
           easyMatchesByAppNo: easySnapshot?.easyMatchesByAppNo,
+          easyCoveragesByAppNo: easySnapshot?.sourceCoveragesByAppNo,
+          selectedEasySystems: task.selectedEasySystems ?? easySelectedSystems.value,
+          interactiveScheduler: getSharedCnipaScheduler('cnipa:interactive'),
           easyQueryComplete: easySnapshot?.easyQueryComplete,
           onProgress: (t, eta) => {
             currentTask.value = { ...t }
@@ -1128,8 +1135,16 @@ async function startVerification(resume = false): Promise<void> {
             const paceSec = (info.currentIntervalMs / 1000).toFixed(1)
             statusNotice.value = `CNIPA 触发频控，令牌桶智能退避中：等待 ${waitSec} 秒后自动续查 ${info.appNo}（第 ${info.attempt}/${info.maxAttempts} 次，当前节奏 ${paceSec} 秒/次，已完成 ${task.completedAppNos.length} 件）`
           },
+          onPausedForCooldown: (nextEligibleAt, waitMs) => {
+            statusTone.value = 'warn'
+            statusNotice.value = `服务器要求冷却约 ${Math.max(1, Math.round(waitMs / 1000))} 秒，已安全暂停。下一次可请求时间：${formatLocalDateTime(nextEligibleAt)}`
+          },
           onCheckpoint: t => {
-            saveAnnuityTask(t)
+            const saved = saveAnnuityTask(t)
+            if (!saved.ok) {
+              storageWarning.value = saved.message
+              t.storageWarning = saved.message
+            }
             loadHistory()
           },
         })
@@ -1262,9 +1277,12 @@ function saveReview(status: 'CONFIRMED_ANOMALY' | 'ACCEPTED_DIFF' | 'MANUAL_FOLL
   }
   currentTask.value.resultsByAppNo[updated.applicationNumber] = updated
   selectedCase.value = updated
-  saveAnnuityTask(currentTask.value)
-  statusTone.value = 'ok'
-  statusNotice.value = `已保存本地人工复核记录（不写回 EASY）：${updated.applicationNumber}`
+  const saved = saveAnnuityTask(currentTask.value)
+  if (!saved.ok) storageWarning.value = saved.message
+  statusTone.value = saved.ok ? 'ok' : 'warn'
+  statusNotice.value = saved.ok
+    ? `已保存本地人工复核记录（不写回 EASY）：${updated.applicationNumber}`
+    : saved.message
 }
 
 function resultsForExport(): AnnuityCaseResult[] {
@@ -1323,6 +1341,7 @@ function matrixCellClass(result: AnnuityCaseResult, year: number): string {
 
 onMounted(() => {
   loadHistory()
+  loadLatestFeeReductionTask()
   void refreshSession(true)
   window.addEventListener('focus', onWindowFocusOrVisible)
   document.addEventListener('visibilitychange', onWindowFocusOrVisible)
@@ -1464,6 +1483,7 @@ onUnmounted(() => {
           placeholder="每行粘贴一个申请号，支持带点、ZL/CN 前缀、全角字符、逗号或制表符分隔"
         />
         <div class="annuity-inline-actions">
+          <button type="button" class="ghost" @click="parseManualInput">预检申请号</button>
           <button type="button" class="ghost" @click="fillSamplePlaceholder">填入合成测试号</button>
           <button v-if="manualText" type="button" class="ghost" @click="clearManualInput">清空</button>
         </div>
@@ -1702,21 +1722,31 @@ onUnmounted(() => {
 
       <div class="annuity-strategy-divider" />
 
+      <p v-if="storageWarning" class="annuity-alert warn">{{ storageWarning }}</p>
       <div v-if="queryType === 'fee_reduction'" class="annuity-strategy-bar">
         <div class="annuity-strategy-fields">
-          <span class="annuity-sub">查询接口：CNIPA 专利事务服务 · 费减备案公共查询（只读）</span>
+          <span class="annuity-sub">查询接口：CNIPA 专利事务服务 · 费减备案公共查询（只读 · 全分页断点续跑）</span>
         </div>
         <div class="annuity-run-actions">
+          <button
+            v-if="fjTask && fjTask.pendingKeys.length > 0 && !fjRunning"
+            type="button"
+            class="ghost"
+            @click="startFeeReductionQuery('resume')"
+          >
+            继续查询 ({{ fjTask.pendingKeys.length }})
+          </button>
           <button
             v-if="fjResults.some(r => r.executionStatus !== 'SUCCEEDED') && !fjRunning"
             type="button"
             class="ghost"
-            @click="startFeeReductionQuery(true)"
+            @click="startFeeReductionQuery('retry_failed')"
           >
             重试失败项
           </button>
-          <button v-if="fjRunning" type="button" class="ghost" @click="fjPauseRequested = true">暂停</button>
+          <button v-if="fjRunning" type="button" class="ghost" @click="requestFjPause">暂停</button>
           <button v-if="fjRunning" type="button" class="ghost" @click="fjCancelRequested = true">取消</button>
+          <button v-if="fjResults.length > 0 && !fjRunning" type="button" class="ghost" @click="clearLocalFeeReductionRecords">清除本地记录</button>
           <button type="button" class="ghost" :disabled="fjResults.length === 0" @click="exportFeeReductionExcel">
             导出 Excel（表二）
           </button>
@@ -1764,7 +1794,7 @@ onUnmounted(() => {
           >
             重试失败项 ({{ kpiStats.failCount }})
           </button>
-          <button v-if="running" type="button" class="ghost" @click="pauseRequested = true">暂停</button>
+          <button v-if="running" type="button" class="ghost" @click="requestAnnuityPause">暂停</button>
           <button v-if="running" type="button" class="ghost" @click="cancelRequested = true">取消</button>
           <div v-if="currentTask" class="annuity-export-select">
             <ThemeSelect v-model="exportScope" :options="exportScopeOptions" aria-label="导出范围" />
@@ -1853,12 +1883,15 @@ onUnmounted(() => {
 
     <!-- 3. 表一：核查结果工作台 -->
     <template v-if="queryType === 'annuity' && currentTask">
+      <p v-if="queryType === 'annuity' && taskSummary?.isPartialTask && taskSummary?.bannerLabel" class="annuity-alert warn">
+        {{ taskSummary.bannerLabel }}（完整核验 {{ taskSummary.verifiedCompleteCount }} / 待核查 {{ taskSummary.needsReviewCount }} / 失败 {{ taskSummary.failedCount + taskSummary.unknownCount + taskSummary.blockedCount }} / 待查 {{ taskSummary.pendingCount }}）
+      </p>
       <div class="metric-row annuity-metrics">
         <article class="metric tone-pink">
           <div class="metric-body">
             <b>已核查案件</b>
             <strong>{{ kpiStats.total }}</strong>
-            <small :class="{ down: kpiStats.failCount > 0 }">失败 / 未知：{{ kpiStats.failCount }} 件</small>
+            <small :class="{ down: kpiStats.failCount > 0 }">完整 {{ kpiStats.verifiedCompleteCount }} · 待核查 {{ kpiStats.needsReviewCount }} · 失败/未知 {{ kpiStats.failCount }}</small>
           </div>
         </article>
         <article class="metric tone-orange">
@@ -2146,6 +2179,32 @@ onUnmounted(() => {
           </div>
           <p style="margin: 6px 0 0">
             校对结果：<span class="tag tag-compact" :class="easyDiffTagClass(selectedCase)">{{ evaluateEasyVsCnipaCheck(selectedCase) }}</span>
+          </p>
+        </section>
+
+        <section class="annuity-drawer-sec">
+          <h4>来源覆盖与核查结论</h4>
+          <p class="annuity-sub">
+            核查结论：<strong>{{ deriveVerdict(selectedCase, currentTask?.policy.mode ?? 'cnipa_only').label }}</strong>
+            · 覆盖状态：<strong>{{ deriveCoverage(selectedCase, currentTask?.policy.mode ?? 'cnipa_only', currentTask?.selectedEasySystems).complete ? '完整' : '不完整' }}</strong>
+          </p>
+          <ul v-if="selectedCase.sourceCoverages?.length" class="annuity-finding-list">
+            <li v-for="(cov, idx) in selectedCase.sourceCoverages" :key="`${cov.source}-${cov.subquery}-${idx}`">
+              <span class="tag gray">{{ cov.source }}{{ cov.system ? `/${cov.system}` : '' }} · {{ cov.subquery }}</span>
+              <strong>{{ cov.status }}（{{ cov.completionReason }}）</strong>
+              <p>页 {{ cov.retrievedPages }}/{{ cov.requestedPages }} · 有效行 {{ cov.uniqueRows }} · 坏行 {{ cov.invalidRows }}</p>
+            </li>
+          </ul>
+          <p v-if="selectLatestHistoricalPaidAnnualFee(selectedCase.cnipaFees)" class="annuity-sub">
+            最近历史已缴年费（不参与应缴比对）：{{ selectLatestHistoricalPaidAnnualFee(selectedCase.cnipaFees)?.feeType ?? selectLatestHistoricalPaidAnnualFee(selectedCase.cnipaFees)?.feeTypeRaw }}
+            · 实缴 {{ selectLatestHistoricalPaidAnnualFee(selectedCase.cnipaFees)?.paidAmount ?? '未知' }}
+          </p>
+          <p v-if="selectNearestPayableAnnualFee(selectedCase.cnipaFees).surcharges.length > 0" class="annuity-sub">
+            待核滞纳金（独立列示）：{{ selectNearestPayableAnnualFee(selectedCase.cnipaFees).surcharges.map(s => `${s.feeTypeRaw ?? '滞纳金'} ${s.payableAmount ?? '未知'}`).join('；') }}
+          </p>
+          <p v-if="(selectedCase.easyCaseMatches?.length ?? 0) > 1" class="annuity-alert warn">
+            检测到 {{ selectedCase.easyCaseMatches?.length }} 个候选内部案卷（R009），已阻断自动对账：
+            {{ selectedCase.easyCaseMatches?.map(m => `${m.system}:${m.caseVolume || m.easyCaseId}`).join(' / ') }}
           </p>
         </section>
 

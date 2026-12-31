@@ -28,6 +28,8 @@ export interface RateLimitBackoffInfo {
   waitMs: number
   streak: number
   currentIntervalMs: number
+  nextEligibleAt: number
+  serverEnforced: boolean
 }
 
 export interface TokenBucketSnapshot {
@@ -36,6 +38,31 @@ export interface TokenBucketSnapshot {
   successStreak: number
   tokens: number
   cooldownRemainingMs: number
+  nextEligibleAt: number
+}
+
+/**
+ * 解析 HTTP `Retry-After` 头（同时支持 delta-seconds 与 HTTP-date）。
+ * 无效、空或已过期的值返回 null。
+ */
+export function parseRetryAfterHeader(
+  raw: string | null | undefined,
+  nowMs: number = Date.now(),
+): number | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const sec = Number(trimmed)
+    if (Number.isFinite(sec) && sec > 0) return Math.ceil(sec * 1000)
+    return null
+  }
+  const dateMs = Date.parse(trimmed)
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - nowMs
+    return delta > 0 ? Math.ceil(delta) : null
+  }
+  return null
 }
 
 const DEFAULT_CONFIG: Omit<TokenBucketConfig, 'sleep' | 'now' | 'random'> = {
@@ -77,9 +104,10 @@ export async function interruptibleSleep(
 
 /**
  * AIMD 自适应令牌桶限速器：
+ * - FIFO 互斥序列化 acquire()，同一时刻绝不允许多个 waiter 并发消费同一令牌（A17）；
+ * - 服务端 Retry-After 正值作为绝对下限，绝不被本地 maxBackoffMs 截断（A16）；
+ * - 重复 cooldown 取较晚者，支持跨任务/页面恢复冷却时间戳；
  * - 平时按 `currentIntervalMs` 平滑补充令牌，严格避免突发请求；
- * - 遇到 429 / HTTP 400 空体频控时，乘性降速 + 指数退避（带随机抖动），并清空令牌桶；
- * - 连续成功后加性微调加速，逐步逼近稳态最优吞吐；
  * - 全程支持 250ms 切片中断，暂停或取消时立即响应。
  */
 export class AdaptiveTokenBucket {
@@ -95,6 +123,7 @@ export class AdaptiveTokenBucket {
   private rateLimitStreak = 0
   private successStreak = 0
   private cooldownUntil = 0
+  private acquireQueue: Promise<void> = Promise.resolve()
 
   constructor(config: Partial<TokenBucketConfig> = {}) {
     this.cfg = {
@@ -135,22 +164,44 @@ export class AdaptiveTokenBucket {
 
   async acquire(shouldStop?: () => boolean): Promise<boolean> {
     if (shouldStop?.()) return false
-    const now = this.nowFn()
-    if (this.cooldownUntil > now) {
-      const ok = await interruptibleSleep(this.cooldownUntil - now, this.sleepFn, shouldStop, this.hasCustomSleep)
-      if (!ok) return false
+    const prev = this.acquireQueue
+    let release!: () => void
+    const current = new Promise<void>(resolve => {
+      release = resolve
+    })
+    this.acquireQueue = prev.then(() => current, () => current)
+
+    await prev
+    try {
+      if (shouldStop?.()) return false
+      while (true) {
+        if (shouldStop?.()) return false
+        const now = this.nowFn()
+        if (this.cooldownUntil > now) {
+          const ok = await interruptibleSleep(
+            this.cooldownUntil - now,
+            this.sleepFn,
+            shouldStop,
+            this.hasCustomSleep,
+          )
+          if (!ok) return false
+          continue
+        }
+        this.refill()
+        if (this.tokens < 1 && this.currentIntervalMs > 0) {
+          const needed = 1 - this.tokens
+          const waitMs = Math.ceil(needed * this.currentIntervalMs)
+          const ok = await interruptibleSleep(waitMs, this.sleepFn, shouldStop, this.hasCustomSleep)
+          if (!ok) return false
+          continue
+        }
+        this.tokens = Math.max(0, this.tokens - 1)
+        this.lastRefillAt = this.nowFn()
+        return true
+      }
+    } finally {
+      release()
     }
-    this.refill()
-    if (this.tokens < 1 && this.currentIntervalMs > 0) {
-      const needed = 1 - this.tokens
-      const waitMs = Math.ceil(needed * this.currentIntervalMs)
-      const ok = await interruptibleSleep(waitMs, this.sleepFn, shouldStop, this.hasCustomSleep)
-      if (!ok) return false
-      this.refill()
-    }
-    this.tokens = Math.max(0, this.tokens - 1)
-    this.lastRefillAt = this.nowFn()
-    return true
   }
 
   onSuccess(): void {
@@ -163,33 +214,56 @@ export class AdaptiveTokenBucket {
   }
 
   onRateLimit(retryAfterMs?: number | null): RateLimitBackoffInfo {
+    const now = this.nowFn()
     this.rateLimitStreak += 1
     this.successStreak = 0
     this.tokens = 0
-    this.lastRefillAt = this.nowFn()
+    this.lastRefillAt = now
     if (this.currentIntervalMs > 0) {
       this.currentIntervalMs = Math.min(this.cfg.maxIntervalMs, Math.round(this.currentIntervalMs * 1.6))
     }
 
-    let rawWait: number
-    if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
-      rawWait = Math.min(this.cfg.maxBackoffMs, Math.round(retryAfterMs))
+    const serverFloor =
+      typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+        ? Math.ceil(retryAfterMs)
+        : 0
+
+    let waitMs: number
+    if (serverFloor > 0) {
+      // A16: 服务器明确要求的 Retry-After 是绝对下限，绝不被本地 maxBackoffMs 截断
+      const jitter = Math.round(Math.min(serverFloor, 30_000) * this.cfg.jitterRatio * this.randomFn())
+      waitMs = serverFloor + jitter
     } else if (this.cfg.backoffBaseMs <= 0) {
-      rawWait = 0
+      waitMs = 0
     } else {
-      rawWait = Math.min(
+      const rawWait = Math.min(
         this.cfg.maxBackoffMs,
         Math.round(this.cfg.backoffBaseMs * Math.pow(this.cfg.backoffFactor, this.rateLimitStreak - 1)),
       )
+      const jitter = rawWait > 0 ? Math.round(rawWait * this.cfg.jitterRatio * this.randomFn()) : 0
+      waitMs = Math.min(this.cfg.maxBackoffMs, rawWait + jitter)
     }
-    const jitter = rawWait > 0 ? Math.round(rawWait * this.cfg.jitterRatio * this.randomFn()) : 0
-    const waitMs = Math.min(this.cfg.maxBackoffMs, rawWait + jitter)
-    this.cooldownUntil = this.nowFn() + waitMs
+
+    // 重复冷却取较晚时刻，绝不提前缩短既有冷却
+    this.cooldownUntil = Math.max(this.cooldownUntil, now + waitMs)
     return {
-      waitMs,
+      waitMs: Math.max(waitMs, this.cooldownUntil - now),
       streak: this.rateLimitStreak,
       currentIntervalMs: this.currentIntervalMs,
+      nextEligibleAt: this.cooldownUntil,
+      serverEnforced: serverFloor > 0,
     }
+  }
+
+  restoreCooldownUntil(untilMs: number): void {
+    if (Number.isFinite(untilMs) && untilMs > this.cooldownUntil) {
+      this.cooldownUntil = untilMs
+      this.tokens = 0
+    }
+  }
+
+  getNextEligibleAt(): number {
+    return this.cooldownUntil
   }
 
   getSnapshot(): TokenBucketSnapshot {
@@ -200,6 +274,7 @@ export class AdaptiveTokenBucket {
       successStreak: this.successStreak,
       tokens: this.tokens,
       cooldownRemainingMs: Math.max(0, this.cooldownUntil - this.nowFn()),
+      nextEligibleAt: this.cooldownUntil,
     }
   }
 }

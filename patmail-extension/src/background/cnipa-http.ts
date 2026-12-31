@@ -84,10 +84,23 @@ async function executeBatchPayableQueryInPage(
     } catch {
       parsed = null
     }
+    const raRaw = resp.headers.get('Retry-After')
+    let retryAfterMs: number | null = null
+    if (raRaw) {
+      const trimmed = raRaw.trim()
+      if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const sec = Number(trimmed)
+        if (Number.isFinite(sec) && sec > 0) retryAfterMs = Math.ceil(sec * 1000)
+      } else {
+        const dt = Date.parse(trimmed)
+        if (Number.isFinite(dt) && dt > Date.now()) retryAfterMs = Math.ceil(dt - Date.now())
+      }
+    }
     return {
       ok: resp.ok,
       httpStatus: resp.status,
       body: parsed,
+      retryAfterMs,
       observedAt,
     }
   } catch {
@@ -151,8 +164,14 @@ async function executeCpqueryFeeDetailInPage(applicationNumber: string): Promise
         const raRaw = xhr.getResponseHeader('Retry-After')
         let retryAfterMs: number | null = null
         if (raRaw) {
-          const sec = Number(raRaw)
-          if (Number.isFinite(sec) && sec > 0) retryAfterMs = Math.round(sec * 1000)
+          const trimmed = raRaw.trim()
+          if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+            const sec = Number(trimmed)
+            if (Number.isFinite(sec) && sec > 0) retryAfterMs = Math.ceil(sec * 1000)
+          } else {
+            const dt = Date.parse(trimmed)
+            if (Number.isFinite(dt) && dt > Date.now()) retryAfterMs = Math.ceil(dt - Date.now())
+          }
         }
         resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, parsed, retryAfterMs })
       }
@@ -217,8 +236,14 @@ async function executeCpqueryBasicInfoInPage(applicationNumber: string): Promise
       const raRaw = xhr.getResponseHeader('Retry-After')
       let retryAfterMs: number | null = null
       if (raRaw) {
-        const sec = Number(raRaw)
-        if (Number.isFinite(sec) && sec > 0) retryAfterMs = Math.round(sec * 1000)
+        const trimmed = raRaw.trim()
+        if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+          const sec = Number(trimmed)
+          if (Number.isFinite(sec) && sec > 0) retryAfterMs = Math.ceil(sec * 1000)
+        } else {
+          const dt = Date.parse(trimmed)
+          if (Number.isFinite(dt) && dt > Date.now()) retryAfterMs = Math.ceil(dt - Date.now())
+        }
       }
       resolve({
         ok: xhr.status >= 200 && xhr.status < 300,
@@ -302,10 +327,23 @@ async function executeFeeReductionFilingQueryInPage(
     } catch {
       parsed = null
     }
+    const raRaw = resp.headers.get('Retry-After')
+    let retryAfterMs: number | null = null
+    if (raRaw) {
+      const trimmed = raRaw.trim()
+      if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const sec = Number(trimmed)
+        if (Number.isFinite(sec) && sec > 0) retryAfterMs = Math.ceil(sec * 1000)
+      } else {
+        const dt = Date.parse(trimmed)
+        if (Number.isFinite(dt) && dt > Date.now()) retryAfterMs = Math.ceil(dt - Date.now())
+      }
+    }
     return {
       ok: resp.ok,
       httpStatus: resp.status,
       body: parsed,
+      retryAfterMs,
       observedAt,
     }
   } catch {
