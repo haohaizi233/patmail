@@ -1,0 +1,451 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { beforeAll, describe, expect, it } from 'vitest'
+import { buildKnowledgeOceanSnapshot } from '../../../scripts/architecture/knowledge-ocean/ocean-graph-builder.mjs'
+import { sha256HexPure, canonicalJson } from '../../../scripts/architecture/knowledge-ocean/ocean-rules.mjs'
+import {
+  buildProjection,
+  computeProjectionDigest,
+  deriveHighlight,
+  expandOutOfBudgetPath,
+} from '../../../scripts/architecture/knowledge-ocean/layout/ocean-projection.mjs'
+import { computeLayout } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-core.mjs'
+import { validateLayoutBundle } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-check.mjs'
+import { publishValidatedLayoutBundle, readLayoutBundle } from '../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-io.mjs'
+import type { OceanEvidence, OceanGraph } from '../../../scripts/architecture/knowledge-ocean/ocean-schema.mjs'
+
+const extRoot = resolve(import.meta.dirname, '../../..')
+const repoRoot = resolve(extRoot, '..')
+const snapshotDir = resolve(repoRoot, 'artifacts/knowledge-ocean/phase14-1/input-a')
+
+type SnapshotLike = {
+  manifest: { contentDigest: string; sourceCommit: string }
+  graph: OceanGraph
+  evidence: OceanEvidence[]
+  diagnostics: unknown[]
+}
+
+let cachedSnap: SnapshotLike | null = null
+
+async function getRealSnapshot(): Promise<SnapshotLike> {
+  if (cachedSnap) return cachedSnap
+  if (existsSync(resolve(snapshotDir, 'manifest.json'))) {
+    cachedSnap = {
+      manifest: JSON.parse(readFileSync(resolve(snapshotDir, 'manifest.json'), 'utf8')) as {
+        contentDigest: string
+        sourceCommit: string
+      },
+      graph: JSON.parse(readFileSync(resolve(snapshotDir, 'graph.json'), 'utf8')) as OceanGraph,
+      evidence: JSON.parse(readFileSync(resolve(snapshotDir, 'evidence.json'), 'utf8')) as OceanEvidence[],
+      diagnostics: JSON.parse(readFileSync(resolve(snapshotDir, 'diagnostics.json'), 'utf8')) as unknown[],
+    }
+    return cachedSnap
+  }
+  const built = await buildKnowledgeOceanSnapshot({ repoRoot, extensionRoot: extRoot })
+  cachedSnap = {
+    manifest: { contentDigest: built.manifest.contentDigest, sourceCommit: built.manifest.sourceCommit },
+    graph: built.graph,
+    evidence: built.evidence,
+    diagnostics: built.diagnostics,
+  }
+  return cachedSnap
+}
+
+function makeSharedAssetSnapshot(workflowCount: number): SnapshotLike {
+  const evidence: OceanEvidence[] = [
+    {
+      id: 'ev:142000000001',
+      sourceKind: 'synthetic-phase14-2',
+      repoRelativePath: 'patmail-extension/src/shared/core.ts',
+      symbol: 'core',
+      lineStart: 1,
+      lineEnd: 1,
+      extractor: 'phase14-2-test',
+    },
+    {
+      id: 'ev:142000000002',
+      sourceKind: 'synthetic-phase14-2',
+      repoRelativePath: 'patmail-extension/src/shared/cond.ts',
+      symbol: 'cond',
+      lineStart: 10,
+      lineEnd: 12,
+      extractor: 'phase14-2-test',
+    },
+  ]
+  const nodes: OceanGraph['nodes'] = [
+    {
+      id: 'module:src/shared/hub.ts',
+      kind: 'module',
+      label: 'hub.ts',
+      provenance: 'synthetic',
+      evidenceIds: [evidence[0].id],
+    },
+    {
+      id: 'external:shared-lib',
+      kind: 'externalPackage',
+      label: 'shared-lib',
+      provenance: 'synthetic',
+      evidenceIds: [evidence[0].id],
+    },
+  ]
+  const edges: OceanGraph['edges'] = [
+    {
+      id: 'edge:imports:module:src/shared/hub.ts->external:shared-lib',
+      from: 'module:src/shared/hub.ts',
+      to: 'external:shared-lib',
+      kind: 'imports',
+      basis: 'synthetic',
+      resolution: 'confirmed',
+      evidenceIds: [evidence[0].id],
+    },
+  ]
+
+  for (let i = 0; i < workflowCount; i += 1) {
+    const wfId = `wf-${String(i).padStart(2, '0')}`
+    const wfNodeId = `workflow:${wfId}`
+    const entryMod = `module:src/wf/${wfId}.ts`
+    const isConditional = i % 2 === 1
+    nodes.push(
+      {
+        id: wfNodeId,
+        kind: 'workflow',
+        label: `工作流 ${wfId}`,
+        provenance: 'synthetic',
+        workflowId: wfId,
+        categoryId: `cat-${i % 3}`,
+        evidenceIds: [evidence[0].id],
+      },
+      {
+        id: entryMod,
+        kind: 'module',
+        label: `${wfId}.ts`,
+        provenance: 'synthetic',
+        evidenceIds: [evidence[0].id],
+      },
+    )
+    edges.push(
+      {
+        id: `edge:loads:${wfNodeId}->${entryMod}`,
+        from: wfNodeId,
+        to: entryMod,
+        kind: 'loads',
+        basis: 'synthetic',
+        resolution: isConditional ? 'conditional' : 'confirmed',
+        evidenceIds: [isConditional ? evidence[1].id : evidence[0].id],
+      },
+      {
+        id: `edge:imports:${entryMod}->module:src/shared/hub.ts`,
+        from: entryMod,
+        to: 'module:src/shared/hub.ts',
+        kind: 'imports',
+        basis: 'synthetic',
+        resolution: 'confirmed',
+        evidenceIds: [evidence[0].id],
+      },
+    )
+  }
+
+  return {
+    manifest: { contentDigest: 'a'.repeat(64), sourceCommit: 'synthetic-14-2' },
+    graph: { nodes, edges },
+    evidence,
+    diagnostics: [],
+  }
+}
+
+function makeCandidateOobSnapshot(): SnapshotLike {
+  const ev: OceanEvidence = {
+    id: 'ev:142000000099',
+    sourceKind: 'synthetic-oob',
+    repoRelativePath: 'patmail-extension/src/oob.ts',
+    symbol: 'oob',
+    lineStart: 5,
+    lineEnd: 5,
+    extractor: 'phase14-2-test',
+  }
+  return {
+    manifest: { contentDigest: 'c'.repeat(64), sourceCommit: 'synthetic-oob' },
+    graph: {
+      nodes: [
+        { id: 'workflow:alpha', kind: 'workflow', label: 'Alpha', provenance: 'synthetic', workflowId: 'alpha', categoryId: 'cat-a', evidenceIds: [ev.id] },
+        { id: 'module:src/a1.ts', kind: 'module', label: 'a1.ts', provenance: 'synthetic', evidenceIds: [ev.id] },
+        { id: 'external:cand-only', kind: 'externalPackage', label: 'cand-only', provenance: 'synthetic', evidenceIds: [ev.id] },
+        { id: 'external:unres-only', kind: 'externalPackage', label: 'unres-only', provenance: 'synthetic', evidenceIds: [ev.id] },
+      ],
+      edges: [
+        { id: 'edge:loads:wf->a1', from: 'workflow:alpha', to: 'module:src/a1.ts', kind: 'loads', basis: 'synthetic', resolution: 'confirmed', evidenceIds: [ev.id] },
+        { id: 'edge:imports:a1->cand', from: 'module:src/a1.ts', to: 'external:cand-only', kind: 'imports', basis: 'synthetic', resolution: 'candidate', evidenceIds: [ev.id] },
+        { id: 'edge:imports:a1->unres', from: 'module:src/a1.ts', to: 'external:unres-only', kind: 'imports', basis: 'synthetic', resolution: 'unresolved', evidenceIds: [ev.id] },
+      ],
+    },
+    evidence: [ev],
+    diagnostics: [],
+  }
+}
+
+function recomputeAllPublicDigests(bundle: Record<string, any>) {
+  const projection = bundle.projection
+  projection.projectionDigest = computeProjectionDigest(projection)
+  bundle.manifest.projectionDigest = projection.projectionDigest
+  const geometryPayload = {
+    seed: bundle.manifest.seed,
+    view: bundle.manifest.view,
+    coordinateFrame: bundle.manifest.coordinateFrame,
+    clusters: bundle.layout.clusters,
+    anchors: bundle.layout.anchors,
+    placements: bundle.layout.placements,
+  }
+  bundle.manifest.geometryDigest = sha256HexPure(canonicalJson(geometryPayload))
+  const layoutPayload = {
+    algorithmVersion: bundle.manifest.algorithmVersion,
+    sourceCommit: bundle.manifest.sourceCommit,
+    projectionDigest: bundle.manifest.projectionDigest,
+    geometryDigest: bundle.manifest.geometryDigest,
+    placements: bundle.layout.placements,
+    anchors: bundle.layout.anchors,
+    clusters: bundle.layout.clusters,
+    cameraPilot: bundle.layout.cameraPilot,
+    qualityMetrics: bundle.layout.qualityMetrics,
+    counts: bundle.manifest.counts,
+    relaxationIterations: bundle.manifest.relaxationIterations,
+  }
+  bundle.manifest.layoutDigest = sha256HexPure(canonicalJson(layoutPayload))
+  return bundle
+}
+
+describe('Phase 14.2 A1/A2/A3 — Red-first Contract, Owner-Proof, Integrity & Atomic Publish Suite', () => {
+  beforeAll(async () => {
+    await getRealSnapshot()
+  }, 120_000)
+
+  it('A1.1: preserves per-owner proofRef and exact owner grade across maxAlternatives=1/4/50 for 2/5/50 workflows', () => {
+    for (const wfCount of [2, 5, 50]) {
+      const snap = makeSharedAssetSnapshot(wfCount)
+      for (const cap of [1, 4, 50]) {
+        const proj = buildProjection(snap, { view: 'business', depth: 5, visitLimit: 300, maxAlternatives: cap }) as Record<string, any>
+        expect(proj.proofStore && typeof proj.proofStore === 'object').toBe(true)
+
+        const sharedLink = proj.displayLinks.find((l: Record<string, any>) => l.target === 'external:shared-lib')
+        expect(sharedLink).toBeDefined()
+        expect(sharedLink.ownerIndex && typeof sharedLink.ownerIndex === 'object').toBe(true)
+        expect(Object.keys(sharedLink.ownerIndex).length).toBe(wfCount)
+
+        for (let i = 0; i < wfCount; i += 1) {
+          const wfId = `workflow:wf-${String(i).padStart(2, '0')}`
+          const expectedGrade = i % 2 === 1 ? 'conditional' : 'confirmed'
+          const ownerEntry = sharedLink.ownerIndex[wfId]
+          expect(ownerEntry, `missing ownerIndex for ${wfId} at cap=${cap}`).toBeDefined()
+          expect(ownerEntry.grade).toBe(expectedGrade)
+          expect(proj.proofStore[ownerEntry.proofRef]).toBeDefined()
+          expect(proj.proofStore[ownerEntry.proofRef].workflowId).toBeDefined()
+
+          const hl = deriveHighlight(proj as any, { heldWorkflowId: wfId }) as Record<string, any>
+          const hlLink = hl.highlightedLinks.find((l: Record<string, any>) => l.id === sharedLink.id)
+          expect(hlLink, `missing highlighted link for ${wfId} at cap=${cap}`).toBeDefined()
+          expect(hlLink.ownerGrade).toBe(expectedGrade)
+          expect(hlLink.proofRef).toBe(ownerEntry.proofRef)
+        }
+      }
+    }
+  })
+
+  it('A1.2: real engineering view has complete per-owner proofs at maxAlternatives=1/4/50', async () => {
+    const snap = await getRealSnapshot()
+    const baseProj = buildProjection(snap, { view: 'engineering', depth: 5, visitLimit: 300, maxAlternatives: 50 }) as Record<string, any>
+    let expectedPairs = 0
+    for (const link of baseProj.displayLinks) {
+      expectedPairs += (link.workflowIds ?? []).length
+    }
+    expect(expectedPairs).toBeGreaterThan(0)
+
+    for (const cap of [1, 4, 50]) {
+      const proj = buildProjection(snap, { view: 'engineering', depth: 5, visitLimit: 300, maxAlternatives: cap }) as Record<string, any>
+      let coveredPairs = 0
+      for (const link of proj.displayLinks) {
+        for (const wfId of link.workflowIds ?? []) {
+          const entry = link.ownerIndex?.[wfId]
+          if (entry && entry.proofRef && proj.proofStore?.[entry.proofRef]) {
+            coveredPairs += 1
+          }
+        }
+      }
+      expect(coveredPairs, `cap=${cap} missing owner proofs`).toBe(expectedPairs)
+    }
+  })
+
+  it('A1.3: expandOutOfBudgetPath defaults to credibleOnly=true and excludes candidate/unresolved paths', () => {
+    const snap = makeCandidateOobSnapshot()
+    const candDefault = expandOutOfBudgetPath(snap, 'workflow:alpha', 'external:cand-only')
+    expect(candDefault.found).toBe(false)
+    const unresDefault = expandOutOfBudgetPath(snap, 'workflow:alpha', 'external:unres-only')
+    expect(unresDefault.found).toBe(false)
+
+    const candOptIn = expandOutOfBudgetPath(snap, 'workflow:alpha', 'external:cand-only', { credibleOnly: false })
+    expect(candOptIn.found).toBe(true)
+    expect(candOptIn.resolution).toBe('candidate')
+  })
+
+  it('A2.1: rejects all 8 deep.mjs tampering bypasses including recomputed hashes and fake ownership', async () => {
+    const snap = await getRealSnapshot()
+    const proj = buildProjection(snap, { view: 'business', depth: 5, visitLimit: 300, maxAlternatives: 4 })
+    const validBundle = computeLayout(proj, { view: 'business', seed: 'patmail-v1', mode: 'canonical' })
+    expect(validateLayoutBundle(validBundle, snap).ok).toBe(true)
+    expect(validBundle.manifest.schemaVersion).toBe(2)
+
+    // 1. Tamper visible node label
+    const b1 = structuredClone(validBundle) as Record<string, any>
+    b1.projection.visibleNodes[0].label = 'TAMPERED_LABEL'
+    expect(validateLayoutBundle(b1 as any, snap).ok).toBe(false)
+
+    // 2. Tamper evidence locator
+    const b2 = structuredClone(validBundle) as Record<string, any>
+    const firstEvKey = Object.keys(b2.projection.evidenceRefs)[0]
+    b2.projection.evidenceRefs[firstEvKey].lineStart = 999999
+    expect(validateLayoutBundle(b2 as any, snap).ok).toBe(false)
+
+    // 3. Tamper assetIndex / delete assetIndex
+    const b3a = structuredClone(validBundle) as Record<string, any>
+    const firstAssetKey = Object.keys(b3a.projection.assetIndex)[0]
+    b3a.projection.assetIndex[firstAssetKey].reverseWorkflowIds.push('workflow:fake-owner')
+    expect(validateLayoutBundle(b3a as any, snap).ok).toBe(false)
+    const b3b = structuredClone(validBundle) as Record<string, any>
+    delete b3b.projection.assetIndex
+    expect(validateLayoutBundle(b3b as any, snap).ok).toBe(false)
+
+    // 4. Tamper outOfBudgetPaths
+    const b4 = structuredClone(validBundle) as Record<string, any>
+    b4.projection.outOfBudgetPaths['workflow:fake|external:fake'] = {
+      workflowId: 'workflow:fake',
+      targetAssetId: 'external:fake',
+      sourceEdgeIds: ['edge:fake'],
+      evidenceIds: [],
+      resolution: 'confirmed',
+      hiddenNodeCount: 1,
+    }
+    expect(validateLayoutBundle(b4 as any, snap).ok).toBe(false)
+
+    // 5. Delete stats
+    const b5 = structuredClone(validBundle) as Record<string, any>
+    delete b5.projection.stats
+    expect(validateLayoutBundle(b5 as any, snap).ok).toBe(false)
+
+    // 6. Delete clusters & recompute hashes
+    const b6 = structuredClone(validBundle) as Record<string, any>
+    b6.layout.clusters = []
+    recomputeAllPublicDigests(b6)
+    expect(validateLayoutBundle(b6 as any, snap).ok).toBe(false)
+
+    // 7. Inject fake owner into Hague link & recompute ALL public hashes
+    const b7 = structuredClone(validBundle) as Record<string, any>
+    const hagueLink = b7.projection.displayLinks.find((l: Record<string, any>) =>
+      (l.workflowIds ?? []).includes('workflow:hague'),
+    )
+    expect(hagueLink).toBeDefined()
+    const fakeWf = b7.projection.visibleNodes.find(
+      (n: Record<string, any>) => n.kind === 'workflow' && !(hagueLink.workflowIds ?? []).includes(n.id),
+    )
+    expect(fakeWf).toBeDefined()
+    hagueLink.workflowIds = [...hagueLink.workflowIds, fakeWf.id].sort()
+    if (hagueLink.ownerIndex) {
+      const sampleEntry = Object.values(hagueLink.ownerIndex)[0]
+      hagueLink.ownerIndex[fakeWf.id] = structuredClone(sampleEntry)
+    }
+    recomputeAllPublicDigests(b7)
+    expect(validateLayoutBundle(b7 as any, snap).ok).toBe(false)
+
+    // 8. Tamper conditional proof to confirmed & recompute ALL public hashes
+    const b8 = structuredClone(validBundle) as Record<string, any>
+    const condLink = b8.projection.displayLinks.find((l: Record<string, any>) => l.resolution === 'conditional')
+    expect(condLink).toBeDefined()
+    condLink.resolution = 'confirmed'
+    if (condLink.proofs?.[0]) condLink.proofs[0].resolution = 'confirmed'
+    recomputeAllPublicDigests(b8)
+    expect(validateLayoutBundle(b8 as any, snap).ok).toBe(false)
+  })
+
+  it('A2.2: rejects legacy schemaVersion 1 explicitly and falls back safely on invalid previous bundle', async () => {
+    const snap = await getRealSnapshot()
+    const proj = buildProjection(snap, { view: 'business', depth: 5, visitLimit: 300, maxAlternatives: 4 })
+    const validBundle = computeLayout(proj, { view: 'business', seed: 'patmail-v1', mode: 'canonical' })
+
+    const legacy = structuredClone(validBundle) as Record<string, any>
+    legacy.manifest.schemaVersion = 1
+    const legacyCheck = validateLayoutBundle(legacy as any)
+    expect(legacyCheck.ok).toBe(false)
+    expect(legacyCheck.errors.some(e => e.code === 'LEGACY_SCHEMA_VERSION_UNSUPPORTED')).toBe(true)
+
+    const incFallback = computeLayout(
+      proj,
+      { view: 'business', seed: 'patmail-v1', mode: 'incremental' },
+      legacy as any,
+    )
+    expect(incFallback.manifest.fallbackApplied).toBe(true)
+    expect(incFallback.manifest.mode).toBe('canonical')
+    expect(validateLayoutBundle(incFallback, snap).ok).toBe(true)
+  })
+
+  it('A3.1: publishes immutable generations atomically with current.json pointer and survives swap failures', async () => {
+    const snap = await getRealSnapshot()
+    const proj = buildProjection(snap, { view: 'business', depth: 5, visitLimit: 300, maxAlternatives: 4 })
+    const bundleV1 = computeLayout(proj, { view: 'business', seed: 'patmail-v1', mode: 'canonical' })
+    const bundleV2 = computeLayout(proj, { view: 'business', seed: 'patmail-v2', mode: 'canonical' })
+
+    const tmp = mkdtempSync(join(tmpdir(), 'ocean-a3-atomic-'))
+    try {
+      // First publish failure leaves no corrupt current.json
+      expect(() =>
+        publishValidatedLayoutBundle(bundleV1, tmp, {
+          _faultHooks: {
+            onSwapPointer: () => {
+              const err = new Error('Simulated EBUSY on initial swap') as NodeJS.ErrnoException
+              err.code = 'EBUSY'
+              throw err
+            },
+          },
+        } as any),
+      ).toThrow()
+      expect(existsSync(join(tmp, 'current.json'))).toBe(false)
+
+      // Clean publish of V1
+      const p1 = publishValidatedLayoutBundle(bundleV1, tmp)
+      expect(p1.ok).toBe(true)
+      expect(existsSync(join(tmp, 'current.json'))).toBe(true)
+      const pointerV1 = JSON.parse(readFileSync(join(tmp, 'current.json'), 'utf8'))
+      expect(pointerV1.generationDir).toMatch(/^gens\//)
+
+      // Interrupted / EBUSY publish of V2 preserves valid V1 pointer and bundle
+      expect(() =>
+        publishValidatedLayoutBundle(bundleV2, tmp, {
+          _faultHooks: {
+            onSwapPointer: () => {
+              const err = new Error('Simulated crash before pointer swap') as NodeJS.ErrnoException
+              err.code = 'EBUSY'
+              throw err
+            },
+          },
+        } as any),
+      ).toThrow()
+      const readAfterFail = readLayoutBundle(tmp)
+      expect(readAfterFail.manifest.layoutDigest).toBe(bundleV1.manifest.layoutDigest)
+      expect(validateLayoutBundle(readAfterFail, snap).ok).toBe(true)
+
+      // Clean publish of V2 advances pointer cleanly and preserves V1 generation
+      const p2 = publishValidatedLayoutBundle(bundleV2, tmp)
+      expect(p2.ok).toBe(true)
+      const readV2 = readLayoutBundle(tmp)
+      expect(readV2.manifest.layoutDigest).toBe(bundleV2.manifest.layoutDigest)
+      expect(validateLayoutBundle(readV2, snap).ok).toBe(true)
+      expect(existsSync(join(tmp, pointerV1.generationDir, 'layout-manifest.json'))).toBe(true)
+
+      // Reject overlapping input/output directory
+      const overlapDir = join(tmp, 'overlap')
+      mkdirSync(overlapDir, { recursive: true })
+      writeFileSync(join(overlapDir, 'manifest.json'), '{}', 'utf8')
+      const overlapRes = publishValidatedLayoutBundle(bundleV1, overlapDir, { snapshotDir: tmp })
+      expect(overlapRes.ok).toBe(false)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+})
