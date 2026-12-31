@@ -22,7 +22,19 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       working-directory: ${{ inputs.working-directory }}
-      run: timeout 180 npx playwright install-deps chromium || timeout 180 npx playwright install-deps chromium
+      run: |
+        APT_SUDO=""
+        if command -v sudo >/dev/null 2>&1; then APT_SUDO="sudo"; fi
+        $APT_SUDO sh -c 'echo "DPkg::Lock::Timeout \"90\";" > /etc/apt/apt.conf.d/99-dpkg-lock-timeout' || true
+        for attempt in 1 2 3; do
+          if timeout 240 npx playwright install-deps chromium; then
+            exit 0
+          fi
+          echo "playwright install-deps attempt ${attempt} failed; retrying in 10s..."
+          $APT_SUDO dpkg --configure -a || true
+          sleep 10
+        done
+        exit 1
     - name: 安装 Chromium（缓存未命中时）
       if: steps.playwright-cache.outputs.cache-hit != 'true'
       shell: bash
