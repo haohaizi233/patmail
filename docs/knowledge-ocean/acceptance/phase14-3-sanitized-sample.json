@@ -1,0 +1,56 @@
+{
+  "schema": "patmail.knowledge-ocean.replay-sample.v1",
+  "workflowId": "hague",
+  "runStatus": "success",
+  "extensionVersion": "2.14.3",
+  "buildId": "build-143",
+  "mappedCount": 3,
+  "unmappedCount": 2,
+  "steps": [
+    {
+      "eventType": "workflow.started",
+      "phaseKind": "workflow_start",
+      "outcomeStatus": "started",
+      "mapping": "direct",
+      "mappedNodeId": "workflow:hague",
+      "mappingBasis": "workflow_id",
+      "unmappedReason": null
+    },
+    {
+      "eventType": "step.started",
+      "phaseKind": "step_start",
+      "outcomeStatus": "started",
+      "mapping": "unmapped",
+      "mappedNodeId": null,
+      "mappingBasis": "none",
+      "unmappedReason": "not_in_workflow_subgraph"
+    },
+    {
+      "eventType": "api.request.completed",
+      "phaseKind": "receipt_received",
+      "outcomeStatus": "success",
+      "mapping": "direct",
+      "mappedNodeId": "http:wipo-ehague:GET:/HagueEFilingWeb/protected/portfolioManager.xhtml",
+      "mappingBasis": "http_operation_signature",
+      "unmappedReason": null
+    },
+    {
+      "eventType": "step.completed",
+      "phaseKind": "step_completed",
+      "outcomeStatus": "success",
+      "mapping": "unmapped",
+      "mappedNodeId": null,
+      "mappingBasis": "none",
+      "unmappedReason": "not_in_workflow_subgraph"
+    },
+    {
+      "eventType": "workflow.completed",
+      "phaseKind": "workflow_end",
+      "outcomeStatus": "success",
+      "mapping": "direct",
+      "mappedNodeId": "workflow:hague",
+      "mappingBasis": "workflow_id",
+      "unmappedReason": null
+    }
+  ]
+}
