@@ -112,6 +112,7 @@ function createAssetGeometry(kind: string): BufferGeometry {
 
 export class KnowledgeOceanExplorerEngine {
   private readonly resources = new OceanResourceManager()
+  private readonly beamResources = new OceanResourceManager()
   private readonly stateMachine = new OceanRendererStateMachine(2)
   private readonly adaptive = new OceanAdaptiveQuality('balanced')
   private readonly raycaster = new Raycaster()
@@ -391,7 +392,7 @@ export class KnowledgeOceanExplorerEngine {
       triangles: info?.triangles ?? 0,
       fps: sch.fps,
       p95FrameMs: sch.p95FrameMs,
-      trackedResources: this.resources.count,
+      trackedResources: this.resources.count + this.beamResources.count,
       renderedFrames: sch.renderedFrames,
       rafCallbacks: sch.rafCallbacks,
     }
@@ -410,6 +411,7 @@ export class KnowledgeOceanExplorerEngine {
       this.boundContextRestored = null
     }
     this.clearDynamicGroups()
+    this.beamResources.disposeAll()
     this.resources.disposeAll()
     if (this.renderer) {
       this.renderer.dispose()
@@ -559,6 +561,7 @@ export class KnowledgeOceanExplorerEngine {
   private rebuildBeams(): void {
     if (!this.domainView || !this.beamGroup) return
     this.clearGroup(this.beamGroup)
+    this.beamResources.disposeAll()
     this.pulsePoints = null
     this.pulsePositions = null
     this.pulseCurves = []
@@ -567,14 +570,14 @@ export class KnowledgeOceanExplorerEngine {
     const isFocused = Boolean(this.highlight && this.highlight.mode !== 'idle')
     const displayLinks = isFocused ? active : this.domainView.projection.displayLinks.slice(0, 40)
 
-    const confirmMat = this.resources.track(
+    const confirmMat = this.beamResources.track(
       new LineBasicMaterial({
         color: isFocused ? 0x38bdf8 : 0x3b82f6,
         transparent: true,
         opacity: isFocused ? 0.88 : 0.14,
       }),
     )
-    const condMat = this.resources.track(
+    const condMat = this.beamResources.track(
       new LineDashedMaterial({
         color: 0xf59e0b,
         dashSize: 0.32,
@@ -583,7 +586,7 @@ export class KnowledgeOceanExplorerEngine {
         opacity: isFocused ? 0.95 : 0.22,
       }),
     )
-    const metricMat = this.resources.track(
+    const metricMat = this.beamResources.track(
       new LineDashedMaterial({
         color: 0xfbbf24,
         dashSize: 0.14,
@@ -602,7 +605,7 @@ export class KnowledgeOceanExplorerEngine {
       mid.y += Math.min(2.6, Math.max(0.45, dist * 0.16))
       const curve = new QuadraticBezierCurve3(src, mid, dst)
       const pts = curve.getPoints(20)
-      const geo = this.resources.track(new BufferGeometry().setFromPoints(pts))
+      const geo = this.beamResources.track(new BufferGeometry().setFromPoints(pts))
 
       const isCond = 'isConditional' in item ? item.isConditional : item.resolution === 'conditional'
       const isMeas = 'isMeasurement' in item ? item.isMeasurement : item.relation === 'measurement'
@@ -622,7 +625,7 @@ export class KnowledgeOceanExplorerEngine {
 
     // Optional unverified links (only when user explicitly enables layer, zero pulse particles)
     if (this.includeUnverified) {
-      const unvMat = this.resources.track(
+      const unvMat = this.beamResources.track(
         new LineDashedMaterial({
           color: 0xe879f9,
           dashSize: 0.22,
@@ -635,7 +638,7 @@ export class KnowledgeOceanExplorerEngine {
         const src = this.nodeToPickTarget.get(u.source)?.position
         const dst = this.nodeToPickTarget.get(u.target)?.position
         if (!src || !dst) continue
-        const geo = this.resources.track(new BufferGeometry().setFromPoints([src, dst]))
+        const geo = this.beamResources.track(new BufferGeometry().setFromPoints([src, dst]))
         const line = new Line(geo, unvMat)
         line.computeLineDistances()
         this.beamGroup.add(line)
@@ -644,11 +647,11 @@ export class KnowledgeOceanExplorerEngine {
 
     if (this.pulseCurves.length > 0 && !this.reducedMotion && this.getEffectiveNonStaticQuality() !== 'eco') {
       this.pulsePositions = new Float32Array(this.pulseCurves.length * 3)
-      const pGeo = this.resources.track(new BufferGeometry())
+      const pGeo = this.beamResources.track(new BufferGeometry())
       const attr = new Float32BufferAttribute(this.pulsePositions, 3)
       attr.setUsage(DynamicDrawUsage)
       pGeo.setAttribute('position', attr)
-      const pMat = this.resources.track(
+      const pMat = this.beamResources.track(
         new PointsMaterial({
           color: 0xe0f2fe,
           size: 0.26,

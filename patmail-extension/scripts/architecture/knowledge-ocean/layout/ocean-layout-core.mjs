@@ -17,20 +17,9 @@ import {
   computeLayoutDigestPayload,
   validateBundleStructure,
 } from '../../../../src/knowledge-ocean/ocean-bundle-validator.mjs'
+import { LAYOUT_CAMERA_PILOT, projectWorldToScreen } from '../../../../src/knowledge-ocean/ocean-camera-math.mjs'
 
-export const LAYOUT_CAMERA_PILOT = Object.freeze({
-  fovDeg: 42,
-  position: Object.freeze([0, 4.4, 14.5]),
-  lookAt: Object.freeze([0, 1.35, -8.0]),
-  near: 0.2,
-  far: 160,
-  oceanSurfaceY: -1.35,
-  // Identity-scale transform into OceanCameraRig world space (layout coords are directly compatible).
-  sceneTransform: Object.freeze({
-    translate: Object.freeze([0, 0, 0]),
-    scale: 1,
-  }),
-})
+export { LAYOUT_CAMERA_PILOT, projectWorldToScreen }
 
 const COORD_PRECISION = 1000
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5))
@@ -64,50 +53,6 @@ export function quantizeCoord(value) {
 
 function quantizeVec3(vec) {
   return [quantizeCoord(vec[0]), quantizeCoord(vec[1]), quantizeCoord(vec[2])]
-}
-
-function sub3(a, b) {
-  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-function cross3(a, b) {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-function dot3(a, b) {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-function norm3(a) {
-  const len = Math.hypot(a[0], a[1], a[2])
-  return len > 1e-9 ? [a[0] / len, a[1] / len, a[2] / len] : [0, 0, -1]
-}
-
-function makeCameraBasis(camera = LAYOUT_CAMERA_PILOT) {
-  const pos = camera.position
-  const forward = norm3(sub3(camera.lookAt, pos))
-  const right = norm3(cross3(forward, [0, 1, 0]))
-  const up = cross3(right, forward)
-  const tanHalfFov = Math.tan(((camera.fovDeg * Math.PI) / 180) * 0.5)
-  return { pos, forward, right, up, tanHalfFov, near: camera.near, far: camera.far }
-}
-
-export function projectWorldToScreen(point, width, height, camera = LAYOUT_CAMERA_PILOT) {
-  const basis = makeCameraBasis(camera)
-  const rel = sub3(point, basis.pos)
-  const camZ = dot3(rel, basis.forward)
-  const camX = dot3(rel, basis.right)
-  const camY = dot3(rel, basis.up)
-  const aspect = height > 0 ? width / height : 16 / 9
-  if (camZ <= basis.near || camZ >= basis.far) {
-    return { x: 0, y: 0, depth: camZ, inFrustum: false }
-  }
-  const ndcX = camX / (camZ * basis.tanHalfFov * aspect)
-  const ndcY = camY / (camZ * basis.tanHalfFov)
-  const inFrustum = ndcX >= -1 && ndcX <= 1 && ndcY >= -1 && ndcY <= 1
-  return {
-    x: (ndcX * 0.5 + 0.5) * width,
-    y: (-ndcY * 0.5 + 0.5) * height,
-    depth: camZ,
-    inFrustum,
-  }
 }
 
 function nodeRadiusAndPriority(node) {

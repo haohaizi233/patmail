@@ -5,7 +5,7 @@
 // Zero wall-clock timestamps inside dist/ artifacts for reproducible builds.
 
 import { execSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
 import { join, resolve } from 'node:path'
 import { EXTENSION_ROOT, REPO_ROOT } from '../shared/paths.mjs'
@@ -127,11 +127,13 @@ for (const cfg of VIEW_CONFIGS) {
   }
 
   // Copy only the immutable current generation + current.json into dist/assets/knowledge-ocean/<view>/
+  // Use compact JSON (indent=0) so dist files stay smaller and within verify-dist's 8 MB scan cap.
   rmSync(viewOutDir, { recursive: true, force: true })
   const destGenDir = join(viewOutDir, 'gens', publishResult.contentId)
   mkdirSync(destGenDir, { recursive: true })
   for (const relFile of ['layout-manifest.json', 'projection.json', 'layout.json']) {
-    cpSync(join(publishResult.generationDir, relFile), join(destGenDir, relFile))
+    const parsed = JSON.parse(readFileSync(join(publishResult.generationDir, relFile), 'utf8'))
+    writeFileSync(join(destGenDir, relFile), canonicalJson(parsed, 0), 'utf8')
   }
   writeFileSync(join(viewOutDir, 'current.json'), canonicalJson(publishResult.pointer, 2), 'utf8')
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
 import { createOceanBundleLoader, type OceanViewMode } from '../../../knowledge-ocean/ocean-bundle-loader'
 import {
   createOceanDomainView,
@@ -25,6 +25,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   back: []
 }>()
+
+const activeRoute = inject<Ref<string>>('activeRoute', ref('/workflow'))
 
 const loader = createOceanBundleLoader()
 const viewMode = ref<OceanViewMode>('business')
@@ -355,7 +357,12 @@ function onStagePointerMove(ev: PointerEvent): void {
 function onStagePointerUp(ev: PointerEvent): void {
   if (!controller) return
   clearHoldTimer()
-  if (!pointerDownInfo || pointerDownInfo.pointerId !== ev.pointerId) return
+  if (!pointerDownInfo || pointerDownInfo.pointerId !== ev.pointerId) {
+    if (controller.getState().heldWorkflowId) {
+      controller.releaseHold(ev.pointerId)
+    }
+    return
+  }
   const info = pointerDownInfo
   const dist = pointerMoved
   pointerDownInfo = null
@@ -462,9 +469,15 @@ function onFallbackCameraDelta(patch: Partial<OceanCameraState>): void {
   controller?.setCamera(patch)
 }
 
-watch(() => props.active, isActive => {
-  if (isActive) engine?.resume()
-  else engine?.pause()
+watch(() => [props.active, activeRoute.value], ([isActive, route]) => {
+  if (isActive && route === '/workflow') {
+    engine?.resume()
+  } else {
+    clearHoldTimer()
+    pointerDownInfo = null
+    controller?.cancelTransient('route-hidden')
+    engine?.pause()
+  }
 })
 
 watch(searchMatchIds, ids => {

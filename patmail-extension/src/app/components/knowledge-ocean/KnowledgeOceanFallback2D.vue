@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { projectWorldToScreen } from '../../../../scripts/architecture/knowledge-ocean/layout/ocean-layout-core.mjs'
+import { projectWorldToScreen } from '../../../knowledge-ocean/ocean-camera-math.mjs'
 import type { OceanDomainView, OceanHighlightState } from '../../../knowledge-ocean/ocean-domain-view.mjs'
 import type { OceanCameraState } from '../../../knowledge-ocean/ocean-interaction-controller.mjs'
 import { placeScreenLabels, type LabelCandidate, type LabelPlacementResult } from './rendering/label-placer'

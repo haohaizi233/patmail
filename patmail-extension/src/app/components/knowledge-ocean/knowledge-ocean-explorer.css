@@ -377,6 +377,9 @@
 }
 
 .ko-badge-cond {
+  flex-shrink: 0;
+  align-self: flex-start;
+  white-space: nowrap;
   padding: 1px 5px;
   border-radius: 4px;
   background: rgba(245, 158, 11, 0.25);
@@ -386,6 +389,9 @@
 }
 
 .ko-badge-ok {
+  flex-shrink: 0;
+  align-self: flex-start;
+  white-space: nowrap;
   padding: 1px 5px;
   border-radius: 4px;
   background: rgba(56, 189, 248, 0.2);
@@ -395,6 +401,9 @@
 }
 
 .ko-badge-unv {
+  flex-shrink: 0;
+  align-self: flex-start;
+  white-space: nowrap;
   padding: 1px 5px;
   border-radius: 4px;
   background: rgba(217, 70, 239, 0.22);
