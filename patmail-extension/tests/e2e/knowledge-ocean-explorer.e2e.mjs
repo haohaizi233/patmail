@@ -65,8 +65,10 @@ async function main() {
 
   try {
     const appUrl = await getExtensionUrl(context)
+    const wbStart = Date.now()
     await page.goto(appUrl, { waitUntil: 'domcontentloaded' })
     await page.waitForSelector('[data-testid="workflow-ocean-explore-btn"]', { timeout: 15_000 })
+    const workbenchLoadMs = Date.now() - wbStart
     await page.waitForTimeout(300)
 
     // C07: Zero Knowledge Ocean data fetches and 0 WebGL canvas on ordinary workbench
@@ -95,12 +97,41 @@ async function main() {
     const workflowCount = await page.locator('[data-testid="ko-workflow-list"] [data-testid^="ko-wf-"]').count()
     assert.equal(workflowCount, 21, `Expected 21 workflows in explorer sidebar, got ${workflowCount}`)
 
+    // Verify built-in category chips show Chinese names (zero raw English IDs)
+    const catChipTexts = await page.locator('[data-testid^="ko-cat-"]').allInnerTexts()
+    assert.ok(catChipTexts.includes('官文同步'), `Expected Chinese chip 官文同步, got ${catChipTexts.join(', ')}`)
+    assert.ok(catChipTexts.includes('数据统计'), `Expected Chinese chip 数据统计, got ${catChipTexts.join(', ')}`)
+    assert.equal(catChipTexts.includes('customer-collaboration'), false, 'Built-in category chip must not show raw English ID')
+    assert.equal(catChipTexts.includes('data-analytics'), false, 'Built-in category chip must not show raw English ID')
+
+    // Measure pure semantic lock/release latency (without screenshot settle wait)
+    const semanticLockLatenciesMs = await page.evaluate(() => {
+      const api = window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__
+      const samples = []
+      for (let i = 0; i < 10; i += 1) {
+        const wf = i % 2 === 0 ? 'workflow:agentQuota' : 'workflow:hague'
+        const t0 = performance.now()
+        api.holdWorkflow(wf)
+        api.releaseHold()
+        samples.push(Number((performance.now() - t0).toFixed(3)))
+      }
+      return samples
+    })
+    const semanticLockP95Ms = percentile(semanticLockLatenciesMs, 0.95)
+    assert.ok(semanticLockP95Ms <= 100, `Semantic lock P95 (${semanticLockP95Ms}ms) exceeded 100ms budget`)
+
     // Run dual-viewport captures & semantic assertions
     const viewports = [
       { name: '1366x768', width: 1366, height: 768 },
       { name: '1920x1080', width: 1920, height: 1080 },
     ]
-    const perfStats = { coldEnterMs, lockLatenciesMs: [], rendererStates: {} }
+    const perfStats = {
+      workbenchLoadMs,
+      coldEnterMs,
+      semanticLockLatenciesMs,
+      visualSettleLatenciesMs: [],
+      rendererStates: {},
+    }
 
     for (const vp of viewports) {
       await page.setViewportSize({ width: vp.width, height: vp.height })
@@ -118,7 +149,7 @@ async function main() {
       const tLock0 = performance.now()
       await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.holdWorkflow('workflow:agentQuota'))
       await page.waitForTimeout(260)
-      perfStats.lockLatenciesMs.push(performance.now() - tLock0)
+      perfStats.visualSettleLatenciesMs.push(performance.now() - tLock0)
       const aqState = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
       assert.equal(aqState.heldWorkflowId, 'workflow:agentQuota')
       const aqNodes = aqState.highlight.activeNodeIds.join(' ')
@@ -227,12 +258,28 @@ async function main() {
     await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.pinNode('external:pdfjs-dist/legacy/build/pdf.mjs'))
     const hagueBtnBox = await page.locator('[data-testid="ko-wf-hague"]').boundingBox()
     assert.ok(hagueBtnBox, 'ko-wf-hague button must have bounding box')
+    // Test 1: hold on sidebar button -> wait past 240ms threshold -> release ON THE SAME BUTTON -> restores prior lock (does NOT lock hague!)
     await page.mouse.move(hagueBtnBox.x + hagueBtnBox.width / 2, hagueBtnBox.y + hagueBtnBox.height / 2)
     await page.mouse.down()
+    await page.waitForTimeout(320)
+    const heldSameBtn = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
+    assert.equal(heldSameBtn.heldWorkflowId, 'workflow:hague', 'Sidebar hold >240ms should activate temporary workflow hold')
+    await page.mouse.up()
     await page.waitForTimeout(120)
+    const restoredSameBtn = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
+    assert.equal(restoredSameBtn.heldWorkflowId, null, 'Releasing sidebar hold on same button must clear temporary hold')
+    assert.equal(
+      restoredSameBtn.lockedNodeId,
+      'external:pdfjs-dist/legacy/build/pdf.mjs',
+      'Releasing sidebar hold on same button must NOT overwrite prior lock with hague',
+    )
+
+    // Test 2: hold on sidebar button -> move pointer outside canvas -> release -> restores prior lock
+    await page.mouse.move(hagueBtnBox.x + hagueBtnBox.width / 2, hagueBtnBox.y + hagueBtnBox.height / 2)
+    await page.mouse.down()
+    await page.waitForTimeout(320)
     const heldState = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
     assert.equal(heldState.heldWorkflowId, 'workflow:hague', 'Pointer hold should activate temporary workflow hold')
-    // Move pointer outside canvas and release -> restores PDF.js lock
     await page.mouse.move(10, 10)
     await page.mouse.up()
     await page.waitForTimeout(120)
@@ -243,6 +290,13 @@ async function main() {
       'external:pdfjs-dist/legacy/build/pdf.mjs',
       'Outside-canvas release must restore prior lock',
     )
+
+    // Test 3: Locked-node hidden by filter banner & quick clear button
+    await page.fill('[data-testid="ko-explorer-search"]', '__NO_MATCH_FILTER_SENTINEL__')
+    await page.waitForSelector('[data-testid="ko-locked-hidden-banner"]', { timeout: 5_000 })
+    await page.click('[data-testid="ko-clear-filters"]')
+    await page.waitForTimeout(120)
+    assert.equal(await page.locator('[data-testid="ko-locked-hidden-banner"]').count(), 0, 'Clear filters must hide locked-hidden banner')
 
     // Blur clears transient hold
     await page.evaluate(() => {
@@ -275,7 +329,7 @@ async function main() {
       `Beam resource leak detected across 500 switches: before=${before500Diag.trackedResources} after=${diagAfter500.trackedResources}`,
     )
 
-    // C12 & C16: 10 enter/exit cycles (verifies clean disposal & measures enter latency)
+    // C12 & C16: 19 enter/exit cycles + initial cold enter = 20 samples (verifies clean disposal & B4.6 >= 20 rounds)
     const enterLatenciesMs = [coldEnterMs]
     const cycleResources = []
     await page.click('[data-testid="ko-back-workbench"]')
@@ -283,7 +337,7 @@ async function main() {
     const diagAfterExit = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
     assert.equal(diagAfterExit, undefined, 'Explorer diagnostics must be cleaned up on return to workbench')
 
-    for (let cycle = 1; cycle <= 10; cycle += 1) {
+    for (let cycle = 1; cycle <= 19; cycle += 1) {
       const t0 = Date.now()
       await page.click('[data-testid="workflow-ocean-explore-btn"]')
       await page.waitForSelector('[data-testid="ko-wf-agentQuota"]', { timeout: 15_000 })
@@ -303,20 +357,23 @@ async function main() {
       JSON.stringify(
         {
           target: isChrome108 ? 'chrome108' : 'default',
+          workbenchLoadMs,
           coldEnterMs,
           enterP50Ms: percentile(enterLatenciesMs, 0.5),
           enterP95Ms: percentile(enterLatenciesMs, 0.95),
           enterSamples: enterLatenciesMs.length,
-          lockP50Ms: percentile(perfStats.lockLatenciesMs, 0.5),
-          lockP95Ms: percentile(perfStats.lockLatenciesMs, 0.95),
+          semanticLockP50Ms: percentile(perfStats.semanticLockLatenciesMs, 0.5),
+          semanticLockP95Ms: percentile(perfStats.semanticLockLatenciesMs, 0.95),
+          visualSettleP50Ms: percentile(perfStats.visualSettleLatenciesMs, 0.5),
           rendererStates: perfStats.rendererStates,
           drawCalls: diagAfter500.drawCalls,
           triangles: diagAfter500.triangles,
           trackedResourcesBefore500: before500Diag.trackedResources,
           trackedResourcesAfter500: diagAfter500.trackedResources,
           trackedResourcesCycle1: cycleResources[0],
-          trackedResourcesCycle10: cycleResources[cycleResources.length - 1],
+          trackedResourcesCycleLast: cycleResources[cycleResources.length - 1],
           workflowCount,
+          categoryChipTexts: catChipTexts,
           externalRequests: externalRequests.length,
           oceanRequestsOnWorkbench: oceanRequestsOnWorkbench.length,
           overlapLabelCount: initialDiag.overlapLabelCount,

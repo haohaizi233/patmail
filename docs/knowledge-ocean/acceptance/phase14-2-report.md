@@ -2,7 +2,7 @@
 
 ## 1. 基线与提交链
 
-- **Annuity-R 基线起始 SHA**：`523af2b2`（分支 `main`，未推送）
+- **Annuity-R 基线起始 SHA**：`523af2b2`（远端 `main` 当前基线 `c5615ec6`，未推送本轮 CR 收口提交）
 - **Phase 14.2 本地逻辑提交链**（按任务书第 11 节顺序）：
   1. `4a596378` `test(ocean): reproduce per-owner proof, integrity and interrupted publication failures`
   2. `9deb9bad` `fix(ocean): complete owner-level proof and source validation contracts`
@@ -10,8 +10,11 @@
   4. `126104ff` `feat(ocean): build shared browser-safe loader and offline artifacts`
   5. `8d3bd45d` `feat(ocean): add independent three-dimensional explorer using existing renderer`
   6. `b1993448` `feat(ocean): implement focus, reverse impact, evidence and accessible fallback`
-  7. 本次收口提交：`fix(ocean): isolate browser camera math, compact dist bundles, and fix beam disposal` + `test(ocean): verify renderer lifecycle, offline packaging, compatibility and E2E`
-  8. 报告提交：`docs(ocean): record phase14-2 acceptance and rollout`
+  7. `b6f07136` `fix(ocean): isolate browser camera math, compact dist bundles, and fix beam disposal`
+  8. `ad9f4142` `test(ocean): verify renderer lifecycle, offline packaging, compatibility and E2E`
+  9. `7bc71a10` `docs(ocean): record phase14-2 acceptance and rollout`
+  10. `0591e3ee` `test(ocean): sync e2e shard fixture and eliminate lint errors in new suites`
+  11. CR 收口提交：同步 v2 schema/示例/`.d.mts`、修复 `ocean-preview-server.mjs` 与控制器兼容接口、复用 `OceanCameraRig` / 动态工作流晶体图标 / 3D 中文分类标签 / 工程 `membershipLinks` 弱化层、修复侧栏长按松手误锁 bug、补充 20 轮冷进入与纯语义 P50/P95 采样，以及修复 Annuity-R 4 处全局 ESLint 报错。
 - **环境**：Node v26.13.0，pnpm 12.16.1，Windows 11（20 核），Playwright Chromium（ANGLE/SwiftShader 软件 WebGL），未连接日常浏览器 / CDP / 真实业务账号 / 远程部署。
 
 ## 2. 架构复用与新增边界
@@ -27,7 +30,7 @@
   - `ocean-bundle-loader.ts`：本地代次指针读取、generation 缓存、AbortController、24 MB 限额、损坏回退与零外网校验
   - `explorer-gate.ts`：`KNOWLEDGE_OCEAN_EXPLORER_ENABLED` 与 `localStorage['patmail.knowledgeOcean.disabled'] = '1'` 一键回退开关
 - **复用现有渲染基础设施**（`patmail-extension/src/app/components/workflow-ocean/rendering/`）：
-  - `OceanResourceManager`（主场景 + 独立 `beamResources` 管理器，防止聚焦切换泄漏）、`OceanRenderScheduler`、`QUALITY_PROFILES`、`OceanAdaptiveQuality`、`OceanRendererStateMachine`、`createOceanSurface`、`createKnowledgePlanet`、`createOceanParticles`、`createOceanLighting`、`buildOceanCrystalModel`。
+  - `OceanCameraRig`、`OceanResourceManager`（主场景 + 独立 `beamResources` 管理器，防止聚焦切换泄漏）、`OceanRenderScheduler`、`QUALITY_PROFILES`、`OceanAdaptiveQuality`、`OceanRendererStateMachine`、`createOceanSurface`、`createKnowledgePlanet`、`createOceanParticles`、`createOceanLighting`、`buildOceanCrystalModel`（按 `buildWorkflowRegistry(defaultWorkflowCatalog().workflows)` 动态解析图标，未知/合成工作流自动回退 `'custom-crystal'`）。
 - **新增探索组件**（`patmail-extension/src/app/components/knowledge-ocean/`）：
   - `rendering/label-placer.ts`：纯屏幕空间 AABB 避让（0 重叠）与同名异 ID 消歧
   - `rendering/explorer-engine.ts`：Three.js 3D 场景、动态分类扇区、工作流晶体、`InstancedMesh` 资产层、有向光束与脉冲、`Raycaster` 拾取、上下文丢失恢复与资源回收
@@ -36,7 +39,7 @@
 
 ## 3. 契约 v2、真实动态计数与摘要
 
-- **契约版本**：`schemaVersion: 2`，`algorithmVersion: 14.2.0-layered-ocean-v2`（迁移说明见 `docs/knowledge-ocean/contracts/MIGRATION-14.2.md`，旧 v1 包显式返回 `LEGACY_SCHEMA_VERSION_UNSUPPORTED`）。
+- **契约版本**：`schemaVersion: 2`，`algorithmVersion: 14.2.0-layered-ocean-v2`（新增 `docs/knowledge-ocean/contracts/proof-store.schema.json`，补齐 `projection.schema.json` 全量属性定义，同步升级 `valid-layout-minimal.json` 与 `invalid-layout-dangling-link.json` 为 v2 并对齐 `.d.mts` 声明；迁移说明见 `docs/knowledge-ocean/contracts/MIGRATION-14.2.md`，旧 v1 包显式返回 `LEGACY_SCHEMA_VERSION_UNSUPPORTED`）。
 - **实时源快照（`ocean:scan` + `ocean:check`）**：
   - 节点：`2,911` ｜ 原始边：`9,375` ｜ 证据：`11,563` ｜ 工作流：`21` ｜ 分类：`9` ｜ 计量：`29` ｜ 能力：`8`（未绑定 `8`）｜ HTTP 操作：`3` ｜ 桥接消息：`98`
   - 扫描覆盖：`scannedFiles=853`, `skippedFiles=347`, `failedFiles=0`, `unresolvedCount=93`
@@ -67,7 +70,7 @@
 
 | ID | 状态 | 验证证据 |
 |---|---|---|
-| C01 | PASS | 全部动态工作流自动发现（21 个），无硬编码列表 |
+| C01 | PASS | 全部动态工作流自动发现（21 个），无硬编码列表；原复验脚本 `routes.mjs`（exit 0，业务 `158/158`、工程 `5066/5066`，`lost=0, missingLinks=0`）、`extra.mjs`（exit 0，9 分类增量 0 碰撞 + 5 类篡改拦截）、`live.mjs`（exit 0，监听 `142 → 142`、画布外松手零漂移）全绿；`publish.mjs` 针对旧原地 `layout.json` rename 返回 `SKIP`（exit 2），A3 不可变代次故障注入由 `knowledge-ocean-phase14-2.test.ts` A3.1/A3.2 完整覆盖 |
 | C02 | PASS | `A1.1`/`A1.2`：真实工程视图 `cap=1/4/50` 全量 7,560/7,560 owner proof 与等级一致 |
 | C03 | PASS | `A1.3` + E2E：candidate/unresolved 不入可信链；`agentQuota` 命中 Sheets 排除 Rows；`pdfjs-dist` 精确反查 3 个工作流；`hague` 条件依赖保留 |
 | C04 | PASS | `A2.1`/`A2.2`：8 类篡改与重算哈希伪 ownership 全拒；legacy v1 显式拒绝 |
@@ -98,15 +101,18 @@
 | 工程视图（真实图） | `649.51 ms` | `1,456` 节点 / `2,720` 边 / `896` membership |
 | 合成 10k 压力图 | `1,282.45 ms`（交互 P95 `0.03 ms`） | `10,000` 节点 / `30,000` 边 / 1,000 度 hub 50 工作流全可达 |
 
-### 真实浏览器 E2E 采样（SwiftShader 软件渲染）
+### 真实浏览器 E2E 采样（SwiftShader 软件渲染，20 轮冷进入）
 
 | 指标 | `dist/` (default) | `dist-chrome108/` |
 |---|---:|---:|
-| 首次冷进入（click → ready） | `1,617 ms` | `1,362 ms` |
-| 11 轮进入 P50 / P95 | `1,734 ms` / `9,000 ms` | `642 ms` / `1,362 ms` |
-| `drawCalls` / `triangles` | `94` / `44,536` | `94` / `44,536` |
-| 500 次聚焦切换 `trackedResources` | `169 → 169` | `169 → 169` |
-| 10 次进出 `trackedResources` | `206 → 206` | `206 → 206` |
+| 原工作台基线加载耗时（`workbenchLoadMs`） | `4,387 ms` | `3,164 ms` |
+| 首次冷进入（click → ready） | `1,706 ms` | `1,397 ms` |
+| 20 轮进入 P50 / P95 | `2,204 ms` / `12,302 ms` | `1,779 ms` / `1,855 ms` |
+| 纯语义锁/释放 P50 / P95（预算 ≤100ms） | `3.5 ms` / `7.4 ms` | `1.7 ms` / `3.8 ms` |
+| 视觉稳定等待 P50（含截图 settle） | `281.11 ms` | `277.92 ms` |
+| `drawCalls` / `triangles` | `106` / `56,224` | `106` / `56,224` |
+| 500 次聚焦切换 `trackedResources` | `167 → 167` | `167 → 167` |
+| 20 次进出 `trackedResources`（首/末） | `204 → 204` | `204 → 204` |
 | `layoutSolveCountAfter500` | `0` | `0` |
 | `overlapLabelCount` | `0` | `0` |
 | `externalRequests` / `oceanRequestsOnWorkbench` | `0` / `0` | `0` / `0` |

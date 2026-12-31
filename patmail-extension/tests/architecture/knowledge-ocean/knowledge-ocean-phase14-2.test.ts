@@ -702,4 +702,21 @@ describe('Phase 14.2 A1/A2/A3 — Contract, Owner-Proof, Integrity & Atomic Publ
     expect(proof.status).toBe('verified')
     expect(proof.entry?.grade).toBe('confirmed')
   })
+
+  it('A2.3: v2 invalid-layout-dangling-link example fails with DANGLING_DISPLAY_LINK and proof-store schema parses cleanly', () => {
+    const schemaPath = join(repoRoot, 'docs/knowledge-ocean/contracts/proof-store.schema.json')
+    const examplePath = join(repoRoot, 'docs/knowledge-ocean/contracts/examples/invalid-layout-dangling-link.json')
+    const validMinPath = join(repoRoot, 'docs/knowledge-ocean/contracts/examples/valid-layout-minimal.json')
+    const schema = JSON.parse(readFileSync(schemaPath, 'utf8')) as { $id?: string; type?: string }
+    const dangling = JSON.parse(readFileSync(examplePath, 'utf8')) as OceanLayoutBundle
+    const validMin = JSON.parse(readFileSync(validMinPath, 'utf8')) as { schemaVersion?: number }
+    expect(schema.type).toBe('object')
+    expect(validMin.schemaVersion).toBe(2)
+
+    const check = validateLayoutBundle(dangling)
+    expect(check.ok).toBe(false)
+    const codes = check.errors.map(e => e.code)
+    expect(codes).toContain('DANGLING_DISPLAY_LINK')
+    expect(codes).not.toContain('LEGACY_SCHEMA_VERSION_UNSUPPORTED')
+  })
 })
