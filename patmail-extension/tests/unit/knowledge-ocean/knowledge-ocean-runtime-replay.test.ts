@@ -262,7 +262,7 @@ describe('Phase 14.3 Knowledge Ocean Runtime Replay (T02-T11)', () => {
         trace: { traceId: 'trc-a', stepId: `step-${i}` },
         outcome: { status: i === 0 ? 'started' : 'success' },
         occurredAt: new Date(Date.UTC(2026, 11, 31, 6, 0, 0) + i * 10).toISOString(),
-        attributes: { email: 'leak@example.com', body: 'SECRET_BODY' } as unknown as Record<string, string>,
+        attributes: { email: 'leak@example.com', body: 'SECRET_BODY' },
       })
     }
     // Same runId under Account B -> must NEVER leak to A
@@ -667,7 +667,7 @@ describe('Phase 14.3 Knowledge Ocean Runtime Replay (T02-T11)', () => {
 
   it('T11: handles 10,000 synthetic events with O(1) checkpoint seeks P95 <= 100ms', () => {
     const bundle = makeReplayBundle()
-    const big: TelemetryEventV1[] = new Array(10_000)
+    const big: TelemetryEventV1[] = new Array<TelemetryEventV1>(10_000)
     const baseMs = Date.UTC(2026, 11, 31, 6, 0, 0)
     for (let i = 0; i < 10_000; i += 1) {
       big[i] = {

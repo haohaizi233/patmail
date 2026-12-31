@@ -96,7 +96,7 @@ function makeMockFetch(files: Map<string, string>): typeof fetch {
       return Promise.resolve(new Response('not found', { status: 404 }))
     }
     return Promise.resolve(new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } }))
-  }) as unknown as typeof fetch
+  })
 }
 
 describe('generation coherence', () => {

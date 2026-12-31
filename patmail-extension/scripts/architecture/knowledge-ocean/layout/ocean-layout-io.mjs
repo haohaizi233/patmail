@@ -25,7 +25,6 @@ import {
 import { validateLayoutBundle } from './ocean-layout-check.mjs'
 
 const CONTENT_ID_RE = /^v2-[a-f0-9]{24}$/
-const GEN_DIR_RE = /^gens\/(v2-[a-f0-9]{24})$/
 const LOCK_ERRORS = new Set(['EBUSY', 'EPERM', 'EACCES'])
 const STALE_LOCK_MS = 30_000
 

@@ -2665,7 +2665,6 @@ export class TelemetryOutboxStore {
     let range: IDBKeyRange | undefined
     if (typeof IDBKeyRange !== 'undefined') {
       if (options.cursorSeq !== undefined && options.cursorSeq > 0) {
-        const upper = snapshotMaxSeq > 0 ? Math.min(options.cursorSeq, snapshotMaxSeq + 1) : options.cursorSeq
         const upperExclusive = snapshotMaxSeq > 0 && options.cursorSeq > snapshotMaxSeq ? false : true
         range = IDBKeyRange.upperBound(upperExclusive ? options.cursorSeq : snapshotMaxSeq, upperExclusive)
       } else if (snapshotMaxSeq > 0) {
