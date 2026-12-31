@@ -968,6 +968,92 @@ export class EasyRuntime {
     })()
   }
 
+  async readEasyCaseAnnuity(
+    caseId: string,
+    timeoutMs = 15_000
+  ): Promise<ApiResult<EasyCaseAnnuitySnapshot>> {
+    const trimmed = caseId.trim()
+    if (!trimmed) return apiError('INVALID_QUERY', '案件 ID 不能为空。')
+    if (!(await this.confirmAccountRead())) {
+      return apiError('SESSION_EXPIRED', '请先在 EASY 原网站登录并检测登录状态。')
+    }
+    const [procRes, feeRes] = await Promise.all([
+      this.transport.post(
+        'getProcList',
+        new URLSearchParams([
+          ['Call', 'GetProcList'],
+          ['case_id', trimmed],
+          ['pageSize', '100'],
+          ['pageIndex', '1'],
+          ['_PK', 'proc_id'],
+          ['log_pagename', 'CaseManage.aspx']
+        ]),
+        undefined,
+        timeoutMs
+      ),
+      this.transport.post(
+        'caseFeeList',
+        new URLSearchParams([
+          ['Call', 'GetFeeListByCase'],
+          ['case_id', trimmed],
+          ['fee_class', 'O'],
+          ['pageSize', '100'],
+          ['pageIndex', '1'],
+          ['_PK', 'fee_id'],
+          ['colsel', ''],
+          ['searchKey', ''],
+          ['log_pagename', 'CaseManage.aspx']
+        ]),
+        undefined,
+        timeoutMs
+      )
+    ])
+    if (!procRes.ok) {
+      if (procRes.error.code === 'SESSION_EXPIRED') this.session.expire()
+      return procRes
+    }
+    if (!feeRes.ok) {
+      if (feeRes.error.code === 'SESSION_EXPIRED') this.session.expire()
+      return feeRes
+    }
+    const strField = (row: Record<string, unknown>, key: string): string => {
+      const val = row[key]
+      if (typeof val === 'string') return val.trim()
+      if (typeof val === 'number' || typeof val === 'boolean') return String(val)
+      return ''
+    }
+    const rawProcs = isRecord(procRes.data) && Array.isArray(procRes.data.TableRows)
+      ? procRes.data.TableRows.filter(isRecord)
+      : []
+    const procs: EasyCaseProcSnapshotRow[] = rawProcs.map(row => ({
+      procId: strField(row, 'proc_id'),
+      ctrlProc: strField(row, 'ctrl_proc'),
+      reviewStage: strField(row, 'review_stage'),
+      procStatus: strField(row, 'proc_status'),
+      legalDueDate: strField(row, 'legal_due_date'),
+      intDueDate: strField(row, 'int_due_date'),
+      finishDate: strField(row, 'finish_date')
+    }))
+    let rawFees: unknown = isRecord(feeRes.data) ? feeRes.data.TableRows : []
+    if (typeof rawFees === 'string') {
+      try { rawFees = JSON.parse(rawFees) } catch { rawFees = [] }
+    }
+    const officialFees: EasyCaseOfficialFeeRow[] = (Array.isArray(rawFees) ? rawFees.filter(isRecord) : []).map(row => ({
+      feeId: strField(row, 'fee_id'),
+      ctrlProc: strField(row, 'ctrl_proc'),
+      ctrlProcCaseStatus: strField(row, 'ctrl_proc_case_status'),
+      feeName: strField(row, 'fee_name'),
+      feeType: strField(row, 'fee_type'),
+      amount: strField(row, 'amount'),
+      currency: strField(row, 'currency'),
+      payDueDate: strField(row, 'pay_due_date'),
+      payDate: strField(row, 'pay_date'),
+      payStatus: strField(row, 'pay_status'),
+      feeClass: strField(row, 'fee_class')
+    }))
+    return { ok: true, data: { caseId: trimmed, procs, officialFees } }
+  }
+
   private async loadTranslationWordCounts(result: FeeSearchResult, signal: AbortSignal): Promise<void> {
     const byCaseClass = new Map<string, typeof result.rows>()
     for (const row of result.rows) {
@@ -1842,6 +1928,36 @@ export class EasyRuntime {
     this.listColsel = null
     this.session.clear()
   }
+}
+
+export interface EasyCaseProcSnapshotRow {
+  procId: string
+  ctrlProc: string
+  reviewStage: string
+  procStatus: string
+  legalDueDate: string
+  intDueDate: string
+  finishDate: string
+}
+
+export interface EasyCaseOfficialFeeRow {
+  feeId: string
+  ctrlProc: string
+  ctrlProcCaseStatus: string
+  feeName: string
+  feeType: string
+  amount: string
+  currency: string
+  payDueDate: string
+  payDate: string
+  payStatus: string
+  feeClass: string
+}
+
+export interface EasyCaseAnnuitySnapshot {
+  caseId: string
+  procs: EasyCaseProcSnapshotRow[]
+  officialFees: EasyCaseOfficialFeeRow[]
 }
 
 function addressField(row: Record<string, unknown>, key: string): string | null {

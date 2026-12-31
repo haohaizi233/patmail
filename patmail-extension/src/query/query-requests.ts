@@ -18,3 +18,7 @@ export function searchPatents(bridge: MessageBridge, payload: QueryPayload<typeo
 export function searchNotices(bridge: MessageBridge, payload: QueryPayload<typeof MessageType.SearchNotice>, signal?: AbortSignal) {
   return bridge.request({ type: MessageType.SearchNotice, payload }, signal)
 }
+
+export function readEasyCaseAnnuity(bridge: MessageBridge, payload: QueryPayload<typeof MessageType.ReadEasyCaseAnnuity>, signal?: AbortSignal) {
+  return bridge.request({ type: MessageType.ReadEasyCaseAnnuity, payload }, signal)
+}

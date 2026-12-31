@@ -404,6 +404,9 @@ const bridge: MessageBridge = {
       case MessageType.SearchFee:
         return { type: MessageType.SearchFeeResult,
           payload: await easyRuntime.searchFees(message.payload.query, message.payload.timeoutMs, message.payload.batch === true) }
+      case MessageType.ReadEasyCaseAnnuity:
+        return { type: MessageType.ReadEasyCaseAnnuityResult,
+          payload: await easyRuntime.readEasyCaseAnnuity(message.payload.caseId, message.payload.timeoutMs) }
       case MessageType.SearchFeeAmount:
         return { type: MessageType.SearchFeeAmountResult,
           payload: await easyRuntime.searchFeesAmount(message.payload.query, message.payload.timeoutMs) }

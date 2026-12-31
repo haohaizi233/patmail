@@ -696,6 +696,7 @@ const READ_ONLY_FORWARD_TYPES = new Set<string>([
   MessageType.LoadDictionary,
   MessageType.ReadHagueCase,
   MessageType.ReadCaseBusFlow,
+  MessageType.ReadEasyCaseAnnuity,
   MessageType.InspectFeeReduceCases,
   MessageType.ReadFeeReduceReviewers,
   MessageType.VerifyFileManage,

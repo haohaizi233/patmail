@@ -14,7 +14,7 @@ const READ_ONLY_ENDPOINTS = new Map<string, readonly string[]>([
   ['Bill.ashx', ['FeeSearchInit']],
   ['CaseInfo.ashx', [
     'GetApplyTags', 'GetCaseBusFlow', 'GetCaseDemand', 'GetCaseInfo', 'GetFeeListByCase',
-    'GetFlowdirection', 'GetSearchFiles', 'GetZLLanguage', 'ICSearchList', 'IPGetBasicData', 'SearchQueryHisList',
+    'GetFlowdirection', 'GetProcList', 'GetSearchFiles', 'GetZLLanguage', 'ICSearchList', 'IPGetBasicData', 'SearchQueryHisList',
   ]],
   ['CFInvoice.ashx', ['GetBiologyList']],
   ['Common.ashx', [

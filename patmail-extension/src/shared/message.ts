@@ -172,6 +172,8 @@ export const MessageType = {
   CaseDemandResult: 'CASE_DEMAND_RESULT',
   ReadCaseBusFlow: 'READ_CASE_BUS_FLOW',
   CaseBusFlowResult: 'CASE_BUS_FLOW_RESULT',
+  ReadEasyCaseAnnuity: 'READ_EASY_CASE_ANNUITY',
+  ReadEasyCaseAnnuityResult: 'READ_EASY_CASE_ANNUITY_RESULT',
   LookupIcFlow: 'LOOKUP_IC_FLOW',
   LookupIcFlowResult: 'LOOKUP_IC_FLOW_RESULT',
   CancelHagueRead: 'CANCEL_HAGUE_READ',
@@ -305,6 +307,7 @@ export type ContentRequest =
   | Request<'LIST_FLOW_REVIEWERS'>
   | Response<'READ_CASE_DEMANDS', { caseId: string }>
   | Response<'READ_CASE_BUS_FLOW', { caseId: string; procId: string; requireProc?: true }>
+  | Response<'READ_EASY_CASE_ANNUITY', { caseId: string; timeoutMs?: number }>
   | Response<'LOOKUP_IC_FLOW', { rows: IcFlowAsk[] }>
   | Response<'READ_HAGUE_CASE', { caseVolume: string; batchId?: string }>
   | Response<'CANCEL_HAGUE_READ', { batchId: string }>
@@ -581,6 +584,31 @@ export type ContentResponse =
   | Response<'LIST_FLOW_REVIEWERS_RESULT', ApiResult<AccountReviewerList>>
   | Response<'CASE_DEMAND_RESULT', ApiResult<CaseDemandAsset>>
   | Response<'CASE_BUS_FLOW_RESULT', ApiResult<{ gate: 'open' | 'pending' | 'done' }>>
+  | Response<'READ_EASY_CASE_ANNUITY_RESULT', ApiResult<{
+      caseId: string
+      procs: Array<{
+        procId: string
+        ctrlProc: string
+        reviewStage: string
+        procStatus: string
+        legalDueDate: string
+        intDueDate: string
+        finishDate: string
+      }>
+      officialFees: Array<{
+        feeId: string
+        ctrlProc: string
+        ctrlProcCaseStatus: string
+        feeName: string
+        feeType: string
+        amount: string
+        currency: string
+        payDueDate: string
+        payDate: string
+        payStatus: string
+        feeClass: string
+      }>
+    }>>
   | Response<'LOOKUP_IC_FLOW_RESULT', ApiResult<{ items: IcFlowHit[] }>>
   | Response<'CANCEL_HAGUE_READ_RESULT', { cancelled: boolean }>
   | Response<'READ_HAGUE_CASE_RESULT', { text: string }>
@@ -700,6 +728,15 @@ function isCaseBusFlowResult(value: unknown): value is ApiResult<{ gate: 'open' 
   if (!isRecord(value)) return false
   if (value.ok === false) return isRecord(value.error) && typeof value.error.code === 'string' && typeof value.error.message === 'string'
   return value.ok === true && isRecord(value.data) && (value.data.gate === 'open' || value.data.gate === 'pending' || value.data.gate === 'done') && Object.keys(value.data).length === 1
+}
+
+function isEasyCaseAnnuityResult(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  if (value.ok === false) return isRecord(value.error) && typeof value.error.code === 'string' && typeof value.error.message === 'string'
+  return value.ok === true && isRecord(value.data) &&
+    typeof value.data.caseId === 'string' &&
+    Array.isArray(value.data.procs) &&
+    Array.isArray(value.data.officialFees)
 }
 
 function isIcFlowAsk(value: unknown): value is IcFlowAsk {
@@ -1018,6 +1055,10 @@ export function isMessage(value: unknown): value is AppMessage {
       return isRecord(value.payload) && isQueryGuid(String(value.payload.caseId)) && isQueryGuid(String(value.payload.procId)) &&
         (value.payload.requireProc === undefined || value.payload.requireProc === true) &&
         Object.keys(value.payload).every(key => ['caseId', 'procId', 'requireProc'].includes(key))
+    case MessageType.ReadEasyCaseAnnuity:
+      return isRecord(value.payload) && typeof value.payload.caseId === 'string' && value.payload.caseId.trim().length > 0 && value.payload.caseId.length <= 80 &&
+        (value.payload.timeoutMs === undefined || (typeof value.payload.timeoutMs === 'number' && Number.isFinite(value.payload.timeoutMs) && value.payload.timeoutMs >= 1000 && value.payload.timeoutMs <= 120_000)) &&
+        Object.keys(value.payload).every(key => key === 'caseId' || key === 'timeoutMs')
     case MessageType.LookupIcFlow:
       return isRecord(value.payload) && Array.isArray(value.payload.rows) && value.payload.rows.length > 0 && value.payload.rows.length <= 100 &&
         value.payload.rows.every(isIcFlowAsk) && Object.keys(value.payload).length === 1
@@ -1408,6 +1449,8 @@ export function isMessage(value: unknown): value is AppMessage {
       return isCaseDemandResult(value.payload)
     case MessageType.CaseBusFlowResult:
       return isCaseBusFlowResult(value.payload)
+    case MessageType.ReadEasyCaseAnnuityResult:
+      return isEasyCaseAnnuityResult(value.payload)
     case MessageType.LookupIcFlowResult:
       return isIcFlowResult(value.payload)
     case MessageType.CancelHagueReadResult:
@@ -1563,6 +1606,7 @@ export function isContentRequest(value: unknown): value is ContentRequest {
     value.type === MessageType.ListFlowReviewers ||
     value.type === MessageType.ReadCaseDemands ||
     value.type === MessageType.ReadCaseBusFlow ||
+    value.type === MessageType.ReadEasyCaseAnnuity ||
     value.type === MessageType.LookupIcFlow ||
     value.type === MessageType.ReadCustomerDemands ||
     value.type === MessageType.ReadCustomerDirectory ||
@@ -1589,7 +1633,7 @@ export function isContentRequest(value: unknown): value is ContentRequest {
   )
 }
 
-const PAGE_FORWARD = new Set(['READ_LAW_REMARK', 'CHECK_SESSION', 'CANCEL_SESSION_CHECK', 'SEARCH_FILES', 'CANCEL_FILE_SEARCH', 'CANCEL_LIMIT_MONITOR', 'SEARCH_LIMIT_MONITOR', 'SEARCH_FILING', 'SEARCH_FEE', 'SEARCH_FEE_AMOUNT', 'LOAD_FEE_INIT', 'SEARCH_FEE_CUSTOMERS', 'LOAD_FEE_APPLICANTS', 'FEE_EXPORT_CONFIG', 'EXPORT_FEE', 'SEARCH_PATENT', 'LOAD_PATENT_INIT', 'LOAD_PATENT_CTRL_PROC', 'LOAD_NOTICE_INIT', 'SEARCH_NOTICE', 'EXPORT_NOTICE', 'LOOKUP_IC_FLOW', 'EXPORT_CASE_CONTACTS', 'LIST_MAIL_PROCESSES', 'OPEN_EASY_FORM', 'LIST_FLOW_REVIEWERS', 'READ_CASE_DEMANDS', 'READ_CASE_BUS_FLOW', 'READ_CUSTOMER_DEMANDS', 'READ_CUSTOMER_DIRECTORY', 'READ_MAIL_CONTACTS', 'READ_MAIL_ADDRESSES', 'GET_PAGE_INFO', 'LIST_HISTORY_QUERIES', 'GET_HISTORY_QUERY', 'LOAD_DICTIONARY', 'SCAN_FILE_SEARCH_FORM', 'SCAN_FILING_FORM', 'READ_QUERY_SURFACES', 'FIND_MAIL_EXECUTION', 'INSPECT_EASY_MAIL', 'READ_WORKFLOW', 'REFRESH_WORKFLOW', 'PREVIEW_WORKFLOW', 'DIAGNOSE_EXISTING_MAIL', 'RUN_READONLY_ACCEPTANCE', 'CALL_EASY', 'CANCEL_HAGUE_READ', 'READ_HAGUE_CASE', 'READ_CASE_FIELDS', 'READ_FILING_FLOW', 'READ_USER_INFO', 'RESOLVE_DOWNLOAD_NAMES', 'DOWNLOAD_FILES', 'INSPECT_FEE_REDUCE_CASES', 'READ_FEE_REDUCE_REVIEWERS', 'VERIFY_FILE_MANAGE'])
+const PAGE_FORWARD = new Set(['READ_LAW_REMARK', 'CHECK_SESSION', 'CANCEL_SESSION_CHECK', 'SEARCH_FILES', 'CANCEL_FILE_SEARCH', 'CANCEL_LIMIT_MONITOR', 'SEARCH_LIMIT_MONITOR', 'SEARCH_FILING', 'SEARCH_FEE', 'SEARCH_FEE_AMOUNT', 'LOAD_FEE_INIT', 'SEARCH_FEE_CUSTOMERS', 'LOAD_FEE_APPLICANTS', 'FEE_EXPORT_CONFIG', 'EXPORT_FEE', 'SEARCH_PATENT', 'LOAD_PATENT_INIT', 'LOAD_PATENT_CTRL_PROC', 'LOAD_NOTICE_INIT', 'SEARCH_NOTICE', 'EXPORT_NOTICE', 'LOOKUP_IC_FLOW', 'EXPORT_CASE_CONTACTS', 'LIST_MAIL_PROCESSES', 'OPEN_EASY_FORM', 'LIST_FLOW_REVIEWERS', 'READ_CASE_DEMANDS', 'READ_CASE_BUS_FLOW', 'READ_EASY_CASE_ANNUITY', 'READ_CUSTOMER_DEMANDS', 'READ_CUSTOMER_DIRECTORY', 'READ_MAIL_CONTACTS', 'READ_MAIL_ADDRESSES', 'GET_PAGE_INFO', 'LIST_HISTORY_QUERIES', 'GET_HISTORY_QUERY', 'LOAD_DICTIONARY', 'SCAN_FILE_SEARCH_FORM', 'SCAN_FILING_FORM', 'READ_QUERY_SURFACES', 'FIND_MAIL_EXECUTION', 'INSPECT_EASY_MAIL', 'READ_WORKFLOW', 'REFRESH_WORKFLOW', 'PREVIEW_WORKFLOW', 'DIAGNOSE_EXISTING_MAIL', 'RUN_READONLY_ACCEPTANCE', 'CALL_EASY', 'CANCEL_HAGUE_READ', 'READ_HAGUE_CASE', 'READ_CASE_FIELDS', 'READ_FILING_FLOW', 'READ_USER_INFO', 'RESOLVE_DOWNLOAD_NAMES', 'DOWNLOAD_FILES', 'INSPECT_FEE_REDUCE_CASES', 'READ_FEE_REDUCE_REVIEWERS', 'VERIFY_FILE_MANAGE'])
 const WRITE_FORWARD = new Set(['WRITE_LAW_REMARK', 'CREATE_EASY_MAIL', 'SAVE_EASY_MAIL', 'SAVE_HISTORY_QUERY', 'DELETE_HISTORY_QUERY', 'SAVE_FILE_TEMP_NAME', 'DELETE_FILE_TEMP_NAME', 'SUBMIT_LIMIT_MAIL', 'SUBMIT_FILE_MANAGE', 'UPLOAD_NOTICE_EXCEL', 'SUBMIT_FEE_REDUCE_FILING'])
 
 /** 不允许转发时给出原因。写开关关掉时，创建、保存和查询模板写回都停在这里。 */
