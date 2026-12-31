@@ -210,6 +210,7 @@ export interface OceanHighlightState {
   mode: 'idle' | 'hovered' | 'locked' | 'held'
   focusId: string | null
   direction: 'none' | 'forward' | 'reverse'
+  pairedWorkflowId?: string | null
   activeNodeIds: string[]
   activeLinkIds: string[]
   conditionalLinkIds: string[]

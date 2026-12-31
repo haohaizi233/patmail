@@ -12,7 +12,19 @@ import {
   type OceanCameraState,
   type OceanInteractionState,
 } from '../../../knowledge-ocean/ocean-interaction-controller.mjs'
-import { isKnowledgeOceanRuntimeReplayEnabled } from '../../../knowledge-ocean/explorer-gate'
+import {
+  isKnowledgeOceanChangeSummaryEnabled,
+  isKnowledgeOceanImpactAnalysisEnabled,
+  isKnowledgeOceanRuntimeReplayEnabled,
+} from '../../../knowledge-ocean/explorer-gate'
+import { createOceanImpactSummaryLoader } from '../../../knowledge-ocean/ocean-impact-summary-loader'
+import {
+  deriveAssetImpactDetail,
+  formatDesensitizedRegressionSummaryText,
+  searchOceanAssetsRanked,
+  type OceanImpactSummaryPayload,
+} from '../../../knowledge-ocean/ocean-impact-view.mjs'
+import type { OceanGenerationPointer } from '../../../knowledge-ocean/ocean-bundle-loader'
 import {
   createOceanRuntimeReader,
   type ReplayAccessState,
@@ -31,6 +43,7 @@ import type { RunIdentitySnapshot } from '../../../telemetry/identity/contracts'
 import { WORKFLOW_CATEGORIES } from '../../../workflow/registry/metadata'
 import type { OceanQuality } from '../workflow-ocean/rendering/render-scheduler'
 import KnowledgeOceanFallback2D from './KnowledgeOceanFallback2D.vue'
+import KnowledgeOceanImpactDrawer from './KnowledgeOceanImpactDrawer.vue'
 import KnowledgeOceanReplayBar from './KnowledgeOceanReplayBar.vue'
 import { KnowledgeOceanExplorerEngine, type ReplayVisualOverlay } from './rendering/explorer-engine'
 import type { LabelPlacementResult, PlacedLabel } from './rendering/label-placer'
@@ -72,6 +85,25 @@ const visibleLabels = shallowRef<PlacedLabel[]>([])
 const hiddenLabelCount = ref(0)
 const overlapLabelCount = ref(0)
 const pickCandidates = shallowRef<Array<{ nodeId: string; distance: number }>>([])
+
+// Phase 14.4 static asset impact analysis & optional change-summary state (independent gates)
+const impactAnalysisEnabled = ref(isKnowledgeOceanImpactAnalysisEnabled())
+const changeSummaryEnabled = ref(isKnowledgeOceanChangeSummaryEnabled())
+const sidebarTab = ref<'all' | 'assets' | 'changes'>('all')
+const assetKindFilter = ref('')
+const assetSharedOnly = ref(false)
+const assetCredibilityFilter = ref<'all' | 'confirmed' | 'conditional'>('all')
+const assetChangedOnly = ref(false)
+const impactDrawerTab = ref<'scope' | 'evidence' | 'reuse'>('scope')
+const previousAssetId = ref<string | null>(null)
+const expandedRegressionWfId = ref('')
+const impactSummary = shallowRef<OceanImpactSummaryPayload | null>(null)
+const impactSummaryStatus = ref<'idle' | 'loading' | 'ok' | 'not_provided' | 'invalid'>('idle')
+const impactSummaryError = ref('')
+const summaryLoader = createOceanImpactSummaryLoader()
+let summaryAbort: AbortController | null = null
+let activeSummarySeq = 0
+let lastLoadedPointer: OceanGenerationPointer | null = null
 
 // Phase 14.3 Runtime Replay state (OFF by default; 0 IDB reads until user clicks 运行回放)
 type ReplayLifecycleState = 'idle' | 'loading' | 'ready' | 'playing' | 'paused' | 'ended' | 'error'
@@ -134,6 +166,8 @@ let savedStaticSnapshot: {
   lockedNodeId: string | null
   expandedProof: { linkId: string; workflowId: string | null } | null
   includeUnverified: boolean
+  impactDrawerTab: 'scope' | 'evidence' | 'reuse'
+  previousAssetId: string | null
 } | null = null
 let storageChangeListener: ((changes: Record<string, unknown>, area: string) => void) | null = null
 
@@ -210,20 +244,35 @@ const workflowRows = computed(() => {
 
 const sharedAssetRows = computed(() => {
   if (!domainView.value || !uiState.value) return []
-  const q = uiState.value.searchQuery.trim().toLowerCase()
-  const idx = domainView.value.projection.assetIndex ?? {}
-  return domainView.value.projection.visibleNodes
-    .filter(n => n.kind !== 'workflow' && n.kind !== 'metric')
-    .filter(n => {
-      if (!q) return true
-      return `${n.label} ${n.id} ${n.kind}`.toLowerCase().includes(q)
-    })
-    .sort((a, b) => {
-      const ra = idx[a.id]?.reverseWorkflowIds?.length ?? 0
-      const rb = idx[b.id]?.reverseWorkflowIds?.length ?? 0
-      return rb - ra || (a.id < b.id ? -1 : 1)
-    })
-    .slice(0, 60)
+  return searchOceanAssetsRanked(domainView.value, {
+    query: uiState.value.searchQuery,
+    categoryId: uiState.value.categoryFilter,
+    kindFilter: assetKindFilter.value,
+    sharedOnly: assetSharedOnly.value,
+    credibilityFilter: assetCredibilityFilter.value,
+    changedOnly: assetChangedOnly.value,
+    impactSummary: impactSummary.value,
+    limit: 60,
+  })
+})
+
+const assetKindOptions = computed(() => {
+  if (!domainView.value) return []
+  const kinds = new Set<string>()
+  for (const n of domainView.value.projection.visibleNodes) {
+    if (n.kind !== 'workflow' && n.kind !== 'metric') kinds.add(n.kind)
+  }
+  return [...kinds].sort()
+})
+
+const activeAssetImpactDetail = computed(() => {
+  if (!impactAnalysisEnabled.value || replayActive.value) return null
+  const fn = focusNode.value
+  if (!fn || fn.kind === 'workflow' || fn.kind === 'metric' || !domainView.value) return null
+  return deriveAssetImpactDetail(domainView.value, fn.id, {
+    impactSummary: impactSummary.value,
+    pairedWorkflowId: uiState.value?.highlight.pairedWorkflowId ?? null,
+  })
 })
 
 const focusNode = computed(() => {
@@ -721,6 +770,8 @@ async function enterReplay(workflowIdRaw?: string): Promise<void> {
       lockedNodeId: uiState.value.lockedNodeId,
       expandedProof: uiState.value.expandedProof ? { ...uiState.value.expandedProof } : null,
       includeUnverified: uiState.value.includeUnverified,
+      impactDrawerTab: impactDrawerTab.value,
+      previousAssetId: previousAssetId.value,
     }
   }
   scopeInvalidatedDuringReplay = false
@@ -747,6 +798,8 @@ function exitReplay(): void {
     if (snap.lockedNodeId) controller.pinNode(snap.lockedNodeId)
     else controller.unpin()
     if (snap.expandedProof) controller.openProof(snap.expandedProof.linkId, snap.expandedProof.workflowId)
+    impactDrawerTab.value = snap.impactDrawerTab
+    previousAssetId.value = snap.previousAssetId
     controller.setCamera(snap.camera)
   } else if (wasInvalidated && controller) {
     controller.unpin()
@@ -847,6 +900,10 @@ function syncDiagnostics(): void {
     reverseWorkflowIds: uiState.value?.highlight.reverseWorkflowIds ?? [],
     conditionalLinkCount: uiState.value?.highlight.conditionalLinkIds.length ?? 0,
     activeNodeIds: uiState.value?.highlight.activeNodeIds ?? [],
+    pairedWorkflowId: uiState.value?.highlight.pairedWorkflowId ?? null,
+    impactSummaryStatus: impactSummaryStatus.value,
+    impactDrawerTab: impactDrawerTab.value,
+    assetResultCount: sharedAssetRows.value.length,
   }
 }
 
@@ -930,9 +987,80 @@ function applyLoadedBundle(bundle: OceanLayoutBundle): void {
   syncDiagnostics()
 }
 
+async function loadChangeSummaryForCurrentView(): Promise<void> {
+  if (!changeSummaryEnabled.value || !lastLoadedPointer || !domainView.value) {
+    impactSummary.value = null
+    impactSummaryStatus.value = 'not_provided'
+    impactSummaryError.value = ''
+    syncDiagnostics()
+    return
+  }
+  summaryAbort?.abort()
+  const ac = new AbortController()
+  summaryAbort = ac
+  const seq = ++activeSummarySeq
+  impactSummaryStatus.value = 'loading'
+  impactSummaryError.value = ''
+  impactSummary.value = null
+  const res = await summaryLoader.loadImpactSummary(
+    viewMode.value,
+    lastLoadedPointer,
+    domainView.value.projection.sourceDigest ?? '',
+    { signal: ac.signal },
+  )
+  if (isDisposed || seq !== activeSummarySeq) return
+  if (res.status === 'aborted') return
+  if (res.status === 'ok' && res.summary) {
+    impactSummary.value = res.summary
+    impactSummaryStatus.value = 'ok'
+    impactSummaryError.value = ''
+  } else if (res.status === 'not_provided') {
+    impactSummary.value = null
+    impactSummaryStatus.value = 'not_provided'
+    impactSummaryError.value = ''
+  } else {
+    impactSummary.value = null
+    impactSummaryStatus.value = 'invalid'
+    impactSummaryError.value = res.errorMessage ?? '变更摘要校验失败'
+  }
+  syncDiagnostics()
+}
+
+function setSidebarTab(next: 'all' | 'assets' | 'changes'): void {
+  sidebarTab.value = next
+  if (next === 'changes' && impactSummaryStatus.value === 'idle') {
+    void loadChangeSummaryForCurrentView()
+  }
+}
+
+function onSelectDrawerNode(nodeId: string): void {
+  const curId = uiState.value?.lockedNodeId ?? focusNode.value?.id ?? null
+  if (curId && curId !== nodeId) {
+    previousAssetId.value = curId
+  }
+  controller?.pinNode(nodeId)
+}
+
+function onReturnPreviousAsset(): void {
+  const prev = previousAssetId.value
+  previousAssetId.value = null
+  if (prev) controller?.pinNode(prev)
+}
+
+function onCopyRegressionSummary(): void {
+  const text = formatDesensitizedRegressionSummaryText(impactSummary.value)
+  copySafeLocator(text)
+}
+
 async function loadOceanView(targetView: OceanViewMode, forceReload = false): Promise<void> {
   activeAbort?.abort()
   activeAbort = new AbortController()
+  summaryAbort?.abort()
+  summaryLoader.invalidate()
+  activeSummarySeq += 1
+  impactSummary.value = null
+  impactSummaryStatus.value = 'idle'
+  impactSummaryError.value = ''
   const seq = ++activeLoadSeq
   viewMode.value = targetView
   loading.value = true
@@ -951,6 +1079,7 @@ async function loadOceanView(targetView: OceanViewMode, forceReload = false): Pr
     if (res.errorCode === 'ABORTED' || res.errorCode === 'STALE_REQUEST') return
     loadErrorCode.value = res.errorCode
     loadError.value = res.errorMessage
+    lastLoadedPointer = null
     if (res.fallbackBundle) {
       const fbId = res.fallbackBundle.manifest.contentId ?? res.fallbackBundle.manifest.layoutDigest.slice(0, 12)
       rolledBackFromNotice.value = `已回退至同视图上一已验证代次（${fbId}）`
@@ -960,7 +1089,11 @@ async function loadOceanView(targetView: OceanViewMode, forceReload = false): Pr
     return
   }
 
+  lastLoadedPointer = res.pointer
   applyLoadedBundle(res.bundle)
+  if (sidebarTab.value === 'changes') {
+    void loadChangeSummaryForCurrentView()
+  }
 }
 
 function retry3D(): void {
@@ -1016,6 +1149,10 @@ function focusCameraOnNode(nodeId: string): void {
 function clearFilters(): void {
   controller?.setSearchQuery('')
   controller?.setCategoryFilter('')
+  assetKindFilter.value = ''
+  assetSharedOnly.value = false
+  assetCredibilityFilter.value = 'all'
+  assetChangedOnly.value = false
 }
 
 function onStagePointerDown(ev: PointerEvent): void {
@@ -1415,6 +1552,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   isDisposed = true
   activeAbort?.abort()
+  summaryAbort?.abort()
+  summaryLoader.invalidate()
   clearReplayData('unmount')
   if (storageChangeListener && typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
     chrome.storage.onChanged.removeListener(storageChangeListener as Parameters<typeof chrome.storage.onChanged.removeListener>[0])
@@ -1571,7 +1710,38 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="domainView && domainView.categories.length" class="ko-section-label">业务分区</div>
+      <div v-if="impactAnalysisEnabled" class="ko-chip-row" role="tablist" aria-label="侧栏浏览模式" style="margin-bottom:4px;">
+        <button
+          type="button"
+          role="tab"
+          class="ko-chip"
+          :class="{ 'is-active': sidebarTab === 'all' }"
+          :aria-selected="sidebarTab === 'all'"
+          data-testid="ko-sidebar-tab-all"
+          @click="setSidebarTab('all')"
+        >全部</button>
+        <button
+          type="button"
+          role="tab"
+          class="ko-chip"
+          :class="{ 'is-active': sidebarTab === 'assets' }"
+          :aria-selected="sidebarTab === 'assets'"
+          data-testid="ko-sidebar-tab-assets"
+          @click="setSidebarTab('assets')"
+        >资产</button>
+        <button
+          v-if="changeSummaryEnabled"
+          type="button"
+          role="tab"
+          class="ko-chip"
+          :class="{ 'is-active': sidebarTab === 'changes' }"
+          :aria-selected="sidebarTab === 'changes'"
+          data-testid="ko-sidebar-tab-changes"
+          @click="setSidebarTab('changes')"
+        >本次变更</button>
+      </div>
+
+      <div v-show="sidebarTab !== 'changes'" v-if="domainView && domainView.categories.length" class="ko-section-label">业务分区</div>
       <div v-if="domainView" class="ko-chip-row">
         <button
           type="button"
@@ -1590,8 +1760,8 @@ onBeforeUnmount(() => {
         >{{ categoryLabel(cat) }}</button>
       </div>
 
-      <div class="ko-section-label">工作流（{{ workflowRows.length }} · 按住预览 / 点击固定）</div>
-      <div class="ko-list" data-testid="ko-workflow-list">
+      <div v-show="sidebarTab === 'all'" class="ko-section-label">工作流（{{ workflowRows.length }} · 按住预览 / 点击固定）</div>
+      <div v-show="sidebarTab === 'all'" class="ko-list" data-testid="ko-workflow-list">
         <div
           v-for="wf in workflowRows"
           :key="wf.id"
@@ -1623,8 +1793,27 @@ onBeforeUnmount(() => {
         <p v-if="!loading && workflowRows.length === 0" class="ko-notice-banner">无匹配工作流</p>
       </div>
 
-      <div class="ko-section-label">共享资产（点击反查引用工作流）</div>
-      <div class="ko-list" data-testid="ko-asset-list">
+      <div v-show="sidebarTab !== 'changes'" class="ko-section-label">共享资产（点击反查引用工作流）</div>
+      <div v-if="sidebarTab === 'assets' && impactAnalysisEnabled" class="ko-asset-filters" data-testid="ko-asset-filters">
+        <select v-model="assetKindFilter" class="ko-select ko-select-sm" data-testid="ko-asset-kind-filter" aria-label="资产类型筛选">
+          <option value="">全部类型</option>
+          <option v-for="k in assetKindOptions" :key="k" :value="k">{{ KIND_LABELS[k] ?? k }}</option>
+        </select>
+        <select v-model="assetCredibilityFilter" class="ko-select ko-select-sm" data-testid="ko-asset-credibility-filter" aria-label="可信度筛选">
+          <option value="all">全部等级</option>
+          <option value="confirmed">仅确定</option>
+          <option value="conditional">含条件</option>
+        </select>
+        <label class="ko-filter-check">
+          <input v-model="assetSharedOnly" type="checkbox" data-testid="ko-asset-shared-only" />
+          仅共享(≥2)
+        </label>
+        <label v-if="impactSummary" class="ko-filter-check">
+          <input v-model="assetChangedOnly" type="checkbox" data-testid="ko-asset-changed-only" />
+          仅变更
+        </label>
+      </div>
+      <div v-show="sidebarTab !== 'changes'" class="ko-list" data-testid="ko-asset-list">
         <div
           v-for="asset in sharedAssetRows"
           :key="asset.id"
@@ -1636,10 +1825,65 @@ onBeforeUnmount(() => {
             class="ko-row-main"
             :data-testid="`ko-asset-${asset.id}`"
             @click="controller?.clickNode(asset.id)"
-          >{{ domainView?.getNodeDisplayLabel(asset) ?? asset.label }}</button>
+          >{{ asset.disambiguatedLabel }}</button>
+          <span v-if="asset.isChanged" class="ko-badge-cond" style="font-size:9px;">变</span>
           <span class="ko-chip" style="pointer-events:none;font-size:10px;">
-            {{ domainView?.projection.assetIndex[asset.id]?.reverseWorkflowIds.length ?? 0 }}
+            {{ asset.reverseWorkflowCount }}
           </span>
+        </div>
+        <div v-if="!loading && sharedAssetRows.length === 0" class="ko-notice-banner">
+          <div>无匹配资产</div>
+          <button type="button" class="ko-btn ko-btn-sm" style="margin-top:4px;" @click="clearFilters">清除筛选</button>
+        </div>
+      </div>
+
+      <div v-if="sidebarTab === 'changes'" class="ko-card" data-testid="ko-changes-panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+          <div class="ko-section-label" style="margin:0;">本次变更回归建议</div>
+          <button
+            v-if="impactSummary"
+            type="button"
+            class="ko-btn ko-btn-sm"
+            data-testid="ko-copy-regression-summary"
+            @click="onCopyRegressionSummary"
+          >复制脱敏建议</button>
+        </div>
+        <div v-if="impactSummaryStatus === 'loading'" class="ko-notice-banner">正在校验并加载变更摘要…</div>
+        <div v-else-if="impactSummaryStatus === 'invalid'" class="ko-error-banner" role="alert">
+          变更摘要校验失败：{{ impactSummaryError }}
+        </div>
+        <div v-else-if="impactSummaryStatus !== 'ok' || !impactSummary" class="ko-notice-banner" data-testid="ko-changes-not-provided">
+          未提供对照快照，当前仍可进行静态反查与复用检索。
+        </div>
+        <div v-else class="ko-list" data-testid="ko-regression-list">
+          <div style="font-size:10px;color:#93b4ec;">
+            基线 {{ (impactSummary.baseCommit ?? 'none').slice(0, 8) }} → {{ (impactSummary.headCommit ?? 'none').slice(0, 8) }}
+            · {{ impactSummary.totalChangedFiles }} 文件
+          </div>
+          <div v-for="row in impactSummary.byWorkflow" :key="row.workflowId" class="ko-card" style="padding:6px;">
+            <button
+              type="button"
+              class="ko-link-btn"
+              style="display:flex;justify-content:space-between;align-items:center;gap:4px;"
+              @click="expandedRegressionWfId = expandedRegressionWfId === row.workflowId ? '' : row.workflowId"
+            >
+              <span>{{ row.label }}</span>
+              <span class="ko-badge-cond">{{ row.priority }} · {{ row.reasonCount }}</span>
+            </button>
+            <div v-if="expandedRegressionWfId === row.workflowId" style="margin-top:4px;font-size:10px;">
+              <div>测试状态：{{ row.testStatus }}</div>
+              <div v-for="r in row.reasons" :key="r.seedId" class="ko-mono" style="margin-top:2px;">
+                {{ r.kind }} ·
+                <button
+                  v-if="r.nodeId"
+                  type="button"
+                  class="ko-inline-node"
+                  @click="controller?.pinNode(r.nodeId)"
+                >{{ r.nodeId }}</button>
+                <span v-else>{{ r.filePath ?? r.edgeId ?? r.seedId }}</span>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1772,7 +2016,7 @@ onBeforeUnmount(() => {
       />
 
       <div v-show="!replayActive" class="ko-hud-bottom">
-        <span>拖拽旋转 · Shift/右键平移 · 滚轮缩放 · 短按锁定 · 长按临时光路 · Esc 退出</span>
+        <span>拖拽旋转 · Shift/右键平移 · 滚轮缩放 · 短按锁定 · 长按临时光路 · 实线: 确定依赖 · 虚线: 条件依赖 · Esc 退出</span>
         <span v-if="hiddenLabelCount > 0">已折叠 {{ hiddenLabelCount }} 个重叠标签</span>
       </div>
     </main>
@@ -1949,8 +2193,26 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Reverse workflow impact -->
-        <template v-if="uiState.highlight.direction === 'reverse'">
+        <!-- Phase 14.4 Asset Impact & Reuse Drawer (3 tabs: scope / evidence / reuse) -->
+        <KnowledgeOceanImpactDrawer
+          v-if="activeAssetImpactDetail"
+          v-model:active-tab="impactDrawerTab"
+          :detail="activeAssetImpactDetail"
+          :paired-workflow-id="uiState.highlight.pairedWorkflowId ?? null"
+          :previous-asset-id="previousAssetId"
+          :displayed-link-count="uiState.highlight.displayedLinkCount"
+          :known-link-count="uiState.highlight.knownLinkCount"
+          :capped="uiState.highlight.capped"
+          @hold-workflow="wfId => controller?.holdWorkflow(wfId)"
+          @release-hold="controller?.releaseHold()"
+          @select-node="onSelectDrawerNode"
+          @return-prev="onReturnPreviousAsset"
+          @copy-locator="copySafeLocator"
+          @expand-more="loadOceanView('engineering')"
+        />
+
+        <!-- Reverse workflow impact (legacy summary cards preserved when drawer is disabled) -->
+        <template v-if="uiState.highlight.direction === 'reverse' && !activeAssetImpactDetail">
           <div class="ko-section-label">引用工作流（{{ uiState.highlight.reverseWorkflowIds.length }}）</div>
           <div v-for="wfId in uiState.highlight.reverseWorkflowIds" :key="wfId" class="ko-card">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">

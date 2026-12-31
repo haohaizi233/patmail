@@ -174,12 +174,20 @@ export function deriveHighlight(projection, interaction = {}, options = {}) {
   }
 
   const nodeMap = new Map((projection?.visibleNodes ?? []).map(n => [n.id, n]))
-  const focusNode = nodeMap.get(focusId)
+  const heldNode = held ? nodeMap.get(held) : null
+  const lockedNode = locked ? nodeMap.get(locked) : null
+  const isPairedHoldOnAsset =
+    Boolean(held && locked && heldNode?.kind === 'workflow' && lockedNode && lockedNode.kind !== 'workflow') &&
+    Boolean(projection?.assetIndex?.[locked]?.reverseWorkflowIds?.includes(held))
+  const pairedWorkflowId = isPairedHoldOnAsset ? held : null
+  const effectiveFocusId = isPairedHoldOnAsset ? locked : focusId
+  const focusNode = nodeMap.get(effectiveFocusId)
   if (!focusNode) {
     return {
       mode,
-      focusId,
+      focusId: effectiveFocusId,
       direction: 'none',
+      pairedWorkflowId: null,
       activeNodeIds: [],
       activeLinkIds: [],
       conditionalLinkIds: [],
@@ -195,7 +203,7 @@ export function deriveHighlight(projection, interaction = {}, options = {}) {
     }
   }
 
-  const activeNodes = new Set([focusId])
+  const activeNodes = new Set([effectiveFocusId])
   const matchedLinkMap = new Map()
   let reverseWorkflowIds = []
   let outOfBudgetWorkflowIds = []
@@ -205,16 +213,16 @@ export function deriveHighlight(projection, interaction = {}, options = {}) {
     direction = 'forward'
     for (const link of projection.displayLinks ?? []) {
       const wfList = link.workflowIds ?? []
-      if (wfList.includes(focusId) || (link.relation === 'measurement' && link.source === focusId)) {
+      if (wfList.includes(effectiveFocusId) || (link.relation === 'measurement' && link.source === effectiveFocusId)) {
         matchedLinkMap.set(link.id, link)
       }
     }
   } else {
     direction = 'reverse'
-    const entry = projection.assetIndex?.[focusId]
+    const entry = projection.assetIndex?.[effectiveFocusId]
     reverseWorkflowIds = entry ? [...entry.reverseWorkflowIds] : []
     outOfBudgetWorkflowIds = entry ? [...entry.outOfBudgetWorkflowIds] : []
-    const revSet = new Set(reverseWorkflowIds)
+    const revSet = pairedWorkflowId ? new Set([pairedWorkflowId]) : new Set(reverseWorkflowIds)
 
     const incomingDepLinks = new Map()
     for (const link of projection.displayLinks ?? []) {
@@ -227,14 +235,17 @@ export function deriveHighlight(projection, interaction = {}, options = {}) {
       list.push(link)
     }
 
-    const visitedBack = new Set([focusId])
-    const queue = [focusId]
+    const visitedBack = new Set([effectiveFocusId])
+    const queue = [effectiveFocusId]
     let head = 0
     while (head < queue.length) {
       const cur = queue[head++]
       for (const link of incomingDepLinks.get(cur) ?? []) {
         const wfList = link.workflowIds ?? []
-        if (wfList.length === 0 || wfList.some(wf => revSet.has(wf))) {
+        const matchesOwner = pairedWorkflowId
+          ? wfList.includes(pairedWorkflowId)
+          : wfList.length === 0 || wfList.some(wf => revSet.has(wf))
+        if (matchesOwner) {
           matchedLinkMap.set(link.id, link)
           if (!visitedBack.has(link.source)) {
             visitedBack.add(link.source)
@@ -244,8 +255,12 @@ export function deriveHighlight(projection, interaction = {}, options = {}) {
       }
     }
 
-    for (const wfId of reverseWorkflowIds) {
-      if (nodeMap.has(wfId)) activeNodes.add(wfId)
+    if (pairedWorkflowId) {
+      if (nodeMap.has(pairedWorkflowId)) activeNodes.add(pairedWorkflowId)
+    } else {
+      for (const wfId of reverseWorkflowIds) {
+        if (nodeMap.has(wfId)) activeNodes.add(wfId)
+      }
     }
   }
 
@@ -337,8 +352,9 @@ export function deriveHighlight(projection, interaction = {}, options = {}) {
 
   return {
     mode,
-    focusId,
+    focusId: effectiveFocusId,
     direction,
+    pairedWorkflowId,
     activeNodeIds: [...activeNodes].sort(compareStable),
     activeLinkIds: keptLinks.map(l => l.id),
     conditionalLinkIds: conditionalLinkIds.sort(compareStable),

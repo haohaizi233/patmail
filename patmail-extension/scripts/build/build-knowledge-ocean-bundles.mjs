@@ -16,6 +16,11 @@ import { computeLayout } from '../architecture/knowledge-ocean/layout/ocean-layo
 import { validateLayoutBundle } from '../architecture/knowledge-ocean/layout/ocean-layout-check.mjs'
 import { publishValidatedLayoutBundle, readLayoutBundle } from '../architecture/knowledge-ocean/layout/ocean-layout-io.mjs'
 import { LAYOUT_ALGORITHM_VERSION, LAYOUT_SCHEMA_VERSION } from '../../src/knowledge-ocean/ocean-domain-view.mjs'
+import { buildCompactImpactSummary } from '../architecture/knowledge-ocean/ocean-impact.mjs'
+import {
+  IMPACT_SUMMARY_SCHEMA_VERSION,
+  validateImpactSummaryPayload,
+} from '../../src/knowledge-ocean/ocean-impact-view.mjs'
 
 function parseArg(name, fallback) {
   const idx = process.argv.indexOf(name)
@@ -53,6 +58,7 @@ function measureDirSizes(dir) {
 }
 
 const outDirArg = parseArg('--out-dir', 'dist')
+const impactReportArg = parseArg('--impact-summary', '')
 const outDir = resolve(EXTENSION_ROOT, outDirArg)
 const targetAssetRoot = join(outDir, 'assets', 'knowledge-ocean')
 const cacheRoot = join(REPO_ROOT, 'artifacts', 'knowledge-ocean', 'build-cache')
@@ -137,6 +143,40 @@ for (const cfg of VIEW_CONFIGS) {
   }
   writeFileSync(join(viewOutDir, 'current.json'), canonicalJson(publishResult.pointer, 2), 'utf8')
 
+  let impactSummaryBytes = 0
+  if (impactReportArg) {
+    const absImpactReport = resolve(EXTENSION_ROOT, impactReportArg)
+    if (!existsSync(absImpactReport)) {
+      console.error(`[knowledge-ocean] Missing --impact-summary input: ${absImpactReport}`)
+      process.exit(1)
+    }
+    const rawReport = JSON.parse(readFileSync(absImpactReport, 'utf8'))
+    const compact = buildCompactImpactSummary(rawReport)
+    const core = {
+      ...compact,
+      schemaVersion: IMPACT_SUMMARY_SCHEMA_VERSION,
+      view: cfg.view,
+      contentId: publishResult.contentId,
+      projectionDigest: bundle.manifest.projectionDigest,
+      sourceDigest,
+    }
+    const summaryDigest = sha256HexPure(canonicalJson(core))
+    const summaryPayload = { ...core, summaryDigest }
+    const check = validateImpactSummaryPayload(summaryPayload, {
+      view: cfg.view,
+      contentId: publishResult.contentId,
+      projectionDigest: bundle.manifest.projectionDigest,
+      sourceDigest,
+    })
+    if (!check.ok) {
+      console.error(`[knowledge-ocean] Invalid impact summary for ${cfg.view}:`, check.errors)
+      process.exit(1)
+    }
+    const serialized = canonicalJson(summaryPayload, 0)
+    writeFileSync(join(destGenDir, 'impact-summary.json'), serialized, 'utf8')
+    impactSummaryBytes = Buffer.byteLength(serialized, 'utf8')
+  }
+
   const sizes = measureDirSizes(destGenDir)
   viewReports[cfg.view] = {
     cacheStatus,
@@ -147,6 +187,7 @@ for (const cfg of VIEW_CONFIGS) {
     counts: bundle.manifest.counts,
     rawBytes: sizes.rawBytes,
     gzipBytes: sizes.gzipBytes,
+    ...(impactSummaryBytes > 0 ? { impactSummaryBytes } : {}),
   }
 }
 

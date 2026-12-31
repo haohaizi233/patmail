@@ -630,3 +630,136 @@
   font-size: 10px;
   margin-left: auto;
 }
+
+/* Phase 14.4 Impact Drawer & Asset Filters */
+.ko-impact-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ko-drawer-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.ko-drawer-tab {
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid rgba(100, 138, 214, 0.36);
+  background: rgba(20, 34, 66, 0.85);
+  color: #b7ccf5;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ko-drawer-tab.is-active {
+  background: rgba(56, 132, 240, 0.35);
+  border-color: #7dd3fc;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.ko-drawer-tab:focus-visible {
+  outline: 2px solid #7dd3fc;
+  outline-offset: 1px;
+}
+
+.ko-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ko-impact-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  text-align: center;
+}
+
+.ko-kpi-num {
+  display: block;
+  font-size: 16px;
+  font-weight: 700;
+  color: #e0f2fe;
+}
+
+.ko-kpi-lbl {
+  display: block;
+  font-size: 10px;
+  color: #93b4ec;
+}
+
+.ko-asset-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.ko-select-sm {
+  height: 24px;
+  font-size: 11px;
+  padding: 0 6px;
+}
+
+.ko-filter-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.ko-evidence-segments {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ko-seg-item {
+  padding: 6px;
+  border-radius: 6px;
+  background: rgba(10, 20, 42, 0.72);
+  border: 1px solid rgba(96, 134, 210, 0.2);
+}
+
+.ko-ev-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 3px;
+  font-size: 10px;
+}
+
+.ko-inline-node {
+  border: none;
+  background: transparent;
+  color: #7dd3fc;
+  font: inherit;
+  font-size: inherit;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ko-inline-node:focus-visible {
+  outline: 2px solid #7dd3fc;
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ko-explorer-root *,
+  .ko-explorer-root *::before,
+  .ko-explorer-root *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
