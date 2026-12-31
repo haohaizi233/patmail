@@ -1,0 +1,718 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { build as viteBuild } from 'vite'
+import { describe, expect, it } from 'vitest'
+import {
+  TRAVERSABLE_EDGE_KINDS,
+  analyzeAssetImpact,
+  analyzeEdgeCallsiteImpact,
+  createGraphImpactIndex,
+  verifyImpactReport,
+  verifyImpactWitness,
+  type ImpactEvidenceLike,
+  type ImpactGraphLike,
+} from '../../../src/knowledge-ocean/ocean-impact-core.mjs'
+import {
+  compareImpactBetweenSnapshots,
+  renderImpactMarkdown,
+  verifyImpactReportIntegrity,
+  writeImpactArtifacts,
+} from '../../../scripts/architecture/knowledge-ocean/ocean-impact.mjs'
+import {
+  computeSnapshotDigest,
+  type OceanEdge,
+  type OceanEvidence,
+  type OceanNode,
+} from '../../../scripts/architecture/knowledge-ocean/ocean-schema.mjs'
+
+const EXT_ROOT = resolve(import.meta.dirname, '../../..')
+const REPO_ROOT = resolve(EXT_ROOT, '..')
+const CLI_PATH = join(EXT_ROOT, 'scripts/architecture/knowledge-ocean/ocean-impact-cli.mjs')
+const REAL_SNAPSHOT_DIR = join(REPO_ROOT, 'artifacts/knowledge-ocean')
+
+function evId(n: number): string {
+  return `ev:${String(n).padStart(12, '0')}`
+}
+
+function makeEvidence(id: string, repoRelativePath: string, lineStart = 1): OceanEvidence {
+  return {
+    id,
+    sourceKind: 'source-file',
+    repoRelativePath,
+    symbol: id,
+    lineStart,
+    lineEnd: lineStart,
+    extractor: 'test',
+  }
+}
+
+function makeSnapshot({
+  sourceCommit,
+  catalogDigest = 'cat-v1',
+  nodes,
+  edges,
+  evidence,
+}: {
+  sourceCommit: string
+  catalogDigest?: string
+  nodes: OceanNode[]
+  edges: OceanEdge[]
+  evidence: OceanEvidence[]
+}) {
+  const manifestCore = {
+    schemaVersion: 1 as const,
+    generatorVersion: '14.4.0',
+    sourceCommit,
+    catalogDigest,
+    scope: { rootMode: 'full' as const, moduleScanRoots: ['patmail-extension/src'], boundaryOnlyRoots: [] },
+    counts: { nodes: nodes.length, edges: edges.length, evidence: evidence.length, diagnostics: 0 },
+    coverage: { scannedFiles: nodes.length, skippedFiles: 0, failedFiles: 0, unresolvedCount: 0 },
+  }
+  const contentDigest = computeSnapshotDigest({ manifestCore, graph: { nodes, edges }, evidence, diagnostics: [] })
+  return {
+    manifest: { ...manifestCore, contentDigest },
+    graph: { nodes, edges },
+    evidence,
+    diagnostics: [],
+  }
+}
+
+function runCli(args: string[]) {
+  try {
+    const stdout = execFileSync(process.execPath, [CLI_PATH, ...args], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    return { status: 0, stdout, stderr: '' }
+  } catch (err) {
+    const e = err as { status?: number; stdout?: string; stderr?: string }
+    return {
+      status: e.status ?? 1,
+      stdout: String(e.stdout ?? ''),
+      stderr: String(e.stderr ?? ''),
+    }
+  }
+}
+
+function bruteForceReachableWorkflows(graph: ImpactGraphLike, targetId: string, confirmedOnly: boolean): string[] {
+  const reverse = new Map<string, string[]>()
+  for (const edge of graph.edges) {
+    if (!TRAVERSABLE_EDGE_KINDS.has(edge.kind)) continue
+    if (confirmedOnly && edge.resolution !== 'confirmed') continue
+    if (!confirmedOnly && edge.resolution !== 'confirmed' && edge.resolution !== 'conditional') continue
+    const list = reverse.get(edge.to) ?? []
+    list.push(edge.from)
+    reverse.set(edge.to, list)
+  }
+  const seen = new Set<string>([targetId])
+  const queue = [targetId]
+  while (queue.length > 0) {
+    const cur = queue.shift()!
+    for (const prev of reverse.get(cur) ?? []) {
+      if (!seen.has(prev)) {
+        seen.add(prev)
+        queue.push(prev)
+      }
+    }
+  }
+  return graph.nodes
+    .filter(n => n.kind === 'workflow' && seen.has(n.id))
+    .map(n => n.id)
+    .sort()
+}
+
+describe('Phase 14.4-A3/A4 credible reverse-impact engine & CLI (I04-I12)', () => {
+  it('matches a brute-force oracle: long confirmed beats short conditional, cycles, diamonds, candidate excluded (I05)', () => {
+    const graph: ImpactGraphLike = {
+      nodes: [
+        { id: 'external:lib', kind: 'external' },
+        { id: 'module:a', kind: 'module' },
+        { id: 'module:b', kind: 'module' },
+        { id: 'module:c', kind: 'module' },
+        { id: 'module:d', kind: 'module' },
+        { id: 'module:cycle', kind: 'module' },
+        { id: 'workflow:wf1', kind: 'workflow' },
+        { id: 'workflow:wf2', kind: 'workflow' },
+        { id: 'workflow:wf3', kind: 'workflow' },
+      ],
+      edges: [
+        // wf1 has a SHORT conditional path AND a LONGER confirmed path -> MUST be classified confirmed!
+        {
+          id: 'e-cond-short',
+          from: 'workflow:wf1',
+          to: 'external:lib',
+          kind: 'imports',
+          resolution: 'conditional',
+          branch: 'chrome108',
+          evidenceIds: [evId(1)],
+        },
+        {
+          id: 'e-c1',
+          from: 'module:a',
+          to: 'external:lib',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(2)],
+        },
+        {
+          id: 'e-c2',
+          from: 'module:d',
+          to: 'module:a',
+          kind: 'calls',
+          resolution: 'confirmed',
+          evidenceIds: [evId(3)],
+        },
+        {
+          id: 'e-c3',
+          from: 'workflow:wf1',
+          to: 'module:d',
+          kind: 'opensEntry',
+          resolution: 'confirmed',
+          evidenceIds: [evId(4)],
+        },
+        // wf2 is conditional-only
+        {
+          id: 'e3',
+          from: 'module:b',
+          to: 'external:lib',
+          kind: 'imports',
+          resolution: 'conditional',
+          branch: 'feature_flag',
+          evidenceIds: [evId(5)],
+        },
+        {
+          id: 'e4',
+          from: 'workflow:wf2',
+          to: 'module:b',
+          kind: 'calls',
+          resolution: 'confirmed',
+          evidenceIds: [evId(6)],
+        },
+        // Cycle back into module:a
+        {
+          id: 'e5',
+          from: 'module:cycle',
+          to: 'module:a',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(7)],
+        },
+        {
+          id: 'e6',
+          from: 'module:a',
+          to: 'module:cycle',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(8)],
+        },
+        // Candidate/unresolved edge must never enter credible workflow counts
+        {
+          id: 'e7',
+          from: 'module:c',
+          to: 'external:lib',
+          kind: 'calls',
+          resolution: 'candidate',
+          evidenceIds: [evId(9)],
+        },
+        {
+          id: 'e8',
+          from: 'workflow:wf3',
+          to: 'module:c',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(10)],
+        },
+      ],
+    }
+    const evidence = Array.from({ length: 10 }, (_, i) =>
+      makeEvidence(evId(i + 1), 'patmail-extension/src/x.ts', i + 1),
+    )
+    const index = createGraphImpactIndex(graph, evidence)
+    const report = analyzeAssetImpact(index, 'external:lib', {
+      maxDepth: 10,
+      maxVisitedNodes: 100,
+      maxInspectedEdges: 100,
+    })
+
+    expect(report.confirmedWorkflowIds).toEqual(bruteForceReachableWorkflows(graph, 'external:lib', true))
+    expect(report.allCredibleWorkflowIds).toEqual(bruteForceReachableWorkflows(graph, 'external:lib', false))
+    expect(report.confirmedWorkflowIds).toEqual(['workflow:wf1'])
+    expect(report.conditionalOnlyWorkflowIds).toEqual(['workflow:wf2'])
+    expect(report.unverifiedWorkflowIds).toEqual(['workflow:wf3'])
+    expect(report.targetStatus).toBe('credible_impact')
+    expect(report.coverage).toBe('complete')
+
+    const wf1Witness = report.witnesses.find(w => w.workflowId === 'workflow:wf1')
+    expect(wf1Witness?.grade).toBe('confirmed')
+    for (const witness of report.witnesses) {
+      expect(verifyImpactWitness(index, witness).ok).toBe(true)
+    }
+  })
+
+  it('excludes reExports, contains, measuredBy, observed, unknown, and importsType (unless enabled) (I06)', () => {
+    const graph: ImpactGraphLike = {
+      nodes: [
+        { id: 'module:target', kind: 'module' },
+        { id: 'module:typeUser', kind: 'module' },
+        { id: 'module:typeCand', kind: 'module' },
+        { id: 'module:reExporter', kind: 'module' },
+        { id: 'workflow:wfType', kind: 'workflow' },
+        { id: 'workflow:wfTypeCand', kind: 'workflow' },
+        { id: 'workflow:wfReExport', kind: 'workflow' },
+        { id: 'workflow:wfMeta', kind: 'workflow' },
+        { id: 'workflow:wfObs', kind: 'workflow' },
+        { id: 'workflow:wfUnknown', kind: 'workflow' },
+      ],
+      edges: [
+        {
+          id: 'e-type',
+          from: 'module:typeUser',
+          to: 'module:target',
+          kind: 'importsType',
+          resolution: 'confirmed',
+          evidenceIds: [evId(1)],
+        },
+        {
+          id: 'e-type-wf',
+          from: 'workflow:wfType',
+          to: 'module:typeUser',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(2)],
+        },
+        {
+          id: 'e-type-cand',
+          from: 'module:typeCand',
+          to: 'module:target',
+          kind: 'importsType',
+          resolution: 'candidate',
+          evidenceIds: [evId(3)],
+        },
+        {
+          id: 'e-type-cand-wf',
+          from: 'workflow:wfTypeCand',
+          to: 'module:typeCand',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(4)],
+        },
+        {
+          id: 'e-reexport',
+          from: 'module:reExporter',
+          to: 'module:target',
+          kind: 'reExports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(5)],
+        },
+        {
+          id: 'e-reexport-wf',
+          from: 'workflow:wfReExport',
+          to: 'module:reExporter',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(6)],
+        },
+        {
+          id: 'e-contains',
+          from: 'workflow:wfMeta',
+          to: 'module:target',
+          kind: 'contains',
+          resolution: 'confirmed',
+          evidenceIds: [evId(7)],
+        },
+        {
+          id: 'e-obs',
+          from: 'workflow:wfObs',
+          to: 'module:target',
+          kind: 'observed',
+          resolution: 'confirmed',
+          evidenceIds: [evId(8)],
+        },
+        {
+          id: 'e-unknown',
+          from: 'workflow:wfUnknown',
+          to: 'module:target',
+          kind: 'futureEdgeKind',
+          resolution: 'confirmed',
+          evidenceIds: [evId(9)],
+        },
+      ],
+    }
+    const index = createGraphImpactIndex(graph, [])
+    const defaultReport = analyzeAssetImpact(index, 'module:target')
+    expect(defaultReport.allCredibleWorkflowIds).toEqual([])
+    expect(defaultReport.typeOnlyWorkflowIds).toEqual(['workflow:wfType'])
+    expect(defaultReport.unverifiedWorkflowIds).toEqual([])
+
+    const withTypes = analyzeAssetImpact(index, 'module:target', { includeTypeOnly: true })
+    expect(withTypes.allCredibleWorkflowIds).toEqual(['workflow:wfType'])
+    expect(withTypes.unverifiedWorkflowIds).toEqual(['workflow:wfTypeCand'])
+  })
+
+  it('respects exact N-1 / N / N+1 depth, node, edge, witness budgets and keeps target statuses distinct (I07, I08)', () => {
+    const graph: ImpactGraphLike = {
+      nodes: [
+        { id: 'module:leaf', kind: 'module' },
+        { id: 'module:mid', kind: 'module' },
+        { id: 'module:mid2', kind: 'module' },
+        { id: 'module:isolated', kind: 'module' },
+        { id: 'module:cand', kind: 'module' },
+        { id: 'workflow:wf', kind: 'workflow' },
+        { id: 'workflow:wfCand', kind: 'workflow' },
+      ],
+      edges: [
+        {
+          id: 'e1',
+          from: 'module:mid',
+          to: 'module:leaf',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(1)],
+        },
+        {
+          id: 'e2',
+          from: 'workflow:wf',
+          to: 'module:mid',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(2)],
+        },
+        {
+          id: 'e2b',
+          from: 'module:mid2',
+          to: 'module:leaf',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(3)],
+        },
+        {
+          id: 'e2c',
+          from: 'workflow:wf',
+          to: 'module:mid2',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(4)],
+        },
+        {
+          id: 'e3',
+          from: 'workflow:wfCand',
+          to: 'module:cand',
+          kind: 'calls',
+          resolution: 'unresolved',
+          evidenceIds: [evId(5)],
+        },
+      ],
+    }
+    const index = createGraphImpactIndex(graph, [])
+
+    expect(analyzeAssetImpact(index, 'module:missing').targetStatus).toBe('unknown_target')
+    expect(analyzeAssetImpact(index, 'module:isolated').targetStatus).toBe('isolated_no_references')
+    expect(analyzeAssetImpact(index, 'module:cand').targetStatus).toBe('candidate_only')
+
+    // Exact N-1 / N / N+1 depth budgets (wf is at distance 2)
+    const d1 = analyzeAssetImpact(index, 'module:leaf', { maxDepth: 1 })
+    expect(d1.coverage).toBe('partial')
+    expect(d1.targetStatus).toBe('budget_limited')
+    expect(d1.allCredibleWorkflowIds).toEqual([])
+    expect(d1.unverifiedWorkflowIds).toEqual([]) // must NOT leak confirmed wf!
+    expect(d1.typeOnlyWorkflowIds).toEqual([])
+
+    const d2 = analyzeAssetImpact(index, 'module:leaf', { maxDepth: 2 })
+    expect(d2.coverage).toBe('complete')
+    expect(d2.allCredibleWorkflowIds).toEqual(['workflow:wf'])
+    expect(d2.targetStatus).toBe('credible_impact')
+
+    // Witness truncation is independent of coverage
+    const w1 = analyzeAssetImpact(index, 'module:leaf', { maxDepth: 2, maxWitnessesPerWorkflow: 1, maxDrawLinks: 1 })
+    expect(w1.coverage).toBe('complete')
+    expect(w1.witnesses).toHaveLength(1)
+    expect(w1.witnessesTruncated).toBe(true)
+    expect(w1.omittedWitnessCount).toBe(1)
+
+    const w2 = analyzeAssetImpact(index, 'module:leaf', { maxDepth: 2, maxWitnessesPerWorkflow: 2 })
+    expect(w2.witnesses).toHaveLength(2)
+    expect(w2.witnessesTruncated).toBe(false)
+
+    // Exact visited-node & edge budgets
+    const nLimit = analyzeAssetImpact(index, 'module:leaf', { maxVisitedNodes: 2 })
+    expect(nLimit.coverage).toBe('partial')
+    expect(nLimit.reasons).toContain('node_budget')
+
+    const eLimit = analyzeAssetImpact(index, 'module:leaf', { maxInspectedEdges: 1 })
+    expect(eLimit.coverage).toBe('partial')
+    expect(eLimit.reasons).toContain('edge_budget')
+  })
+
+  it('isolates confirmed and conditional callsite edges and catches witness tampering (I04, I09)', () => {
+    const graph: ImpactGraphLike = {
+      nodes: [
+        { id: 'module:callee', kind: 'module' },
+        { id: 'module:callerA', kind: 'module' },
+        { id: 'module:callerB', kind: 'module' },
+        { id: 'workflow:wfA', kind: 'workflow' },
+        { id: 'workflow:wfB', kind: 'workflow' },
+      ],
+      edges: [
+        {
+          id: 'eA',
+          from: 'module:callerA',
+          to: 'module:callee',
+          kind: 'calls',
+          resolution: 'confirmed',
+          evidenceIds: [evId(1)],
+        },
+        {
+          id: 'eB',
+          from: 'module:callerB',
+          to: 'module:callee',
+          kind: 'calls',
+          resolution: 'conditional',
+          branch: 'win32',
+          evidenceIds: [evId(2)],
+        },
+        {
+          id: 'eWfA',
+          from: 'workflow:wfA',
+          to: 'module:callerA',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(3)],
+        },
+        {
+          id: 'eWfB',
+          from: 'workflow:wfB',
+          to: 'module:callerB',
+          kind: 'imports',
+          resolution: 'confirmed',
+          evidenceIds: [evId(4)],
+        },
+      ],
+    }
+    const evidence = [1, 2, 3, 4].map(n => makeEvidence(evId(n), 'patmail-extension/src/x.ts', n))
+    const index = createGraphImpactIndex(graph, evidence)
+
+    const callsiteA = analyzeEdgeCallsiteImpact(index, graph.edges[0])
+    expect(callsiteA.confirmedWorkflowIds).toEqual(['workflow:wfA'])
+    expect(callsiteA.conditionalOnlyWorkflowIds).toEqual([])
+
+    // Conditional callsite MUST NEVER appear in confirmedWorkflowIds even when upstream edge is confirmed!
+    const callsiteB = analyzeEdgeCallsiteImpact(index, graph.edges[1])
+    expect(callsiteB.confirmedWorkflowIds).toEqual([])
+    expect(callsiteB.conditionalOnlyWorkflowIds).toEqual(['workflow:wfB'])
+    expect(verifyImpactWitness(index, callsiteB.witnesses[0]).ok).toBe(true)
+
+    const witness = callsiteA.witnesses[0]
+    expect(verifyImpactWitness(index, witness).ok).toBe(true)
+    expect(verifyImpactWitness(index, { ...witness, edgeIds: ['eB', 'eWfB'] }).ok).toBe(false)
+    expect(verifyImpactWitness(index, { ...witness, side: 'other' as 'base' }).ok).toBe(false)
+    expect(
+      verifyImpactWitness(index, {
+        ...witness,
+        evidenceByEdge: { ...witness.evidenceByEdge, eA: [evId(2)] }, // exists in snapshot, NOT attached to eA!
+      }).errors.some(e => e.code === 'WITNESS_UNBOUND_EVIDENCE'),
+    ).toBe(true)
+  })
+
+  it('tracks deleted edges from base snapshot, guarantees determinism, and leaks no absolute paths (I11, I12)', () => {
+    const ev = makeEvidence(evId(1), 'patmail-extension/src/wf.ts', 1)
+    const nodes: OceanNode[] = [
+      { id: 'module:shared', kind: 'module', label: 'shared', provenance: 'static-ast', evidenceIds: [ev.id] },
+      { id: 'entry:alpha', kind: 'entry', label: 'alphaEntry', provenance: 'static-ast', evidenceIds: [ev.id] },
+      { id: 'workflow:alpha', kind: 'workflow', label: 'alpha', provenance: 'static-ast', evidenceIds: [ev.id] },
+    ]
+    const openEdge: OceanEdge = {
+      id: 'e:open',
+      from: 'workflow:alpha',
+      to: 'entry:alpha',
+      kind: 'opensEntry',
+      resolution: 'confirmed',
+      basis: 'static-import',
+      evidenceIds: [ev.id],
+    }
+    const baseEdge: OceanEdge = {
+      id: 'e:shared',
+      from: 'entry:alpha',
+      to: 'module:shared',
+      kind: 'loads',
+      resolution: 'confirmed',
+      basis: 'static-import',
+      evidenceIds: [ev.id],
+    }
+    const base = makeSnapshot({ sourceCommit: 'a'.repeat(40), nodes, edges: [openEdge, baseEdge], evidence: [ev] })
+    const head = makeSnapshot({ sourceCommit: 'b'.repeat(40), nodes, edges: [openEdge], evidence: [ev] })
+
+    const r1 = compareImpactBetweenSnapshots(base, head, { fileAnalysisMode: 'graph_only' })
+    const shuffledHead = makeSnapshot({
+      sourceCommit: 'b'.repeat(40),
+      nodes: [...nodes].reverse(),
+      edges: [openEdge],
+      evidence: [ev],
+    })
+    const r2 = compareImpactBetweenSnapshots(base, shuffledHead, { fileAnalysisMode: 'graph_only' })
+
+    // Semantic analysis outputs are order-independent even when raw snapshot node order is reversed
+    expect(r1.seeds).toEqual(r2.seeds)
+    expect(r1.seedImpacts).toEqual(r2.seedImpacts)
+    expect(r1.byWorkflow).toEqual(r2.byWorkflow)
+    const idxA = createGraphImpactIndex(base.graph as unknown as ImpactGraphLike, base.evidence)
+    const idxB = createGraphImpactIndex(
+      { nodes: [...base.graph.nodes].reverse(), edges: [...base.graph.edges].reverse() } as unknown as ImpactGraphLike,
+      base.evidence,
+    )
+    expect(analyzeAssetImpact(idxA, 'module:shared')).toEqual(analyzeAssetImpact(idxB, 'module:shared'))
+    const md = renderImpactMarkdown(r1)
+    expect(md).not.toMatch(/[A-Za-z]:\\|\/Users\/|\/home\//)
+    expect(JSON.stringify(r1)).not.toMatch(/[A-Za-z]:\\Users|\\Desktop\\|\/home\//)
+    expect(verifyImpactReportIntegrity(r1, { baseSnapshot: base, headSnapshot: head }).ok).toBe(true)
+    expect(
+      Array.isArray(r1.byWorkflow) &&
+        r1.byWorkflow.some((w: { workflowId: string }) => w.workflowId === 'workflow:alpha'),
+    ).toBe(true)
+
+    const removed = (r1.seedImpacts as Array<{ kind: string; presence: string }>).find(s => s.kind === 'edge_removed')
+    expect(removed?.presence).toBe('only_in_base')
+
+    // Tampered duplicate byWorkflow row must be caught
+    const dupReport = { ...r1, byWorkflow: [...(r1.byWorkflow as unknown[]), (r1.byWorkflow as unknown[])[0]] }
+    expect(verifyImpactReport(dupReport).errors.some(e => e.code === 'DUPLICATE_WORKFLOW_ROW')).toBe(true)
+  })
+
+  it('supports CLI exit codes 0, 2, 3, 4 cleanly', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ocean-impact-cli-'))
+    try {
+      const ev = makeEvidence(evId(1), 'patmail-extension/src/wf.ts', 1)
+      const snap = makeSnapshot({
+        sourceCommit: 'c'.repeat(40),
+        nodes: [
+          { id: 'module:leaf', kind: 'module', label: 'leaf', provenance: 'static-ast', evidenceIds: [ev.id] },
+          { id: 'entry:alpha', kind: 'entry', label: 'alphaEntry', provenance: 'static-ast', evidenceIds: [ev.id] },
+          { id: 'workflow:alpha', kind: 'workflow', label: 'alpha', provenance: 'static-ast', evidenceIds: [ev.id] },
+        ],
+        edges: [
+          {
+            id: 'e1',
+            from: 'entry:alpha',
+            to: 'module:leaf',
+            kind: 'loads',
+            resolution: 'confirmed',
+            basis: 'static-import',
+            evidenceIds: [ev.id],
+          },
+          {
+            id: 'e2',
+            from: 'workflow:alpha',
+            to: 'entry:alpha',
+            kind: 'opensEntry',
+            resolution: 'confirmed',
+            basis: 'static-import',
+            evidenceIds: [ev.id],
+          },
+        ],
+        evidence: [ev],
+      })
+      const snapDir = join(dir, 'snap')
+      const outDir = join(dir, 'out')
+      mkdirSync(snapDir, { recursive: true })
+      writeFileSync(join(snapDir, 'manifest.json'), JSON.stringify(snap.manifest))
+      writeFileSync(join(snapDir, 'graph.json'), JSON.stringify(snap.graph))
+      writeFileSync(join(snapDir, 'evidence.json'), JSON.stringify(snap.evidence))
+      writeFileSync(join(snapDir, 'diagnostics.json'), JSON.stringify([]))
+
+      // Exit 0: valid asset query
+      expect(runCli(['asset', 'module:leaf', '--in', snapDir, '--json']).status).toBe(0)
+      // Exit 2: missing args
+      expect(runCli(['asset']).status).toBe(2)
+      // Exit 4: strict-complete on depth=1 truncated graph
+      expect(runCli(['asset', 'module:leaf', '--in', snapDir, '--max-depth', '1', '--strict-complete']).status).toBe(4)
+
+      // Exit 0 verify valid report, Exit 3 verify tampered report
+      const report = compareImpactBetweenSnapshots(snap, snap, { fileAnalysisMode: 'graph_only' })
+      writeImpactArtifacts(report, outDir, { mode: 'compare' })
+      expect(runCli(['verify', '--in', outDir, '--base', snapDir, '--head', snapDir]).status).toBe(0)
+      const tampered = { ...report, reportDigest: '0'.repeat(64) }
+      const tamperedPath = join(dir, 'tampered.json')
+      writeFileSync(tamperedPath, JSON.stringify(tampered))
+      expect(runCli(['verify', '--in', tamperedPath, '--base', snapDir, '--head', snapDir]).status).toBe(3)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('builds ocean-impact-core.mjs cleanly for Chrome 108 browser targets', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ocean-impact-c108-'))
+    try {
+      const entry = join(dir, 'entry.js')
+      writeFileSync(
+        entry,
+        `import { createGraphImpactIndex, analyzeAssetImpact } from ${JSON.stringify(join(EXT_ROOT, 'src/knowledge-ocean/ocean-impact-core.mjs'))}; export { createGraphImpactIndex, analyzeAssetImpact };`,
+      )
+      await viteBuild({
+        configFile: false,
+        root: dir,
+        logLevel: 'silent',
+        build: {
+          target: 'chrome108',
+          lib: { entry, formats: ['es'], fileName: 'bundle' },
+        },
+      })
+      const built = pathToFileURL(join(dir, 'dist/bundle.js')).href
+      expect(built.endsWith('bundle.js')).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(!existsSync(join(REAL_SNAPSHOT_DIR, 'graph.json')))(
+    'reproduces exact I10 counts on the generated knowledge-ocean snapshot',
+    () => {
+      const graph = JSON.parse(readFileSync(join(REAL_SNAPSHOT_DIR, 'graph.json'), 'utf8')) as ImpactGraphLike
+      const evidence = JSON.parse(
+        readFileSync(join(REAL_SNAPSHOT_DIR, 'evidence.json'), 'utf8'),
+      ) as ImpactEvidenceLike[]
+      const index = createGraphImpactIndex(graph, evidence)
+
+      const pdfjs = analyzeAssetImpact(index, 'external:pdfjs-dist/legacy/build/pdf.mjs')
+      expect([pdfjs.directReferrerCount, pdfjs.allCredibleWorkflowIds.length]).toEqual([3, 3])
+      expect(pdfjs.allCredibleWorkflowIds).toEqual([
+        'workflow:lawArticleRemarks',
+        'workflow:publicationIntake',
+        'workflow:qihu360Workspace',
+      ])
+
+      const fileManage = analyzeAssetImpact(index, 'module:src/app/components/FileManageMail.vue')
+      expect([fileManage.directReferrerCount, fileManage.allCredibleWorkflowIds.length]).toEqual([2, 3])
+      expect(fileManage.allCredibleWorkflowIds).toEqual([
+        'workflow:file-manage',
+        'workflow:pct-pengcheng',
+        'workflow:pct-reminder',
+      ])
+
+      const feeReduce = analyzeAssetImpact(index, 'module:src/app/pages/FeeReduceWorkflowPage.vue')
+      expect([feeReduce.directReferrerCount, feeReduce.allCredibleWorkflowIds.length]).toEqual([2, 1])
+      expect(feeReduce.allCredibleWorkflowIds).toEqual(['workflow:feeReduce'])
+
+      const indexedDb = analyzeAssetImpact(index, 'module:src/telemetry/persistence/indexed-db.ts')
+      expect([indexedDb.directReferrerCount, indexedDb.allCredibleWorkflowIds.length]).toEqual([5, 19])
+
+      // Verify projection parity against built business & engineering v2 bundles when present
+      const oceanDist = join(EXT_ROOT, 'dist/assets/knowledge-ocean')
+      for (const view of ['business', 'engineering'] as const) {
+        const currentFile = join(oceanDist, view, 'current.json')
+        if (!existsSync(currentFile)) continue
+        const current = JSON.parse(readFileSync(currentFile, 'utf8')) as { contentId: string }
+        const projFile = join(oceanDist, view, 'gens', current.contentId, 'projection.json')
+        expect(existsSync(projFile)).toBe(true)
+        const proj = JSON.parse(readFileSync(projFile, 'utf8')) as {
+          assetIndex?: Record<string, { directReferenceCount: number; reverseWorkflowIds: string[] }>
+        }
+        const pdfEntry = proj.assetIndex?.['external:pdfjs-dist/legacy/build/pdf.mjs']
+        expect(pdfEntry?.directReferenceCount).toBe(3)
+        expect(pdfEntry?.reverseWorkflowIds).toEqual(pdfjs.allCredibleWorkflowIds)
+      }
+    },
+  )
+})
