@@ -14,6 +14,10 @@ import {
   worstResolution,
 } from '../ocean-rules.mjs'
 import { createOceanSelectors } from '../ocean-selectors.mjs'
+import { computeProjectionDigestPayload } from '../../../../src/knowledge-ocean/ocean-bundle-validator.mjs'
+import { deriveHighlight as deriveHighlightCore, getLinkOwnerProof } from '../../../../src/knowledge-ocean/ocean-domain-view.mjs'
+
+export { getLinkOwnerProof }
 
 export const DEFAULT_PROJECTION_CONFIG = Object.freeze({
   view: 'business',
@@ -234,17 +238,29 @@ export function computeDirectEdgeBaseline(input, options = {}) {
 export function expandOutOfBudgetPath(input, workflowId, targetAssetId, options = {}) {
   const norm = validateAndNormalizeSnapshot(input)
   const includeTypeOnly = options.includeTypeOnly === true
+  const credibleOnly = options.credibleOnly !== false
   const maxDepth = Math.max(1, Math.min(64, Number(options.maxDepth ?? 16)))
   const selectors = createOceanSelectors({ nodes: norm.nodes, edges: norm.edges }, norm.evidence)
   const startNode = selectors.getNode(workflowId)
   const targetNode = selectors.getNode(targetAssetId)
   if (!startNode || !targetNode) {
-    return { found: false, workflowId, targetAssetId, nodeIds: [], sourceEdgeIds: [], evidenceIds: [], resolution: 'unresolved' }
+    return {
+      found: false,
+      workflowId,
+      targetAssetId,
+      nodeIds: [],
+      sourceEdgeIds: [],
+      evidenceIds: [],
+      resolution: 'unresolved',
+      credibleOnly,
+      unverified: false,
+    }
   }
   const explained = selectors.explainPath(startNode.id, targetNode.id, {
     maxDepth,
     maxPaths: 1,
     includeTypeOnly,
+    credibleOnly,
   })
   const first = explained.paths[0]
   if (!first) {
@@ -256,9 +272,12 @@ export function expandOutOfBudgetPath(input, workflowId, targetAssetId, options 
       sourceEdgeIds: [],
       evidenceIds: [],
       resolution: 'unresolved',
+      credibleOnly,
+      unverified: false,
     }
   }
   const evIds = collectEvidenceIdsFromEdges(first.edges)
+  const resolution = worstResolution(first.edges.map(e => e.resolution))
   return {
     found: true,
     workflowId: startNode.id,
@@ -266,36 +285,14 @@ export function expandOutOfBudgetPath(input, workflowId, targetAssetId, options 
     nodeIds: first.nodes,
     sourceEdgeIds: first.edges.map(e => e.id),
     evidenceIds: evIds,
-    resolution: worstResolution(first.edges.map(e => e.resolution)),
+    resolution,
+    credibleOnly,
+    unverified: resolution === 'candidate' || resolution === 'unresolved',
   }
 }
 
 export function computeProjectionDigest(projection) {
-  const corePayload = {
-    schemaVersion: projection.schemaVersion,
-    algorithmVersion: projection.algorithmVersion,
-    config: projection.config,
-    categories: projection.categories,
-    visibleNodes: (projection.visibleNodes ?? []).map(n => ({ id: n.id, kind: n.kind, categoryId: n.categoryId })),
-    displayLinks: projection.displayLinks ?? [],
-    unverifiedLinks: projection.unverifiedLinks ?? [],
-    membershipLinks: projection.membershipLinks ?? [],
-    unboundCapabilities: projection.unboundCapabilities ?? [],
-    legacyMigrations: projection.legacyMigrations ?? [],
-    workflowSummaries: (projection.workflowSummaries ?? []).map(w => ({
-      workflowId: w.workflowId,
-      categoryId: w.categoryId,
-      visibleTargetCount: w.visibleTargetCount,
-      validPathTargets: w.validPathTargets,
-      metricCount: w.metricCount,
-      conditionalPathCount: w.conditionalPathCount,
-      depthReached: w.depthReached,
-      visitLimitTruncated: w.visitLimitTruncated,
-      fullGraphExplored: w.fullGraphExplored,
-    })),
-    stats: projection.stats,
-  }
-  return sha256HexPure(canonicalJson(corePayload))
+  return sha256HexPure(canonicalJson(computeProjectionDigestPayload(projection)))
 }
 
 export function buildProjection(input, options = {}) {
@@ -523,25 +520,29 @@ export function buildProjection(input, options = {}) {
       // W -> entry -> mod -> P -> sym -> R  =>  (W -> P) and (P -> R)
       let segStart = wf.id
       let segEdges = []
+      let prefixGrade = 'confirmed'
       let hasConditionalInPath = false
       for (const edge of stepEdges) {
         segEdges.push(edge)
         if (edge.resolution === 'conditional') hasConditionalInPath = true
         if (visibleSet.has(edge.to)) {
-          const grade = worstResolution(segEdges.map(e => e.resolution))
+          const segmentGrade = worstResolution(segEdges.map(e => e.resolution))
+          const rootPathGrade = worstResolution([prefixGrade, segmentGrade])
           const hiddenNodeCount = Math.max(0, segEdges.length - 1)
           const proof = {
             workflowId: wf.id,
             sourceEdgeIds: segEdges.map(e => e.id),
             evidenceIds: collectEvidenceIdsFromEdges(segEdges),
-            resolution: grade,
+            resolution: segmentGrade,
+            rootPathGrade,
             hiddenNodeCount,
           }
-          if (grade === 'candidate' || grade === 'unresolved') {
+          if (segmentGrade === 'candidate' || segmentGrade === 'unresolved') {
             addProof(unverifiedLinkBuckets, segStart, 'dependency', edge.to, proof)
           } else {
             addProof(displayLinkBuckets, segStart, 'dependency', edge.to, proof)
           }
+          prefixGrade = rootPathGrade
           segStart = edge.to
           segEdges = []
         }
@@ -676,17 +677,81 @@ export function buildProjection(input, options = {}) {
     }
   }
 
-  const finalizeLinks = buckets => {
+  const proofStore = {}
+  const registerProof = proof => {
+    const core = {
+      workflowId: proof.workflowId ?? '',
+      sourceEdgeIds: proof.sourceEdgeIds ?? [],
+      evidenceIds: [...new Set(proof.evidenceIds ?? [])].sort(compareStable),
+      resolution: proof.resolution,
+      hiddenNodeCount: proof.hiddenNodeCount ?? 0,
+    }
+    const proofRef = `proof:${sha256HexPure(canonicalJson(core)).slice(0, 16)}`
+    if (!Object.hasOwn(proofStore, proofRef)) {
+      proofStore[proofRef] = { id: proofRef, ...core }
+    }
+    return proofRef
+  }
+
+  const finalizeLinks = (buckets, options = {}) => {
+    const isDisplay = Boolean(options.isDisplay)
     const out = []
     let alternativesTruncatedCount = 0
     for (const bucket of buckets.values()) {
       const sortedProofs = [...bucket.proofMap.values()].sort(compareProofs)
+      const ownerIndex = {}
+      const ownerCounts = {}
+      const proofRefsByProof = new Map()
+      for (const p of sortedProofs) {
+        const proofRef = registerProof(p)
+        proofRefsByProof.set(p, proofRef)
+        const wfId = p.workflowId
+        if (!wfId) continue
+        ownerCounts[wfId] = (ownerCounts[wfId] ?? 0) + 1
+        const segGrade = p.resolution
+        const rootGrade = p.rootPathGrade ?? segGrade
+        const effectiveGrade = worstResolution([rootGrade, segGrade])
+        if (!Object.hasOwn(ownerIndex, wfId)) {
+          ownerIndex[wfId] = {
+            grade: effectiveGrade,
+            rootPathGrade: rootGrade,
+            segmentGrade: segGrade,
+            proofRef,
+            alternativeCount: 1,
+          }
+        } else {
+          const prev = ownerIndex[wfId]
+          prev.alternativeCount = ownerCounts[wfId]
+          if (RESOLUTION_RANK[effectiveGrade] < RESOLUTION_RANK[prev.grade]) {
+            prev.grade = effectiveGrade
+            prev.rootPathGrade = rootGrade
+            prev.segmentGrade = segGrade
+            prev.proofRef = proofRef
+          }
+        }
+      }
+
+      const sortedOwnerIndex = {}
+      const workflowIds = Object.keys(ownerIndex).sort(compareStable)
+      for (const wfId of workflowIds) {
+        sortedOwnerIndex[wfId] = ownerIndex[wfId]
+      }
+
       const truncated = sortedProofs.length > cfg.maxAlternatives
       if (truncated) alternativesTruncatedCount += 1
-      const kept = sortedProofs.slice(0, cfg.maxAlternatives)
-      // Preserve complete workflow reachability & worst resolution across ALL proofs before slicing UI alternatives
-      const worstGrade = worstResolution(sortedProofs.map(p => p.resolution))
-      const workflowIds = [...new Set(sortedProofs.map(p => p.workflowId).filter(Boolean))].sort(compareStable)
+      const kept = sortedProofs.slice(0, cfg.maxAlternatives).map(p => ({
+        workflowId: p.workflowId ?? '',
+        sourceEdgeIds: p.sourceEdgeIds,
+        evidenceIds: p.evidenceIds,
+        resolution: p.resolution,
+        hiddenNodeCount: p.hiddenNodeCount,
+        proofRef: proofRefsByProof.get(p),
+      }))
+      const ownerGrades = workflowIds.map(wfId => sortedOwnerIndex[wfId].grade)
+      const worstGrade =
+        isDisplay && ownerGrades.length > 0
+          ? worstResolution(ownerGrades)
+          : worstResolution(sortedProofs.map(p => p.resolution))
       out.push({
         id: bucket.id,
         source: bucket.source,
@@ -694,17 +759,20 @@ export function buildProjection(input, options = {}) {
         relation: bucket.relation,
         resolution: worstGrade,
         workflowIds,
+        ownerIndex: sortedOwnerIndex,
         proofs: kept,
         representativeOnly: true,
         alternativesTruncated: truncated,
         omittedProofCount: Math.max(0, sortedProofs.length - kept.length),
+        observedProofCount: sortedProofs.length,
+        displayedProofCount: kept.length,
       })
     }
     out.sort((a, b) => compareStable(a.id, b.id))
     return { links: out, alternativesTruncatedCount }
   }
 
-  const { links: displayLinks, alternativesTruncatedCount } = finalizeLinks(displayLinkBuckets)
+  const { links: displayLinks, alternativesTruncatedCount } = finalizeLinks(displayLinkBuckets, { isDisplay: true })
   const { links: unverifiedLinks } = finalizeLinks(unverifiedLinkBuckets)
   const { links: membershipLinks } = finalizeLinks(membershipLinkBuckets)
 
@@ -809,6 +877,9 @@ export function buildProjection(input, options = {}) {
       for (const eid of proof.evidenceIds) referencedEvIds.add(eid)
     }
   }
+  for (const proof of Object.values(proofStore)) {
+    for (const eid of proof.evidenceIds) referencedEvIds.add(eid)
+  }
   const evidenceRefs = {}
   for (const eid of [...referencedEvIds].sort(compareStable)) {
     const ev = norm.evidenceById.get(eid)
@@ -873,27 +944,16 @@ export function buildProjection(input, options = {}) {
     sortedOutOfBudgetPaths[key] = outOfBudgetPaths[key]
   }
 
-  const projectionDigest = computeProjectionDigest({
-    schemaVersion: LAYOUT_SCHEMA_VERSION,
-    algorithmVersion: LAYOUT_ALGORITHM_VERSION,
-    config: cfg,
-    categories,
-    visibleNodes,
-    displayLinks,
-    unverifiedLinks,
-    membershipLinks,
-    unboundCapabilities,
-    legacyMigrations,
-    workflowSummaries,
-    stats,
-  })
+  const sortedProofStore = {}
+  for (const key of Object.keys(proofStore).sort(compareStable)) {
+    sortedProofStore[key] = proofStore[key]
+  }
 
-  return {
+  const projectionPayload = {
     schemaVersion: LAYOUT_SCHEMA_VERSION,
     algorithmVersion: LAYOUT_ALGORITHM_VERSION,
     sourceCommit: norm.sourceCommit,
     sourceDigest: norm.sourceDigest,
-    projectionDigest,
     config: cfg,
     categories,
     visibleNodes,
@@ -906,156 +966,21 @@ export function buildProjection(input, options = {}) {
     assetIndex,
     outOfBudgetPaths: sortedOutOfBudgetPaths,
     budgetStatus,
+    proofStore: sortedProofStore,
     evidenceRefs,
-    directEdgeGapStats,
     diagnostics,
     stats,
+  }
+
+  const projectionDigest = computeProjectionDigest(projectionPayload)
+
+  return {
+    ...projectionPayload,
+    projectionDigest,
+    directEdgeGapStats,
   }
 }
 
 export function deriveHighlight(projection, interaction = {}, options = {}) {
-  const maxLinks = Math.max(1, Number(options.maxHighlightLinks ?? projection.config?.maxHighlightLinks ?? 60))
-  const held = interaction.heldWorkflowId ? String(interaction.heldWorkflowId) : null
-  const locked = interaction.lockedAssetId ? String(interaction.lockedAssetId) : null
-  const hovered = interaction.hoveredId ? String(interaction.hoveredId) : null
-
-  const mode = held ? 'held' : locked ? 'locked' : hovered ? 'hovered' : 'idle'
-  const focusId = held ?? locked ?? hovered ?? null
-
-  if (!focusId) {
-    return {
-      mode: 'idle',
-      focusId: null,
-      direction: 'none',
-      activeNodeIds: [],
-      activeLinkIds: [],
-      conditionalLinkIds: [],
-      reverseWorkflowIds: [],
-      outOfBudgetWorkflowIds: [],
-      displayedLinkCount: 0,
-      knownLinkCount: 0,
-      capped: false,
-      truncatedReason: null,
-      evidenceIds: [],
-    }
-  }
-
-  const nodeMap = new Map(projection.visibleNodes.map(n => [n.id, n]))
-  const focusNode = nodeMap.get(focusId)
-  if (!focusNode) {
-    return {
-      mode,
-      focusId,
-      direction: 'none',
-      activeNodeIds: [],
-      activeLinkIds: [],
-      conditionalLinkIds: [],
-      reverseWorkflowIds: [],
-      outOfBudgetWorkflowIds: [],
-      displayedLinkCount: 0,
-      knownLinkCount: 0,
-      capped: false,
-      truncatedReason: 'missing_target',
-      evidenceIds: [],
-    }
-  }
-
-  const activeNodes = new Set([focusId])
-  const matchedLinkMap = new Map()
-  let reverseWorkflowIds = []
-  let outOfBudgetWorkflowIds = []
-  let direction = 'forward'
-
-  if (focusNode.kind === 'workflow') {
-    direction = 'forward'
-    for (const link of projection.displayLinks) {
-      if (link.workflowIds.includes(focusId) || (link.relation === 'measurement' && link.source === focusId)) {
-        matchedLinkMap.set(link.id, link)
-      }
-    }
-  } else {
-    direction = 'reverse'
-    const entry = projection.assetIndex[focusId]
-    reverseWorkflowIds = entry ? [...entry.reverseWorkflowIds] : []
-    outOfBudgetWorkflowIds = entry ? [...entry.outOfBudgetWorkflowIds] : []
-    const revSet = new Set(reverseWorkflowIds)
-
-    // Exact backward BFS along dependency displayLinks from focusId (never pulls in unrelated sibling links)
-    const incomingDepLinks = new Map()
-    for (const link of projection.displayLinks) {
-      if (link.relation !== 'dependency') continue
-      let list = incomingDepLinks.get(link.target)
-      if (!list) {
-        list = []
-        incomingDepLinks.set(link.target, list)
-      }
-      list.push(link)
-    }
-
-    const visitedBack = new Set([focusId])
-    const queue = [focusId]
-    let head = 0
-    while (head < queue.length) {
-      const cur = queue[head++]
-      for (const link of incomingDepLinks.get(cur) ?? []) {
-        if (link.workflowIds.length === 0 || link.workflowIds.some(wf => revSet.has(wf))) {
-          matchedLinkMap.set(link.id, link)
-          if (!visitedBack.has(link.source)) {
-            visitedBack.add(link.source)
-            queue.push(link.source)
-          }
-        }
-      }
-    }
-
-    for (const wfId of reverseWorkflowIds) {
-      if (nodeMap.has(wfId)) activeNodes.add(wfId)
-    }
-  }
-
-  const matchedLinks = [...matchedLinkMap.values()].sort((a, b) => compareStable(a.id, b.id))
-  const knownLinkCount = matchedLinks.length
-  const capped = knownLinkCount > maxLinks
-  const keptLinks = matchedLinks.slice(0, maxLinks)
-  const conditionalLinkIds = []
-  const evSet = new Set()
-
-  for (const link of keptLinks) {
-    activeNodes.add(link.source)
-    activeNodes.add(link.target)
-    if (direction === 'forward') {
-      const wfProofs = link.proofs.filter(p => p.workflowId === focusId)
-      const wfGrade = wfProofs.length > 0 ? worstResolution(wfProofs.map(p => p.resolution)) : link.resolution
-      if (wfGrade === 'conditional') conditionalLinkIds.push(link.id)
-      const evSource = wfProofs.length > 0 ? wfProofs : link.proofs.slice(0, 1)
-      for (const proof of evSource) {
-        for (const eid of proof.evidenceIds) evSet.add(eid)
-      }
-    } else {
-      if (link.resolution === 'conditional') conditionalLinkIds.push(link.id)
-      for (const proof of link.proofs) {
-        for (const eid of proof.evidenceIds) evSet.add(eid)
-      }
-    }
-  }
-
-  return {
-    mode,
-    focusId,
-    direction,
-    activeNodeIds: [...activeNodes].sort(compareStable),
-    activeLinkIds: keptLinks.map(l => l.id),
-    conditionalLinkIds: conditionalLinkIds.sort(compareStable),
-    reverseWorkflowIds,
-    outOfBudgetWorkflowIds,
-    displayedLinkCount: keptLinks.length,
-    knownLinkCount,
-    capped,
-    truncatedReason: capped
-      ? 'highlight_link_cap'
-      : outOfBudgetWorkflowIds.length > 0
-        ? 'forward_budget_excluded'
-        : null,
-    evidenceIds: [...evSet].sort(compareStable),
-  }
+  return deriveHighlightCore(projection, interaction, options)
 }

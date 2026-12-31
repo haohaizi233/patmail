@@ -75,9 +75,9 @@ function makeSharedAssetSnapshot(workflowCount: number): SnapshotLike {
   ]
   const nodes: OceanGraph['nodes'] = [
     {
-      id: 'module:src/shared/hub.ts',
-      kind: 'module',
-      label: 'hub.ts',
+      id: 'parser:src/shared/hub.ts#parse',
+      kind: 'parser',
+      label: 'shared-parser',
       provenance: 'synthetic',
       evidenceIds: [evidence[0].id],
     },
@@ -91,8 +91,8 @@ function makeSharedAssetSnapshot(workflowCount: number): SnapshotLike {
   ]
   const edges: OceanGraph['edges'] = [
     {
-      id: 'edge:imports:module:src/shared/hub.ts->external:shared-lib',
-      from: 'module:src/shared/hub.ts',
+      id: 'edge:imports:parser:src/shared/hub.ts#parse->external:shared-lib',
+      from: 'parser:src/shared/hub.ts#parse',
       to: 'external:shared-lib',
       kind: 'imports',
       basis: 'synthetic',
@@ -135,10 +135,10 @@ function makeSharedAssetSnapshot(workflowCount: number): SnapshotLike {
         evidenceIds: [isConditional ? evidence[1].id : evidence[0].id],
       },
       {
-        id: `edge:imports:${entryMod}->module:src/shared/hub.ts`,
+        id: `edge:calls:${entryMod}->parser:src/shared/hub.ts#parse`,
         from: entryMod,
-        to: 'module:src/shared/hub.ts',
-        kind: 'imports',
+        to: 'parser:src/shared/hub.ts#parse',
+        kind: 'calls',
         basis: 'synthetic',
         resolution: 'confirmed',
         evidenceIds: [evidence[0].id],

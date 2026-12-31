@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://patmail.local/schemas/knowledge-ocean/current-pointer.schema.json",
+  "title": "PatMail Knowledge Ocean Atomic Generation Pointer v2",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "contentId",
+    "layoutDigest",
+    "projectionDigest",
+    "geometryDigest",
+    "view",
+    "generationDir"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 2 },
+    "contentId": { "type": "string", "pattern": "^v2-[a-f0-9]{24}$" },
+    "layoutDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "projectionDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "geometryDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "view": { "type": "string", "enum": ["business", "engineering"] },
+    "generationDir": { "type": "string", "pattern": "^gens/v2-[a-f0-9]{24}$" }
+  }
+}

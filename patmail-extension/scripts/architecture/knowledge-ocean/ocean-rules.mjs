@@ -4,8 +4,8 @@
 export const GRAPH_SCHEMA_VERSION = 1
 export const OVERLAY_SCHEMA_VERSION = 1
 export const GENERATOR_VERSION = '14.0.0'
-export const LAYOUT_SCHEMA_VERSION = 1
-export const LAYOUT_ALGORITHM_VERSION = '14.1.0-layered-ocean-v1'
+export const LAYOUT_SCHEMA_VERSION = 2
+export const LAYOUT_ALGORITHM_VERSION = '14.2.0-layered-ocean-v2'
 
 export const NODE_KINDS = new Set([
   'workflow',

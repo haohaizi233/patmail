@@ -1,11 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://patmail.local/schemas/knowledge-ocean/layout-manifest.schema.json",
-  "title": "PatMail Knowledge Ocean Layout Manifest v1",
+  "title": "PatMail Knowledge Ocean Layout Manifest v2",
   "type": "object",
   "required": [
     "schemaVersion",
     "algorithmVersion",
+    "contentId",
     "sourceCommit",
     "sourceDigest",
     "projectionDigest",
@@ -22,8 +23,9 @@
     "relaxationIterations"
   ],
   "properties": {
-    "schemaVersion": { "type": "integer", "const": 1 },
+    "schemaVersion": { "type": "integer", "const": 2 },
     "algorithmVersion": { "type": "string", "minLength": 1 },
+    "contentId": { "type": "string", "pattern": "^v2-[a-f0-9]{24}$" },
     "sourceCommit": { "type": "string", "minLength": 1 },
     "sourceDigest": { "type": "string" },
     "projectionDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
@@ -50,13 +52,29 @@
     },
     "counts": {
       "type": "object",
-      "required": ["placements", "anchors", "clusters", "displayLinks", "unverifiedLinks"],
+      "required": [
+        "placements",
+        "anchors",
+        "clusters",
+        "displayLinks",
+        "unverifiedLinks",
+        "membershipLinks",
+        "proofStore",
+        "evidenceRefs",
+        "outOfBudgetPaths",
+        "workflowSummaries"
+      ],
       "properties": {
         "placements": { "type": "integer", "minimum": 0 },
         "anchors": { "type": "integer", "minimum": 0 },
         "clusters": { "type": "integer", "minimum": 0 },
         "displayLinks": { "type": "integer", "minimum": 0 },
-        "unverifiedLinks": { "type": "integer", "minimum": 0 }
+        "unverifiedLinks": { "type": "integer", "minimum": 0 },
+        "membershipLinks": { "type": "integer", "minimum": 0 },
+        "proofStore": { "type": "integer", "minimum": 0 },
+        "evidenceRefs": { "type": "integer", "minimum": 0 },
+        "outOfBudgetPaths": { "type": "integer", "minimum": 0 },
+        "workflowSummaries": { "type": "integer", "minimum": 0 }
       }
     },
     "relaxationIterations": { "type": "integer", "minimum": 0 }

@@ -11,6 +11,12 @@ import {
   hashUnitInterval,
   sha256HexPure,
 } from '../ocean-rules.mjs'
+import {
+  computeConfigDigestPayload,
+  computeGeometryDigestPayload,
+  computeLayoutDigestPayload,
+  validateBundleStructure,
+} from '../../../../src/knowledge-ocean/ocean-bundle-validator.mjs'
 
 export const LAYOUT_CAMERA_PILOT = Object.freeze({
   fovDeg: 42,
@@ -197,6 +203,11 @@ function validatePreviousLayoutForIncremental(previousLayout, request) {
   }
   if (prevManifest.view !== request.view) {
     return { valid: false, reason: `previous_view_mismatch:${String(prevManifest.view)}` }
+  }
+  const structCheck = validateBundleStructure(previousLayout)
+  if (!structCheck.ok) {
+    const firstCode = structCheck.errors[0]?.code ?? 'INVALID_PREVIOUS'
+    return { valid: false, reason: `invalid_previous_bundle:${firstCode}` }
   }
   if (prevManifest.seed !== request.seed) {
     return { valid: false, reason: `previous_seed_mismatch:${String(prevManifest.seed)}` }
@@ -725,26 +736,34 @@ export function computeLayout(projection, request = {}, previousLayout = undefin
     }))
     .sort((a, b) => compareStable(a.id, b.id))
 
-  const geometryPayload = {
+  const coordinateFrame = {
+    handedness: 'right-handed',
+    upAxis: '+Y',
+    forwardAxis: '-Z',
+    precisionDecimals: 3,
+    oceanSurfaceY: LAYOUT_CAMERA_PILOT.oceanSurfaceY,
+  }
+
+  const layoutObj = {
+    schemaVersion: LAYOUT_SCHEMA_VERSION,
+    algorithmVersion: LAYOUT_ALGORITHM_VERSION,
+    cameraPilot: LAYOUT_CAMERA_PILOT,
+    clusters,
+    anchors,
+    placements: finalPlacements,
+    qualityMetrics,
+  }
+
+  const manifestBase = {
     schemaVersion: LAYOUT_SCHEMA_VERSION,
     algorithmVersion: LAYOUT_ALGORITHM_VERSION,
     view,
     seed,
-    placements: finalPlacements,
-    anchors,
+    coordinateFrame,
   }
-  const geometryDigest = sha256HexPure(canonicalJson(geometryPayload))
 
-  const configDigest = sha256HexPure(
-    canonicalJson({
-      view,
-      seed,
-      depth: projection.config.depth,
-      visitLimit: projection.config.visitLimit,
-      maxAlternatives: projection.config.maxAlternatives,
-      includeTypeOnly: projection.config.includeTypeOnly,
-    }),
-  )
+  const geometryDigest = sha256HexPure(canonicalJson(computeGeometryDigestPayload(manifestBase, layoutObj)))
+  const configDigest = sha256HexPure(canonicalJson(computeConfigDigestPayload(view, seed, projection.config)))
 
   const manifestCore = {
     schemaVersion: LAYOUT_SCHEMA_VERSION,
@@ -761,38 +780,31 @@ export function computeLayout(projection, request = {}, previousLayout = undefin
     fallbackApplied,
     fallbackReason,
     previousLayoutDigest: request.previousLayoutDigest ?? null,
-    coordinateFrame: {
-      handedness: 'right-handed',
-      upAxis: '+Y',
-      forwardAxis: '-Z',
-      precisionDecimals: 3,
-      oceanSurfaceY: LAYOUT_CAMERA_PILOT.oceanSurfaceY,
-    },
+    coordinateFrame,
     counts: {
       placements: finalPlacements.length,
       anchors: anchors.length,
       clusters: clusters.length,
       displayLinks: projection.stats.displayLinkCount,
       unverifiedLinks: projection.stats.unverifiedLinkCount,
+      membershipLinks: Array.isArray(projection.membershipLinks) ? projection.membershipLinks.length : 0,
+      proofStore: Object.keys(projection.proofStore ?? {}).length,
+      evidenceRefs: Object.keys(projection.evidenceRefs ?? {}).length,
+      outOfBudgetPaths: Object.keys(projection.outOfBudgetPaths ?? {}).length,
+      workflowSummaries: Array.isArray(projection.workflowSummaries) ? projection.workflowSummaries.length : 0,
     },
     relaxationIterations,
   }
-  const layoutDigest = sha256HexPure(canonicalJson({ manifestCore, placements: finalPlacements, anchors }))
+  const layoutDigest = sha256HexPure(canonicalJson(computeLayoutDigestPayload(manifestCore, layoutObj)))
+  const contentId = `v2-${layoutDigest.slice(0, 24)}`
 
   return {
     manifest: {
       ...manifestCore,
+      contentId,
       layoutDigest,
     },
     projection,
-    layout: {
-      schemaVersion: LAYOUT_SCHEMA_VERSION,
-      algorithmVersion: LAYOUT_ALGORITHM_VERSION,
-      cameraPilot: LAYOUT_CAMERA_PILOT,
-      clusters,
-      anchors,
-      placements: finalPlacements,
-      qualityMetrics,
-    },
+    layout: layoutObj,
   }
 }
