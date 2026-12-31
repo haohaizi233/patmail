@@ -1607,13 +1607,18 @@ onBeforeUnmount(() => {
 .q360p-tags {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   font-size: 11.5px;
   color: var(--muted, #7d6272);
 }
 
-.q360p-tags span {
-  padding: 3px 8px;
+.q360p-tags > span {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 10px;
+  line-height: 1.2;
   border-radius: 999px;
   background: #fdf4f8;
   border: 1px solid #f2dce6;
@@ -1623,6 +1628,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-height: 28px;
   padding: 2px 4px 2px 9px;
   border-radius: 999px;
   background: #fdf4f8;
@@ -1633,6 +1639,7 @@ onBeforeUnmount(() => {
   padding: 0;
   border: none;
   background: transparent;
+  line-height: 1.2;
   white-space: nowrap;
 }
 

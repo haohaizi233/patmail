@@ -463,4 +463,35 @@ describe('workflow view memory via WorkflowWorkspace', () => {
     const reopenedNodes = [...(host?.querySelectorAll<HTMLButtonElement>('.flow-node') ?? [])]
     expect(reopenedNodes[2]?.classList.contains('on')).toBe(true)
   })
+
+  it('saves and restores workflow catalog scroll position when returning via back button and remounting', async () => {
+    mountPage()
+    await settle()
+
+    scroller!.scrollTop = 420
+    scroller!.dispatchEvent(new Event('scroll'))
+    await clickCard('请款')
+    await settle()
+    expect(scroller!.scrollTop).toBe(0)
+
+    clickVisibleBackButton()
+    await settle()
+    expect(scroller!.scrollTop).toBe(420)
+
+    scroller!.scrollTop = 680
+    scroller!.dispatchEvent(new Event('scroll'))
+    await clickCard('PCT鹏城专案')
+    await settle()
+    scroller!.scrollTop = 150
+
+    clickVisibleBackButton()
+    await settle()
+    expect(scroller!.scrollTop).toBe(680)
+
+    // Simulate switching away to another sidebar route and back to /workflow.
+    unmountPage()
+    mountPage()
+    await settle()
+    expect(scroller!.scrollTop).toBe(680)
+  })
 })

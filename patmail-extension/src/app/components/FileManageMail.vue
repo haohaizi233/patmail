@@ -73,6 +73,8 @@ const descriptionNodes = ref<TreeOption[]>()
 const picked = ref<string[]>([])
 const mappingSelections = ref<Record<string, string>>({})
 const fuzzySuffixMatching = ref(true)
+const activeFilter = ref<'all' | 'ready' | 'blocked' | 'submitted'>('all')
+const filterKeyword = ref('')
 
 const bound = computed(() => props.customers.filter(item => item.enabled !== false && item.workflowId === 'file-manage' && (item.querySurface ?? 'file') === 'file'))
 const options = computed(() => bound.value.map(item => ({
@@ -106,6 +108,60 @@ const descriptionConflictCount = computed(() => letters.value.filter(item => ite
 const pickedLetters = computed(() => readyLetters.value.filter(item => picked.value.includes(item.key)))
 const allReadyPicked = computed(() => readyLetters.value.length > 0 && readyLetters.value.every(item => picked.value.includes(item.key)))
 const styleLabel = computed(() => customer.value ? customerMailStyleLabel(customer.value) : '')
+const missingConfigItems = computed(() => {
+  if (!customer.value) return []
+  const items: string[] = []
+  if (!pickedSender.value) items.push('发件人未设置或已失效')
+  if (!reviewer.value) items.push('审核人未设置')
+  if (!props.rules?.subject.template.trim()) items.push('标题模板未配置')
+  if (!signatureChoice.value) items.push('签名未设置或已失效')
+  return items
+})
+const submittedLettersCount = computed(() =>
+  letters.value.filter(letter => {
+    const r = receiptForLetter(letter)
+    const m = markForLetter(letter)
+    return r?.state === 'submitted' || m?.state === 'submitted'
+  }).length
+)
+const blockedLettersCount = computed(() =>
+  letters.value.filter(letter => Boolean(letter.blocked || letter.descriptionConflict || !letter.mailTypeId || !letter.subject)).length
+)
+const filteredLetters = computed(() => {
+  const kw = filterKeyword.value.trim().toLowerCase()
+  return letters.value.filter(letter => {
+    if (activeFilter.value === 'ready') {
+      if (letter.blocked || !letter.mailTypeId || !letter.subject) return false
+    } else if (activeFilter.value === 'blocked') {
+      if (!letter.blocked && !letter.descriptionConflict && letter.mailTypeId && letter.subject) return false
+    } else if (activeFilter.value === 'submitted') {
+      const r = receiptForLetter(letter)
+      const m = markForLetter(letter)
+      if (r?.state !== 'submitted' && m?.state !== 'submitted') return false
+    }
+    if (!kw) return true
+    const haystack = [
+      fileNames(letter),
+      letter.description,
+      letter.applicationType,
+      letter.mailTypeName,
+      letter.subject,
+      statusOf(letter),
+    ].join(' ').toLowerCase()
+    return haystack.includes(kw)
+  })
+})
+function statusTone(letter: FileManageLetterPlan): string {
+  if (letter.descriptionConflict || letter.blocked) return 'is-warn'
+  const receipt = receiptForLetter(letter)
+  const mark = markForLetter(letter)
+  const state = receipt?.state ?? mark?.state
+  if (state === 'submitted') return 'is-done'
+  if (state === 'created') return 'is-draft'
+  if (state === 'unknown' || state === 'failed') return 'is-warn'
+  if (letter.mailTypeId && letter.subject) return 'is-ready'
+  return 'is-muted'
+}
 
 function readFileDesk(): unknown | null {
   if (!letters.value.length && !foundFiles.value.length && !picked.value.length) return null
@@ -347,6 +403,8 @@ async function search(): Promise<void> {
   foundFiles.value = []
   picked.value = []
   mappingSelections.value = {}
+  activeFilter.value = 'all'
+  filterKeyword.value = ''
   try {
     descriptionNodes.value = undefined
     const tree = bridge.request({
@@ -561,6 +619,8 @@ watch(customerId, (next, previous) => {
   receiptModalKey.value = null
   notes.value = []
   notice.value = ''
+  activeFilter.value = 'all'
+  filterKeyword.value = ''
 }, { flush: 'sync' })
 
 watch([() => customer.value?.fileMailConfig, () => props.rules?.revision], () => {
@@ -790,101 +850,212 @@ function chooseMapping(letter: FileManageLetterPlan, key: string): void {
 </script>
 
 <template>
-  <div>
+  <div class="fm-root">
     <div v-if="options.length === 0">
       <EmptyGuide text="还没有绑到文件管理的客户。到客户管理里把查询入口设成文件查询，并选择文件管理。" action="去客户" hash="/customers" />
     </div>
     <template v-else>
-      <div class="form-grid">
-        <label>客户
-          <ThemeSelect v-model="customerId" placeholder="选择客户" :options="options" :disabled="searching || sending" />
-        </label>
-      </div>
-      <template v-if="customer">
-        <p class="hint">查询条件：{{ summarizeBoundQuery(customer.boundQuery) }}</p>
-        <p v-if="customer.fileDownloadName" class="hint">发文文件名：{{ downloadNameText(customer.fileDownloadName) }}。查询仍用原来的条件，文件名在发文前按这个下载名称生成。</p>
-        <p class="hint">发文方式：{{ styleLabel }}。收件人是案件联系人。抄送按客户配置（未配置则为发件人和商务），发件人是{{ pickedSender ? `（${pickedSender.label}）` : '' }}。审核人是{{ reviewer ? reviewer.name : '还没设' }}。签名是{{ signatureChoice ? signatureChoice.name : '还没设' }}。</p>
-        <p v-if="!pickedSender" class="hint">发件人未设置或客户选择已失效，请在客户配置或发文映射中检查。</p>
-        <p v-if="!reviewer" class="hint">审核人未设置，请在客户配置或发文映射中检查。</p>
-        <p v-if="!rules?.subject.template.trim()" class="hint">还没有标题模板。到发文映射里写一条。</p>
-        <p v-if="!signatureChoice" class="hint">签名未设置或客户选择已失效，请在客户配置或发文映射中检查。</p>
-        <div class="file-manage-actions">
-          <button type="button" class="solid" :disabled="searching || sending" @click="search">{{ searching ? '正在查询…' : '按绑定条件查询' }}</button>
-          <button type="button" class="ghost" :disabled="searching || sending" @click="openQueryBinding(customer.id, 'file')">绑定查询条件</button>
-          <label class="suffix-matching-switch">
-            <input type="checkbox" role="switch" aria-label="文件描述后缀模糊匹配" :checked="fuzzySuffixMatching" :disabled="searching || sending" @change="setSuffixMatching(($event.target as HTMLInputElement).checked)" />
-            {{ fuzzySuffixMatching ? '后缀模糊匹配' : '精确匹配' }}
-          </label>
+      <div class="fm-card">
+        <div class="fm-head">
+          <div>
+            <h3>客户配置与待发文查询</h3>
+            <p class="fm-sub">按客户绑定的查询条件与发文映射生成待发邮件，支持后缀模糊匹配、回执核验与断点续传。</p>
+          </div>
+          <div v-if="customer" class="fm-badges">
+            <span class="fm-badge is-neutral">发文方式 · {{ styleLabel }}</span>
+            <span class="fm-badge" :class="missingConfigItems.length === 0 ? 'is-ready' : 'is-warn'">
+              <span class="fm-dot" />
+              <span>{{ missingConfigItems.length === 0 ? '配置就绪' : `待补齐 ${missingConfigItems.length} 项` }}</span>
+            </span>
+          </div>
         </div>
-      </template>
-      <p v-if="notice" class="hint">{{ notice }}</p>
-      <p v-for="note in notes" :key="note" class="hint">{{ note }}</p>
-      <p v-if="descriptionConflictCount" role="alert" class="description-match-alert">
-        {{ descriptionConflictCount }} 封的文件描述映射存在歧义。确认具体映射后才可勾选。
-      </p>
-      <p v-if="letters.length" class="hint">勾选要发的。停住的不能勾。</p>
-      <table v-if="letters.length" class="grid file-manage-grid">
-        <colgroup>
-          <col class="pick" />
-          <col class="files" />
-          <col class="desc" />
-          <col class="application-type" />
-          <col class="type" />
-          <col class="to" />
-          <col class="cc" />
-          <col class="title" />
-          <col class="state" />
-        </colgroup>
-        <thead>
-          <tr>
-            <th class="pick"><input type="checkbox" aria-label="勾选可以创建的" :checked="allReadyPicked" :disabled="sending || readyLetters.length === 0" @change="toggleReady(($event.target as HTMLInputElement).checked)" /></th>
-            <th>文件</th><th>文件描述</th><th>申请类型</th><th>发文类型</th><th>收件人</th><th>抄送</th><th>标题</th><th>状态</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="letter in letters" :key="letter.key" :class="{ 'is-selected': picked.includes(letter.key) }">
-            <td class="pick"><input type="checkbox" :aria-label="letterLabel(letter)" :checked="picked.includes(letter.key)" :disabled="sending || Boolean(letter.blocked) || !letter.mailTypeId || !letter.subject" @change="toggleLetter(letter.key)" /></td>
-            <td class="files"><span class="clip wrap" v-hint.clip="fileNames(letter)">{{ fileNames(letter) }}</span></td>
-            <td class="desc">
-              <span class="clip wrap" v-hint.clip="letter.description || '没有描述'">{{ descriptionText(letter) || '没有描述' }}</span>
-              <mark v-for="suffix in letter.differingSuffixes" :key="suffix" class="description-suffix" title="按文件描述主体匹配">{{ suffix }}</mark>
-              <small v-if="letter.descriptionFallback && !letter.differingSuffixes?.length" class="hint description-match-note">编号兼容匹配：{{ letter.descriptionFallback }}</small>
-            </td>
-            <td class="application-type"><span class="clip wrap" v-hint.clip="letter.applicationType || '—'">{{ letter.applicationType || '—' }}</span></td>
-            <td class="type">
-              <span v-if="letter.mailTypeName || !letter.mappingChoices?.length" class="clip wrap" v-hint.clip="letter.mailTypeName || '没对上'">{{ letter.mailTypeName || '没对上' }}</span>
-              <div v-if="letter.mappingChoices?.length" class="mapping-choice">
-                <ThemeSelect
-                  :model-value="letter.selectedMappingKey || ''"
-                  :options="mappingOptions(letter)"
-                  :aria-label="`选择具体映射：${fileNames(letter)}`"
-                  placeholder="选择具体映射"
-                  :disabled="searching || sending"
-                  @update:model-value="chooseMapping(letter, $event)"
-                />
-                <button v-if="letter.selectedMappingKey" type="button" class="text-button" :disabled="searching || sending" @click="chooseMapping(letter, '')">撤销选择</button>
-              </div>
-            </td>
-            <td class="to"><span class="clip wrap" v-hint.clip="customer?.fileMailConfig?.to || '案件联系人'">案件联系人{{ customer?.fileMailConfig?.to ? '＋客户追加' : '' }}</span></td>
-            <td class="cc"><span class="clip wrap" v-hint.clip="customer?.fileMailConfig?.cc ? '按客户抄送配置' : '发件人，商务'">{{ customer?.fileMailConfig?.cc ? '按客户配置' : '发件人，商务' }}</span></td>
-            <td class="title"><span class="clip one" v-hint.clip="letter.subject || '还没有标题'">{{ letter.subject || '还没有标题' }}</span></td>
-            <td class="state">
-              <span v-if="letter.descriptionConflict" class="description-match-conflict">{{ letter.descriptionConflict }}</span>
-              <small v-if="letter.descriptionConflict && !letter.mappingChoices?.length" class="hint">候选叶子尚未配置发文映射。</small>
-              <span v-if="statusOf(letter) !== letter.descriptionConflict" class="clip wrap" v-hint.clip="statusOf(letter)">{{ statusOf(letter) }}</span>
-              <div v-if="canVerifyLetter(letter) || canViewReceipt(letter)" class="receipt-actions">
-                <button v-if="canViewReceipt(letter)" type="button" class="text-button" :disabled="sending || Boolean(resumingKey)" @click="openReceiptModal(letter)">查看回执</button>
-                <button v-if="canVerifyLetter(letter)" type="button" class="text-button" :disabled="sending || Boolean(resumingKey) || verifyingKey === letter.key" @click="verifyLetter(letter)">{{ verifyingKey === letter.key ? '核验中…' : '核验回执' }}</button>
-                <button v-if="canResumeLetter(letter)" type="button" class="text-button" :disabled="sending || Boolean(verifyingKey) || Boolean(resumingKey)" @click="resumeLetter(letter)">{{ resumingKey === letter.key ? '续传中…' : '断点续传' }}</button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-      <div v-if="letters.length" class="file-manage-submit-bar">
-        <button type="button" class="solid" :disabled="sending || Boolean(resumingKey) || pickedLetters.length === 0" @click="submit">{{ sending ? '正在创建并提交…' : (pickedLetters.length ? `创建并提交（${pickedLetters.length} 封）` : '创建并提交') }}</button>
-        <MailConcurrencyControl :disabled="sending || Boolean(resumingKey)" />
+
+        <div class="fm-toolbar">
+          <label class="fm-customer-field">
+            <span class="fm-field-label">客户</span>
+            <ThemeSelect v-model="customerId" placeholder="选择客户" :options="options" :disabled="searching || sending" />
+          </label>
+          <template v-if="customer">
+            <button type="button" class="solid fm-btn" :disabled="searching || sending" @click="search">
+              {{ searching ? '正在查询…' : '按绑定条件查询' }}
+            </button>
+            <button type="button" class="ghost fm-btn" :disabled="searching || sending" @click="openQueryBinding(customer.id, 'file')">
+              绑定查询条件
+            </button>
+            <label class="fm-switch-pill">
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label="文件描述后缀模糊匹配"
+                class="fm-switch-input"
+                :checked="fuzzySuffixMatching"
+                :disabled="searching || sending"
+                @change="setSuffixMatching(($event.target as HTMLInputElement).checked)"
+              />
+              <span>{{ fuzzySuffixMatching ? '后缀模糊匹配' : '精确匹配' }}</span>
+            </label>
+          </template>
+        </div>
+
+        <div v-if="customer" class="fm-config-overview">
+          <div class="fm-query-bar">
+            <span class="fm-meta-k">查询条件</span>
+            <span class="fm-meta-v">{{ summarizeBoundQuery(customer.boundQuery) }}</span>
+          </div>
+          <div class="fm-config-chips">
+            <span class="fm-chip" :class="pickedSender ? 'is-ok' : 'is-miss'">
+              <span class="fm-dot" />
+              <b>发件人</b>
+              <span>{{ pickedSender ? pickedSender.label : '未设置' }}</span>
+            </span>
+            <span class="fm-chip" :class="reviewer ? 'is-ok' : 'is-miss'">
+              <span class="fm-dot" />
+              <b>审核人</b>
+              <span>{{ reviewer ? reviewer.name : '未设置' }}</span>
+            </span>
+            <span class="fm-chip" :class="signatureChoice ? 'is-ok' : 'is-miss'">
+              <span class="fm-dot" />
+              <b>签名</b>
+              <span>{{ signatureChoice ? signatureChoice.name : '未设置' }}</span>
+            </span>
+            <span class="fm-chip is-neutral">
+              <b>收件人</b>
+              <span>案件联系人{{ customer.fileMailConfig?.to ? '＋客户追加' : '' }}</span>
+            </span>
+            <span class="fm-chip is-neutral">
+              <b>抄送</b>
+              <span>{{ customer.fileMailConfig?.cc ? '按客户配置' : '发件人、商务' }}</span>
+            </span>
+            <span v-if="customer.fileDownloadName" class="fm-chip is-neutral">
+              <b>发文文件名</b>
+              <span>{{ downloadNameText(customer.fileDownloadName) }}</span>
+            </span>
+          </div>
+        </div>
+
+        <div v-if="customer && missingConfigItems.length" class="fm-alert is-warn">
+          <strong>当前配置待完善：</strong>{{ missingConfigItems.join('；') }}。请在「客户管理」或「发文映射」中补齐后再提交。
+        </div>
+
+        <p v-if="notice" class="fm-banner is-info">{{ notice }}</p>
+        <div v-if="notes.length" class="fm-notes-list">
+          <p v-for="note in notes" :key="note" class="fm-note-item">{{ note }}</p>
+        </div>
+        <p v-if="descriptionConflictCount" role="alert" class="description-match-alert">
+          {{ descriptionConflictCount }} 封的文件描述映射存在歧义。确认具体映射后才可勾选。
+        </p>
       </div>
+
+      <div v-if="letters.length" class="fm-card fm-results-card">
+        <div class="fm-results-toolbar">
+          <div class="fm-filter-tabs" role="tablist" aria-label="发文结果筛选">
+            <button type="button" role="tab" :aria-selected="activeFilter === 'all'" :class="{ active: activeFilter === 'all' }" @click="activeFilter = 'all'">
+              全部 ({{ letters.length }})
+            </button>
+            <button type="button" role="tab" :aria-selected="activeFilter === 'ready'" :class="{ active: activeFilter === 'ready' }" @click="activeFilter = 'ready'">
+              可创建 ({{ readyLetters.length }})
+            </button>
+            <button type="button" role="tab" :aria-selected="activeFilter === 'blocked'" :class="{ active: activeFilter === 'blocked' }" @click="activeFilter = 'blocked'">
+              待处理 ({{ blockedLettersCount }})
+            </button>
+            <button type="button" role="tab" :aria-selected="activeFilter === 'submitted'" :class="{ active: activeFilter === 'submitted' }" @click="activeFilter = 'submitted'">
+              已提交 ({{ submittedLettersCount }})
+            </button>
+          </div>
+          <div class="fm-results-tools">
+            <input
+              v-model="filterKeyword"
+              type="text"
+              class="fm-search-input"
+              placeholder="过滤文件名 / 描述 / 标题 / 发文类型"
+              aria-label="过滤待发文件"
+            />
+            <button type="button" class="ghost fm-btn-sm" :disabled="sending || readyLetters.length === 0" @click="toggleReady(true)">全选可发</button>
+            <button type="button" class="ghost fm-btn-sm" :disabled="sending || picked.length === 0" @click="toggleReady(false)">取消全选</button>
+          </div>
+        </div>
+
+        <div class="fm-table-wrap">
+          <table class="grid file-manage-grid">
+            <colgroup>
+              <col class="pick" />
+              <col class="files" />
+              <col class="desc" />
+              <col class="application-type" />
+              <col class="type" />
+              <col class="to" />
+              <col class="cc" />
+              <col class="title" />
+              <col class="state" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th class="pick"><input type="checkbox" aria-label="勾选可以创建的" :checked="allReadyPicked" :disabled="sending || readyLetters.length === 0" @change="toggleReady(($event.target as HTMLInputElement).checked)" /></th>
+                <th>文件</th><th>文件描述</th><th>申请类型</th><th>发文类型</th><th>收件人</th><th>抄送</th><th>标题</th><th>状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="!filteredLetters.length">
+                <td colspan="9" class="fm-empty-row">当前筛选条件下没有匹配的待发文件。</td>
+              </tr>
+              <tr v-for="letter in filteredLetters" :key="letter.key" :class="{ 'is-selected': picked.includes(letter.key) }">
+                <td class="pick"><input type="checkbox" :aria-label="letterLabel(letter)" :checked="picked.includes(letter.key)" :disabled="sending || Boolean(letter.blocked) || !letter.mailTypeId || !letter.subject" @change="toggleLetter(letter.key)" /></td>
+                <td class="files"><span class="clip wrap fm-file-name" v-hint.clip="fileNames(letter)">{{ fileNames(letter) }}</span></td>
+                <td class="desc">
+                  <span class="clip wrap" v-hint.clip="letter.description || '没有描述'">{{ descriptionText(letter) || '没有描述' }}</span>
+                  <mark v-for="suffix in letter.differingSuffixes" :key="suffix" class="description-suffix" title="按文件描述主体匹配">{{ suffix }}</mark>
+                  <small v-if="letter.descriptionFallback && !letter.differingSuffixes?.length" class="hint description-match-note">编号兼容匹配：{{ letter.descriptionFallback }}</small>
+                </td>
+                <td class="application-type">
+                  <span v-if="letter.applicationType" class="fm-app-type-pill" v-hint.clip="letter.applicationType">{{ letter.applicationType }}</span>
+                  <span v-else class="fm-muted">—</span>
+                </td>
+                <td class="type">
+                  <span v-if="letter.mailTypeName || !letter.mappingChoices?.length" class="clip wrap" :class="{ 'fm-muted': !letter.mailTypeName }" v-hint.clip="letter.mailTypeName || '没对上'">{{ letter.mailTypeName || '没对上' }}</span>
+                  <div v-if="letter.mappingChoices?.length" class="mapping-choice">
+                    <ThemeSelect
+                      :model-value="letter.selectedMappingKey || ''"
+                      :options="mappingOptions(letter)"
+                      :aria-label="`选择具体映射：${fileNames(letter)}`"
+                      placeholder="选择具体映射"
+                      :disabled="searching || sending"
+                      @update:model-value="chooseMapping(letter, $event)"
+                    />
+                    <button v-if="letter.selectedMappingKey" type="button" class="fm-mini-btn" :disabled="searching || sending" @click="chooseMapping(letter, '')">撤销选择</button>
+                  </div>
+                </td>
+                <td class="to"><span class="clip wrap" v-hint.clip="customer?.fileMailConfig?.to || '案件联系人'">案件联系人{{ customer?.fileMailConfig?.to ? '＋客户追加' : '' }}</span></td>
+                <td class="cc"><span class="clip wrap" v-hint.clip="customer?.fileMailConfig?.cc ? '按客户抄送配置' : '发件人，商务'">{{ customer?.fileMailConfig?.cc ? '按客户配置' : '发件人，商务' }}</span></td>
+                <td class="title"><span class="clip one" :class="{ 'fm-muted': !letter.subject }" v-hint.clip="letter.subject || '还没有标题'">{{ letter.subject || '还没有标题' }}</span></td>
+                <td class="state">
+                  <span v-if="letter.descriptionConflict" class="description-match-conflict">{{ letter.descriptionConflict }}</span>
+                  <small v-if="letter.descriptionConflict && !letter.mappingChoices?.length" class="hint">候选叶子尚未配置发文映射。</small>
+                  <span v-if="statusOf(letter) !== letter.descriptionConflict" class="fm-status-pill" :class="statusTone(letter)" v-hint.clip="statusOf(letter)">{{ statusOf(letter) }}</span>
+                  <div v-if="canVerifyLetter(letter) || canViewReceipt(letter)" class="receipt-actions">
+                    <button v-if="canViewReceipt(letter)" type="button" class="fm-mini-btn" :disabled="sending || Boolean(resumingKey)" @click="openReceiptModal(letter)">查看回执</button>
+                    <button v-if="canVerifyLetter(letter)" type="button" class="fm-mini-btn" :disabled="sending || Boolean(resumingKey) || verifyingKey === letter.key" @click="verifyLetter(letter)">{{ verifyingKey === letter.key ? '核验中…' : '核验回执' }}</button>
+                    <button v-if="canResumeLetter(letter)" type="button" class="fm-mini-btn accent" :disabled="sending || Boolean(verifyingKey) || Boolean(resumingKey)" @click="resumeLetter(letter)">{{ resumingKey === letter.key ? '续传中…' : '断点续传' }}</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="file-manage-submit-bar">
+          <div class="fm-submit-summary">
+            已勾选 <strong>{{ pickedLetters.length }}</strong> / {{ readyLetters.length }} 封可发
+            <span class="fm-submit-cap">· 单次上限 20 封</span>
+          </div>
+          <div class="fm-submit-right">
+            <MailConcurrencyControl :disabled="sending || Boolean(resumingKey)" />
+            <button type="button" class="solid fm-btn" :disabled="sending || Boolean(resumingKey) || pickedLetters.length === 0" @click="submit">
+              {{ sending ? '正在创建并提交…' : (pickedLetters.length ? `创建并提交（${pickedLetters.length} 封）` : '创建并提交') }}
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div v-if="activeReceiptLetter && activeReceipt" class="fm-modal-backdrop" @click.self="receiptModalKey = null">
         <div class="fm-modal" role="dialog" aria-modal="true" :aria-label="`发文回执详情 · ${letterLabel(activeReceiptLetter)}`">
           <div class="fm-modal-header">
@@ -931,67 +1102,601 @@ function chooseMapping(letter: FileManageLetterPlan, key: string): void {
 </template>
 
 <style scoped>
+.fm-root {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.fm-card {
+  background: var(--surface-card, #fff);
+  border: 1px solid var(--border-soft, rgba(226, 204, 214, 0.72));
+  border-radius: 16px;
+  padding: 16px 18px;
+  box-shadow: 0 4px 16px rgba(92, 62, 82, 0.04);
+  min-width: 0;
+}
+
+.fm-results-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.fm-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.fm-head h3 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  color: var(--ink, #4a3140);
+}
+
+.fm-sub {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted, #7d6272);
+  line-height: 1.45;
+}
+
+.fm-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid #f0d7e2;
+  background: #fdf4f8;
+  color: #6b4e5e;
+}
+
+.fm-badge.is-ready {
+  background: #eefaf2;
+  color: #1f7a44;
+  border-color: rgba(44, 165, 93, 0.3);
+}
+
+.fm-badge.is-warn {
+  background: #fff1f3;
+  color: #a72848;
+  border-color: rgba(224, 120, 148, 0.38);
+}
+
+.fm-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.fm-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.fm-customer-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 240px;
+  flex: 0 1 320px;
+  margin: 0;
+}
+
+.fm-field-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink, #4a3140);
+  white-space: nowrap;
+  flex: none;
+}
+
+.fm-customer-field :deep(.theme-select) {
+  flex: 1;
+  min-width: 0;
+}
+
+.fm-btn {
+  height: 36px;
+  padding: 0 15px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.fm-btn-sm {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.fm-switch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 12px;
+  margin: 0 0 0 auto;
+  border-radius: 999px;
+  border: 1px solid #f0d7e2;
+  background: #fff9fc;
+  color: var(--ink, #5b3f4f);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.fm-switch-input {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  border-radius: 999px;
+  background: #dfc9d4;
+  cursor: pointer;
+  transition: background 0.16s ease;
+  flex: none;
+}
+
+.fm-switch-input::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(54, 34, 46, 0.2);
+  transition: transform 0.16s ease;
+}
+
+.fm-switch-input:checked {
+  background: var(--accent, #e45b86);
+}
+
+.fm-switch-input:checked::after {
+  transform: translateX(14px);
+}
+
+.fm-switch-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.fm-config-overview {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #fff9fc;
+  border: 1px solid #f2dce6;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fm-query-bar {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  min-width: 0;
+}
+
+.fm-meta-k {
+  flex: none;
+  font-weight: 600;
+  color: var(--muted, #7d6272);
+  white-space: nowrap;
+}
+
+.fm-meta-v {
+  color: var(--ink, #3f2836);
+  overflow-wrap: anywhere;
+}
+
+.fm-config-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1.2;
+  background: #fff;
+  border: 1px solid #f0d7e2;
+  color: #5b3f4f;
+  max-width: 100%;
+}
+
+.fm-chip b {
+  font-weight: 600;
+  color: var(--muted, #7d6272);
+  white-space: nowrap;
+}
+
+.fm-chip > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-chip.is-ok .fm-dot {
+  color: #1f7a44;
+}
+
+.fm-chip.is-miss {
+  background: #fff1f3;
+  border-color: #f3c4d1;
+  color: #a72848;
+}
+
+.fm-chip.is-miss .fm-dot {
+  color: #cf2249;
+}
+
+.fm-alert {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.fm-alert.is-warn {
+  background: #fff3f6;
+  border: 1px solid #f4c6d4;
+  color: #9e2948;
+}
+
+.fm-banner {
+  margin: 10px 0 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.fm-banner.is-info {
+  background: #f5f9ff;
+  border: 1px solid #d7e6fb;
+  color: #24579b;
+}
+
+.fm-notes-list {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fm-note-item {
+  margin: 0;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: #faf5f8;
+  color: #6b5362;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .description-match-note {
   display: block;
   overflow-wrap: anywhere;
 }
+
 .mapping-choice {
   display: grid;
-  gap: 0.25rem;
-  min-width: 0;
-}
-.file-manage-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-  margin-block: 12px 10px;
-}
-.file-manage-submit-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 14px;
-  margin-top: 12px;
-}
-.suffix-matching-switch {
-  display: inline-flex;
-  align-items: center;
   gap: 6px;
-  margin: 0;
+  min-width: 0;
+  margin-top: 4px;
 }
+
 .description-suffix {
   display: inline-block;
   margin-inline-start: 4px;
-  padding: 0 3px;
-  border-radius: 3px;
+  padding: 1px 5px;
+  border-radius: 4px;
   background: #fff0b8;
   color: #714307;
+  font-size: 11.5px;
+  font-weight: 600;
 }
-.mapping-choice .text-button {
-  justify-self: start;
-}
+
 .description-match-alert,
 .description-match-conflict {
   color: #99224c;
   font-weight: 600;
 }
+
 .description-match-alert {
-  padding: 0.65rem 0.8rem;
+  margin: 10px 0 0;
+  padding: 9px 12px;
   border: 1px solid #efb3c8;
-  border-radius: 0.5rem;
+  border-radius: 10px;
   background: #fff1f6;
+  font-size: 12.5px;
 }
+
 .description-match-conflict {
   display: block;
   white-space: normal;
+  font-size: 12px;
+  line-height: 1.4;
 }
+
+.fm-results-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.fm-filter-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fm-filter-tabs button {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid #f0d7e2;
+  background: #fff;
+  color: #6b4e5e;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.fm-filter-tabs button:hover:not(.active) {
+  background: #fff4f8;
+  border-color: #eabfd1;
+}
+
+.fm-filter-tabs button.active {
+  background: var(--accent, #e45b86);
+  color: #fff;
+  border-color: var(--accent, #e45b86);
+}
+
+.fm-results-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fm-search-input {
+  width: 220px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid #e7cfd9;
+  background: #fff;
+  font-size: 12px;
+}
+
+.fm-table-wrap {
+  overflow-x: auto;
+  border: 1px solid #f2e2ea;
+  border-radius: 12px;
+}
+
+.fm-table-wrap :deep(.file-manage-grid) {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+
+.fm-table-wrap :deep(.file-manage-grid thead th) {
+  background: #fff8fb;
+  color: #6f5665;
+  font-size: 12px;
+  font-weight: 600;
+  border-bottom: 1px solid #f0dde6;
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+.fm-table-wrap :deep(.file-manage-grid tbody tr:hover) {
+  background: #fffafd;
+}
+
+.fm-table-wrap :deep(.file-manage-grid tbody tr.is-selected) {
+  background: #fff2f7;
+}
+
+.fm-table-wrap :deep(.file-manage-grid tbody tr:last-child td) {
+  border-bottom: none;
+}
+
+.fm-empty-row {
+  text-align: center !important;
+  color: var(--muted, #8a6e7d);
+  padding: 26px 12px !important;
+}
+
+.fm-file-name {
+  font-weight: 500;
+  color: #36222e;
+}
+
+.fm-app-type-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: #f5eff3;
+  color: #5d4554;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-muted {
+  color: var(--muted, #917686);
+}
+
+.fm-status-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.fm-status-pill.is-ready {
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.fm-status-pill.is-done {
+  background: #eefaf2;
+  color: #167a4c;
+}
+
+.fm-status-pill.is-draft {
+  background: #f2edff;
+  color: #5b3da6;
+}
+
+.fm-status-pill.is-warn {
+  background: #fff0f4;
+  color: #b52450;
+}
+
+.fm-status-pill.is-muted {
+  background: #f3eff1;
+  color: #6e5964;
+}
+
 .receipt-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 4px;
+  gap: 5px;
+  margin-top: 6px;
 }
+
+.fm-mini-btn {
+  padding: 2px 8px;
+  border: 1px solid #e6c6d6;
+  border-radius: 6px;
+  background: #fff;
+  color: #5b3f4f;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  justify-self: start;
+}
+
+.fm-mini-btn:hover:not(:disabled) {
+  background: #fff4f8;
+  border-color: #df9db9;
+}
+
+.fm-mini-btn.accent {
+  background: var(--accent, #e45b86);
+  color: #fff;
+  border-color: var(--accent, #e45b86);
+}
+
+.fm-mini-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.file-manage-submit-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding-top: 10px;
+  border-top: 1px solid #f4e6ec;
+}
+
+.fm-submit-summary {
+  font-size: 12.5px;
+  color: #5b3f4f;
+}
+
+.fm-submit-summary strong {
+  color: var(--accent, #d94a77);
+  font-size: 13.5px;
+}
+
+.fm-submit-cap {
+  color: var(--muted, #8a6e7d);
+}
+
+.fm-submit-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+
+@media (max-width: 780px) {
+  .fm-switch-pill {
+    margin-left: 0;
+  }
+  .fm-search-input {
+    width: 100%;
+    flex: 1 1 180px;
+  }
+}
+
 .fm-modal-backdrop {
   position: fixed;
   inset: 0;
@@ -1063,14 +1768,6 @@ function chooseMapping(letter: FileManageLetterPlan, key: string): void {
   font-size: 13px;
   color: #2b1824;
   overflow-wrap: anywhere;
-}
-.fm-mini-btn {
-  padding: 2px 8px;
-  border: 1px solid #e6c6d6;
-  border-radius: 6px;
-  background: #fff;
-  font-size: 12px;
-  cursor: pointer;
 }
 .fm-message-box {
   padding: 10px 12px;

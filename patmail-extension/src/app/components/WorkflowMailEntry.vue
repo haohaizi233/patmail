@@ -1549,8 +1549,7 @@ function definitionHint(item: WorkflowDefinition | null): string {
 <template>
   <section class="card">
     <div v-if="!props.lockedWorkflowId" class="card-head"><h2>按工作流发文</h2></div>
-    <p v-if="workflowId === FILE_MANAGE_ID" class="hint">选择已经绑好文件管理的客户。按这位客户保存的查询条件和发文方式查出文件。文件描述按发文映射对上发文类型。收件人是案件联系人，抄送是默认发件人和商务，审核人是默认审核人，标题用标题模板，正文用发文页邮件签名下拉里的格式。所属部门包含研发本部时，在文件描述右侧写入全部发明人，顿号分隔。</p>
-    <p v-else-if="workflowId === FILING_EXPORT_ID" class="hint">这条工作流不发文：在下面的查询表单里现场查出递交记录并勾选（逐行、全选本页、全选所有都行），点「导出 Excel」，下表逐件出导出预览，取完数自动下载九列 Excel（我方文号、申请日、案件流向、处理事项、流程专员（退回者）、代理师（接受者）、代理师所属部门、退回的原因、案件状态，首行冻结；表格下方顺延一张前10大退回横向柱状图）。每件只打两个接口：流程历史加人员部门。</p>
+    <p v-if="workflowId === FILING_EXPORT_ID" class="hint">这条工作流不发文：在下面的查询表单里现场查出递交记录并勾选（逐行、全选本页、全选所有都行），点「导出 Excel」，下表逐件出导出预览，取完数自动下载九列 Excel（我方文号、申请日、案件流向、处理事项、流程专员（退回者）、代理师（接受者）、代理师所属部门、退回的原因、案件状态，首行冻结；表格下方顺延一张前10大退回横向柱状图）。每件只打两个接口：流程历史加人员部门。</p>
     <div v-if="!props.lockedWorkflowId" class="form-grid">
       <div v-if="workflowOptions.length === 0" class="span-all">
         <EmptyGuide text="还没有工作流。去工作流里看 PCT提醒。" action="去工作流" hash="/workflow" />

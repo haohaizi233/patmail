@@ -65,6 +65,7 @@ const initial = readStorage()
 const rememberedViews = ref<Record<string, WorkflowViewTab>>(initial.views)
 const rememberedSteps = ref<Record<string, string>>(initial.steps)
 const scrollPositions = new Map<string, Partial<Record<WorkflowViewTab, number>>>()
+let catalogScrollTop = 0
 
 function writeStorage(): void {
   try {
@@ -79,6 +80,7 @@ function writeStorage(): void {
 
 export function resetWorkflowViewMemoryForTest(clearStorage = true): void {
   scrollPositions.clear()
+  catalogScrollTop = 0
   if (clearStorage) {
     rememberedViews.value = {}
     rememberedSteps.value = {}
@@ -199,6 +201,20 @@ export function useWorkflowViewMemory() {
     scroller.scrollTop = typeof saved === 'number' ? saved : 0
   }
 
+  function saveCatalogScroll(): void {
+    if (typeof document === 'undefined') return
+    const scroller = document.querySelector<HTMLElement>('.workspace')
+    if (!scroller) return
+    catalogScrollTop = scroller.scrollTop
+  }
+
+  function restoreCatalogScroll(): void {
+    if (typeof document === 'undefined') return
+    const scroller = document.querySelector<HTMLElement>('.workspace')
+    if (!scroller) return
+    scroller.scrollTop = catalogScrollTop
+  }
+
   return {
     rememberedViews,
     rememberedSteps,
@@ -209,6 +225,8 @@ export function useWorkflowViewMemory() {
     resolveStep,
     mergeFromDesk,
     saveScroll,
-    restoreScroll
+    restoreScroll,
+    saveCatalogScroll,
+    restoreCatalogScroll
   }
 }

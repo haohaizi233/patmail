@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ThemeSelect from '../../shell/components/ThemeSelect.vue'
 import WDatePicker from '../../shell/components/WDatePicker.vue'
 import WorkflowSubmitBar from '../components/WorkflowSubmitBar.vue'
@@ -74,6 +74,9 @@ const props = withDefaults(
   }>(),
   { embedded: false, isActive: true }
 )
+
+const tabsExtraId = inject<string | null>('workflowTabsExtraId', null)
+const isMounted = ref(false)
 
 defineEmits<{
   back: []
@@ -1661,6 +1664,7 @@ watch(
 )
 
 onMounted(() => {
+  isMounted.value = true
   loadSavedSubmitFlowConfig()
   applyDefaultSubmitReviewer()
   void loadSubmitReviewers()
@@ -1680,8 +1684,17 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="yg-page" :class="{ 'yg-embedded': embedded }">
-    <!-- Top Header -->
-    <header class="yg-header">
+    <Teleport v-if="isMounted && tabsExtraId && isActive" :to="`#${tabsExtraId}`">
+      <div class="yg-header-right">
+        <span class="yg-pill" :class="isEasyConnected ? 'yg-pill-ok' : 'yg-pill-warn'">{{ easyBadgeText }}</span>
+        <span class="yg-pill" :class="writeSwitchOpen ? 'yg-pill-ok' : 'yg-pill-muted'">
+          {{ writeSwitchOpen ? '写开关已开' : '写开关已关（只读）' }}
+        </span>
+      </div>
+    </Teleport>
+
+    <!-- Top Header (standalone fallback when not inside WorkflowWorkspace) -->
+    <header v-if="!tabsExtraId" class="yg-header">
       <div class="yg-header-left">
         <button v-if="!embedded" type="button" class="yg-btn yg-btn-ghost" @click="$emit('back')">← 返回工作流</button>
         <div>
@@ -2425,7 +2438,7 @@ onBeforeUnmount(() => {
   color: var(--ink, #4a3140);
 }
 .yg-embedded {
-  padding: 4px 0 20px;
+  padding: 0 0 20px;
 }
 .yg-header {
   display: flex;

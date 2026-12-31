@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, inject, onMounted, ref, watch } from 'vue'
 import { defineResilientAsyncComponent } from '../utils/async-component'
 
 export type Qihu360WorkspaceMode = 'proposal' | 'transfer'
@@ -75,6 +75,12 @@ const activeMode = ref<Qihu360WorkspaceMode>(
   isValidMode(props.initialMode) ? props.initialMode : readStoredMode()
 )
 
+const tabsExtraId = inject<string | null>('workflowTabsExtraId', null)
+const isMounted = ref(false)
+onMounted(() => {
+  isMounted.value = true
+})
+
 const proposalMounted = ref(activeMode.value === 'proposal')
 const transferMounted = ref(activeMode.value === 'transfer')
 
@@ -103,7 +109,26 @@ watch(() => props.initialMode, (next) => {
 
 <template>
   <div class="q360w-root">
-    <div class="q360w-switcher" role="tablist" aria-label="360 业务模式切换">
+    <Teleport v-if="isMounted && tabsExtraId && isActive" :to="`#${tabsExtraId}`">
+      <div class="q360w-tabs q360w-tabs--inline" role="tablist" aria-label="360 业务模式切换">
+        <button
+          v-for="mode in MODES"
+          :key="mode.id"
+          type="button"
+          role="tab"
+          class="q360w-tab"
+          :class="{ active: activeMode === mode.id }"
+          :aria-selected="activeMode === mode.id"
+          :title="mode.description"
+          @click="selectMode(mode.id)"
+        >
+          <span class="q360w-tab-label">{{ mode.label }}</span>
+          <span class="q360w-tab-badge">{{ mode.badge }}</span>
+        </button>
+      </div>
+    </Teleport>
+
+    <div v-if="!tabsExtraId" class="q360w-switcher" role="tablist" aria-label="360 业务模式切换">
       <div class="q360w-tabs">
         <button
           v-for="mode in MODES"
@@ -113,6 +138,7 @@ watch(() => props.initialMode, (next) => {
           class="q360w-tab"
           :class="{ active: activeMode === mode.id }"
           :aria-selected="activeMode === mode.id"
+          :title="mode.description"
           @click="selectMode(mode.id)"
         >
           <span class="q360w-tab-label">{{ mode.label }}</span>
@@ -182,6 +208,20 @@ watch(() => props.initialMode, (next) => {
   border-radius: 10px;
   background: var(--surface-soft, #faf2f6);
   border: 1px solid var(--border, #eedae4);
+}
+
+.q360w-tabs--inline {
+  max-width: 100%;
+  overflow-x: auto;
+  background: var(--surface, #fff);
+  box-shadow: 0 2px 8px rgba(173, 74, 114, 0.06);
+}
+
+.q360w-tabs--inline .q360w-tab {
+  height: 30px;
+  padding: 0 12px;
+  gap: 6px;
+  font-size: 12.5px;
 }
 
 .q360w-tab {

@@ -38,6 +38,8 @@ const emit = defineEmits<{ back: [] }>()
 const id = useId()
 const headExtraId = `${id}-head-extra`
 provide('workflowHeadExtraId', headExtraId)
+const tabsExtraId = `${id}-tabs-extra`
+provide('workflowTabsExtraId', tabsExtraId)
 
 const { rememberView, saveScroll, restoreScroll } = useWorkflowViewMemory()
 
@@ -157,21 +159,26 @@ function navigateTabs(event: KeyboardEvent): void {
       <div :id="headExtraId" class="workflow-head-extra" />
     </PageHead>
   </slot>
-  <div v-if="availableTabs.length > 1" class="tabs workflow-view-tabs" :class="tabsClass" role="tablist" :aria-label="`${title}视图`">
-    <button
-      v-for="tab in availableTabs"
-      :id="`${id}-${tab.id}-tab`"
-      :key="tab.id"
-      type="button"
-      role="tab"
-      :data-view="tab.id"
-      :class="{ on: view === tab.id }"
-      :aria-selected="view === tab.id"
-      :aria-controls="`${id}-${tab.id}-panel`"
-      :tabindex="view === tab.id ? 0 : -1"
-      @click="selectTab(tab.id)"
-      @keydown="navigateTabs"
-    >{{ tab.label }}</button>
+  <div v-if="availableTabs.length > 1" class="workflow-view-tabs-row">
+    <div class="tabs workflow-view-tabs" :class="tabsClass" role="tablist" :aria-label="`${title}视图`">
+      <button
+        v-for="tab in availableTabs"
+        :id="`${id}-${tab.id}-tab`"
+        :key="tab.id"
+        type="button"
+        role="tab"
+        :data-view="tab.id"
+        :class="{ on: view === tab.id }"
+        :aria-selected="view === tab.id"
+        :aria-controls="`${id}-${tab.id}-panel`"
+        :tabindex="view === tab.id ? 0 : -1"
+        @click="selectTab(tab.id)"
+        @keydown="navigateTabs"
+      >{{ tab.label }}</button>
+    </div>
+    <div :id="tabsExtraId" class="workflow-tabs-extra">
+      <slot name="tabs-extra" />
+    </div>
   </div>
   <div class="workflow-panels">
     <section
@@ -227,8 +234,11 @@ function navigateTabs(event: KeyboardEvent): void {
 </template>
 
 <style scoped>
-.workflow-view-tabs { margin-bottom: 16px; }
+.workflow-view-tabs-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: 16px; }
+.workflow-view-tabs { margin-bottom: 0; }
 .workflow-view-tabs button { cursor: pointer; }
+.workflow-tabs-extra { margin-left: auto; display: flex; align-items: center; min-width: 0; max-width: 100%; }
+.workflow-tabs-extra:empty { display: none; }
 .workflow-panels { position: relative; min-width: 0; }
 .workflow-steps, .workflow-guide, .workflow-use { min-width: 0; }
 .workflow-guide { overflow-x: auto; }

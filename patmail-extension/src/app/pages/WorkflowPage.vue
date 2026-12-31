@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { defineResilientAsyncComponent } from '../utils/async-component'
 import Bunny from '../../shell/components/Bunny.vue'
 import MailTypeTreeSelect from '../../shell/components/MailTypeTreeSelect.vue'
@@ -159,6 +159,8 @@ const {
   resolveView,
   resolveStep,
   mergeFromDesk,
+  saveCatalogScroll,
+  restoreCatalogScroll,
 } = useWorkflowViewMemory()
 
 const screen = ref<Screen>('sea')
@@ -225,6 +227,39 @@ watch(screen, next => {
   if (next === 'patentAnnuityVerification') patentAnnuityVerificationMounted.value = true
   if (next === 'mideaOaFeedback') mideaOaFeedbackMounted.value = true
 }, { immediate: true })
+let pendingSeaScrollRaf: number | null = null
+let catalogScrollerEl: HTMLElement | null = null
+function onCatalogScroll(): void {
+  if (screen.value === 'sea') saveCatalogScroll()
+}
+function cancelPendingSeaScrollRestore(): void {
+  if (pendingSeaScrollRaf !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(pendingSeaScrollRaf)
+  }
+  pendingSeaScrollRaf = null
+}
+function scheduleCatalogScrollRestore(): void {
+  cancelPendingSeaScrollRestore()
+  void nextTick(() => {
+    if (screen.value !== 'sea') return
+    restoreCatalogScroll()
+    if (typeof requestAnimationFrame === 'function') {
+      pendingSeaScrollRaf = requestAnimationFrame(() => {
+        pendingSeaScrollRaf = null
+        if (screen.value === 'sea') restoreCatalogScroll()
+      })
+    }
+  })
+}
+watch(screen, (next, prev) => {
+  if (prev === 'sea' && next !== 'sea') {
+    saveCatalogScroll()
+    return
+  }
+  if (next === 'sea' && prev && prev !== 'sea') {
+    scheduleCatalogScrollRestore()
+  }
+}, { flush: 'sync' })
 const mainScreenHidden = computed(() => screen.value !== 'sea' && screen.value !== 'ocean' && screen.value !== 'flow')
 const deskRestored = ref(false)
 const oceanMode = computed(() => deskRestored.value ? oceanModeForScreen(screen.value) : 'workbench')
@@ -524,6 +559,12 @@ let stopCatalogWatch = (): void => {}
 function handlePageHide(): void { flushDeskState() }
 window.addEventListener('pagehide', handlePageHide)
 onBeforeUnmount(() => {
+  cancelPendingSeaScrollRestore()
+  if (screen.value === 'sea') saveCatalogScroll()
+  if (catalogScrollerEl) {
+    catalogScrollerEl.removeEventListener('scroll', onCatalogScroll)
+    catalogScrollerEl = null
+  }
   stopCatalogWatch()
   window.removeEventListener('pagehide', handlePageHide)
   flushDeskState()
@@ -557,6 +598,9 @@ function replaceDraft(next: WorkflowDefinition | null, markDirty: boolean): void
 }
 
 onMounted(async () => {
+  catalogScrollerEl = document.querySelector<HTMLElement>('.workspace')
+  catalogScrollerEl?.addEventListener('scroll', onCatalogScroll, { passive: true })
+  if (screen.value === 'sea') scheduleCatalogScrollRestore()
   try {
     if (typeof watchWorkflowCatalog === 'function') {
       stopCatalogWatch = watchWorkflowCatalog(next => {
