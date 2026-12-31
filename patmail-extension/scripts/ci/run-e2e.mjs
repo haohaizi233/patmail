@@ -60,6 +60,7 @@ const SUITES = {
   docs: { file: 'tests/e2e/docs.e2e.mjs', needs: [] },
   'workflow-ocean': { file: 'tests/e2e/workflow-ocean.e2e.mjs', needs: [] },
   'knowledge-ocean-explorer': { file: 'tests/e2e/knowledge-ocean-explorer.e2e.mjs', needs: [] },
+  'knowledge-ocean-runtime-replay': { file: 'tests/e2e/knowledge-ocean-runtime-replay.e2e.mjs', needs: [] },
   'workflow-scroll': { file: 'tests/e2e/workflow-scroll.e2e.mjs', needs: [] },
   'workflow-center-v3': { file: 'tests/e2e/workflow-center-v3.e2e.mjs', needs: [] },
   'workflow-center-performance': { file: 'tests/e2e/workflow-center-performance.e2e.mjs', needs: [] },

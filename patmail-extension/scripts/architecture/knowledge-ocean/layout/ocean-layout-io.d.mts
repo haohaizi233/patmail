@@ -4,7 +4,10 @@ import type { ValidationResult } from '../ocean-validator.mjs'
 
 export function isOverlappingDir(dirA: string, dirB: string): boolean
 export function readSnapshotBundle(snapshotDir: string): ProjectionSnapshotInput
-export function readLayoutBundle(layoutDir: string): OceanLayoutBundle
+export function readLayoutBundle(
+  layoutDir: string,
+  options?: { expectedView?: 'business' | 'engineering' | null },
+): OceanLayoutBundle
 export function publishValidatedLayoutBundle(
   bundle: OceanLayoutBundle,
   outDir: string,
