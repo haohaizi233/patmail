@@ -179,3 +179,21 @@
 1. `1366×768` 视口下所有 21 个工作流锚点与标签已无边缘裁切，但密集区域默认标签重叠率仍为 `0.476`（`1920×1080` 为 `0.095`），建议 Phase 14.2 在 Three.js 标签层引入屏幕空间力避让与按优先级动态折叠。
 2. 5 条工作流（`billing`、`file-manage`、`hague`、`pct-pengcheng`、`pct-reminder`）命中 `visitLimit=300`，范围外路径已支持按需展开；正式场景可复用同一交互模式。
 3. 源图 90 项静态未解析项按既有口径保留为已知覆盖边界，待后续独立专项处理。
+
+## 11. Phase 14.1-R 复验包修复记录（`cb158aa5` → 二次 CR 收口）
+
+针对 `PatMail-Phase14.1-cb158aa5-repro.zip` 暴露的 4 组反例及二次 CR 发现的边界问题，已完成全部修复与验证：
+
+1. **可达性与待核验边隔离（`routes.mjs`）**：
+   - `ocean-selectors.mjs` 新增可选 `credibleOnly` 选项；`ocean-projection.mjs` 在 `finalizeLinks` 先对全量 `sortedProofs` 聚合完整 `workflowIds` 与 `worstGrade` 再截断 UI 备选路径。
+   - `forwardAdj`/`inDegreeByNode` 与 `unboundCapabilities` 均排除 `candidate`/`unresolved` 边，防止待核验边虚增基础设施度数或错误绑定能力。
+   - 真实工程图（`maxAlternatives=4`）从 `lost: 2117 / missingLinks: 3386` 修复为 **`0 / 0`**；全部 6 个合成反例 PASS。
+2. **增量空位、脏前序回退、深度语义校验与源快照门禁（`extra.mjs`）**：
+   - `ocean-layout-core.mjs` 采用两阶段工作流锚点分配（先继承并占用全部已有锚点，再分配新增/迁类节点），9/9 分类增量测试 `collisions: []`；`validatePreviousLayoutForIncremental` 校验 `anchors` 一致性并复算 `geometryDigest`/`layoutDigest`。
+   - `ocean-layout-check.mjs` 强制要求 `projection.config`、复算 `projectionDigest`、校验 `link.resolution` 与 `proofs` 最弱等级、`proof.workflowId` 归属（含中间段反向可达性 `PROOF_OWNER_UNREACHABLE`）以及源快照边等级/证据闭合（**即使重算摘要后篡改依然被拦截**）。
+   - `ocean-layout-cli.mjs` 在 `layout` 与 `check --snapshot` 统一执行 `validateKnowledgeOceanSnapshot` 拒绝过期源快照。
+3. **多文件事务回滚发布（`publish.mjs`）**：
+   - `ocean-layout-io.mjs` 覆盖发布前备份原字节，任意 `renameSync` 失败（如 `EBUSY`）时逆序回滚并清理临时文件：`{"refused":true,"thrown":true,"changed":[],"postValid":true,"codes":[]}`。
+4. **预览监听泄漏、RAF 合并与画布外释放（`live.mjs` / `screen.mjs`）**：
+   - `ocean-preview-app.mjs` 拆分 `listCleanups`/`inspectorCleanups`/`cleanups` 作用域清理，合并重复 `requestAnimationFrame`，在 `window` 上接管拖拽与按住释放，并在 `loadBundle`/`searchQuery` 变化时刷新列表。
+   - 20 次 `Space` 与 500 次按住/释放循环监听数恒定 `142`、`activeRafs: 1`、`afterDispose` 全 `0`、画布外释放零漂移（`drift: false`）。
