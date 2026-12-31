@@ -119,8 +119,9 @@ const MonthlyReportWorkflowPage = defineResilientAsyncComponent(() => import('./
 const PublicationIntakeWorkflowPage = defineResilientAsyncComponent(() => import('./PublicationIntakeWorkflowPage.vue'))
 const PatentAnnuityWorkflowPage = defineResilientAsyncComponent(() => import('./PatentAnnuityWorkflowPage.vue'))
 const MideaOaFeedbackWorkflowPage = defineResilientAsyncComponent(() => import('./MideaOaFeedbackWorkflowPage.vue').then(module => module.default))
+const KnowledgeOceanExplorer = defineResilientAsyncComponent(() => import('../components/knowledge-ocean/KnowledgeOceanExplorer.vue').then(module => module.default))
 
-type Screen = 'sea' | 'ocean' | 'flow' | WorkflowToolTarget
+type Screen = 'sea' | 'ocean' | 'explore' | 'flow' | WorkflowToolTarget
 
 const FLOW_GUIDES: Record<string, string> = {
   'pct-reminder': pctGuide,
@@ -1031,7 +1032,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       v-show="oceanVisible" :active="oceanVisible" :building="screen === 'ocean'"
       :registry="registry" :state="workspacePreferences"
       :profile="userOrgProfile" :auto-route-notice="autoRouteNotice"
-      @open="handleWorkflowOpen" @create="openOcean"
+      @open="handleWorkflowOpen" @create="openOcean" @explore="screen = 'explore'"
       @refresh-profile="workspace.call({ action: 'refreshSession' })"
     >
       <template #builder>
@@ -1548,6 +1549,12 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
     >
       <PatentAnnuityWorkflowPage embedded :is-active="screen === 'patentAnnuityVerification' && patentAnnuityVerificationView === 'use'" @back="screen = 'sea'" />
     </WorkflowWorkspace>
+  </div>
+  <div
+    v-if="screen === 'explore'"
+    class="workflow-knowledge-ocean-explorer"
+  >
+    <KnowledgeOceanExplorer :active="screen === 'explore'" @back="screen = 'sea'" />
   </div>
   <div
     v-if="mideaOaFeedbackMounted"

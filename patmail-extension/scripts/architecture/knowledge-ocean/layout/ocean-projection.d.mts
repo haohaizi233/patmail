@@ -218,7 +218,7 @@ export function expandOutOfBudgetPath(
   input: ProjectionSnapshotInput,
   workflowId: string,
   targetAssetId: string,
-  options?: { maxDepth?: number; includeTypeOnly?: boolean },
+  options?: { maxDepth?: number; includeTypeOnly?: boolean; credibleOnly?: boolean },
 ): {
   found: boolean
   workflowId: string
@@ -227,6 +227,8 @@ export function expandOutOfBudgetPath(
   sourceEdgeIds: string[]
   evidenceIds: string[]
   resolution: OceanResolution
+  credibleOnly: boolean
+  unverified: boolean
 }
 
 export function computeProjectionDigest(projection: Pick<

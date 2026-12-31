@@ -101,7 +101,7 @@ export function sanitizeWorkflowDeskState<T>(value: unknown, isValidDraft: (draf
   if (!screens.includes(rawScreen) && !isLegacyProposal && !isLegacyTransfer) return null
   const draft = isValidDraft(state.draft) ? state.draft : null
   const mappedScreen = isLegacyProposal || isLegacyTransfer ? 'qihu360Workspace' : rawScreen
-  const screen = mappedScreen === 'flow' && !draft ? 'sea' : mappedScreen as WorkflowDeskState<T>['screen']
+  const screen = mappedScreen === 'flow' && !draft ? 'sea' : mappedScreen === 'explore' ? 'sea' : mappedScreen as WorkflowDeskState<T>['screen']
   const flowView: WorkflowViewTab | undefined = isWorkflowViewTab(state.flowView) ? state.flowView : undefined
   const rawWorkflowViews = sanitizeWorkflowViews(state.workflowViews)
   const workflowViews: Record<string, WorkflowViewTab> = {}

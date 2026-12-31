@@ -15,6 +15,7 @@ import { buildWorkflowSearch, normalizeWorkflowSearch } from '../../../workflow/
 import type { WorkflowOperationType, WorkflowRecord, WorkflowRegistry, WorkflowSearchFilters, WorkflowSource } from '../../../workflow/registry/types'
 import WorkflowOceanIcon from '../workflow-ocean/WorkflowOceanIcon.vue'
 import WorkflowOceanScene from '../workflow-ocean/WorkflowOceanScene.vue'
+import { isKnowledgeOceanExplorerEnabled } from '../../../knowledge-ocean/explorer-gate'
 import WorkflowOrderControl from './WorkflowOrderControl.vue'
 import WorkflowRoleTemplate from './WorkflowRoleTemplate.vue'
 import WorkflowToolGrid from './WorkflowToolGrid.vue'
@@ -32,9 +33,12 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   create: []
+  explore: []
   open: [workflow: WorkflowRecord, intent: 'open' | 'use' | 'guide' | 'copy' | 'remove']
   refreshProfile: []
 }>()
+
+const exploreEnabled = isKnowledgeOceanExplorerEnabled()
 
 type Landing = 'workspace' | 'classic' | 'all' | 'favorites'
 type PreferenceUpdate = (latest: UserWorkspacePreferences) => PreferencePatch
@@ -520,6 +524,13 @@ watch(ready, value => {
       <header class="workflow-toolbar">
         <WorkflowViewNav :views="views" :active-view="view" :in-category="Boolean(category)" @select="navigate($event)" />
         <div class="workflow-actions">
+          <button
+            v-if="!searching && !editing && exploreEnabled"
+            type="button"
+            class="workflow-button workflow-button-ocean"
+            data-testid="workflow-ocean-explore-btn"
+            @click="emit('explore')"
+          >探索知识海洋</button>
           <button
             v-if="!searching && !editing"
             type="button"

@@ -1,0 +1,915 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { createOceanBundleLoader, type OceanViewMode } from '../../../knowledge-ocean/ocean-bundle-loader'
+import {
+  createOceanDomainView,
+  searchOceanNodes,
+  type OceanDomainView,
+  type OceanLayoutBundle,
+} from '../../../knowledge-ocean/ocean-domain-view.mjs'
+import {
+  createOceanInteractionController,
+  type OceanCameraState,
+  type OceanInteractionState,
+} from '../../../knowledge-ocean/ocean-interaction-controller.mjs'
+import type { OceanQuality } from '../workflow-ocean/rendering/render-scheduler'
+import KnowledgeOceanFallback2D from './KnowledgeOceanFallback2D.vue'
+import { KnowledgeOceanExplorerEngine } from './rendering/explorer-engine'
+import type { LabelPlacementResult, PlacedLabel } from './rendering/label-placer'
+import './knowledge-ocean-explorer.css'
+
+const props = defineProps<{
+  active: boolean
+}>()
+
+const emit = defineEmits<{
+  back: []
+}>()
+
+const loader = createOceanBundleLoader()
+const viewMode = ref<OceanViewMode>('business')
+const qualityMode = ref<OceanQuality | 'fallback'>('balanced')
+const loading = ref(true)
+const loadError = ref('')
+const loadErrorCode = ref('')
+const webglFallbackReason = ref<string | null>(null)
+const useFallback2D = ref(false)
+const leftCollapsed = ref(false)
+const rightCollapsed = ref(false)
+const copyFeedback = ref('')
+
+const canvasRef = ref<HTMLCanvasElement | null>(null)
+const stageRef = ref<HTMLElement | null>(null)
+const domainView = shallowRef<OceanDomainView | null>(null)
+const uiState = shallowRef<OceanInteractionState | null>(null)
+const visibleLabels = shallowRef<PlacedLabel[]>([])
+const hiddenLabelCount = ref(0)
+const overlapLabelCount = ref(0)
+const pickCandidates = shallowRef<Array<{ nodeId: string; distance: number }>>([])
+
+let controller: ReturnType<typeof createOceanInteractionController> | null = null
+let unsubscribeController: (() => void) | null = null
+let engine: KnowledgeOceanExplorerEngine | null = null
+let resizeObserver: ResizeObserver | null = null
+let activeAbort: AbortController | null = null
+let activeLoadSeq = 0
+let holdTimer: ReturnType<typeof setTimeout> | null = null
+let pointerDownInfo: { pointerId: number; x: number; y: number; yaw: number; pitch: number; nodeId: string | null } | null = null
+let pointerMoved = 0
+let reducedMotionMq: MediaQueryList | null = null
+
+const KIND_LABELS: Record<string, string> = {
+  workflow: '工作流',
+  parser: '解析器',
+  rule: '规则',
+  externalPackage: '外部包',
+  httpOperation: 'HTTP 接口',
+  capability: '能力',
+  metric: '计量',
+  system: '系统',
+  module: '模块',
+}
+
+const searchMatches = computed(() => {
+  if (!domainView.value || !uiState.value) return []
+  return searchOceanNodes(domainView.value, uiState.value.searchQuery, {
+    categoryId: uiState.value.categoryFilter,
+  })
+})
+
+const searchMatchIds = computed(() => {
+  if (!uiState.value?.searchQuery && !uiState.value?.categoryFilter) return []
+  return searchMatches.value.map(n => n.id)
+})
+
+const workflowRows = computed(() => {
+  if (!domainView.value || !uiState.value) return []
+  return searchOceanNodes(domainView.value, uiState.value.searchQuery, {
+    categoryId: uiState.value.categoryFilter,
+    kind: 'workflow',
+  })
+})
+
+const sharedAssetRows = computed(() => {
+  if (!domainView.value || !uiState.value) return []
+  const q = uiState.value.searchQuery.trim().toLowerCase()
+  const idx = domainView.value.projection.assetIndex ?? {}
+  return domainView.value.projection.visibleNodes
+    .filter(n => n.kind !== 'workflow' && n.kind !== 'metric')
+    .filter(n => {
+      if (!q) return true
+      return `${n.label} ${n.id} ${n.kind}`.toLowerCase().includes(q)
+    })
+    .sort((a, b) => {
+      const ra = idx[a.id]?.reverseWorkflowIds?.length ?? 0
+      const rb = idx[b.id]?.reverseWorkflowIds?.length ?? 0
+      return rb - ra || (a.id < b.id ? -1 : 1)
+    })
+    .slice(0, 60)
+})
+
+const focusNode = computed(() => {
+  const id = uiState.value?.highlight.focusId
+  if (!id || !domainView.value) return null
+  return domainView.value.nodeById.get(id) ?? null
+})
+
+const focusMetrics = computed(() => {
+  if (!focusNode.value || focusNode.value.kind !== 'workflow' || !domainView.value) return []
+  const measLinks = domainView.value.projection.displayLinks.filter(
+    l => l.relation === 'measurement' && l.source === focusNode.value?.id,
+  )
+  return measLinks
+    .map(l => domainView.value!.nodeById.get(l.target))
+    .filter((n): n is NonNullable<typeof n> => Boolean(n))
+})
+
+const activeExpandedOwnerProof = computed(() => {
+  const exp = uiState.value?.expandedProof
+  if (!exp || !domainView.value) return null
+  const wfId = exp.workflowId ?? uiState.value?.highlight.focusId ?? ''
+  return domainView.value.getOwnerProof(exp.linkId, wfId)
+})
+
+function syncDiagnostics(): void {
+  const metrics = engine?.getMetrics() ?? {
+    rendererState: useFallback2D.value ? 'fallback' : 'uninitialized',
+    quality: qualityMode.value === 'fallback' ? 'eco' : qualityMode.value,
+    drawCalls: 0,
+    triangles: 0,
+    fps: 0,
+    p95FrameMs: 0,
+    trackedResources: 0,
+    renderedFrames: 0,
+    rafCallbacks: 0,
+  }
+  const win = window as unknown as Record<string, unknown>
+  win.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__ = {
+    viewMode: viewMode.value,
+    useFallback2D: useFallback2D.value,
+    rendererState: metrics.rendererState,
+    quality: metrics.quality,
+    drawCalls: metrics.drawCalls,
+    triangles: metrics.triangles,
+    fps: metrics.fps,
+    p95FrameMs: metrics.p95FrameMs,
+    trackedResources: metrics.trackedResources,
+    renderedFrames: metrics.renderedFrames,
+    rafCallbacks: metrics.rafCallbacks,
+    visibleLabelCount: visibleLabels.value.length,
+    hiddenLabelCount: hiddenLabelCount.value,
+    overlapLabelCount: overlapLabelCount.value,
+    layoutSolveCount: uiState.value?.layoutSolveCount ?? 0,
+    highlightMode: uiState.value?.highlight.mode ?? 'idle',
+    focusId: uiState.value?.highlight.focusId ?? null,
+    displayedLinkCount: uiState.value?.highlight.displayedLinkCount ?? 0,
+    knownLinkCount: uiState.value?.highlight.knownLinkCount ?? 0,
+    sourceCommit: domainView.value?.manifest.sourceCommit ?? '',
+    contentId: domainView.value?.manifest.contentId ?? '',
+    visibleNodeCount: domainView.value?.projection.visibleNodes.length ?? 0,
+    displayLinkCount: domainView.value?.projection.displayLinks.length ?? 0,
+  }
+}
+
+function handleLabelsUpdated(result: LabelPlacementResult): void {
+  visibleLabels.value = result.visibleLabels
+  hiddenLabelCount.value = result.hiddenCount
+  overlapLabelCount.value = result.overlapCount
+  syncDiagnostics()
+}
+
+function disposeEngine(): void {
+  if (engine) {
+    engine.dispose()
+    engine = null
+  }
+}
+
+function initEngineIfReady(): void {
+  if (useFallback2D.value || qualityMode.value === 'fallback') return
+  if (!canvasRef.value || !domainView.value) return
+  disposeEngine()
+  const q: OceanQuality = qualityMode.value
+  const next = new KnowledgeOceanExplorerEngine(canvasRef.value, {
+    onStateChange: (state, reason) => {
+      if (state === 'fallback' || state === 'context-lost') {
+        webglFallbackReason.value = reason ?? state
+        useFallback2D.value = true
+      }
+      syncDiagnostics()
+    },
+    onLabelsUpdated: handleLabelsUpdated,
+  })
+  const ok = next.init(domainView.value, q)
+  if (!ok) {
+    next.dispose()
+    useFallback2D.value = true
+    webglFallbackReason.value = 'webgl-unavailable'
+    syncDiagnostics()
+    return
+  }
+  engine = next
+  if (stageRef.value) {
+    engine.resize(stageRef.value.clientWidth || 960, stageRef.value.clientHeight || 600)
+  }
+  if (uiState.value) {
+    engine.setReducedMotion(uiState.value.reducedMotion)
+    engine.setCameraState(uiState.value.camera)
+    engine.setHighlight(uiState.value.highlight, searchMatchIds.value, uiState.value.includeUnverified)
+  }
+  syncDiagnostics()
+}
+
+function applyLoadedBundle(bundle: OceanLayoutBundle): void {
+  const nextView = createOceanDomainView(bundle)
+  domainView.value = nextView
+  if (!controller) {
+    controller = createOceanInteractionController(bundle, {
+      reducedMotion: Boolean(reducedMotionMq?.matches),
+    })
+    unsubscribeController = controller.subscribe(nextState => {
+      uiState.value = nextState
+      if (engine) {
+        engine.setReducedMotion(nextState.reducedMotion)
+        engine.setCameraState(nextState.camera)
+        engine.setHighlight(nextState.highlight, searchMatchIds.value, nextState.includeUnverified)
+      }
+      syncDiagnostics()
+    })
+    uiState.value = controller.getState()
+  } else {
+    controller.loadBundle(bundle, { keepLockIfPresent: true })
+    if (engine) engine.setDomainView(nextView)
+  }
+  initEngineIfReady()
+  syncDiagnostics()
+}
+
+async function loadOceanView(targetView: OceanViewMode, forceReload = false): Promise<void> {
+  activeAbort?.abort()
+  activeAbort = new AbortController()
+  const seq = ++activeLoadSeq
+  viewMode.value = targetView
+  loading.value = true
+  loadError.value = ''
+  loadErrorCode.value = ''
+
+  const res = await loader.loadView(targetView, {
+    signal: activeAbort.signal,
+    forceReload,
+  })
+  if (seq !== activeLoadSeq) return
+  loading.value = false
+
+  if (!res.ok) {
+    if (res.errorCode === 'ABORTED') return
+    loadErrorCode.value = res.errorCode
+    loadError.value = res.errorMessage
+    if (res.fallbackBundle) {
+      applyLoadedBundle(res.fallbackBundle)
+    }
+    syncDiagnostics()
+    return
+  }
+
+  applyLoadedBundle(res.bundle)
+}
+
+function retry3D(): void {
+  webglFallbackReason.value = null
+  useFallback2D.value = false
+  if (qualityMode.value === 'fallback') qualityMode.value = 'balanced'
+  requestAnimationFrame(() => initEngineIfReady())
+}
+
+function onQualityChange(event: Event): void {
+  const val = (event.target as HTMLSelectElement).value as OceanQuality | 'fallback'
+  qualityMode.value = val
+  if (val === 'fallback') {
+    disposeEngine()
+    useFallback2D.value = true
+    webglFallbackReason.value = 'manual-2d-mode'
+  } else {
+    useFallback2D.value = false
+    webglFallbackReason.value = null
+    if (engine) engine.setQuality(val)
+    else requestAnimationFrame(() => initEngineIfReady())
+  }
+  syncDiagnostics()
+}
+
+function clearHoldTimer(): void {
+  if (holdTimer !== null) {
+    clearTimeout(holdTimer)
+    holdTimer = null
+  }
+}
+
+function onStagePointerDown(ev: PointerEvent): void {
+  if (!controller || !engine) return
+  pickCandidates.value = []
+  const canvas = canvasRef.value
+  canvas?.setPointerCapture?.(ev.pointerId)
+  const hit = engine.pickAtClientPoint(ev.clientX, ev.clientY)
+  const cam = controller.getState().camera
+  pointerDownInfo = {
+    pointerId: ev.pointerId,
+    x: ev.clientX,
+    y: ev.clientY,
+    yaw: cam.yaw,
+    pitch: cam.pitch,
+    nodeId: hit.primaryNodeId,
+  }
+  pointerMoved = 0
+  clearHoldTimer()
+  if (hit.primaryNodeId && domainView.value?.nodeById.get(hit.primaryNodeId)?.kind === 'workflow') {
+    const wfId = hit.primaryNodeId
+    holdTimer = setTimeout(() => {
+      holdTimer = null
+      if (pointerMoved <= 6 && pointerDownInfo?.pointerId === ev.pointerId) {
+        controller?.holdWorkflow(wfId, ev.pointerId)
+      }
+    }, 240)
+  }
+}
+
+function onStagePointerMove(ev: PointerEvent): void {
+  if (!controller || !engine) return
+  if (pointerDownInfo && pointerDownInfo.pointerId === ev.pointerId) {
+    const dx = ev.clientX - pointerDownInfo.x
+    const dy = ev.clientY - pointerDownInfo.y
+    pointerMoved = Math.hypot(dx, dy)
+    if (pointerMoved > 6) {
+      clearHoldTimer()
+      controller.setCamera({
+        yaw: pointerDownInfo.yaw - dx * 0.0055,
+        pitch: pointerDownInfo.pitch + dy * 0.0045,
+      })
+    }
+    return
+  }
+  const hit = engine.pickAtClientPoint(ev.clientX, ev.clientY)
+  controller.hover(hit.primaryNodeId)
+}
+
+function onStagePointerUp(ev: PointerEvent): void {
+  if (!controller) return
+  clearHoldTimer()
+  if (!pointerDownInfo || pointerDownInfo.pointerId !== ev.pointerId) return
+  const info = pointerDownInfo
+  const dist = pointerMoved
+  pointerDownInfo = null
+  pointerMoved = 0
+  try {
+    canvasRef.value?.releasePointerCapture?.(ev.pointerId)
+  } catch {
+    // ignore if already released
+  }
+  if (controller.getState().heldWorkflowId) {
+    controller.releaseHold(ev.pointerId)
+    return
+  }
+  if (info.nodeId && dist <= 6) {
+    const pick = engine?.pickAtClientPoint(ev.clientX, ev.clientY)
+    if (pick && pick.candidates.length > 1) {
+      pickCandidates.value = pick.candidates
+    }
+    controller.clickNode(info.nodeId, { dragDistancePx: dist })
+  }
+}
+
+function onStagePointerCancel(): void {
+  clearHoldTimer()
+  pointerDownInfo = null
+  pointerMoved = 0
+  controller?.cancelTransient('pointercancel')
+}
+
+function onStageWheel(ev: WheelEvent): void {
+  if (!controller) return
+  ev.preventDefault()
+  const factor = ev.deltaY < 0 ? 1.12 : 0.89
+  controller.setCamera({ zoom: controller.getState().camera.zoom * factor })
+}
+
+function onWindowKeyDown(ev: KeyboardEvent): void {
+  if (ev.key === 'Escape') {
+    const action = controller?.escape()
+    if (action === 'noop' && pickCandidates.value.length > 0) {
+      pickCandidates.value = []
+    }
+  }
+}
+
+function onWindowBlur(): void {
+  clearHoldTimer()
+  pointerDownInfo = null
+  controller?.cancelTransient('blur')
+}
+
+function onVisibilityChange(): void {
+  if (document.hidden) {
+    clearHoldTimer()
+    pointerDownInfo = null
+    controller?.cancelTransient('hidden')
+    engine?.pause()
+  } else if (props.active) {
+    engine?.resume()
+  }
+}
+
+function onReducedMotionChange(ev: MediaQueryListEvent): void {
+  controller?.setReducedMotion(ev.matches)
+}
+
+function onWorkflowPointerDown(wfId: string, ev: PointerEvent): void {
+  controller?.holdWorkflow(wfId, ev.pointerId)
+}
+
+function onWorkflowKeyDown(wfId: string, ev: KeyboardEvent): void {
+  if (ev.code === 'Space') {
+    ev.preventDefault()
+    controller?.holdWorkflow(wfId)
+  } else if (ev.code === 'Enter') {
+    ev.preventDefault()
+    controller?.pinNode(wfId)
+  }
+}
+
+function onWorkflowKeyUp(ev: KeyboardEvent): void {
+  if (ev.code === 'Space') {
+    ev.preventDefault()
+    controller?.releaseHold()
+  }
+}
+
+function copySafeLocator(text: string): void {
+  if (!navigator.clipboard?.writeText) return
+  void navigator.clipboard.writeText(text).then(() => {
+    copyFeedback.value = '已复制安全定位'
+    setTimeout(() => {
+      copyFeedback.value = ''
+    }, 1500)
+  }).catch(() => {})
+}
+
+function nodeShortLabel(nodeId: string): string {
+  const n = domainView.value?.nodeById.get(nodeId)
+  return n ? domainView.value!.getNodeDisplayLabel(n) : nodeId
+}
+
+function onFallbackCameraDelta(patch: Partial<OceanCameraState>): void {
+  controller?.setCamera(patch)
+}
+
+watch(() => props.active, isActive => {
+  if (isActive) engine?.resume()
+  else engine?.pause()
+})
+
+watch(searchMatchIds, ids => {
+  if (engine && uiState.value) {
+    engine.setHighlight(uiState.value.highlight, ids, uiState.value.includeUnverified)
+  }
+})
+
+onMounted(() => {
+  reducedMotionMq = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null
+  reducedMotionMq?.addEventListener?.('change', onReducedMotionChange)
+  window.addEventListener('keydown', onWindowKeyDown)
+  window.addEventListener('blur', onWindowBlur)
+  window.addEventListener('pointerup', onStagePointerUp)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+
+  if (stageRef.value && typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => {
+      if (!stageRef.value || !engine) return
+      engine.resize(stageRef.value.clientWidth || 960, stageRef.value.clientHeight || 600)
+    })
+    resizeObserver.observe(stageRef.value)
+  }
+
+  // Test hook for deterministic E2E simulation of WebGL context loss / corrupt bundle recovery
+  const win = window as unknown as Record<string, unknown>
+  win.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__ = {
+    simulateContextLoss: () => {
+      engine?.simulateContextLoss()
+      useFallback2D.value = true
+      webglFallbackReason.value = 'simulated-webgl-context-lost'
+      syncDiagnostics()
+    },
+    getMetrics: () => engine?.getMetrics() ?? null,
+    getControllerState: () => {
+      const s = controller?.getState()
+      if (!s) return null
+      return {
+        heldWorkflowId: s.heldWorkflowId,
+        lockedNodeId: s.lockedNodeId,
+        layoutSolveCount: s.layoutSolveCount,
+        highlight: s.highlight,
+      }
+    },
+    holdWorkflow: (wfId: string) => controller?.holdWorkflow(wfId),
+    releaseHold: () => controller?.releaseHold(),
+    pinNode: (id: string) => controller?.pinNode(id),
+    loadRawBundleForTest: async (raw: unknown) => {
+      const res = await loader.validateRawBundle(raw)
+      if (!res.ok) {
+        loadErrorCode.value = res.code
+        loadError.value = res.message
+        return { ok: false, code: res.code }
+      }
+      applyLoadedBundle(res.bundle)
+      return { ok: true }
+    },
+  }
+
+  void loadOceanView('business')
+})
+
+onBeforeUnmount(() => {
+  activeAbort?.abort()
+  clearHoldTimer()
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  reducedMotionMq?.removeEventListener?.('change', onReducedMotionChange)
+  window.removeEventListener('keydown', onWindowKeyDown)
+  window.removeEventListener('blur', onWindowBlur)
+  window.removeEventListener('pointerup', onStagePointerUp)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  unsubscribeController?.()
+  unsubscribeController = null
+  disposeEngine()
+  const win = window as unknown as Record<string, unknown>
+  delete win.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__
+  delete win.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__
+})
+</script>
+
+<template>
+  <div
+    class="ko-explorer-root"
+    :class="{ 'is-left-collapsed': leftCollapsed, 'is-right-collapsed': rightCollapsed }"
+    data-testid="ko-explorer-root"
+  >
+    <!-- Compact Top Bar -->
+    <header class="ko-topbar">
+      <div class="ko-topbar-left">
+        <button
+          type="button"
+          class="ko-btn ko-btn-back"
+          data-testid="ko-back-workbench"
+          @click="emit('back')"
+        >返回工作台</button>
+        <strong class="ko-title">知识海洋探索</strong>
+        <span class="ko-static-badge" data-testid="ko-static-badge">
+          静态代码依赖 · 只读
+          <template v-if="domainView">
+            · {{ domainView.manifest.sourceCommit.slice(0, 8) }} · {{ domainView.projection.visibleNodes.length }} 节点
+          </template>
+        </span>
+      </div>
+      <div class="ko-topbar-right">
+        <button
+          type="button"
+          class="ko-btn"
+          :class="{ 'is-active': viewMode === 'business' }"
+          data-testid="ko-view-business"
+          @click="loadOceanView('business')"
+        >业务视图</button>
+        <button
+          type="button"
+          class="ko-btn"
+          :class="{ 'is-active': viewMode === 'engineering' }"
+          data-testid="ko-view-engineering"
+          @click="loadOceanView('engineering')"
+        >工程视图</button>
+        <input
+          type="search"
+          class="ko-search"
+          data-testid="ko-explorer-search"
+          aria-label="搜索工作流或资产"
+          placeholder="搜索工作流、资产或 ID…"
+          :value="uiState?.searchQuery ?? ''"
+          @input="controller?.setSearchQuery(($event.target as HTMLInputElement).value)"
+        />
+        <select
+          class="ko-select"
+          data-testid="ko-quality-select"
+          aria-label="渲染画质"
+          :value="qualityMode"
+          @change="onQualityChange"
+        >
+          <option value="cinema">流畅画质</option>
+          <option value="balanced">均衡画质</option>
+          <option value="eco">节能模式</option>
+          <option value="fallback">2D 兼容</option>
+        </select>
+        <button
+          type="button"
+          class="ko-btn"
+          data-testid="ko-toggle-unverified"
+          :class="{ 'is-active': uiState?.includeUnverified }"
+          :aria-pressed="Boolean(uiState?.includeUnverified)"
+          @click="controller?.setIncludeUnverified(!uiState?.includeUnverified)"
+        >待核验层</button>
+        <button
+          type="button"
+          class="ko-btn"
+          data-testid="ko-reset-camera"
+          @click="controller?.resetCamera()"
+        >重置视角</button>
+        <button type="button" class="ko-btn ko-btn-sm" @click="leftCollapsed = !leftCollapsed">
+          {{ leftCollapsed ? '展开左栏' : '收起左栏' }}
+        </button>
+        <button type="button" class="ko-btn ko-btn-sm" @click="rightCollapsed = !rightCollapsed">
+          {{ rightCollapsed ? '展开证据' : '收起证据' }}
+        </button>
+      </div>
+    </header>
+
+    <!-- Left Sidebar -->
+    <aside v-show="!leftCollapsed" class="ko-sidebar" data-testid="ko-sidebar">
+      <div v-if="domainView && domainView.categories.length" class="ko-section-label">业务分区</div>
+      <div v-if="domainView" class="ko-chip-row">
+        <button
+          type="button"
+          class="ko-chip"
+          :class="{ 'is-active': !uiState?.categoryFilter }"
+          @click="controller?.setCategoryFilter('')"
+        >全部</button>
+        <button
+          v-for="cat in domainView.categories"
+          :key="cat"
+          type="button"
+          class="ko-chip"
+          :class="{ 'is-active': uiState?.categoryFilter === cat }"
+          @click="controller?.setCategoryFilter(cat)"
+        >{{ cat }}</button>
+      </div>
+
+      <div class="ko-section-label">工作流（{{ workflowRows.length }} · 按住预览 / 点击固定）</div>
+      <div class="ko-list" data-testid="ko-workflow-list">
+        <div
+          v-for="wf in workflowRows"
+          :key="wf.id"
+          class="ko-list-row"
+          :class="{
+            'is-active': uiState?.lockedNodeId === wf.id,
+            'is-held': uiState?.heldWorkflowId === wf.id,
+          }"
+        >
+          <button
+            type="button"
+            class="ko-row-main"
+            :data-testid="`ko-wf-${wf.id.replace(/^workflow:/, '')}`"
+            @pointerdown="onWorkflowPointerDown(wf.id, $event)"
+            @pointerup="controller?.releaseHold($event.pointerId)"
+            @pointercancel="controller?.cancelTransient('pointercancel')"
+            @click="controller?.clickNode(wf.id)"
+            @keydown="onWorkflowKeyDown(wf.id, $event)"
+            @keyup="onWorkflowKeyUp"
+          >{{ wf.label }}</button>
+          <button
+            type="button"
+            class="ko-pin-btn"
+            :class="{ 'is-pinned': uiState?.lockedNodeId === wf.id }"
+            :data-testid="`ko-pin-${wf.id.replace(/^workflow:/, '')}`"
+            @click.stop="uiState?.lockedNodeId === wf.id ? controller?.unpin() : controller?.pinNode(wf.id)"
+          >{{ uiState?.lockedNodeId === wf.id ? '取消' : '固定' }}</button>
+        </div>
+        <p v-if="!loading && workflowRows.length === 0" class="ko-notice-banner">无匹配工作流</p>
+      </div>
+
+      <div class="ko-section-label">共享资产（点击反查引用工作流）</div>
+      <div class="ko-list" data-testid="ko-asset-list">
+        <div
+          v-for="asset in sharedAssetRows"
+          :key="asset.id"
+          class="ko-list-row"
+          :class="{ 'is-active': uiState?.lockedNodeId === asset.id }"
+        >
+          <button
+            type="button"
+            class="ko-row-main"
+            :data-testid="`ko-asset-${asset.id}`"
+            @click="controller?.clickNode(asset.id)"
+          >{{ domainView?.getNodeDisplayLabel(asset) ?? asset.label }}</button>
+          <span class="ko-chip" style="pointer-events:none;font-size:10px;">
+            {{ domainView?.projection.assetIndex[asset.id]?.reverseWorkflowIds.length ?? 0 }}
+          </span>
+        </div>
+      </div>
+
+      <div v-if="uiState?.includeUnverified && domainView" class="ko-card" data-testid="ko-unverified-panel">
+        <span class="ko-badge-unv">待核验 / 未绑定层</span>
+        <div>未绑定能力：{{ domainView.projection.unboundCapabilities.length }} 项</div>
+        <div>未核验候选边：{{ domainView.projection.unverifiedLinks.length }} 条</div>
+      </div>
+    </aside>
+
+    <!-- Center 3D / 2D Stage -->
+    <main ref="stageRef" class="ko-stage" data-testid="ko-stage">
+      <div v-if="loading" class="ko-loading-overlay" role="status">正在校验并加载知识海洋静态依赖包…</div>
+
+      <KnowledgeOceanFallback2D
+        v-if="useFallback2D && domainView && uiState"
+        :domain-view="domainView"
+        :highlight="uiState.highlight"
+        :camera="uiState.camera"
+        :search-match-ids="searchMatchIds"
+        :include-unverified="uiState.includeUnverified"
+        :reason="webglFallbackReason"
+        :webgl-available="true"
+        @retry3d="retry3D"
+        @node-click="(id, dist) => controller?.clickNode(id, { dragDistancePx: dist })"
+        @node-hover="id => controller?.hover(id)"
+        @camera-delta="onFallbackCameraDelta"
+        @labels-updated="handleLabelsUpdated"
+      />
+      <canvas
+        v-else
+        ref="canvasRef"
+        class="ko-canvas"
+        data-testid="ko-explorer-canvas"
+        tabindex="0"
+        aria-label="知识海洋三维依赖视图"
+        @pointerdown="onStagePointerDown"
+        @pointermove="onStagePointerMove"
+        @pointerup="onStagePointerUp"
+        @pointercancel="onStagePointerCancel"
+        @lostpointercapture="onStagePointerCancel"
+        @wheel="onStageWheel"
+      />
+
+      <!-- Pure-text screen-space label overlay (zero v-html) -->
+      <div class="ko-label-layer" aria-hidden="true">
+        <div
+          v-for="lbl in visibleLabels"
+          :key="lbl.nodeId"
+          class="ko-label"
+          :class="{
+            'is-workflow': lbl.kind === 'workflow',
+            'is-focus': lbl.isFocus,
+            'is-locked': lbl.isLocked,
+          }"
+          :style="{ left: `${lbl.x}px`, top: `${lbl.y}px` }"
+        >{{ lbl.text }}</div>
+      </div>
+
+      <!-- Dense-area pick candidate list -->
+      <div v-if="pickCandidates.length > 1" class="ko-candidate-picker" data-testid="ko-candidate-picker">
+        <div class="ko-section-label">密集区域候选（{{ pickCandidates.length }}）</div>
+        <button
+          v-for="c in pickCandidates"
+          :key="c.nodeId"
+          type="button"
+          class="ko-link-btn"
+          @click="controller?.clickNode(c.nodeId); pickCandidates = []"
+        >{{ nodeShortLabel(c.nodeId) }}</button>
+      </div>
+
+      <div class="ko-hud-bottom">
+        <span>拖拽旋转 · 滚轮缩放 · 短按锁定 · 长按临时光路 · Esc 退出</span>
+        <span v-if="hiddenLabelCount > 0">已折叠 {{ hiddenLabelCount }} 个重叠标签</span>
+      </div>
+    </main>
+
+    <!-- Right Evidence Inspector -->
+    <aside v-show="!rightCollapsed" class="ko-inspector" data-testid="ko-inspector">
+      <div v-if="loadError" class="ko-error-banner" data-testid="ko-load-error" role="alert">
+        <div><strong>加载/校验失败（{{ loadErrorCode }}）</strong></div>
+        <div>{{ loadError }}</div>
+        <button type="button" class="ko-btn ko-btn-sm" style="margin-top:6px;" @click="loadOceanView(viewMode, true)">重试加载</button>
+      </div>
+
+      <div v-if="uiState?.notice" class="ko-notice-banner">{{ uiState.notice }}</div>
+
+      <template v-if="focusNode && uiState && domainView">
+        <div class="ko-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <strong style="font-size:13px;">{{ focusNode.label }}</strong>
+            <span class="ko-badge-ok">{{ KIND_LABELS[focusNode.kind] ?? focusNode.kind }}</span>
+          </div>
+          <div class="ko-mono">{{ focusNode.id }}</div>
+          <div style="color:#9db4e6;font-size:11px;">
+            状态：{{ uiState.highlight.mode === 'held' ? '临时聚焦' : uiState.highlight.mode === 'locked' ? '已锁定' : '悬停预览' }}
+            · 仅静态代码依赖
+          </div>
+          <button v-if="uiState.lockedNodeId" type="button" class="ko-btn ko-btn-sm" @click="controller?.unpin()">
+            解除锁定 (Esc)
+          </button>
+        </div>
+
+        <div v-if="uiState.highlight.capped" class="ko-cap-banner" data-testid="ko-cap-banner">
+          当前展示 {{ uiState.highlight.displayedLinkCount }} / 已知 {{ uiState.highlight.knownLinkCount }}（已按高亮上限裁剪）
+        </div>
+
+        <!-- Distinct metric units (never summed across units) -->
+        <div v-if="focusMetrics.length" class="ko-card">
+          <div class="ko-section-label" style="margin:0;">关联计量（独立单位，不混加）</div>
+          <div v-for="m in focusMetrics" :key="m.id" style="font-size:11px;">
+            {{ m.label }} <span class="ko-mono">{{ m.unit || 'item' }}</span>
+          </div>
+        </div>
+
+        <!-- Reverse workflow impact -->
+        <template v-if="uiState.highlight.direction === 'reverse'">
+          <div class="ko-section-label">引用工作流（{{ uiState.highlight.reverseWorkflowIds.length }}）</div>
+          <div v-for="wfId in uiState.highlight.reverseWorkflowIds" :key="wfId" class="ko-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <span>{{ nodeShortLabel(wfId) }}</span>
+              <button
+                v-if="uiState.highlight.outOfBudgetWorkflowIds.includes(wfId)"
+                type="button"
+                class="ko-btn ko-btn-sm"
+                :data-testid="`ko-expand-oob-${wfId}|${uiState.highlight.focusId}`"
+                @click="controller?.toggleOobKey(`${wfId}|${uiState.highlight.focusId}`)"
+              >{{ uiState.expandedOobKeys.includes(`${wfId}|${uiState.highlight.focusId}`) ? '收起路径' : '展开范围外路径' }}</button>
+            </div>
+            <div
+              v-if="uiState.expandedOobKeys.includes(`${wfId}|${uiState.highlight.focusId}`)"
+              class="ko-mono"
+              :data-testid="`ko-oob-proof-${wfId}|${uiState.highlight.focusId}`"
+            >
+              <template v-if="domainView.projection.outOfBudgetPaths[`${wfId}|${uiState.highlight.focusId}`]">
+                等级：{{ domainView.projection.outOfBudgetPaths[`${wfId}|${uiState.highlight.focusId}`].resolution }} ·
+                边链：{{ domainView.projection.outOfBudgetPaths[`${wfId}|${uiState.highlight.focusId}`].sourceEdgeIds.join(' -> ') }}
+              </template>
+              <template v-else>当前可信路径未超过预置展开上限。</template>
+            </div>
+          </div>
+        </template>
+
+        <!-- Highlighted directed links -->
+        <div class="ko-section-label">
+          高亮关系（{{ uiState.highlight.displayedLinkCount }} / {{ uiState.highlight.knownLinkCount }}）
+        </div>
+        <div class="ko-list">
+          <button
+            v-for="link in uiState.highlight.highlightedLinks"
+            :key="link.id"
+            type="button"
+            class="ko-link-btn"
+            :data-testid="`ko-link-${link.id}`"
+            @click="controller?.openProof(link.id, link.ownerWorkflowId)"
+          >
+            <div style="display:flex;justify-content:space-between;gap:4px;">
+              <span>{{ nodeShortLabel(link.source) }} → {{ nodeShortLabel(link.target) }}</span>
+              <span :class="link.isConditional ? 'ko-badge-cond' : 'ko-badge-ok'">
+                {{ link.isMeasurement ? '计量' : link.isConditional ? '条件' : '确定' }}
+              </span>
+            </div>
+            <div style="color:#93b4ec;font-size:10px;margin-top:2px;">
+              所有者等级：{{ link.ownerGrade }} · 段等级：{{ link.segmentGrade }}
+              <template v-if="link.hiddenNodeCount > 0"> · 折叠 {{ link.hiddenNodeCount }} 步</template>
+            </div>
+          </button>
+        </div>
+
+        <!-- Current-owner proof chain -->
+        <div v-if="activeExpandedOwnerProof" class="ko-card" data-testid="ko-owner-proof-panel">
+          <div class="ko-section-label" style="margin:0;">当前所有者证据链</div>
+          <div v-if="activeExpandedOwnerProof.status === 'verified' && activeExpandedOwnerProof.proof">
+            <div>等级：{{ activeExpandedOwnerProof.entry?.grade }}（根路径：{{ activeExpandedOwnerProof.entry?.rootPathGrade }} / 当前段：{{ activeExpandedOwnerProof.entry?.segmentGrade }}）</div>
+            <div class="ko-mono" style="margin-top:4px;">
+              {{ activeExpandedOwnerProof.proof.sourceEdgeIds.join(' -> ') }}
+            </div>
+            <div
+              v-for="ev in activeExpandedOwnerProof.evidence"
+              :key="ev.id"
+              class="ko-card"
+              style="margin-top:6px;background:rgba(10,20,42,0.7);"
+            >
+              <div class="ko-mono">{{ ev.repoRelativePath }}:{{ ev.lineStart }}-{{ ev.lineEnd }}</div>
+              <div style="color:#cbd5e1;font-size:11px;">符号：{{ ev.symbol || '（无）' }}</div>
+              <button
+                type="button"
+                class="ko-btn ko-btn-sm"
+                @click="copySafeLocator(`${ev.repoRelativePath}:${ev.lineStart}-${ev.lineEnd} ${ev.symbol}`)"
+              >复制安全定位</button>
+            </div>
+            <div v-if="copyFeedback" style="color:#86efac;font-size:11px;margin-top:4px;">{{ copyFeedback }}</div>
+          </div>
+          <div v-else class="ko-notice-banner">
+            未提供当前所有者可验证证明（状态：{{ activeExpandedOwnerProof.status }}），不会借用其他工作流证明。
+          </div>
+        </div>
+      </template>
+
+      <template v-else-if="domainView">
+        <div class="ko-card">
+          <strong>探索概览</strong>
+          <div>视图：{{ viewMode === 'business' ? '业务依赖视图' : '工程全量视图' }}</div>
+          <div>可见节点：{{ domainView.projection.visibleNodes.length }}</div>
+          <div>可信展示关系：{{ domainView.projection.displayLinks.length }}</div>
+          <div>待核验候选：{{ domainView.projection.unverifiedLinks.length }}</div>
+          <div v-if="viewMode === 'engineering'">归属边（membership）：{{ domainView.projection.membershipLinks.length }}</div>
+          <div style="color:#9db4e6;font-size:11px;margin-top:4px;">
+            点击或固定任意工作流可点亮真实下游依赖；点击任意共享资产可反查所有已知引用工作流。
+          </div>
+        </div>
+      </template>
+    </aside>
+  </div>
+</template>

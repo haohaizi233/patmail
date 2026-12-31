@@ -10,6 +10,7 @@ import type {
 type WorkflowScreen =
   | 'sea'
   | 'ocean'
+  | 'explore'
   | 'flow'
   | 'jihua'
   | 'hague'

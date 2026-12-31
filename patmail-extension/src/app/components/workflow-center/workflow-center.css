@@ -118,6 +118,17 @@
   border: 1px solid rgba(183, 146, 224, 0.45);
 }
 
+.workflow-button-ocean {
+  background: linear-gradient(135deg, #16305c, #244580);
+  color: #f0f7ff;
+  border-color: rgba(125, 211, 252, 0.55);
+  box-shadow: 0 2px 10px rgba(22, 48, 92, 0.24);
+}
+.workflow-button-ocean:hover {
+  background: linear-gradient(135deg, #1e3f78, #2d559c);
+  border-color: rgba(125, 211, 252, 0.85);
+}
+
 .wfc-view-nav {
   flex-shrink: 0;
   gap: 10px;
