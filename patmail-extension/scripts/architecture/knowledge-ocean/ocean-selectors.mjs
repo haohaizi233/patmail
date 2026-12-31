@@ -1,15 +1,8 @@
-import { EDGE_RULES } from './ocean-schema.mjs'
-
-const BUSINESS_VISIBLE_KINDS = new Set([
-  'workflow',
-  'capability',
-  'parser',
-  'rule',
-  'httpOperation',
-  'system',
-  'metric',
-  'externalPackage',
-])
+import {
+  BUSINESS_VISIBLE_KINDS,
+  compareStable,
+  isTraversableDependencyEdge,
+} from './ocean-rules.mjs'
 
 export function createOceanSelectors(graph, evidence = []) {
   const nodesById = new Map()
@@ -20,12 +13,14 @@ export function createOceanSelectors(graph, evidence = []) {
   for (const ev of evidence) {
     evidenceById.set(ev.id, ev)
   }
-  for (const node of graph.nodes) {
+  const sortedNodes = [...graph.nodes].sort((a, b) => compareStable(a.id, b.id))
+  for (const node of sortedNodes) {
     nodesById.set(node.id, node)
     outEdges.set(node.id, [])
     inEdges.set(node.id, [])
   }
-  for (const edge of graph.edges) {
+  const sortedEdges = [...graph.edges].sort((a, b) => compareStable(a.id, b.id))
+  for (const edge of sortedEdges) {
     if (!outEdges.has(edge.from)) outEdges.set(edge.from, [])
     if (!inEdges.has(edge.to)) inEdges.set(edge.to, [])
     outEdges.get(edge.from).push(edge)
@@ -39,24 +34,13 @@ export function createOceanSelectors(graph, evidence = []) {
       if (nodesById.has(candidate)) return candidate
     }
     const bare = String(rawId ?? '').replace(/^workflow:/, '')
-    for (const node of graph.nodes) {
+    for (const node of sortedNodes) {
       if (node.kind !== 'workflow' || !Array.isArray(node.legacyMigrations)) continue
       if (node.legacyMigrations.some(m => m && m.legacyWorkflowId === bare)) {
         return node.id
       }
     }
     return rawId
-  }
-
-  function edgeAffectsImpact(edge, includeTypeOnly) {
-    if (edge.kind === 'importsType') return includeTypeOnly
-    const rule = EDGE_RULES[edge.kind]
-    return rule ? rule.affectsImpact : true
-  }
-
-  function isTraversableDependencyEdge(edge, includeTypeOnly) {
-    if (edge.kind === 'reExports') return false
-    return edgeAffectsImpact(edge, includeTypeOnly)
   }
 
   function getNode(id) {
@@ -222,8 +206,8 @@ export function createOceanSelectors(graph, evidence = []) {
     return {
       workflowId: rootId,
       view,
-      nodeIds: nodeIds.sort(),
-      edgeIds: edgeIds.sort(),
+      nodeIds: nodeIds.sort(compareStable),
+      edgeIds: edgeIds.sort(compareStable),
       distances: outDistances,
       edgeResolutions,
       collapsedEdgePaths,
@@ -249,7 +233,7 @@ export function createOceanSelectors(graph, evidence = []) {
       }
     }
 
-    const directIncoming = (inEdges.get(startId) ?? []).filter(e => edgeAffectsImpact(e, includeTypeOnly))
+    const directIncoming = (inEdges.get(startId) ?? []).filter(e => isTraversableDependencyEdge(e, includeTypeOnly))
     const directCount = new Set(directIncoming.map(e => e.from)).size
 
     const visited = new Set([startId])
@@ -280,7 +264,7 @@ export function createOceanSelectors(graph, evidence = []) {
       if (truncated) break
     }
 
-    const sortedWorkflows = [...workflows].sort()
+    const sortedWorkflows = [...workflows].sort(compareStable)
     return {
       assetId: startId,
       workflows: sortedWorkflows,

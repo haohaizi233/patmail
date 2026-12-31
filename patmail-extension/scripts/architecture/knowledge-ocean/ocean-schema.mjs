@@ -1,58 +1,12 @@
 import { canonicalJson, sha256Hex } from './ocean-privacy.mjs'
-
-export const GRAPH_SCHEMA_VERSION = 1
-export const OVERLAY_SCHEMA_VERSION = 1
-export const GENERATOR_VERSION = '14.0.0'
-
-export const NODE_KINDS = new Set([
-  'workflow',
-  'entry',
-  'capability',
-  'module',
-  'symbol',
-  'parser',
-  'rule',
-  'bridgeMessage',
-  'system',
-  'httpOperation',
-  'metric',
-  'externalPackage',
-  'runtimeBoundary',
-])
-
-export const EDGE_KINDS = new Set([
-  'opensEntry',
-  'requires',
-  'loads',
-  'imports',
-  'importsType',
-  'reExports',
-  'calls',
-  'dispatches',
-  'handledBy',
-  'requests',
-  'measuredBy',
-  'contains',
-  'observed',
-  'crossesBoundary',
-])
-
-export const EDGE_RULES = Object.freeze({
-  opensEntry: { affectsImpact: true, fromKinds: ['workflow'], toKinds: ['entry'] },
-  requires: { affectsImpact: true, fromKinds: ['workflow'], toKinds: ['capability'] },
-  loads: { affectsImpact: true, fromKinds: ['entry', 'module'], toKinds: ['module', 'externalPackage'] },
-  imports: { affectsImpact: true, fromKinds: ['module', 'parser', 'rule', 'symbol'], toKinds: ['module', 'externalPackage'] },
-  importsType: { affectsImpact: false, fromKinds: ['module', 'parser', 'rule', 'symbol'], toKinds: ['module', 'externalPackage'] },
-  reExports: { affectsImpact: true, fromKinds: ['module'], toKinds: ['module', 'externalPackage', 'symbol', 'parser', 'rule'] },
-  calls: { affectsImpact: true, fromKinds: ['module', 'symbol', 'parser', 'rule', 'entry'], toKinds: ['symbol', 'parser', 'rule', 'capability'] },
-  dispatches: { affectsImpact: true, fromKinds: ['module', 'entry', 'symbol'], toKinds: ['bridgeMessage'] },
-  handledBy: { affectsImpact: true, fromKinds: ['bridgeMessage'], toKinds: ['module', 'symbol'] },
-  requests: { affectsImpact: true, fromKinds: ['module', 'entry', 'symbol', 'parser'], toKinds: ['httpOperation'] },
-  measuredBy: { affectsImpact: false, fromKinds: ['workflow'], toKinds: ['metric'] },
-  contains: { affectsImpact: false, fromKinds: ['module', 'workflow', 'system', 'runtimeBoundary'], toKinds: ['symbol', 'parser', 'rule', 'entry', 'module', 'httpOperation'] },
-  crossesBoundary: { affectsImpact: true, fromKinds: ['module', 'bridgeMessage', 'httpOperation'], toKinds: ['runtimeBoundary', 'system'] },
-  observed: { affectsImpact: false, fromKinds: ['workflow', 'module', 'symbol'], toKinds: ['httpOperation', 'bridgeMessage', 'capability'] },
-})
+export {
+  GRAPH_SCHEMA_VERSION,
+  OVERLAY_SCHEMA_VERSION,
+  GENERATOR_VERSION,
+  NODE_KINDS,
+  EDGE_KINDS,
+  EDGE_RULES,
+} from './ocean-rules.mjs'
 
 export const workflowNodeId = id => `workflow:${id}`
 export const entryNodeId = id => `entry:${id}`
