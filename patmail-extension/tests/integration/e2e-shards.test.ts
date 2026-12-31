@@ -33,7 +33,7 @@ it('partitions full into disjoint runner groups and preserves failures in shard 
       'extension', 'workspace', 'limit-query', 'download', 'native-browser-download', 'file-pages',
       'download-editor', 'prewarm-pagination', 'jihua-upload', 'billing', 'browser-download-store',
       'native-stream-lifetime', 'native-pipeline-fault', 'resume-protocol', 'docs', 'workflow-ocean',
-      'knowledge-ocean-explorer', 'workflow-scroll', 'workflow-center-v3', 'workflow-drag-realtime', 'workflow-nav-flicker',
+      'knowledge-ocean-explorer', 'knowledge-ocean-runtime-replay', 'workflow-scroll', 'workflow-center-v3', 'workflow-drag-realtime', 'workflow-nav-flicker',
       'workflow-custom-capabilities', 'law-remarks', 'qihu360-pdf-compat', 'workspace-template-v21',
       'dedupe-selection', 'diy-dedupe', 'document-export', 'hague-draft-ui', 'hague-diagnostics-ui',
       'limit-mail-fallback'
