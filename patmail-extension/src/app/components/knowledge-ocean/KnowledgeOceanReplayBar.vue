@@ -14,6 +14,9 @@ const props = defineProps<{
   runsDone: boolean
   runsTruncated: boolean
   partiallyExpired: boolean
+  pagingError?: string
+  scannedCount?: number
+  pagesScanned?: number
   selectedRunKey: string
   compareRunKey: string
   timeline: RuntimeTimeline | null
@@ -28,6 +31,7 @@ const emit = defineEmits<{
   'select-run': [runKey: string]
   'select-compare': [runKey: string]
   'load-more-runs': []
+  'retry-more': []
   refresh: []
   'toggle-play': []
   prev: []
@@ -155,14 +159,77 @@ const authMessage = computed(() => {
         {{ authMessage }}
       </div>
       <div
-        v-else-if="!loading && runs.length === 0"
+        v-else-if="pagingError && runs.length === 0"
+        class="ko-error-banner"
+        data-testid="ko-replay-paging-error"
+        role="alert"
+        style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;"
+      >
+        <span>{{ pagingError }}</span>
+        <span style="display:flex;gap:6px;">
+          <button
+            type="button"
+            class="ko-btn ko-btn-sm"
+            data-testid="ko-replay-retry-more"
+            :disabled="loading"
+            @click="emit('retry-more')"
+          >重试续查</button>
+          <button
+            type="button"
+            class="ko-btn ko-btn-sm"
+            :disabled="loading"
+            @click="emit('refresh')"
+          >刷新</button>
+        </span>
+      </div>
+      <div
+        v-else-if="!loading && runs.length === 0 && runsDone"
         class="ko-notice-banner"
         data-testid="ko-replay-empty"
       >
-        暂无可回放记录（当前工作流在当前账号本机尚无已落库的执行事件）。
+        <template v-if="partiallyExpired">
+          暂无可回放记录（当前工作流在本机剩余记录中未找到执行事件，部分早期记录可能已过期清理）。
+        </template>
+        <template v-else>
+          暂无可回放记录（当前工作流在当前账号本机尚无已落库的执行事件）。
+        </template>
+      </div>
+      <div
+        v-else-if="runs.length === 0 && !runsDone"
+        class="ko-notice-banner"
+        data-testid="ko-replay-scan-incomplete"
+        role="status"
+        style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;"
+      >
+        <span>
+          已扫描近期 {{ scannedCount ?? 0 }} 条记录<template v-if="pagesScanned">（{{ pagesScanned }} 批）</template>，暂未命中当前工作流，尚未扫描完本机记录。
+        </span>
+        <button
+          type="button"
+          class="ko-btn ko-btn-sm"
+          data-testid="ko-replay-load-more"
+          :disabled="loading"
+          @click="emit('load-more-runs')"
+        >继续查找更早记录</button>
       </div>
 
       <template v-else>
+        <div
+          v-if="pagingError"
+          class="ko-error-banner"
+          data-testid="ko-replay-paging-error"
+          role="alert"
+          style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px;"
+        >
+          <span>{{ pagingError }}</span>
+          <button
+            type="button"
+            class="ko-btn ko-btn-sm"
+            data-testid="ko-replay-retry-more"
+            :disabled="loading"
+            @click="emit('retry-more')"
+          >重试续查</button>
+        </div>
         <div class="ko-replay-row">
           <label class="ko-replay-label">
             <span>运行</span>

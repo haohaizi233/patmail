@@ -36,6 +36,10 @@ jobs:
         run: |
           pnpm build:chrome108
           pnpm verify:chrome108
+      - name: 专用 E2E 测试构建（含测试钩子，与发行产物隔离）
+        run: |
+          pnpm build:e2e
+          pnpm build:e2e:chrome108
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
@@ -49,6 +53,20 @@ jobs:
           overwrite: true
           name: extension-dist-chrome108
           path: patmail-extension/dist-chrome108
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          overwrite: true
+          name: extension-dist-e2e
+          path: patmail-extension/dist-e2e
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          overwrite: true
+          name: extension-dist-e2e-chrome108
+          path: patmail-extension/dist-e2e-chrome108
           retention-days: 1
       - name: 上传构建校验报告
         if: always()
@@ -126,6 +144,15 @@ jobs:
       - name: 构建产物缺失时本地构建兜底（artifact 上传失败不再连坐）
         if: steps.dist-artifact.outcome != 'success'
         run: node scripts/ci/ci-check.mjs --steps build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: dist-e2e-artifact
+        continue-on-error: true
+        with:
+          name: extension-dist-e2e
+          path: patmail-extension/dist-e2e
+      - name: E2E 专用构建产物缺失时本地构建兜底
+        if: steps.dist-e2e-artifact.outcome != 'success'
+        run: pnpm build:e2e
       - name: 执行 Full E2E
         run: node scripts/ci/run-e2e.mjs ${{ matrix.group }}
       - name: 上传报告与失败证据
@@ -233,6 +260,15 @@ jobs:
       - name: 构建产物缺失时本地构建兜底
         if: steps.dist-chrome108-artifact.outcome != 'success'
         run: pnpm build:chrome108
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: dist-e2e-chrome108-artifact
+        continue-on-error: true
+        with:
+          name: extension-dist-e2e-chrome108
+          path: patmail-extension/dist-e2e-chrome108
+      - name: Chrome 108 E2E 专用构建产物缺失时本地构建兜底
+        if: steps.dist-e2e-chrome108-artifact.outcome != 'success'
+        run: pnpm build:e2e:chrome108
       - name: Chrome 108 静态兼容审计
         run: pnpm verify:chrome108
       - name: 执行 Chrome 108 运行时 API 裁剪 E2E

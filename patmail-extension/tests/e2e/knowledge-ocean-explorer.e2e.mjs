@@ -97,6 +97,10 @@ async function main() {
     const workflowCount = await page.locator('[data-testid="ko-workflow-list"] [data-testid^="ko-wf-"]').count()
     assert.equal(workflowCount, 21, `Expected 21 workflows in explorer sidebar, got ${workflowCount}`)
 
+    // Production bundle MUST NOT expose E2E test hooks
+    const testApiType = await page.evaluate(() => typeof window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__)
+    assert.equal(testApiType, 'undefined', 'Production dist must NOT expose __PATMAIL_KNOWLEDGE_OCEAN_TEST_API__')
+
     // Verify built-in category chips show Chinese names (zero raw English IDs)
     const catChipTexts = await page.locator('[data-testid^="ko-cat-"]').allInnerTexts()
     assert.ok(catChipTexts.includes('官文同步'), `Expected Chinese chip 官文同步, got ${catChipTexts.join(', ')}`)
@@ -104,15 +108,25 @@ async function main() {
     assert.equal(catChipTexts.includes('customer-collaboration'), false, 'Built-in category chip must not show raw English ID')
     assert.equal(catChipTexts.includes('data-analytics'), false, 'Built-in category chip must not show raw English ID')
 
-    // Measure pure semantic lock/release latency (without screenshot settle wait)
+    // Helper: select shared asset via real search + click, then clear search
+    async function pinAssetViaUi(assetId) {
+      await page.fill('[data-testid="ko-explorer-search"]', assetId)
+      const loc = page.locator(`[data-testid="ko-asset-${assetId}"]`)
+      await loc.waitFor({ timeout: 5_000 })
+      await loc.click()
+      await page.fill('[data-testid="ko-explorer-search"]', '')
+    }
+
+    // Measure pure in-page semantic lock/release latency via real DOM keyboard events (no CDP IPC overhead, no test API)
     const semanticLockLatenciesMs = await page.evaluate(() => {
-      const api = window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__
       const samples = []
+      const aq = document.querySelector('[data-testid="ko-wf-agentQuota"]')
+      const hg = document.querySelector('[data-testid="ko-wf-hague"]')
       for (let i = 0; i < 10; i += 1) {
-        const wf = i % 2 === 0 ? 'workflow:agentQuota' : 'workflow:hague'
+        const el = i % 2 === 0 ? aq : hg
         const t0 = performance.now()
-        api.holdWorkflow(wf)
-        api.releaseHold()
+        el?.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true }))
+        el?.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', key: ' ', bubbles: true }))
         samples.push(Number((performance.now() - t0).toFixed(3)))
       }
       return samples
@@ -147,36 +161,37 @@ async function main() {
 
       // 2. Agent quota hold: Sheets highlighted, Rows excluded
       const tLock0 = performance.now()
-      await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.holdWorkflow('workflow:agentQuota'))
+      await page.locator('[data-testid="ko-wf-agentQuota"]').dispatchEvent('keydown', { code: 'Space', key: ' ', bubbles: true })
       await page.waitForTimeout(260)
       perfStats.visualSettleLatenciesMs.push(performance.now() - tLock0)
-      const aqState = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
-      assert.equal(aqState.heldWorkflowId, 'workflow:agentQuota')
-      const aqNodes = aqState.highlight.activeNodeIds.join(' ')
+      const aqDiag = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
+      assert.equal(aqDiag.highlightMode, 'held')
+      assert.equal(aqDiag.focusId, 'workflow:agentQuota')
+      const aqNodes = aqDiag.activeNodeIds.join(' ')
       assert.ok(aqNodes.includes('Sheet') || aqNodes.includes('sheet'), `agentQuota should reference Sheets, got ${aqNodes}`)
       assert.equal(aqNodes.includes('Rows'), false, 'agentQuota must exclude Rows')
       await page.screenshot({ path: path.join(vpDir, '02-agent-quota-hold-sheets.png') })
 
       // Release hold -> returns to idle
-      await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.releaseHold())
+      await page.locator('[data-testid="ko-wf-agentQuota"]').dispatchEvent('keyup', { code: 'Space', key: ' ', bubbles: true })
       await page.waitForTimeout(180)
 
       // 3. Shared PDF.js reverse impact (exact 3 workflows)
-      await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.pinNode('external:pdfjs-dist/legacy/build/pdf.mjs'))
+      await pinAssetViaUi('external:pdfjs-dist/legacy/build/pdf.mjs')
       await page.waitForTimeout(260)
-      const pdfState = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
+      const pdfDiag = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
       assert.deepEqual(
-        pdfState.highlight.reverseWorkflowIds,
+        pdfDiag.reverseWorkflowIds,
         ['workflow:lawArticleRemarks', 'workflow:publicationIntake', 'workflow:qihu360Workspace'],
         'PDF.js reverse impact must match exact 3 workflows',
       )
       await page.screenshot({ path: path.join(vpDir, '03-pdfjs-reverse-impact.png') })
 
       // 4. Hague conditional dependency
-      await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.pinNode('workflow:hague'))
+      await page.click('[data-testid="ko-pin-hague"]')
       await page.waitForTimeout(260)
-      const hagueState = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
-      assert.ok(hagueState.highlight.conditionalLinkIds.length > 0, 'Hague must expose conditional dependency links')
+      const hagueDiag = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
+      assert.ok(hagueDiag.conditionalLinkCount > 0, 'Hague must expose conditional dependency links')
       await page.screenshot({ path: path.join(vpDir, '04-hague-conditional.png') })
 
       // 5. Workflow pinned via mouse pin button + current-owner evidence drawer
@@ -190,7 +205,7 @@ async function main() {
       await page.screenshot({ path: path.join(vpDir, '05-workflow-pinned-owner-evidence.png') })
 
       // 6. Out-of-budget expand (@zip.js/zip.js -> billing) & cap prompt
-      await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.pinNode('external:@zip.js/zip.js'))
+      await pinAssetViaUi('external:@zip.js/zip.js')
       await page.waitForTimeout(200)
       const oobBtn = page.locator('[data-testid="ko-expand-oob-workflow:billing|external:@zip.js/zip.js"]')
       if ((await oobBtn.count()) > 0) {
@@ -200,11 +215,11 @@ async function main() {
       await page.screenshot({ path: path.join(vpDir, '06-oob-expand-and-cap.png') })
 
       // Verify cap banner or exact known count on external:vue
-      await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.pinNode('external:vue'))
+      await pinAssetViaUi('external:vue')
       await page.waitForTimeout(160)
-      const vueState = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
-      assert.ok(vueState.highlight.knownLinkCount > 0, 'external:vue must have known links')
-      if (vueState.highlight.capped) {
+      const vueDiag = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
+      assert.ok(vueDiag.knownLinkCount > 0, 'external:vue must have known links')
+      if (vueDiag.displayedLinkCount < vueDiag.knownLinkCount) {
         const capText = await page.locator('[data-testid="ko-cap-banner"]').innerText()
         assert.match(capText, /当前展示 \d+ \/ 已知 \d+/)
       }
@@ -231,8 +246,8 @@ async function main() {
       )
       await page.waitForTimeout(250)
 
-      // 8. Simulated WebGL loss -> Canvas 2D fallback usable + retry recovers
-      await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.simulateContextLoss())
+      // 8. Simulated WebGL loss via real webglcontextlost DOM event -> Canvas 2D fallback usable + retry recovers
+      await page.locator('[data-testid="ko-explorer-canvas"]').dispatchEvent('webglcontextlost', { cancelable: true })
       await page.waitForSelector('[data-testid="ko-fallback-2d"]', { timeout: 5_000 })
       await page.click('[data-testid="ko-pin-agentQuota"]')
       await page.waitForTimeout(200)
@@ -255,21 +270,22 @@ async function main() {
       await page.waitForTimeout(120)
     }
 
-    await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.pinNode('external:pdfjs-dist/legacy/build/pdf.mjs'))
+    await pinAssetViaUi('external:pdfjs-dist/legacy/build/pdf.mjs')
     const hagueBtnBox = await page.locator('[data-testid="ko-wf-hague"]').boundingBox()
     assert.ok(hagueBtnBox, 'ko-wf-hague button must have bounding box')
     // Test 1: hold on sidebar button -> wait past 240ms threshold -> release ON THE SAME BUTTON -> restores prior lock (does NOT lock hague!)
     await page.mouse.move(hagueBtnBox.x + hagueBtnBox.width / 2, hagueBtnBox.y + hagueBtnBox.height / 2)
     await page.mouse.down()
     await page.waitForTimeout(320)
-    const heldSameBtn = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
-    assert.equal(heldSameBtn.heldWorkflowId, 'workflow:hague', 'Sidebar hold >240ms should activate temporary workflow hold')
+    const heldSameBtn = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
+    assert.equal(heldSameBtn.highlightMode, 'held', 'Sidebar hold >240ms should activate temporary workflow hold')
+    assert.equal(heldSameBtn.focusId, 'workflow:hague', 'Sidebar hold >240ms should focus hague')
     await page.mouse.up()
     await page.waitForTimeout(120)
-    const restoredSameBtn = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
-    assert.equal(restoredSameBtn.heldWorkflowId, null, 'Releasing sidebar hold on same button must clear temporary hold')
+    const restoredSameBtn = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
+    assert.equal(restoredSameBtn.highlightMode, 'locked', 'Releasing sidebar hold on same button must clear temporary hold')
     assert.equal(
-      restoredSameBtn.lockedNodeId,
+      restoredSameBtn.focusId,
       'external:pdfjs-dist/legacy/build/pdf.mjs',
       'Releasing sidebar hold on same button must NOT overwrite prior lock with hague',
     )
@@ -278,15 +294,16 @@ async function main() {
     await page.mouse.move(hagueBtnBox.x + hagueBtnBox.width / 2, hagueBtnBox.y + hagueBtnBox.height / 2)
     await page.mouse.down()
     await page.waitForTimeout(320)
-    const heldState = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
-    assert.equal(heldState.heldWorkflowId, 'workflow:hague', 'Pointer hold should activate temporary workflow hold')
+    const heldDiag = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
+    assert.equal(heldDiag.highlightMode, 'held', 'Pointer hold should activate temporary workflow hold')
+    assert.equal(heldDiag.focusId, 'workflow:hague', 'Pointer hold should focus hague')
     await page.mouse.move(10, 10)
     await page.mouse.up()
     await page.waitForTimeout(120)
-    const restoredState = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
-    assert.equal(restoredState.heldWorkflowId, null, 'Outside-canvas release must clear temporary hold')
+    const restoredDiag = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
+    assert.equal(restoredDiag.highlightMode, 'locked', 'Outside-canvas release must clear temporary hold')
     assert.equal(
-      restoredState.lockedNodeId,
+      restoredDiag.focusId,
       'external:pdfjs-dist/legacy/build/pdf.mjs',
       'Outside-canvas release must restore prior lock',
     )
@@ -299,27 +316,30 @@ async function main() {
     assert.equal(await page.locator('[data-testid="ko-locked-hidden-banner"]').count(), 0, 'Clear filters must hide locked-hidden banner')
 
     // Blur clears transient hold
-    await page.evaluate(() => {
-      window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.holdWorkflow('workflow:hague')
-      window.dispatchEvent(new Event('blur'))
-    })
-    const blurState = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
-    assert.equal(blurState.heldWorkflowId, null, 'Window blur must clear transient hold')
+    await page.locator('[data-testid="ko-wf-hague"]').dispatchEvent('keydown', { code: 'Space', key: ' ', bubbles: true })
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+    const blurDiag = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
+    assert.notEqual(blurDiag.highlightMode, 'held', 'Window blur must clear transient hold')
 
-    // Reduced motion preserves highlight semantics
+    // Reduced motion preserves highlight semantics (clear prior lock first so click pins rather than toggles off)
     await page.emulateMedia({ reducedMotion: 'reduce' })
-    await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.pinNode('external:pdfjs-dist/legacy/build/pdf.mjs'))
-    const rmState = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getControllerState())
-    assert.equal(rmState.highlight.reverseWorkflowIds.length, 3)
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(80)
+    await pinAssetViaUi('external:pdfjs-dist/legacy/build/pdf.mjs')
+    await page.waitForTimeout(80)
+    const rmDiag = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
+    assert.equal(rmDiag.reverseWorkflowIds.length, 3)
     await page.emulateMedia({ reducedMotion: 'no-preference' })
 
-    // C12: 500 rapid focus switches -> 0 layout solves AND flat trackedResources
+    // C12: 500 rapid focus switches via DOM keydown/keyup -> 0 layout solves AND flat trackedResources
     const before500Diag = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)
     await page.evaluate(() => {
-      const api = window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__
+      const hagueBtn = document.querySelector('[data-testid="ko-wf-hague"]')
+      const aqBtn = document.querySelector('[data-testid="ko-wf-agentQuota"]')
       for (let i = 0; i < 500; i += 1) {
-        api.holdWorkflow(i % 2 === 0 ? 'workflow:hague' : 'workflow:agentQuota')
-        api.releaseHold()
+        const el = i % 2 === 0 ? hagueBtn : aqBtn
+        el?.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true }))
+        el?.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', key: ' ', bubbles: true }))
       }
     })
     const diagAfter500 = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__)

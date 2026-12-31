@@ -7,17 +7,36 @@ export interface BuildProfile {
   outDir: string
   target?: 'chrome108'
   minChromeVersion?: string
+  enableE2eTestHooks: boolean
 }
 
 export function resolveBuildProfile(mode?: string): BuildProfile {
+  if (mode === 'e2e') {
+    return {
+      outDir: 'dist-e2e',
+      enableE2eTestHooks: true,
+    }
+  }
+  if (mode === 'e2e-chrome108') {
+    return {
+      outDir: 'dist-e2e-chrome108',
+      target: 'chrome108',
+      minChromeVersion: '108',
+      enableE2eTestHooks: true,
+    }
+  }
   if (mode === 'chrome108' || process.env.PATMAIL_TARGET === 'chrome108') {
     return {
       outDir: 'dist-chrome108',
       target: 'chrome108',
       minChromeVersion: '108',
+      enableE2eTestHooks: process.env.PATMAIL_ENABLE_E2E_TEST_HOOKS === '1',
     }
   }
-  return { outDir: 'dist' }
+  return {
+    outDir: 'dist',
+    enableE2eTestHooks: process.env.PATMAIL_ENABLE_E2E_TEST_HOOKS === '1',
+  }
 }
 
 const root = import.meta.dirname

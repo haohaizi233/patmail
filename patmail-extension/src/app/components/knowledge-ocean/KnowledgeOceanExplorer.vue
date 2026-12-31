@@ -18,6 +18,7 @@ import {
   type ReplayAccessState,
   type ReplayStoreAdapter,
 } from '../../../knowledge-ocean/ocean-runtime-reader'
+import { fetchSparseReplayRunsBatch } from '../../../knowledge-ocean/ocean-replay-pagination'
 import {
   compareRuntimeTimelines,
   getReplayFrameState,
@@ -42,6 +43,12 @@ const props = defineProps<{
 const emit = defineEmits<{
   back: []
 }>()
+
+declare const __PATMAIL_ENABLE_E2E_TEST_HOOKS__: boolean | undefined
+const E2E_TEST_HOOKS_ENABLED =
+  typeof __PATMAIL_ENABLE_E2E_TEST_HOOKS__ !== 'undefined'
+    ? __PATMAIL_ENABLE_E2E_TEST_HOOKS__ === true
+    : Boolean(import.meta.env?.DEV || import.meta.env?.MODE === 'test')
 
 const activeRoute = inject<Ref<string>>('activeRoute', ref('/workflow'))
 
@@ -79,6 +86,9 @@ const replayRuns = shallowRef<ReplayRunSummary[]>([])
 const replayRunsDone = ref(true)
 const replayRunsTruncated = ref(false)
 const replayRunsPartiallyExpired = ref(false)
+const replayPagingError = ref('')
+const replayScannedCount = ref(0)
+const replayPagesScanned = ref(0)
 const replayRunsCursorSeq = ref<number | undefined>(undefined)
 const replaySnapshotMaxSeq = ref<number | undefined>(undefined)
 const replaySelectedRunKey = ref('')
@@ -440,6 +450,9 @@ function clearReplayData(reason = 'exit'): void {
   replayRunsDone.value = true
   replayRunsTruncated.value = false
   replayRunsPartiallyExpired.value = false
+  replayPagingError.value = ''
+  replayScannedCount.value = 0
+  replayPagesScanned.value = 0
   replayRunsCursorSeq.value = undefined
   replaySnapshotMaxSeq.value = undefined
 }
@@ -581,58 +594,107 @@ async function fetchReplayRuns(append = false): Promise<void> {
   if (!replayWorkflowId.value) return
   const reqSeq = ++runsRequestSeq
   replayLoading.value = true
+  replayPagingError.value = ''
   if (!append) {
+    replayScannedCount.value = 0
+    replayPagesScanned.value = 0
     clearReplaySelection('loading')
   }
   const epoch = runtimeReader.getScopeEpoch()
   replayAbort?.abort()
-  replayAbort = new AbortController()
-  const res = await runtimeReader.listRunsPage({
-    workflowId: replayWorkflowId.value,
-    cursorSeq: append ? replayRunsCursorSeq.value : undefined,
-    snapshotMaxSeq: append ? replaySnapshotMaxSeq.value : undefined,
-    pageSize: 20,
-    signal: replayAbort.signal,
+  const ac = new AbortController()
+  replayAbort = ac
+  const shouldAbort = () =>
+    isDisposed || reqSeq !== runsRequestSeq || runtimeReader.getScopeEpoch() !== epoch || !replayActive.value || ac.signal.aborted
+
+  const batch = await fetchSparseReplayRunsBatch({
+    initialCursorSeq: append ? replayRunsCursorSeq.value : undefined,
+    initialSnapshotMaxSeq: append ? replaySnapshotMaxSeq.value : undefined,
+    existingKeys: append ? new Set(replayRuns.value.map(runKeyOf)) : undefined,
+    maxAutoContinuePages: 2,
+    shouldAbort,
+    fetchPage: ({ cursorSeq, snapshotMaxSeq }) =>
+      runtimeReader.listRunsPage({
+        workflowId: replayWorkflowId.value,
+        cursorSeq,
+        snapshotMaxSeq,
+        pageSize: 20,
+        signal: ac.signal,
+      }),
   })
-  if (isDisposed || reqSeq !== runsRequestSeq || runtimeReader.getScopeEpoch() !== epoch || !replayActive.value) return
+
+  if (shouldAbort() || batch.status === 'aborted') return
   replayLoading.value = false
-  if (!res.ok) {
-    if (res.reason === 'aborted' || res.reason === 'scope_changed') return
-    replayAccessState.value = res.accessState
-    replayAccessReason.value = res.reason
-    replayState.value = 'error'
-    if (!append || res.accessState !== 'storage_unavailable') {
-      replayRuns.value = []
-      replayRunsDone.value = true
-      replayRunsTruncated.value = false
-      replayRunsPartiallyExpired.value = false
-      replayRunsCursorSeq.value = undefined
-      replaySnapshotMaxSeq.value = undefined
-      clearReplaySelection('error')
+
+  if (batch.snapshotMaxSeq !== undefined && (!append || replaySnapshotMaxSeq.value === undefined)) {
+    replaySnapshotMaxSeq.value = batch.snapshotMaxSeq
+  }
+  replayScannedCount.value = append ? replayScannedCount.value + batch.totalScannedCount : batch.totalScannedCount
+  replayPagesScanned.value = append ? replayPagesScanned.value + batch.pagesFetched : batch.pagesFetched
+
+  if (batch.status === 'cursor_error') {
+    replayPagingError.value = '翻页游标停滞或越界，已停止继续扫描，请重试或刷新。'
+    replayRunsDone.value = false
+    if (batch.runs.length > 0) {
+      if (append) {
+        const seen = new Set(replayRuns.value.map(runKeyOf))
+        replayRuns.value = [...replayRuns.value, ...batch.runs.filter(r => !seen.has(runKeyOf(r)))]
+      } else {
+        replayRuns.value = batch.runs
+      }
     }
+    replayState.value = replayRuns.value.length > 0 && replayTimeline.value ? 'ready' : 'error'
     syncDiagnostics()
     return
   }
+
+  if (batch.status === 'error') {
+    const res = batch.error
+    if (res.reason === 'aborted' || res.reason === 'scope_changed') return
+    if (append && res.accessState === 'storage_unavailable') {
+      replayPagingError.value = res.reason || '继续查找更早记录失败，可重试。'
+      replayRunsDone.value = false
+      syncDiagnostics()
+      return
+    }
+    replayAccessState.value = res.accessState as ReplayAccessState
+    replayAccessReason.value = res.reason
+    replayPagingError.value = ''
+    replayState.value = 'error'
+    replayRuns.value = []
+    replayRunsDone.value = true
+    replayRunsTruncated.value = false
+    replayRunsPartiallyExpired.value = false
+    replayRunsCursorSeq.value = undefined
+    replaySnapshotMaxSeq.value = undefined
+    clearReplaySelection('error')
+    syncDiagnostics()
+    return
+  }
+
   replayAccessState.value = 'authorized'
   replayAccessReason.value = ''
+  replayPagingError.value = ''
   if (append) {
     const seen = new Set(replayRuns.value.map(runKeyOf))
-    replayRuns.value = [...replayRuns.value, ...res.runs.filter(r => !seen.has(runKeyOf(r)))]
+    replayRuns.value = [...replayRuns.value, ...batch.runs.filter(r => !seen.has(runKeyOf(r)))]
+    replayRunsTruncated.value = replayRunsTruncated.value || batch.truncated
+    replayRunsPartiallyExpired.value = replayRunsPartiallyExpired.value || batch.partiallyExpired
   } else {
-    replayRuns.value = res.runs
+    replayRuns.value = batch.runs
+    replayRunsTruncated.value = batch.truncated
+    replayRunsPartiallyExpired.value = batch.partiallyExpired
   }
-  replayRunsDone.value = res.done
-  replayRunsTruncated.value = res.truncated
-  replayRunsPartiallyExpired.value = res.partiallyExpired
-  replayRunsCursorSeq.value = res.nextCursorSeq
-  if (!append || replaySnapshotMaxSeq.value === undefined) {
-    replaySnapshotMaxSeq.value = res.snapshotMaxSeq
-  }
-  if (!append && res.runs.length > 0) {
-    const firstKey = runKeyOf(res.runs[0])
+  replayRunsDone.value = batch.done
+  replayRunsCursorSeq.value = batch.nextCursorSeq
+
+  const hasValidSelection =
+    Boolean(replaySelectedRunKey.value) && replayRuns.value.some(r => runKeyOf(r) === replaySelectedRunKey.value)
+  if (replayRuns.value.length > 0 && (!append || !hasValidSelection)) {
+    const firstKey = runKeyOf(replayRuns.value[0])
     replaySelectedRunKey.value = firstKey
     await loadSelectedRunTimeline(firstKey, false)
-  } else if (!append) {
+  } else if (replayRuns.value.length === 0) {
     clearReplaySelection('ready')
   }
   syncDiagnostics()
@@ -779,8 +841,12 @@ function syncDiagnostics(): void {
     replayPlaying: replayPlaying.value,
     replayStepIndex: replayStepIndex.value,
     replayRunCount: replayRuns.value.length,
+    replayRunsDone: replayRunsDone.value,
     replayAccessState: replayAccessState.value,
     replayEnabled: replayEnabled.value,
+    reverseWorkflowIds: uiState.value?.highlight.reverseWorkflowIds ?? [],
+    conditionalLinkCount: uiState.value?.highlight.conditionalLinkIds.length ?? 0,
+    activeNodeIds: uiState.value?.highlight.activeNodeIds ?? [],
   }
 }
 
@@ -1260,81 +1326,87 @@ onMounted(() => {
     resizeObserver.observe(stageRef.value)
   }
 
-  // Test hook for deterministic E2E simulation of WebGL context loss / corrupt bundle recovery
+  // Test hook ONLY included in explicit E2E builds / dev / unit test mode.
   const win = window as unknown as Record<string, unknown>
-  win.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__ = {
-    simulateContextLoss: () => {
-      engine?.simulateContextLoss()
-      useFallback2D.value = true
-      webglFallbackReason.value = 'simulated-webgl-context-lost'
-      syncDiagnostics()
-    },
-    getMetrics: () => engine?.getMetrics() ?? null,
-    getControllerState: () => {
-      const s = controller?.getState()
-      if (!s) return null
-      return {
-        heldWorkflowId: s.heldWorkflowId,
-        lockedNodeId: s.lockedNodeId,
-        layoutSolveCount: s.layoutSolveCount,
-        highlight: s.highlight,
-      }
-    },
-    holdWorkflow: (wfId: string) => controller?.holdWorkflow(wfId),
-    releaseHold: () => controller?.releaseHold(),
-    pinNode: (id: string) => controller?.pinNode(id),
-    configureReplayReaderForTest: (cfg: {
-      store?: ReplayStoreAdapter
-      getIdentitySnapshot?: () => RunIdentitySnapshot | null
-      getOrganizationId?: () => string | null
-    }) => {
-      clearReplayData('test-reconfigure')
-      runtimeReader = createOceanRuntimeReader(cfg)
-      replayEnabled.value = isKnowledgeOceanRuntimeReplayEnabled()
-    },
-    invalidateReplayScopeForTest: (reason = 'account_switched') => handleAccountScopeInvalidation(reason),
-    enterReplayForTest: (wfId?: string) => enterReplay(wfId),
-    exitReplayForTest: () => exitReplay(),
-    getReplayState: () => ({
-      active: replayActive.value,
-      replayState: replayState.value,
-      workflowId: replayWorkflowId.value,
-      accessState: replayAccessState.value,
-      accessReason: replayAccessReason.value,
-      runCount: replayRuns.value.length,
-      selectedRunKey: replaySelectedRunKey.value,
-      compareRunKey: replayCompareRunKey.value,
-      stepIndex: replayStepIndex.value,
-      playing: replayPlaying.value,
-      runStatus: replayTimeline.value?.runStatus ?? null,
-      missingTerminal: replayTimeline.value?.missingTerminal ?? false,
-      conflictingTerminals: replayTimeline.value?.conflictingTerminals ?? false,
-      firstFailureStepIndex: replayTimeline.value?.firstFailureStepIndex ?? -1,
-      unmappedCount: replayTimeline.value?.unmappedCount ?? 0,
-      versionUnknownCount: replayTimeline.value?.versionUnknownCount ?? 0,
-      orphanSpanCount: replayTimeline.value?.orphanSpanCount ?? 0,
-      clockAnomalyCount: replayTimeline.value?.clockAnomalies?.length ?? 0,
-      observedNodeIds: replayFrame.value?.observedNodeIds ?? [],
-      failedNodeIds: replayFrame.value?.failedNodeIds ?? [],
-      unknownNodeIds: replayFrame.value?.unknownNodeIds ?? [],
-      comparisonAvailable: Boolean(replayComparison.value),
-    }),
-    getComparisonState: () => replayComparison.value,
-    refreshReplayEnabled: () => {
-      replayEnabled.value = isKnowledgeOceanRuntimeReplayEnabled()
-      if (!replayEnabled.value && replayActive.value) exitReplay()
-      return replayEnabled.value
-    },
-    loadRawBundleForTest: async (raw: unknown) => {
-      const res = await loader.validateRawBundle(raw)
-      if (!res.ok) {
-        loadErrorCode.value = res.code
-        loadError.value = res.message
-        return { ok: false, code: res.code }
-      }
-      applyLoadedBundle(res.bundle)
-      return { ok: true }
-    },
+  if (E2E_TEST_HOOKS_ENABLED) {
+    win.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__ = {
+      simulateContextLoss: () => {
+        engine?.simulateContextLoss()
+        useFallback2D.value = true
+        webglFallbackReason.value = 'simulated-webgl-context-lost'
+        syncDiagnostics()
+      },
+      getMetrics: () => engine?.getMetrics() ?? null,
+      getControllerState: () => {
+        const s = controller?.getState()
+        if (!s) return null
+        return {
+          heldWorkflowId: s.heldWorkflowId,
+          lockedNodeId: s.lockedNodeId,
+          layoutSolveCount: s.layoutSolveCount,
+          highlight: s.highlight,
+        }
+      },
+      holdWorkflow: (wfId: string) => controller?.holdWorkflow(wfId),
+      releaseHold: () => controller?.releaseHold(),
+      pinNode: (id: string) => controller?.pinNode(id),
+      configureReplayReaderForTest: (cfg: {
+        store?: ReplayStoreAdapter
+        getIdentitySnapshot?: () => RunIdentitySnapshot | null
+        getOrganizationId?: () => string | null
+      }) => {
+        clearReplayData('test-reconfigure')
+        runtimeReader = createOceanRuntimeReader(cfg)
+        replayEnabled.value = isKnowledgeOceanRuntimeReplayEnabled()
+      },
+      invalidateReplayScopeForTest: (reason = 'account_switched') => handleAccountScopeInvalidation(reason),
+      enterReplayForTest: (wfId?: string) => enterReplay(wfId),
+      exitReplayForTest: () => exitReplay(),
+      getReplayState: () => ({
+        active: replayActive.value,
+        replayState: replayState.value,
+        workflowId: replayWorkflowId.value,
+        accessState: replayAccessState.value,
+        accessReason: replayAccessReason.value,
+        runCount: replayRuns.value.length,
+        runsDone: replayRunsDone.value,
+        runsTruncated: replayRunsTruncated.value,
+        pagingError: replayPagingError.value,
+        scannedCount: replayScannedCount.value,
+        selectedRunKey: replaySelectedRunKey.value,
+        compareRunKey: replayCompareRunKey.value,
+        stepIndex: replayStepIndex.value,
+        playing: replayPlaying.value,
+        runStatus: replayTimeline.value?.runStatus ?? null,
+        missingTerminal: replayTimeline.value?.missingTerminal ?? false,
+        conflictingTerminals: replayTimeline.value?.conflictingTerminals ?? false,
+        firstFailureStepIndex: replayTimeline.value?.firstFailureStepIndex ?? -1,
+        unmappedCount: replayTimeline.value?.unmappedCount ?? 0,
+        versionUnknownCount: replayTimeline.value?.versionUnknownCount ?? 0,
+        orphanSpanCount: replayTimeline.value?.orphanSpanCount ?? 0,
+        clockAnomalyCount: replayTimeline.value?.clockAnomalies?.length ?? 0,
+        observedNodeIds: replayFrame.value?.observedNodeIds ?? [],
+        failedNodeIds: replayFrame.value?.failedNodeIds ?? [],
+        unknownNodeIds: replayFrame.value?.unknownNodeIds ?? [],
+        comparisonAvailable: Boolean(replayComparison.value),
+      }),
+      getComparisonState: () => replayComparison.value,
+      refreshReplayEnabled: () => {
+        replayEnabled.value = isKnowledgeOceanRuntimeReplayEnabled()
+        if (!replayEnabled.value && replayActive.value) exitReplay()
+        return replayEnabled.value
+      },
+      loadRawBundleForTest: async (raw: unknown) => {
+        const res = await loader.validateRawBundle(raw)
+        if (!res.ok) {
+          loadErrorCode.value = res.code
+          loadError.value = res.message
+          return { ok: false, code: res.code }
+        }
+        applyLoadedBundle(res.bundle)
+        return { ok: true }
+      },
+    }
   }
 
   void loadOceanView('business')
@@ -1362,7 +1434,9 @@ onBeforeUnmount(() => {
   disposeEngine()
   const win = window as unknown as Record<string, unknown>
   delete win.__PATMAIL_KNOWLEDGE_OCEAN_DIAG__
-  delete win.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__
+  if (E2E_TEST_HOOKS_ENABLED) {
+    delete win.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__
+  }
 })
 </script>
 
@@ -1482,8 +1556,18 @@ onBeforeUnmount(() => {
             </div>
           </button>
         </div>
+        <div v-else-if="replayAccessState === 'authorized' && !replayRunsDone" style="font-size:11px;color:#fde68a;display:flex;flex-direction:column;gap:4px;">
+          <span>已扫描近期 {{ replayScannedCount }} 条记录，暂未命中</span>
+          <button
+            type="button"
+            class="ko-btn ko-btn-sm"
+            data-testid="ko-sidebar-load-more"
+            :disabled="replayLoading"
+            @click="fetchReplayRuns(true)"
+          >继续查找更早记录</button>
+        </div>
         <div v-else style="font-size:11px;color:#94a3b8;">
-          {{ replayAccessState !== 'authorized' ? replayAccessReason : '暂无记录' }}
+          {{ replayAccessState !== 'authorized' ? replayAccessReason : replayPagingError || (replayLoading ? '正在扫描…' : '暂无记录') }}
         </div>
       </div>
 
@@ -1662,6 +1746,9 @@ onBeforeUnmount(() => {
         :runs-done="replayRunsDone"
         :runs-truncated="replayRunsTruncated"
         :partially-expired="replayRunsPartiallyExpired"
+        :paging-error="replayPagingError"
+        :scanned-count="replayScannedCount"
+        :pages-scanned="replayPagesScanned"
         :selected-run-key="replaySelectedRunKey"
         :compare-run-key="replayCompareRunKey"
         :timeline="replayTimeline"
@@ -1673,6 +1760,7 @@ onBeforeUnmount(() => {
         @select-run="onReplaySelectRun"
         @select-compare="onReplaySelectCompare"
         @load-more-runs="fetchReplayRuns(true)"
+        @retry-more="fetchReplayRuns(true)"
         @refresh="refreshReplayRuns"
         @toggle-play="toggleReplayPlay"
         @prev="onReplayScrub(replayStepIndex - 1)"

@@ -7,6 +7,8 @@ export const DEFAULT_EXCLUDED_DIRS = new Set([
   'node_modules',
   'dist',
   'dist-chrome108',
+  'dist-e2e',
+  'dist-e2e-chrome108',
   'coverage',
   'test-results',
   'artifacts',

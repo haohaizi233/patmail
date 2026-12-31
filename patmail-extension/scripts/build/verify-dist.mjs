@@ -210,6 +210,14 @@ for (const file of files) {
     if (rule.pattern.test(text)) fail(`交付产物含疑似密钥（${rule.rule}）：${name}`)
   }
   if (name === 'package.json') fail('dist 根目录不应出现 package.json（避免被当成 Node 包）')
+  if (
+    /\.(?:[cm]?js)$/i.test(name) &&
+    (process.argv.includes('--delivery') || publicRelease || process.env.PATMAIL_ENABLE_E2E_TEST_HOOKS !== '1')
+  ) {
+    if (text.includes('configureReplayReaderForTest') || text.includes('__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__')) {
+      fail(`交付产物包含 E2E 测试钩子（configureReplayReaderForTest / __PATMAIL_KNOWLEDGE_OCEAN_TEST_API__）：${name}`)
+    }
+  }
 }
 
 // ---- SHA-256 清单 ----

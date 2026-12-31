@@ -233,6 +233,8 @@ async function main() {
     assert.equal(await page.locator('[data-testid="ko-enter-replay"]').count(), 0, 'Replay must be OFF by default')
 
     // Enable replay flag and configure authorized reader identity (real IDB store used!)
+    const hasHooks = await page.evaluate(() => typeof window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__?.configureReplayReaderForTest === 'function')
+    assert.ok(hasHooks, 'Missing E2E test hooks: build with `pnpm build:e2e` or `pnpm build:e2e:chrome108` before running knowledge-ocean-runtime-replay E2E')
     await page.evaluate(() => {
       localStorage.setItem('patmail.knowledgeOcean.runtimeReplay.enabled', '1')
       window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.refreshReplayEnabled()
@@ -432,6 +434,98 @@ async function main() {
     assert.equal(exact250.selectedRunKey, 'run-250\u0000term-primary-01')
     assert.equal(exact250.compareRunKey, '')
     assert.equal(exact250.runStatus, 'success')
+    assert.equal(await page.locator('[data-testid="ko-replay-counter"]').innerText(), '1 / 250')
+
+    // Helper: append newer unrelated Hague events ahead of run-250 to exercise sparse default 5,000-scan-cap continuation
+    const addUnrelatedEvents = async (loSeq, hiSeq) => {
+      await page.evaluate(
+        ([lo, hi]) =>
+          new Promise((resolve, reject) => {
+            const op = indexedDB.open('patmail-telemetry', 3)
+            op.onerror = () => reject(op.error)
+            op.onsuccess = () => {
+              const db = op.result
+              const tx = db.transaction(['events', 'installations'], 'readwrite')
+              const instStore = tx.objectStore('installations')
+              const evStore = tx.objectStore('events')
+              const getInst = instStore.get('singleton')
+              getInst.onsuccess = () => instStore.put({ ...getInst.result, nextSequence: hi + 1 })
+              const srcReq = evStore.get('e2e-boundary-1')
+              srcReq.onsuccess = () => {
+                const sample = srcReq.result
+                for (let seq = lo; seq <= hi; seq += 1) {
+                  const eventId = `e2e-noise-${seq}`
+                  evStore.put({
+                    ...sample,
+                    eventId,
+                    sequence: seq,
+                    event: {
+                      ...sample.event,
+                      eventId,
+                      sequence: seq,
+                      eventType: 'step.completed',
+                      outcome: { status: 'success' },
+                      workflow: { workflowId: 'hague', runId: 'other-flow', attemptId: 'other' },
+                    },
+                  })
+                }
+              }
+              tx.oncomplete = () => { db.close(); resolve() }
+              tx.onerror = () => { db.close(); reject(tx.error) }
+            }
+          }),
+        [loSeq, hiSeq],
+      )
+    }
+
+    // Sparse case 1: 5,001 newer unrelated events -> auto-continue finds run-250 without showing false empty state
+    await addUnrelatedEvents(251, 5251)
+    await page.click('[data-testid="ko-replay-refresh"]')
+    await page.waitForFunction(
+      () => {
+        const s = window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState()
+        return s.replayState === 'ready' || s.replayState === 'error'
+      },
+      undefined,
+      { timeout: 60_000 },
+    )
+    assert.equal(await page.locator('[data-testid="ko-replay-empty"]').count(), 0, 'Must NOT show final empty state when scan continues')
+    const sparse5001 = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState())
+    assert.equal(sparse5001.runCount, 1)
+    assert.equal(sparse5001.selectedRunKey, 'run-250\u0000term-primary-01')
+    assert.equal(await page.locator('[data-testid="ko-replay-counter"]').innerText(), '1 / 250')
+
+    // Sparse case 2: 15,001 newer unrelated events (> 3x5,000 bounded auto-continue budget)
+    // Must stop cleanly with visible & keyboard-focusable 继续查找更早记录 button (NO false empty state!)
+    await addUnrelatedEvents(5252, 15251)
+    await page.click('[data-testid="ko-replay-refresh"]')
+    await page.waitForFunction(
+      () => {
+        const s = window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState()
+        return s.replayState === 'ready' || s.replayState === 'error'
+      },
+      undefined,
+      { timeout: 60_000 },
+    )
+    const sparse15001 = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState())
+    assert.equal(sparse15001.runCount, 0)
+    assert.equal(sparse15001.runsDone, false)
+    assert.equal(await page.locator('[data-testid="ko-replay-empty"]').count(), 0, 'Must NOT show final empty state while runsDone=false')
+    await page.waitForSelector('[data-testid="ko-replay-scan-incomplete"]', { timeout: 5_000 })
+    const loadMoreBtn = page.locator('[data-testid="ko-replay-load-more"]')
+    assert.equal(await loadMoreBtn.isVisible(), true)
+    await loadMoreBtn.focus()
+    await page.keyboard.press('Enter')
+    await page.waitForFunction(
+      () => {
+        const s = window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState()
+        return s.runCount === 1 && s.replayState === 'ready'
+      },
+      undefined,
+      { timeout: 60_000 },
+    )
+    const afterManualMore = await page.evaluate(() => window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__.getReplayState())
+    assert.equal(afterManualMore.selectedRunKey, 'run-250\u0000term-primary-01')
     assert.equal(await page.locator('[data-testid="ko-replay-counter"]').innerText(), '1 / 250')
 
     // Clear boundary events and re-seed original fixture so subsequent Hague incomplete-run check has clean data

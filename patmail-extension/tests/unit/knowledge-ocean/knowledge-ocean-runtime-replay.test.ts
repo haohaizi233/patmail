@@ -17,6 +17,7 @@ import {
   setKnowledgeOceanRuntimeReplayEnabled,
 } from '../../../src/knowledge-ocean/explorer-gate'
 import { createOceanRuntimeReader } from '../../../src/knowledge-ocean/ocean-runtime-reader'
+import { fetchSparseReplayRunsBatch, validateReverseCursorProgress } from '../../../src/knowledge-ocean/ocean-replay-pagination'
 import {
   compareRuntimeTimelines,
   getReplayFrameState,
@@ -1149,4 +1150,182 @@ describe('Phase 14.3 independent CR regressions (A-J)', () => {
       expect(blankRuns.runs[0].status).not.toBe('success')
     })
   }
+})
+
+describe('Phase 14.4-0 sparse replay pagination & cursor guards (R01-R02)', () => {
+  const workflowId = 'publicationIntake'
+  const authScope = { subjectRef: 'qa-user', organizationId: 'qa-org', bindingVersion: 1, sourceSystemId: 'easy' }
+  const actor = { subjectRef: 'qa-user', bindingVersion: 1, sourceSystemId: 'easy', attributionState: 'resolved' as const }
+  const makeEv = (i: number, runId = 'old', eventType: TelemetryEventInput['eventType'] = 'step.completed', wf = workflowId): TelemetryEventInput => ({
+    eventId: `sp-${wf}-${i}`,
+    source: 'extension',
+    severity: 'info',
+    actor,
+    workflow: { workflowId: wf, runId, attemptId: 'try1' },
+    eventType,
+    outcome: { status: eventType === 'workflow.started' ? 'started' : 'success' },
+    trace: { traceId: 'sp', stepId: `s${i}` },
+    occurredAt: new Date(Date.UTC(2026, 11, 31) + i * 50).toISOString(),
+  })
+
+  async function makeSparseFixture(noiseCount: number, dbName: string, includeTarget = true) {
+    const rows: TelemetryEventInput[] = []
+    if (includeTarget) {
+      rows.push(makeEv(0, 'old', 'workflow.started', workflowId))
+      rows.push(makeEv(1, 'old', 'workflow.completed', workflowId))
+    }
+    for (let i = 0; i < noiseCount; i += 1) {
+      rows.push(makeEv(i + 2, 'other', 'step.completed', 'hague'))
+    }
+    const store = new TelemetryOutboxStore({
+      indexedDB: new IDBFactory(),
+      dbName,
+      getOrganizationId: () => authScope.organizationId,
+      release: { extensionVersion: '2.14.3' },
+    })
+    await store.setInstallationOrganization(authScope.organizationId)
+    await store.appendEventsBatch(rows)
+    const reader = createOceanRuntimeReader({
+      store,
+      getOrganizationId: () => authScope.organizationId,
+      getIdentitySnapshot: () => ({
+        version: 1,
+        state: 'resolved',
+        subjectRef: 'qa-user',
+        bindingVersion: 1,
+        sourceSystemId: 'easy',
+        capturedAt: '2026-12-31T00:00:00Z',
+        evidenceSource: 'none',
+      }),
+    })
+    return { store, reader }
+  }
+
+  it('R01: finds older run across 0, 1, 4999, 5000, 5001 noise events via bounded auto-continue', async () => {
+    for (const noise of [0, 1, 4999, 5000, 5001]) {
+      const { reader } = await makeSparseFixture(noise, `ko-sp-${noise}`)
+      const batch = await fetchSparseReplayRunsBatch({
+        maxAutoContinuePages: 2,
+        yieldFrame: async () => {},
+        fetchPage: ({ cursorSeq, snapshotMaxSeq }) =>
+          reader.listRunsPage({ workflowId, cursorSeq, snapshotMaxSeq, pageSize: 20 }),
+      })
+      expect(batch.status).toBe('ok')
+      if (batch.status !== 'ok') return
+      expect(batch.runs.map(r => r.runId)).toEqual(['old'])
+      expect(batch.pagesFetched).toBe(noise < 5000 ? 1 : 2)
+    }
+  }, 60_000)
+
+  it('R01: stops after 2 extra empty pages (3 pages total), then manual continue finds target', async () => {
+    const { store } = await makeSparseFixture(450, 'ko-sp-multi-empty')
+    const fetchPage = ({ cursorSeq, snapshotMaxSeq }: { cursorSeq?: number; snapshotMaxSeq?: number }) =>
+      store
+        .listAuthorizedWorkflowRunsPage({ workflowId, authScope, cursorSeq, snapshotMaxSeq, maxScanRecords: 100 })
+        .then(r => ({ ok: true as const, ...r }))
+
+    const first = await fetchSparseReplayRunsBatch({ maxAutoContinuePages: 2, yieldFrame: async () => {}, fetchPage })
+    expect(first.status).toBe('ok')
+    if (first.status !== 'ok') return
+    expect(first.runs).toEqual([])
+    expect(first.done).toBe(false)
+    expect(first.pagesFetched).toBe(3)
+
+    const second = await fetchSparseReplayRunsBatch({
+      initialCursorSeq: first.nextCursorSeq,
+      initialSnapshotMaxSeq: first.snapshotMaxSeq,
+      maxAutoContinuePages: 2,
+      yieldFrame: async () => {},
+      fetchPage,
+    })
+    expect(second.status).toBe('ok')
+    if (second.status !== 'ok') return
+    expect(second.runs.map(r => r.runId)).toEqual(['old'])
+    expect(second.done).toBe(true)
+  })
+
+  it('R02: detects stalled/invalid cursor and aborts cleanly on scope change', async () => {
+    expect(validateReverseCursorProgress({ done: false, nextCursorSeq: 0, previousCursorSeq: 10, snapshotMaxSeq: 100 })).toEqual({
+      ok: false,
+      reason: 'invalid_cursor',
+    })
+    expect(validateReverseCursorProgress({ done: false, nextCursorSeq: 10, previousCursorSeq: 10, snapshotMaxSeq: 100 })).toEqual({
+      ok: false,
+      reason: 'stalled_cursor',
+    })
+    expect(validateReverseCursorProgress({ done: false, nextCursorSeq: 105, previousCursorSeq: 110, snapshotMaxSeq: 100 })).toEqual({
+      ok: false,
+      reason: 'cursor_out_of_snapshot',
+    })
+
+    const stalled = await fetchSparseReplayRunsBatch({
+      initialCursorSeq: 50,
+      initialSnapshotMaxSeq: 100,
+      yieldFrame: async () => {},
+      fetchPage: async () => ({
+        ok: true,
+        runs: [],
+        nextCursorSeq: 50,
+        snapshotMaxSeq: 100,
+        done: false,
+        truncated: true,
+        scannedCount: 10,
+      }),
+    })
+    expect(stalled.status).toBe('cursor_error')
+
+    // Abort mid-continuation
+    let aborted = false
+    const cancelled = await fetchSparseReplayRunsBatch({
+      shouldAbort: () => aborted,
+      yieldFrame: async () => {
+        aborted = true
+      },
+      fetchPage: async () => ({
+        ok: true,
+        runs: [],
+        nextCursorSeq: 40,
+        snapshotMaxSeq: 100,
+        done: false,
+        truncated: true,
+        scannedCount: 10,
+      }),
+    })
+    expect(cancelled.status).toBe('aborted')
+
+    // All-empty unauthorized-only completes with done=true and runs=[]
+    const { store } = await makeSparseFixture(5, 'ko-sp-unauth', false)
+    const emptyRes = await fetchSparseReplayRunsBatch({
+      yieldFrame: async () => {},
+      fetchPage: ({ cursorSeq, snapshotMaxSeq }) =>
+        store
+          .listAuthorizedWorkflowRunsPage({ workflowId, authScope, cursorSeq, snapshotMaxSeq })
+          .then(r => ({ ok: true as const, ...r })),
+    })
+    expect(emptyRes.status).toBe('ok')
+    if (emptyRes.status === 'ok') {
+      expect(emptyRes.runs).toEqual([])
+      expect(emptyRes.done).toBe(true)
+    }
+
+    // New write during continuation must NOT leak past frozen snapshotMaxSeq
+    const { store: snapStore } = await makeSparseFixture(120, 'ko-sp-snap')
+    const p1 = await snapStore.listAuthorizedWorkflowRunsPage({ workflowId, authScope, maxScanRecords: 100 })
+    expect(p1.runs).toEqual([])
+    expect(p1.done).toBe(false)
+    await snapStore.appendEventsBatch([makeEv(999, 'brand-new-after-snap', 'workflow.completed', workflowId)])
+    const p2 = await fetchSparseReplayRunsBatch({
+      initialCursorSeq: p1.nextCursorSeq,
+      initialSnapshotMaxSeq: p1.snapshotMaxSeq,
+      yieldFrame: async () => {},
+      fetchPage: ({ cursorSeq, snapshotMaxSeq }) =>
+        snapStore
+          .listAuthorizedWorkflowRunsPage({ workflowId, authScope, cursorSeq, snapshotMaxSeq, maxScanRecords: 100 })
+          .then(r => ({ ok: true as const, ...r })),
+    })
+    expect(p2.status).toBe('ok')
+    if (p2.status === 'ok') {
+      expect(p2.runs.map(r => r.runId)).toEqual(['old'])
+    }
+  })
 })

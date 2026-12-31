@@ -12,6 +12,9 @@ export default defineConfig(({ mode }) => {
     server: { fs: { allow: [resolve(root, '..')] } },
     publicDir: resolve(root, '../public'),
     plugins: [vue(), copyManifestPlugin(profile)],
+    define: {
+      __PATMAIL_ENABLE_E2E_TEST_HOOKS__: JSON.stringify(profile.enableE2eTestHooks),
+    },
     worker: {
       format: 'es',
       // PDF.js also imports the worker module on the main thread if a Worker cannot start.

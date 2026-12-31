@@ -177,6 +177,13 @@ export function verifyChrome108Dist(distDir) {
     if (fileHasAbortSignalAnyPolyfill) {
       abortSignalAnyPolyfillFound = true
     }
+    if (process.env.PATMAIL_ENABLE_E2E_TEST_HOOKS !== '1') {
+      if (source.includes('configureReplayReaderForTest') || source.includes('__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__')) {
+        problems.push(
+          `Chrome 108 产物包含 E2E 测试钩子（configureReplayReaderForTest / __PATMAIL_KNOWLEDGE_OCEAN_TEST_API__）：${rel}`,
+        )
+      }
+    }
 
     for (const rule of STRICT_POST_108_API_PATTERNS) {
       rule.pattern.lastIndex = 0

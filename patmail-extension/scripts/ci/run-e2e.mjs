@@ -60,7 +60,11 @@ const SUITES = {
   docs: { file: 'tests/e2e/docs.e2e.mjs', needs: [] },
   'workflow-ocean': { file: 'tests/e2e/workflow-ocean.e2e.mjs', needs: [] },
   'knowledge-ocean-explorer': { file: 'tests/e2e/knowledge-ocean-explorer.e2e.mjs', needs: [] },
-  'knowledge-ocean-runtime-replay': { file: 'tests/e2e/knowledge-ocean-runtime-replay.e2e.mjs', needs: [] },
+  'knowledge-ocean-runtime-replay': {
+    file: 'tests/e2e/knowledge-ocean-runtime-replay.e2e.mjs',
+    needs: [],
+    needsTestHooks: true,
+  },
   'workflow-scroll': { file: 'tests/e2e/workflow-scroll.e2e.mjs', needs: [] },
   'workflow-center-v3': { file: 'tests/e2e/workflow-center-v3.e2e.mjs', needs: [] },
   'workflow-center-performance': { file: 'tests/e2e/workflow-center-performance.e2e.mjs', needs: [] },
@@ -251,10 +255,17 @@ const results = []
 for (const name of selection) {
   const suite = SUITES[name]
   const command = suite.command ?? `node ${suite.file}`
+  const suiteEnv = { ...childEnv }
+  if (suite.needsTestHooks && !process.env.PATMAIL_TEST_DIST && !process.env.PATMAIL_TEST_DIST_SOURCE) {
+    const e2eSource = effectiveBuildTarget === 'chrome108' ? 'dist-e2e-chrome108' : 'dist-e2e'
+    if (existsSync(join(root, e2eSource, 'manifest.json'))) {
+      suiteEnv.PATMAIL_TEST_DIST_SOURCE = e2eSource
+    }
+  }
   console.log(`\n=== [E2E:${reportName}] ${name} ===`)
   const startedAt = new Date().toISOString()
   const started = Date.now()
-  const run = spawnSync(command, { cwd: root, shell: true, env: childEnv, stdio: 'inherit' })
+  const run = spawnSync(command, { cwd: root, shell: true, env: suiteEnv, stdio: 'inherit' })
   const durationMs = Date.now() - started
   const status = run.status === 0 ? 'pass' : 'fail'
   results.push({
