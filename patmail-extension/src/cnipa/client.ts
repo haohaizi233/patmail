@@ -221,6 +221,7 @@ export class CnipaPlatformClient implements CnipaPlatformCapabilities {
     ok: boolean
     rateLimited?: boolean
     authRequired?: boolean
+    permissionDenied?: boolean
     basicInfo?: ReturnType<typeof parseCpqueryBasicInfo>
     retryAfterMs?: number | null
   }> {
@@ -232,15 +233,22 @@ export class CnipaPlatformClient implements CnipaPlatformCapabilities {
     })) as HttpMessageReply | undefined
 
     if (!reply) return { ok: false }
-    if (reply.httpStatus === 401 || reply.code === 'AUTH_REQUIRED') {
-      return { ok: false, authRequired: true }
+    const bodyCode =
+      reply.body && typeof reply.body === 'object' && 'code' in reply.body
+        ? (reply.body as { code?: unknown }).code
+        : undefined
+    if (reply.httpStatus === 401 || reply.code === 'AUTH_REQUIRED' || bodyCode === 401 || bodyCode === '401') {
+      return { ok: false, authRequired: true, retryAfterMs: reply.retryAfterMs ?? null }
+    }
+    if (bodyCode === 999998 || bodyCode === '999998' || reply.httpStatus === 403) {
+      return { ok: false, permissionDenied: true, retryAfterMs: reply.retryAfterMs ?? null }
     }
     if ((reply.httpStatus === 400 && !reply.body) || reply.httpStatus === 429 || reply.httpStatus === 412) {
       return { ok: false, rateLimited: true, retryAfterMs: reply.retryAfterMs ?? null }
     }
-    if (!reply.ok || !reply.body) return { ok: false }
+    if (!reply.ok || !reply.body) return { ok: false, retryAfterMs: reply.retryAfterMs ?? null }
     const basicInfo = parseCpqueryBasicInfo(applicationNumber, reply.body)
-    return { ok: Boolean(basicInfo), ...(basicInfo ? { basicInfo } : {}) }
+    return { ok: Boolean(basicInfo), ...(basicInfo ? { basicInfo } : {}), retryAfterMs: reply.retryAfterMs ?? null }
   }
 
   async queryFeeReductionFiling(
@@ -274,7 +282,7 @@ export class CnipaPlatformClient implements CnipaPlatformCapabilities {
       }
     }
 
-    return parseFeeReductionFilingResponse({
+    const parsed = parseFeeReductionFilingResponse({
       filerName,
       idNumber,
       httpStatus: reply.httpStatus ?? 0,
@@ -282,6 +290,10 @@ export class CnipaPlatformClient implements CnipaPlatformCapabilities {
       observedAt: reply.observedAt ?? observedAt,
       evidenceRef: `cnipa-fjba-${Date.now()}`,
     })
+    return {
+      ...parsed,
+      ...(reply.retryAfterMs ? { retryAfterMs: reply.retryAfterMs } : {}),
+    }
   }
 }
 

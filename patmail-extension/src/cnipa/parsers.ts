@@ -297,8 +297,34 @@ export function inferPatentTypeFromAppNo(appNo: string): string | null {
   return null
 }
 
+function normalizeBusinessCode(raw: unknown): number | string | null {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    if (/^\d+$/.test(trimmed)) return Number(trimmed)
+    return trimmed
+  }
+  return null
+}
+
+function toNonNegativeIntOrNull(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const n = Number(value.trim())
+    return Number.isSafeInteger(n) && n >= 0 ? n : null
+  }
+  return null
+}
+
 export function parseCpqueryBasicInfo(applicationNumber: string, basicBody: unknown): CnipaPatentBasicInfo | undefined {
   if (!isRecord(basicBody)) return undefined
+  // A08: 非 200 业务码（含 code: 401）绝不从本地申请号推断伪造成功基本信息
+  if (Object.prototype.hasOwnProperty.call(basicBody, 'code')) {
+    const code = normalizeBusinessCode(basicBody.code)
+    if (code !== 200) return undefined
+  }
   const data = isRecord(basicBody.data) ? basicBody.data : null
   if (!data) return undefined
   const zlxSection = isRecord(data.zhuluxmxx) ? data.zhuluxmxx : null
@@ -313,10 +339,11 @@ export function parseCpqueryBasicInfo(applicationNumber: string, basicBody: unkn
   const patentTitle = zlx ? toStringOrNull(zlx.zhuanlimc) : null
   const officialCaseStatus = zlx ? toStringOrNull(zlx.anjianywzt) : null
   const legalStatusText = zlx ? toStringOrNull(zlx.falvzt) : null
-  const patentType = inferPatentTypeFromAppNo(applicationNumber)
-  if (!applicationDate && !patentTitle && applicants.length === 0 && !officialCaseStatus && !legalStatusText && !patentType) {
+  // 必须至少存在一个官方返回的著录项目字段，绝不单凭本地推断专利类型冒充官方查询成功
+  if (!applicationDate && !patentTitle && applicants.length === 0 && !officialCaseStatus && !legalStatusText) {
     return undefined
   }
+  const patentType = inferPatentTypeFromAppNo(applicationNumber)
   return {
     applicationDate,
     patentTitle,
@@ -343,9 +370,10 @@ function normalizeFeeNameKey(name: string | null | undefined): string {
 function mapCpqueryPaymentStatus(rawStatus: string | null): 'PAID' | 'UNPAID' | 'PARTIALLY_PAID' | 'UNKNOWN' {
   if (!rawStatus) return 'UNKNOWN'
   const text = rawStatus.trim()
-  if (/费足|已缴/.test(text)) return 'PAID'
-  if (/部分缴|欠费/.test(text)) return 'PARTIALLY_PAID'
-  if (/未缴/.test(text)) return 'UNPAID'
+  // A07: 部分已缴/欠费必须在通用「已缴」匹配之前识别
+  if (/部分已缴|部分缴纳|部分缴|部分已付|欠费/.test(text)) return 'PARTIALLY_PAID'
+  if (/未缴|未付|待缴/.test(text)) return 'UNPAID'
+  if (/费足|已缴|已付|已支付/.test(text)) return 'PAID'
   return 'UNKNOWN'
 }
 
@@ -409,7 +437,7 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
     }
   }
 
-  const businessCode = (input.body.code ?? null) as number | string | null
+  const businessCode = normalizeBusinessCode(input.body.code)
   const message =
     typeof input.body.msg === 'string'
       ? input.body.msg
@@ -423,6 +451,7 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
       outcome: 'auth_required',
       dataSource: 'cpquery',
       fees: [],
+      coverageStatus: 'AUTH_REQUIRED',
       message: message || '专利审查信息查询登录已过期，请重新登录。',
       errorClass: 'manual_intervention',
       httpStatus: input.httpStatus,
@@ -438,6 +467,7 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
       outcome: 'permission_denied',
       dataSource: 'cpquery',
       fees: [],
+      coverageStatus: 'PERMISSION_DENIED',
       message: message || '当前账号无权访问该案件费用资源。',
       errorClass: 'manual_intervention',
       httpStatus: input.httpStatus,
@@ -455,6 +485,7 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
       outcome: classified.code === 'INVALID_APPLICATION_NUMBER' ? 'invalid_number' : 'error',
       dataSource: 'cpquery',
       fees: [],
+      coverageStatus: 'ERROR',
       message: message || `审查信息查询异常（HTTP ${input.httpStatus} / code ${String(businessCode)}）`,
       errorClass: classified.errorClass,
       httpStatus: input.httpStatus,
@@ -464,8 +495,56 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
     }
   }
 
-  const yijiaofeiSection = isRecord(data.yijiaofei) ? data.yijiaofei : null
-  const paidRows = Array.isArray(yijiaofeiSection?.svYijfList) ? yijiaofeiSection.svYijfList : []
+  // A05: 必须至少明确包含 yingjiaofei 与 yijiaofei 两个契约字段（允许其中之一为 null，但绝不允许 data={} 冒充无应缴）
+  const hasYingjiaoKey = Object.prototype.hasOwnProperty.call(data, 'yingjiaofei')
+  const hasYijiaoKey = Object.prototype.hasOwnProperty.call(data, 'yijiaofei')
+  if (!hasYingjiaoKey || !hasYijiaoKey || (data.yingjiaofei === null && data.yijiaofei === null)) {
+    return {
+      applicationNumber: appNo,
+      outcome: 'parse_error',
+      dataSource: 'cpquery',
+      fees: [],
+      coverageStatus: 'ERROR',
+      message: '审查信息查询响应缺少必需的费用区块（yingjiaofei / yijiaofei），已拒绝判定为无应缴。',
+      errorClass: 'unknown',
+      httpStatus: input.httpStatus,
+      businessCode,
+      observedAt,
+      evidenceRef,
+    }
+  }
+
+  const validateSection = (sectionVal: unknown, listKey: string): { ok: true; rows: unknown[] } | { ok: false } => {
+    if (sectionVal === null || sectionVal === undefined) return { ok: true, rows: [] }
+    if (!isRecord(sectionVal)) return { ok: false }
+    const list = sectionVal[listKey]
+    if (Array.isArray(list)) return { ok: true, rows: list }
+    if ((list === null || list === undefined) && sectionVal.isShow === false) return { ok: true, rows: [] }
+    return { ok: false }
+  }
+
+  const yijiaoValidated = validateSection(data.yijiaofei, 'svYijfList')
+  const yingjiaoValidated = validateSection(data.yingjiaofei, 'svYingjfList')
+  const zhinajinValidated = validateSection(data.zhinajin, 'svZnjList')
+  if (!yijiaoValidated.ok || !yingjiaoValidated.ok || !zhinajinValidated.ok) {
+    return {
+      applicationNumber: appNo,
+      outcome: 'parse_error',
+      dataSource: 'cpquery',
+      fees: [],
+      coverageStatus: 'ERROR',
+      message: '审查信息查询费用区块数组结构异常，已拒绝判定为无应缴。',
+      errorClass: 'unknown',
+      httpStatus: input.httpStatus,
+      businessCode,
+      observedAt,
+      evidenceRef,
+    }
+  }
+
+  const paidRows = yijiaoValidated.rows
+  let invalidRowCount = 0
+  let unknownStatusCount = 0
 
   interface ParsedPaidRow {
     index: number
@@ -482,7 +561,10 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
   const paidByName = new Map<string, ParsedPaidRow[]>()
   for (let i = 0; i < paidRows.length; i += 1) {
     const row: unknown = paidRows[i]
-    if (!isRecord(row)) continue
+    if (!isRecord(row)) {
+      invalidRowCount += 1
+      continue
+    }
     const feeTypeRaw = toStringOrNull(row.yijiaofjfzlmc)
     const entry: ParsedPaidRow = {
       index: i,
@@ -505,16 +587,19 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
 
   const fees: CnipaPayableFeeEntry[] = []
 
-  const yingjiaofeiSection = isRecord(data.yingjiaofei) ? data.yingjiaofei : null
-  const payableRows = Array.isArray(yingjiaofeiSection?.svYingjfList) ? yingjiaofeiSection.svYingjfList : []
+  const payableRows = yingjiaoValidated.rows
   for (const row of payableRows) {
-    if (!isRecord(row)) continue
+    if (!isRecord(row)) {
+      invalidRowCount += 1
+      continue
+    }
     const feeTypeRaw = toStringOrNull(row.yingjiaoffyzlmc)
     const payableAmount = toStringOrNull(row.yingjiaoje)
     const dueRaw = toStringOrNull(row.jiaofeijzr)
     const dueDate = dueRaw ? dueRaw.slice(0, 10).replaceAll('/', '-') : null
     const rawStatus = toStringOrNull(row.yingjiaoffyzt)
     const paymentStatus = mapCpqueryPaymentStatus(rawStatus)
+    if (paymentStatus === 'UNKNOWN') unknownStatusCount += 1
 
     let paidAmount: string | null = null
     let actualPaymentDate: string | null = null
@@ -553,10 +638,12 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
     })
   }
 
-  const zhinajinSection = isRecord(data.zhinajin) ? data.zhinajin : null
-  const surchargeRows = Array.isArray(zhinajinSection?.svZnjList) ? zhinajinSection.svZnjList : []
+  const surchargeRows = zhinajinValidated.rows
   for (const row of surchargeRows) {
-    if (!isRecord(row)) continue
+    if (!isRecord(row)) {
+      invalidRowCount += 1
+      continue
+    }
     const feeTypeRaw =
       toStringOrNull(row.zhinajinmc ?? row.feiyongzlmc ?? row.yingjiaoffyzlmc ?? row.zhinajinfyzlmc) ?? '年费滞纳金'
     const payableAmount = toStringOrNull(row.zhinajinje ?? row.yingjiaoje ?? row.jine)
@@ -564,6 +651,7 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
     const dueDate = dueRaw ? dueRaw.slice(0, 10).replaceAll('/', '-') : null
     const rawStatus = toStringOrNull(row.feiyongzt ?? row.zhinajinzt)
     const status = rawStatus ? mapCpqueryPaymentStatus(rawStatus) : 'UNPAID'
+    if (rawStatus && status === 'UNKNOWN') unknownStatusCount += 1
     fees.push({
       applicationNumber: appNo,
       feeTypeRaw,
@@ -572,7 +660,7 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
       currency: 'CNY',
       dueDate,
       remark: rawStatus ?? '滞纳金',
-      paymentStatus: status === 'UNKNOWN' ? 'UNPAID' : status,
+      paymentStatus: status,
       isSurcharge: true,
       rawStatus,
     })
@@ -599,11 +687,20 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
 
   const hasUnpaid = fees.some(f => f.paymentStatus === 'UNPAID' || f.paymentStatus === 'PARTIALLY_PAID')
   const hasPaid = fees.some(f => f.paymentStatus === 'PAID')
+  const hasIncomplete = invalidRowCount > 0 || unknownStatusCount > 0
+  // A06: 未知付款状态或坏行存在时，绝不能判定为 no_payable_record 或 all_paid
   const outcome: CnipaApplicationFeeOutcome['outcome'] = hasUnpaid
     ? 'has_payable'
-    : hasPaid
-      ? 'all_paid'
-      : 'no_payable_record'
+    : hasIncomplete
+      ? 'parse_error'
+      : hasPaid
+        ? 'all_paid'
+        : 'no_payable_record'
+  const coverageStatus: CnipaApplicationFeeOutcome['coverageStatus'] = hasIncomplete
+    ? 'PARTIAL'
+    : outcome === 'no_payable_record'
+      ? 'EXPLICIT_EMPTY'
+      : 'COMPLETE'
 
   const unpaidCount = fees.filter(f => f.paymentStatus === 'UNPAID' || f.paymentStatus === 'PARTIALLY_PAID').length
   const paidCount = fees.filter(f => f.paymentStatus === 'PAID').length
@@ -615,13 +712,18 @@ export function parseCpqueryFeeDetailResponse(input: ParseCpqueryFeeDetailInput)
     dataSource: 'cpquery',
     ...(basicInfo ? { basicInfo } : {}),
     fees,
+    invalidRowCount,
+    unknownStatusCount,
+    coverageStatus,
     message:
       outcome === 'has_payable'
-        ? `审查信息查询核验：待缴 ${unpaidCount} 笔 / 已缴 ${paidCount} 笔`
-        : outcome === 'all_paid'
-          ? `审查信息查询核验：全部 ${paidCount} 笔费用已缴（费足）`
-          : '未查到应缴或已缴费用记录（不代表历史费用已全部缴纳）',
-    errorClass: outcome === 'no_payable_record' ? 'empty_business_result' : undefined,
+        ? `审查信息查询核验：待缴 ${unpaidCount} 笔 / 已缴 ${paidCount} 笔${hasIncomplete ? `（另含 ${unknownStatusCount} 条未知状态、${invalidRowCount} 条畸形行待人工核查）` : ''}`
+        : outcome === 'parse_error'
+          ? `审查信息查询存在未识别状态（${unknownStatusCount} 条）或畸形行（${invalidRowCount} 条），已拒绝判定为无应缴。`
+          : outcome === 'all_paid'
+            ? `审查信息查询核验：全部 ${paidCount} 笔费用已缴（费足）`
+            : '未查到应缴或已缴费用记录（不代表历史费用已全部缴纳）',
+    errorClass: outcome === 'no_payable_record' ? 'empty_business_result' : outcome === 'parse_error' ? 'unknown' : undefined,
     httpStatus: input.httpStatus,
     businessCode,
     observedAt,
@@ -693,7 +795,7 @@ export function parseFeeReductionFilingResponse(
     }
   }
 
-  const businessCode = (input.body.code ?? null) as number | string | null
+  const businessCode = normalizeBusinessCode(input.body.code)
   const message =
     typeof input.body.message === 'string'
       ? input.body.message
@@ -706,9 +808,10 @@ export function parseFeeReductionFilingResponse(
     return {
       filerName: input.filerName,
       idNumber: input.idNumber,
-      outcome: classified.code === 'AUTH_REQUIRED' ? 'auth_required' : 'error',
+      outcome: classified.code === 'AUTH_REQUIRED' ? 'auth_required' : classified.code === 'RATE_LIMITED' ? 'rate_limited' : 'error',
       records: [],
       total: null,
+      coverageStatus: classified.code === 'AUTH_REQUIRED' ? 'AUTH_REQUIRED' : classified.code === 'RATE_LIMITED' ? 'RATE_LIMITED' : 'ERROR',
       message: message || `费减备案查询异常（HTTP ${input.httpStatus} / code ${String(businessCode)}）`,
       errorClass: classified.errorClass,
       httpStatus: input.httpStatus,
@@ -726,6 +829,7 @@ export function parseFeeReductionFilingResponse(
       outcome: 'parse_error',
       records: [],
       total: null,
+      coverageStatus: 'ERROR',
       message: '费减备案响应缺少 result.records 数组。',
       errorClass: 'unknown',
       httpStatus: input.httpStatus,
@@ -736,31 +840,71 @@ export function parseFeeReductionFilingResponse(
   }
 
   const records: CnipaFeeReductionRecord[] = []
+  let invalidRowCount = 0
   for (const row of result.records) {
-    if (!isRecord(row)) continue
+    if (!isRecord(row)) {
+      invalidRowCount += 1
+      continue
+    }
+    const filerName = toStringOrNull(row.beianrmc)
+    const idNumber = toStringOrNull(row.zhengjianhm)
     const filingDateRaw = toStringOrNull(row.beianrq)
+    const filingYear = toStringOrNull(row.beiannd)
+    const filingStatus = toStringOrNull(row.beianzt_)
     const statusCodeRaw = typeof row.beianzt === 'number' && Number.isFinite(row.beianzt) ? row.beianzt : null
+    if (!filerName && !idNumber && !filingDateRaw && !filingYear && !filingStatus && statusCodeRaw === null) {
+      invalidRowCount += 1
+      continue
+    }
     records.push({
       businessType: toStringOrNull(row.beianlx_),
       filerType: toStringOrNull(row.beianrlx_),
-      filerName: toStringOrNull(row.beianrmc) ?? input.filerName,
-      idNumber: toStringOrNull(row.zhengjianhm) ?? input.idNumber,
+      filerName: filerName ?? input.filerName,
+      idNumber: idNumber ?? input.idNumber,
       idType: toStringOrNull(row.zhengjianlx_),
       filingDate: filingDateRaw ? filingDateRaw.slice(0, 10).replaceAll('/', '-') : null,
-      filingYear: toStringOrNull(row.beiannd),
+      filingYear,
       validUntil: toStringOrNull(row.beianyxr),
-      filingStatus: toStringOrNull(row.beianzt_),
+      filingStatus,
       filingStatusCode: statusCodeRaw,
     })
   }
 
-  const total = typeof result.total === 'number' && Number.isFinite(result.total) ? result.total : records.length
+  const total = toNonNegativeIntOrNull(result.total)
+  const size = toNonNegativeIntOrNull(result.size) ?? undefined
+  const current = toNonNegativeIntOrNull(result.current) ?? undefined
+
+  // A18: 坏行或 total>0 但无有效记录，绝不信任为 no_record
+  if (invalidRowCount > 0 || (total !== null && total > 0 && records.length === 0)) {
+    return {
+      filerName: input.filerName,
+      idNumber: input.idNumber,
+      outcome: 'parse_error',
+      records,
+      total,
+      ...(size !== undefined ? { size } : {}),
+      ...(current !== undefined ? { current } : {}),
+      invalidRowCount,
+      coverageStatus: 'PARTIAL',
+      message: `费减备案响应存在 ${invalidRowCount} 条畸形记录或总数(${total ?? '未知'})与有效记录数(${records.length})不符，已拒绝判定为无记录。`,
+      errorClass: 'unknown',
+      httpStatus: input.httpStatus,
+      businessCode,
+      observedAt,
+      evidenceRef,
+    }
+  }
+
   return {
     filerName: input.filerName,
     idNumber: input.idNumber,
     outcome: records.length > 0 ? 'has_records' : 'no_record',
     records,
-    total,
+    total: total ?? records.length,
+    ...(size !== undefined ? { size } : {}),
+    ...(current !== undefined ? { current } : {}),
+    invalidRowCount: 0,
+    coverageStatus: records.length > 0 ? 'COMPLETE' : 'EXPLICIT_EMPTY',
     message: records.length > 0 ? `查到 ${records.length} 条费减备案记录` : '未查到费减备案记录',
     errorClass: records.length > 0 ? undefined : 'empty_business_result',
     httpStatus: input.httpStatus,

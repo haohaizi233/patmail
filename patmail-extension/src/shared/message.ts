@@ -730,13 +730,82 @@ function isCaseBusFlowResult(value: unknown): value is ApiResult<{ gate: 'open' 
   return value.ok === true && isRecord(value.data) && (value.data.gate === 'open' || value.data.gate === 'pending' || value.data.gate === 'done') && Object.keys(value.data).length === 1
 }
 
+function isBoundedStr(value: unknown, maxLen: number): value is string {
+  return typeof value === 'string' && value.length <= maxLen
+}
+
+function isEasyCaseProcRow(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  const keys = ['procId', 'ctrlProc', 'reviewStage', 'procStatus', 'legalDueDate', 'intDueDate', 'finishDate'] as const
+  if (Object.keys(value).length !== keys.length) return false
+  return keys.every(key => isBoundedStr(value[key], 500))
+}
+
+function isEasyCaseOfficialFeeRow(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  const keys = [
+    'feeId',
+    'ctrlProc',
+    'ctrlProcCaseStatus',
+    'feeName',
+    'feeType',
+    'amount',
+    'currency',
+    'payDueDate',
+    'payDate',
+    'payStatus',
+    'feeClass',
+  ] as const
+  if (Object.keys(value).length !== keys.length) return false
+  return keys.every(key => isBoundedStr(value[key], 500))
+}
+
+function isEasyCaseSubqueryCoverage(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  const allowed = new Set([
+    'complete',
+    'status',
+    'requestedPages',
+    'retrievedPages',
+    'reportedTotal',
+    'uniqueRows',
+    'invalidRows',
+    'deduplicatedRows',
+    'completionReason',
+    'errorCode',
+    'errorMessage',
+  ])
+  if (Object.keys(value).some(k => !allowed.has(k))) return false
+  if (typeof value.complete !== 'boolean') return false
+  if (value.status !== 'COMPLETE' && value.status !== 'EXPLICIT_EMPTY' && value.status !== 'PARTIAL' && value.status !== 'AUTH_REQUIRED' && value.status !== 'ERROR') return false
+  for (const numKey of ['requestedPages', 'retrievedPages', 'uniqueRows', 'invalidRows', 'deduplicatedRows'] as const) {
+    const v = value[numKey]
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) return false
+  }
+  if (value.reportedTotal !== null && (typeof value.reportedTotal !== 'number' || !Number.isSafeInteger(value.reportedTotal) || value.reportedTotal < 0)) return false
+  if (!isBoundedStr(value.completionReason, 200)) return false
+  if (value.errorCode !== undefined && !isBoundedStr(value.errorCode, 100)) return false
+  if (value.errorMessage !== undefined && !isBoundedStr(value.errorMessage, 1000)) return false
+  return true
+}
+
 function isEasyCaseAnnuityResult(value: unknown): boolean {
   if (!isRecord(value)) return false
-  if (value.ok === false) return isRecord(value.error) && typeof value.error.code === 'string' && typeof value.error.message === 'string'
-  return value.ok === true && isRecord(value.data) &&
-    typeof value.data.caseId === 'string' &&
-    Array.isArray(value.data.procs) &&
-    Array.isArray(value.data.officialFees)
+  if (value.ok === false) {
+    return Object.keys(value).length === 2 &&
+      isRecord(value.error) &&
+      isBoundedStr(value.error.code, 100) &&
+      isBoundedStr(value.error.message, 2000)
+  }
+  if (value.ok !== true || !isRecord(value.data)) return false
+  const dataAllowed = new Set(['caseId', 'procs', 'officialFees', 'procCoverage', 'feeCoverage'])
+  if (Object.keys(value.data).some(k => !dataAllowed.has(k))) return false
+  if (typeof value.data.caseId !== 'string' || !value.data.caseId.trim() || value.data.caseId.length > 80) return false
+  if (!Array.isArray(value.data.procs) || value.data.procs.length > 2000 || !value.data.procs.every(isEasyCaseProcRow)) return false
+  if (!Array.isArray(value.data.officialFees) || value.data.officialFees.length > 2000 || !value.data.officialFees.every(isEasyCaseOfficialFeeRow)) return false
+  if (value.data.procCoverage !== undefined && !isEasyCaseSubqueryCoverage(value.data.procCoverage)) return false
+  if (value.data.feeCoverage !== undefined && !isEasyCaseSubqueryCoverage(value.data.feeCoverage)) return false
+  return true
 }
 
 function isIcFlowAsk(value: unknown): value is IcFlowAsk {

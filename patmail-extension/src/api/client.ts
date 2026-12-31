@@ -977,81 +977,259 @@ export class EasyRuntime {
     if (!(await this.confirmAccountRead())) {
       return apiError('SESSION_EXPIRED', '请先在 EASY 原网站登录并检测登录状态。')
     }
-    const [procRes, feeRes] = await Promise.all([
-      this.transport.post(
-        'getProcList',
-        new URLSearchParams([
-          ['Call', 'GetProcList'],
-          ['case_id', trimmed],
-          ['pageSize', '100'],
-          ['pageIndex', '1'],
-          ['_PK', 'proc_id'],
-          ['log_pagename', 'CaseManage.aspx']
-        ]),
-        undefined,
-        timeoutMs
-      ),
-      this.transport.post(
-        'caseFeeList',
-        new URLSearchParams([
-          ['Call', 'GetFeeListByCase'],
-          ['case_id', trimmed],
-          ['fee_class', 'O'],
-          ['pageSize', '100'],
-          ['pageIndex', '1'],
-          ['_PK', 'fee_id'],
-          ['colsel', ''],
-          ['searchKey', ''],
-          ['log_pagename', 'CaseManage.aspx']
-        ]),
-        undefined,
-        timeoutMs
-      )
-    ])
-    if (!procRes.ok) {
-      if (procRes.error.code === 'SESSION_EXPIRED') this.session.expire()
-      return procRes
-    }
-    if (!feeRes.ok) {
-      if (feeRes.error.code === 'SESSION_EXPIRED') this.session.expire()
-      return feeRes
-    }
     const strField = (row: Record<string, unknown>, key: string): string => {
       const val = row[key]
       if (typeof val === 'string') return val.trim()
       if (typeof val === 'number' || typeof val === 'boolean') return String(val)
       return ''
     }
-    const rawProcs = isRecord(procRes.data) && Array.isArray(procRes.data.TableRows)
-      ? procRes.data.TableRows.filter(isRecord)
-      : []
-    const procs: EasyCaseProcSnapshotRow[] = rawProcs.map(row => ({
-      procId: strField(row, 'proc_id'),
-      ctrlProc: strField(row, 'ctrl_proc'),
-      reviewStage: strField(row, 'review_stage'),
-      procStatus: strField(row, 'proc_status'),
-      legalDueDate: strField(row, 'legal_due_date'),
-      intDueDate: strField(row, 'int_due_date'),
-      finishDate: strField(row, 'finish_date')
-    }))
-    let rawFees: unknown = isRecord(feeRes.data) ? feeRes.data.TableRows : []
-    if (typeof rawFees === 'string') {
-      try { rawFees = JSON.parse(rawFees) } catch { rawFees = [] }
+    const parseTotal = (data: Record<string, unknown>): number | null => {
+      const raw = data.TableRowsCount
+      if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return raw
+      if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+        const n = Number(raw.trim())
+        return Number.isSafeInteger(n) && n >= 0 ? n : null
+      }
+      return null
     }
-    const officialFees: EasyCaseOfficialFeeRow[] = (Array.isArray(rawFees) ? rawFees.filter(isRecord) : []).map(row => ({
-      feeId: strField(row, 'fee_id'),
-      ctrlProc: strField(row, 'ctrl_proc'),
-      ctrlProcCaseStatus: strField(row, 'ctrl_proc_case_status'),
-      feeName: strField(row, 'fee_name'),
-      feeType: strField(row, 'fee_type'),
-      amount: strField(row, 'amount'),
-      currency: strField(row, 'currency'),
-      payDueDate: strField(row, 'pay_due_date'),
-      payDate: strField(row, 'pay_date'),
-      payStatus: strField(row, 'pay_status'),
-      feeClass: strField(row, 'fee_class')
-    }))
-    return { ok: true, data: { caseId: trimmed, procs, officialFees } }
+    const fetchAllPages = async <T>(
+      op: 'getProcList' | 'caseFeeList',
+      label: string,
+      makeParams: (pageIndex: number, pageSize: number) => URLSearchParams,
+      idKey: string,
+      mapRow: (row: Record<string, unknown>) => T,
+    ): Promise<ApiResult<{ rows: T[]; coverage: EasyCaseSubqueryCoverage }>> => {
+      const pageSize = 100
+      const maxPages = 20
+      const byId = new Map<string, { item: T; sig: string }>()
+      const ordered: T[] = []
+      const seenPageSigs = new Set<string>()
+      let requestedPages = 0
+      let retrievedPages = 0
+      let reportedTotal: number | null = null
+      let invalidRows = 0
+      let deduplicatedRows = 0
+      let completionReason = 'COMPLETE'
+      let status: EasyCaseSubqueryCoverage['status'] = 'COMPLETE'
+      let errorCode: string | undefined
+      let errorMessage: string | undefined
+
+      for (let pageIndex = 1; pageIndex <= maxPages; pageIndex += 1) {
+        requestedPages += 1
+        const res = await this.transport.post(op, makeParams(pageIndex, pageSize), undefined, timeoutMs)
+        if (!res.ok) {
+          if (res.error.code === 'SESSION_EXPIRED') this.session?.expire()
+          if (pageIndex === 1) return res
+          status = res.error.code === 'SESSION_EXPIRED' ? 'AUTH_REQUIRED' : 'PARTIAL'
+          completionReason = 'NEXT_PAGE_FAILED'
+          errorCode = res.error.code
+          errorMessage = res.error.message
+          break
+        }
+        if (!isRecord(res.data)) {
+          if (pageIndex === 1) return apiError('INVALID_RESPONSE', `${label}返回结构无效。`)
+          status = 'PARTIAL'
+          completionReason = 'NEXT_PAGE_INVALID_SHAPE'
+          break
+        }
+        const clientInfo = isRecord(res.data.ClientInfo) ? res.data.ClientInfo : null
+        if (clientInfo && clientInfo.Status === false) {
+          if (clientInfo.IsLogin === false) {
+            this.session?.expire()
+            if (pageIndex === 1) return apiError('SESSION_EXPIRED', '请先在 EASY 原网站登录并检测登录状态。')
+            status = 'AUTH_REQUIRED'
+            completionReason = 'SESSION_EXPIRED_MID_PAGINATION'
+            break
+          }
+          const msg = strField(clientInfo, 'Message') || `${label}查询失败。`
+          if (pageIndex === 1) return apiError('HTTP_ERROR', msg)
+          status = 'PARTIAL'
+          completionReason = 'NEXT_PAGE_ERROR'
+          errorMessage = msg
+          break
+        }
+
+        const pageTotal = parseTotal(res.data)
+        if (pageTotal !== null) {
+          if (reportedTotal === null) reportedTotal = pageTotal
+          else if (reportedTotal !== pageTotal) {
+            status = 'PARTIAL'
+            completionReason = 'TOTAL_CHANGED'
+          }
+        }
+
+        let rawRows: unknown = res.data.TableRows
+        if (typeof rawRows === 'string') {
+          try {
+            rawRows = JSON.parse(rawRows)
+          } catch {
+            // A14: TableRows 坏 JSON 严禁静默当作空数组
+            if (pageIndex === 1) return apiError('INVALID_RESPONSE', `${label} TableRows JSON 解析失败。`)
+            status = 'PARTIAL'
+            completionReason = 'INVALID_JSON'
+            errorCode = 'INVALID_RESPONSE'
+            break
+          }
+        }
+        if (rawRows === null && pageTotal === 0) rawRows = []
+        if (!Array.isArray(rawRows)) {
+          if (pageIndex === 1) return apiError('INVALID_RESPONSE', `${label}缺少有效 TableRows 数组。`)
+          status = 'PARTIAL'
+          completionReason = 'MISSING_TABLE_ROWS'
+          break
+        }
+
+        retrievedPages += 1
+        const pageIds: string[] = []
+        let conflictDetected = false
+        for (const entry of rawRows) {
+          if (!isRecord(entry)) {
+            invalidRows += 1
+            continue
+          }
+          const mapped = mapRow(entry)
+          const rowId = strField(entry, idKey).toLowerCase()
+          const sig = JSON.stringify(mapped)
+          if (rowId) {
+            pageIds.push(rowId)
+            const prev = byId.get(rowId)
+            if (prev) {
+              if (prev.sig !== sig) {
+                conflictDetected = true
+              }
+              deduplicatedRows += 1
+              continue
+            }
+            byId.set(rowId, { item: mapped, sig })
+          }
+          ordered.push(mapped)
+        }
+
+        if (conflictDetected) {
+          status = 'PARTIAL'
+          completionReason = 'ID_CONTENT_CONFLICT'
+          break
+        }
+
+        const pageSig = `${rawRows.length}:${pageIds.join(',')}`
+        if (rawRows.length > 0 && pageIds.length > 0 && seenPageSigs.has(pageSig)) {
+          status = 'PARTIAL'
+          completionReason = 'LOOP_DETECTED'
+          break
+        }
+        seenPageSigs.add(pageSig)
+
+        if (rawRows.length === 0) {
+          if (reportedTotal !== null && ordered.length < reportedTotal) {
+            status = 'PARTIAL'
+            completionReason = 'SHORT_PAGE_BEFORE_TOTAL'
+          }
+          break
+        }
+        if (reportedTotal !== null && ordered.length >= reportedTotal) break
+        if (reportedTotal === null && rawRows.length < pageSize) break
+        if (pageIndex === maxPages) {
+          status = 'PARTIAL'
+          completionReason = 'MAX_PAGES_REACHED'
+        }
+      }
+
+      if (invalidRows > 0 && status === 'COMPLETE') {
+        status = 'PARTIAL'
+        completionReason = 'INVALID_ROWS'
+      } else if (status === 'COMPLETE' && ordered.length === 0) {
+        status = 'EXPLICIT_EMPTY'
+        completionReason = 'EXPLICIT_EMPTY'
+      }
+
+      return {
+        ok: true,
+        data: {
+          rows: ordered,
+          coverage: {
+            complete: status === 'COMPLETE' || status === 'EXPLICIT_EMPTY',
+            status,
+            requestedPages,
+            retrievedPages,
+            reportedTotal,
+            uniqueRows: ordered.length,
+            invalidRows,
+            deduplicatedRows,
+            completionReason,
+            ...(errorCode ? { errorCode } : {}),
+            ...(errorMessage ? { errorMessage } : {}),
+          },
+        },
+      }
+    }
+
+    const [procRes, feeRes] = await Promise.all([
+      fetchAllPages<EasyCaseProcSnapshotRow>(
+        'getProcList',
+        '案件处理事项',
+        (pageIndex, pageSize) =>
+          new URLSearchParams([
+            ['Call', 'GetProcList'],
+            ['case_id', trimmed],
+            ['pageSize', String(pageSize)],
+            ['pageIndex', String(pageIndex)],
+            ['_PK', 'proc_id'],
+            ['log_pagename', 'CaseManage.aspx'],
+          ]),
+        'proc_id',
+        row => ({
+          procId: strField(row, 'proc_id'),
+          ctrlProc: strField(row, 'ctrl_proc'),
+          reviewStage: strField(row, 'review_stage'),
+          procStatus: strField(row, 'proc_status'),
+          legalDueDate: strField(row, 'legal_due_date'),
+          intDueDate: strField(row, 'int_due_date'),
+          finishDate: strField(row, 'finish_date'),
+        }),
+      ),
+      fetchAllPages<EasyCaseOfficialFeeRow>(
+        'caseFeeList',
+        '案件官费列表',
+        (pageIndex, pageSize) =>
+          new URLSearchParams([
+            ['Call', 'GetFeeListByCase'],
+            ['case_id', trimmed],
+            ['fee_class', 'O'],
+            ['pageSize', String(pageSize)],
+            ['pageIndex', String(pageIndex)],
+            ['_PK', 'fee_id'],
+            ['colsel', ''],
+            ['searchKey', ''],
+            ['log_pagename', 'CaseManage.aspx'],
+          ]),
+        'fee_id',
+        row => ({
+          feeId: strField(row, 'fee_id'),
+          ctrlProc: strField(row, 'ctrl_proc'),
+          ctrlProcCaseStatus: strField(row, 'ctrl_proc_case_status'),
+          feeName: strField(row, 'fee_name'),
+          feeType: strField(row, 'fee_type'),
+          amount: strField(row, 'amount'),
+          currency: strField(row, 'currency'),
+          payDueDate: strField(row, 'pay_due_date'),
+          payDate: strField(row, 'pay_date'),
+          payStatus: strField(row, 'pay_status'),
+          feeClass: strField(row, 'fee_class'),
+        }),
+      ),
+    ])
+    if (!procRes.ok) return procRes
+    if (!feeRes.ok) return feeRes
+    return {
+      ok: true,
+      data: {
+        caseId: trimmed,
+        procs: procRes.data.rows,
+        officialFees: feeRes.data.rows,
+        procCoverage: procRes.data.coverage,
+        feeCoverage: feeRes.data.coverage,
+      },
+    }
   }
 
   private async loadTranslationWordCounts(result: FeeSearchResult, signal: AbortSignal): Promise<void> {
@@ -1954,10 +2132,26 @@ export interface EasyCaseOfficialFeeRow {
   feeClass: string
 }
 
+export interface EasyCaseSubqueryCoverage {
+  complete: boolean
+  status: 'COMPLETE' | 'EXPLICIT_EMPTY' | 'PARTIAL' | 'AUTH_REQUIRED' | 'ERROR'
+  requestedPages: number
+  retrievedPages: number
+  reportedTotal: number | null
+  uniqueRows: number
+  invalidRows: number
+  deduplicatedRows: number
+  completionReason: string
+  errorCode?: string
+  errorMessage?: string
+}
+
 export interface EasyCaseAnnuitySnapshot {
   caseId: string
   procs: EasyCaseProcSnapshotRow[]
   officialFees: EasyCaseOfficialFeeRow[]
+  procCoverage?: EasyCaseSubqueryCoverage
+  feeCoverage?: EasyCaseSubqueryCoverage
 }
 
 function addressField(row: Record<string, unknown>, key: string): string | null {

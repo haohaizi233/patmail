@@ -70,6 +70,7 @@ export interface CnipaPatentBasicInfo {
   patentTitle: string | null
   applicant: string | null
   patentType: string | null
+  patentTypeSource?: 'inferred_from_app_no' | 'official'
   officialCaseStatus: string | null
   legalStatusText: string | null
 }
@@ -93,6 +94,10 @@ export interface CnipaFeeReductionQueryOutcome {
   outcome: 'has_records' | 'no_record' | 'auth_required' | 'rate_limited' | 'parse_error' | 'error'
   records: CnipaFeeReductionRecord[]
   total: number | null
+  size?: number
+  current?: number
+  invalidRowCount?: number
+  coverageStatus?: 'COMPLETE' | 'EXPLICIT_EMPTY' | 'PARTIAL' | 'ERROR' | 'AUTH_REQUIRED' | 'RATE_LIMITED'
   message: string
   errorClass?: CnipaErrorClass
   httpStatus?: number
@@ -117,6 +122,9 @@ export interface CnipaApplicationFeeOutcome {
   dataSource?: 'cpquery' | 'interactive'
   basicInfo?: CnipaPatentBasicInfo
   fees: CnipaPayableFeeEntry[]
+  invalidRowCount?: number
+  unknownStatusCount?: number
+  coverageStatus?: 'COMPLETE' | 'EXPLICIT_EMPTY' | 'PARTIAL' | 'ERROR' | 'AUTH_REQUIRED' | 'PERMISSION_DENIED' | 'RATE_LIMITED'
   message: string
   errorClass?: CnipaErrorClass
   httpStatus?: number
@@ -159,6 +167,7 @@ export interface CnipaPlatformCapabilities {
     ok: boolean
     rateLimited?: boolean
     authRequired?: boolean
+    permissionDenied?: boolean
     basicInfo?: CnipaPatentBasicInfo
     retryAfterMs?: number | null
   }>

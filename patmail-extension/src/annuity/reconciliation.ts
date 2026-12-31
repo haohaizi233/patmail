@@ -108,22 +108,26 @@ export function reconcileCaseDualSource(input: ReconciliationCaseInput): Reconci
     return diffs
   }
 
-  // R009：申请号身份冲突（一对多）
+  // R009：申请号身份冲突（一对多）——立即阻断后续自动费用合并与金额对账（S03）
   if (input.easyCaseMatches.length > 1) {
-    const vols = input.easyCaseMatches.map(m => `${m.system}:${m.caseVolume}`).join(' / ')
+    const vols = [...input.easyCaseMatches]
+      .sort((a, b) => `${a.system}:${a.easyCaseId}:${a.caseVolume}`.localeCompare(`${b.system}:${b.easyCaseId}:${b.caseVolume}`))
+      .map(m => `${m.system}:${m.caseVolume || m.easyCaseId}`)
+      .join(' / ')
     pushDiff(
       'R009',
       'P1',
       'CONFIRMED',
       '申请号身份冲突（多内部案卷）',
-      `同一申请号 ${input.applicationNumber} 关联到 ${input.easyCaseMatches.length} 个内部案卷，已拒绝自动选择第一条消歧。`,
+      `同一申请号 ${input.applicationNumber} 关联到 ${input.easyCaseMatches.length} 个内部案卷，已拒绝自动选择第一条消歧并阻断自动费用对账。`,
       input.applicationNumber,
       vols,
       `${input.easyCaseMatches.length} 个案卷`,
       [],
-      { easyCaseMatches: input.easyCaseMatches },
+      { easyCaseMatches: input.easyCaseMatches, reconciliationBlocked: true },
       '人工确认权威内部案卷后再核对费用记录。',
     )
+    return diffs
   }
 
   // R006：法律状态冲突
