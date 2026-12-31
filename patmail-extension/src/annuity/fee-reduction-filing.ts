@@ -61,6 +61,69 @@ export function feeReductionKey(filerName: string, idNumber: string): string {
   return `${filerName.trim()}||${idNumber.trim().toUpperCase()}`
 }
 
+export type FeeReductionYearRange = 'this_year' | 'last_3_years' | 'last_5_years' | 'all'
+
+export const FEE_REDUCTION_YEAR_RANGE_OPTIONS: ReadonlyArray<{
+  value: FeeReductionYearRange
+  label: string
+}> = [
+  { value: 'this_year', label: '今年' },
+  { value: 'last_3_years', label: '近三年' },
+  { value: 'last_5_years', label: '近五年' },
+  { value: 'all', label: '历史所有' },
+]
+
+export interface FilteredFeeReductionCaseResult extends FeeReductionCaseResult {
+  rawRecordCount: number
+  filteredOutCount: number
+}
+
+export function parseFeeReductionYear(
+  record: Pick<CnipaFeeReductionRecord, 'filingYear' | 'filingDate'>,
+): number | null {
+  const yearMatch = /(19|20)\d{2}/.exec(record.filingYear ?? '')
+  if (yearMatch) return Number(yearMatch[0])
+  const dateMatch = /(19|20)\d{2}/.exec(record.filingDate ?? '')
+  return dateMatch ? Number(dateMatch[0]) : null
+}
+
+export function matchesFeeReductionYearRange(
+  record: Pick<CnipaFeeReductionRecord, 'filingYear' | 'filingDate'>,
+  range: FeeReductionYearRange,
+  referenceYear = new Date().getFullYear(),
+): boolean {
+  if (range === 'all') return true
+  const year = parseFeeReductionYear(record)
+  if (year === null) return false
+  if (range === 'this_year') return year === referenceYear
+  if (range === 'last_3_years') return year >= referenceYear - 2
+  return year >= referenceYear - 4
+}
+
+export function filterFeeReductionResultsByYearRange(
+  results: readonly FeeReductionCaseResult[],
+  range: FeeReductionYearRange,
+  referenceYear = new Date().getFullYear(),
+): FilteredFeeReductionCaseResult[] {
+  return results.map(item => {
+    const rawRecordCount = item.records.length
+    if (range === 'all' || rawRecordCount === 0) {
+      return {
+        ...item,
+        rawRecordCount,
+        filteredOutCount: 0,
+      }
+    }
+    const records = item.records.filter(rec => matchesFeeReductionYearRange(rec, range, referenceYear))
+    return {
+      ...item,
+      records,
+      rawRecordCount,
+      filteredOutCount: rawRecordCount - records.length,
+    }
+  })
+}
+
 /**
  * 将单行费减备案输入拆分为 `[备案人名称, 备案证件号码]`。
  * 支持 Tab、中英文逗号、分号，以及末尾空白分隔的 8-24 位证件号/统一社会信用代码。

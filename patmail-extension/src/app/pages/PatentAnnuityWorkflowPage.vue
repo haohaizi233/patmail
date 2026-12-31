@@ -17,10 +17,13 @@ import {
   type FeeReductionExcelColumnKey,
 } from '../../annuity/import'
 import {
+  FEE_REDUCTION_YEAR_RANGE_OPTIONS,
   buildFeeReductionBatchFromManualInput,
+  filterFeeReductionResultsByYearRange,
   type FeeReductionBatchSummary,
   type FeeReductionCaseResult,
   type FeeReductionTask,
+  type FeeReductionYearRange,
 } from '../../annuity/fee-reduction-filing'
 import {
   clearFeeReductionTasks,
@@ -155,6 +158,14 @@ const fjCancelRequested = ref(false)
 const fjCompletedCount = ref(0)
 const fjNotice = ref('')
 const fjNoticeTone = ref<'info' | 'ok' | 'warn' | 'error'>('info')
+const fjYearRange = ref<FeeReductionYearRange>('this_year')
+const fjYearRangeOptions = FEE_REDUCTION_YEAR_RANGE_OPTIONS.map(o => ({ value: o.value, label: o.label }))
+const fjYearRangeLabel = computed(
+  () => FEE_REDUCTION_YEAR_RANGE_OPTIONS.find(o => o.value === fjYearRange.value)?.label ?? '今年',
+)
+const fjRawRecordCount = computed(() =>
+  fjResults.value.reduce((sum, item) => sum + item.records.length, 0),
+)
 const storageWarning = ref<string | null>(null)
 const uploadedFileBuffer = shallowRef<ArrayBuffer | null>(null)
 const uploadedFileText = ref<string | null>(null)
@@ -584,10 +595,13 @@ const fjDisplayRows = computed(() => {
     businessType: string
     filerType: string
     isError: boolean
+    isFilteredEmpty: boolean
   }> = []
   let seq = 1
-  for (const item of fjResults.value) {
+  const filteredItems = filterFeeReductionResultsByYearRange(fjResults.value, fjYearRange.value)
+  for (const item of filteredItems) {
     if (item.records.length === 0) {
+      const isFilteredEmpty = item.executionStatus === 'SUCCEEDED' && item.rawRecordCount > 0
       rows.push({
         seq: seq++,
         filerName: item.filerName,
@@ -595,10 +609,15 @@ const fjDisplayRows = computed(() => {
         filingDate: '—',
         filingYear: '—',
         validUntil: '—',
-        filingStatus: item.outcome === 'no_record' ? '未查到备案记录' : (item.errorMessage || item.executionStatus),
+        filingStatus: isFilteredEmpty
+          ? `所选年度无记录（历史 ${item.rawRecordCount} 条）`
+          : item.outcome === 'no_record'
+            ? '未查到备案记录'
+            : (item.errorMessage || item.executionStatus),
         businessType: '—',
         filerType: '—',
         isError: item.executionStatus !== 'SUCCEEDED',
+        isFilteredEmpty,
       })
       continue
     }
@@ -614,6 +633,7 @@ const fjDisplayRows = computed(() => {
         businessType: rec.businessType || '—',
         filerType: rec.filerType || '—',
         isError: false,
+        isFilteredEmpty: false,
       })
     }
   }
@@ -743,7 +763,7 @@ async function startFeeReductionQuery(modeAction: 'new' | 'resume' | 'retry_fail
       fjNotice.value = `费减备案查询部分完成，其中 ${failCount} 项失败或分页不完整，请核查或点击「重试失败项」。`
     } else {
       fjNoticeTone.value = 'ok'
-      fjNotice.value = `费减备案查询完成，共返回 ${fjDisplayRows.value.length} 条记录。`
+      fjNotice.value = `费减备案查询完成，共返回 ${fjRawRecordCount.value} 条备案记录（当前「${fjYearRangeLabel.value}」显示 ${fjDisplayRows.value.length} 行）。`
     }
   } catch (err) {
     fjNoticeTone.value = 'error'
@@ -755,7 +775,7 @@ async function startFeeReductionQuery(modeAction: 'new' | 'resume' | 'retry_fail
 
 function exportFeeReductionExcel(): void {
   if (fjResults.value.length === 0) return
-  exportFeeReductionReportXlsx(fjResults.value)
+  exportFeeReductionReportXlsx(fjResults.value, { yearRange: fjYearRange.value })
 }
 
 function loadHistory(): void {
@@ -1463,16 +1483,41 @@ onUnmounted(() => {
           <button v-if="queryType === 'annuity'" type="button" :class="{ on: sourceTab === 'easy' }" @click="sourceTab = 'easy'">EASY 在线导入</button>
           <button v-if="queryType === 'annuity'" type="button" :class="{ on: sourceTab === 'history' }" @click="sourceTab = 'history'; loadHistory()">历史任务</button>
         </div>
-        <button
-          type="button"
-          class="solid annuity-primary-start"
-          :disabled="queryType === 'annuity' ? running : fjRunning"
-          @click="runPrimaryAction"
-        >
-          {{ queryType === 'annuity'
-            ? (running ? '核查执行中…' : '开始核查')
-            : (fjRunning ? '查询执行中…' : '开始查询备案') }}
-        </button>
+        <div class="annuity-head-tools">
+          <template v-if="queryType === 'fee_reduction'">
+            <div class="annuity-year-select">
+              <ThemeSelect v-model="fjYearRange" :options="fjYearRangeOptions" aria-label="备案年度" />
+            </div>
+            <button
+              v-if="fjTask && fjTask.pendingKeys.length > 0 && !fjRunning"
+              type="button"
+              class="ghost"
+              @click="startFeeReductionQuery('resume')"
+            >
+              继续查询 ({{ fjTask.pendingKeys.length }})
+            </button>
+            <button
+              v-if="fjResults.some(r => r.executionStatus !== 'SUCCEEDED') && !fjRunning"
+              type="button"
+              class="ghost"
+              @click="startFeeReductionQuery('retry_failed')"
+            >
+              重试失败项
+            </button>
+            <button v-if="fjRunning" type="button" class="ghost" @click="requestFjPause">暂停</button>
+            <button v-if="fjRunning" type="button" class="ghost" @click="fjCancelRequested = true">取消</button>
+          </template>
+          <button
+            type="button"
+            class="solid annuity-primary-start"
+            :disabled="queryType === 'annuity' ? running : fjRunning"
+            @click="runPrimaryAction"
+          >
+            {{ queryType === 'annuity'
+              ? (running ? '核查执行中…' : '开始核查')
+              : (fjRunning ? '查询执行中…' : '开始查询备案') }}
+          </button>
+        </div>
       </div>
 
       <div v-if="sourceTab === 'manual' && queryType === 'annuity'" class="annuity-source-box">
@@ -1720,40 +1765,10 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div class="annuity-strategy-divider" />
+      <div v-if="queryType === 'annuity'" class="annuity-strategy-divider" />
 
       <p v-if="storageWarning" class="annuity-alert warn">{{ storageWarning }}</p>
-      <div v-if="queryType === 'fee_reduction'" class="annuity-strategy-bar">
-        <div class="annuity-strategy-fields">
-          <span class="annuity-sub">查询接口：CNIPA 专利事务服务 · 费减备案公共查询（只读 · 全分页断点续跑）</span>
-        </div>
-        <div class="annuity-run-actions">
-          <button
-            v-if="fjTask && fjTask.pendingKeys.length > 0 && !fjRunning"
-            type="button"
-            class="ghost"
-            @click="startFeeReductionQuery('resume')"
-          >
-            继续查询 ({{ fjTask.pendingKeys.length }})
-          </button>
-          <button
-            v-if="fjResults.some(r => r.executionStatus !== 'SUCCEEDED') && !fjRunning"
-            type="button"
-            class="ghost"
-            @click="startFeeReductionQuery('retry_failed')"
-          >
-            重试失败项
-          </button>
-          <button v-if="fjRunning" type="button" class="ghost" @click="requestFjPause">暂停</button>
-          <button v-if="fjRunning" type="button" class="ghost" @click="fjCancelRequested = true">取消</button>
-          <button v-if="fjResults.length > 0 && !fjRunning" type="button" class="ghost" @click="clearLocalFeeReductionRecords">清除本地记录</button>
-          <button type="button" class="ghost" :disabled="fjResults.length === 0" @click="exportFeeReductionExcel">
-            导出 Excel（表二）
-          </button>
-        </div>
-      </div>
-
-      <div v-else class="annuity-strategy-bar">
+      <div v-if="queryType === 'annuity'" class="annuity-strategy-bar">
         <div class="annuity-strategy-fields">
           <label class="annuity-field">
             <span>核查模式</span>
@@ -1806,7 +1821,7 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <p v-if="queryType === 'fee_reduction' && fjNotice" class="annuity-alert" :class="fjNoticeTone">{{ fjNotice }}</p>
+      <p v-if="queryType === 'fee_reduction' && fjNotice && (fjNoticeTone !== 'ok' || fjResults.length === 0)" class="annuity-alert" :class="fjNoticeTone">{{ fjNotice }}</p>
       <div v-if="queryType === 'annuity' && currentTask" class="annuity-progress-box">
         <div class="annuity-progress-head">
           <span class="tag" :class="currentTask.status === 'SUCCEEDED' ? 'green' : currentTask.status === 'AUTH_REQUIRED' ? 'orange' : 'purple'">
@@ -1830,26 +1845,31 @@ onUnmounted(() => {
       <div class="card-head">
         <div>
           <h2>3. 官网费减备案查询结果（表二）</h2>
-          <p class="annuity-sub">共返回 {{ fjDisplayRows.length }} 条记录，导表字段对齐「官网费减备案情况导出清单字段」。</p>
+          <p class="annuity-sub">
+            当前「{{ fjYearRangeLabel }}」显示 {{ fjDisplayRows.length }} 行 / 原站共返回 {{ fjRawRecordCount }} 条备案记录（切换年度即时更新表格）。
+          </p>
         </div>
-        <button type="button" class="ghost" @click="exportFeeReductionExcel">导出 Excel（表二）</button>
+        <div class="annuity-head-tools">
+          <button v-if="!fjRunning" type="button" class="ghost" @click="clearLocalFeeReductionRecords">清除本地记录</button>
+          <button type="button" class="ghost" @click="exportFeeReductionExcel">导出 Excel（表二）</button>
+        </div>
       </div>
       <div class="annuity-table-wrap">
         <table class="grid annuity-fit-table">
           <colgroup>
             <col style="width: 5%">
-            <col style="width: 27%">
-            <col style="width: 23%">
+            <col style="width: 28%">
+            <col style="width: 22%">
             <col style="width: 12%">
-            <col style="width: 9%">
+            <col style="width: 8%">
             <col style="width: 11%">
-            <col style="width: 13%">
+            <col style="width: 14%">
           </colgroup>
           <thead>
             <tr>
               <th>序号</th>
-              <th>备案人 / 类型</th>
-              <th>证件号码 / 业务类型</th>
+              <th>备案人名称</th>
+              <th>证件号码</th>
               <th>备案日期</th>
               <th>年度</th>
               <th>有效日</th>
@@ -1859,19 +1879,17 @@ onUnmounted(() => {
           <tbody>
             <tr v-for="row in fjDisplayRows" :key="row.seq">
               <td>{{ row.seq }}</td>
-              <td :title="`${row.filerName} (${row.filerType})`">
-                <span class="cell-main">{{ row.filerName }}</span>
-                <span class="cell-sub">{{ row.filerType }}</span>
+              <td class="cell-ellipsis" :title="`${row.filerName}${row.filerType && row.filerType !== '—' ? ` (${row.filerType})` : ''}`">
+                {{ row.filerName }}
               </td>
-              <td :title="`${row.idNumber} · ${row.businessType}`">
-                <span class="cell-main mono">{{ row.idNumber }}</span>
-                <span class="cell-sub">{{ row.businessType }}</span>
+              <td class="mono cell-ellipsis" :title="`${row.idNumber}${row.businessType && row.businessType !== '—' ? ` · ${row.businessType}` : ''}`">
+                {{ row.idNumber }}
               </td>
-              <td class="mono">{{ row.filingDate }}</td>
-              <td>{{ row.filingYear }}</td>
-              <td class="mono">{{ row.validUntil }}</td>
-              <td>
-                <span class="tag" :class="row.isError ? 'pink' : row.filingStatus.includes('通过') ? 'green' : 'orange'">
+              <td class="mono cell-ellipsis" :title="row.filingDate">{{ row.filingDate }}</td>
+              <td class="cell-ellipsis" :title="row.filingYear">{{ row.filingYear }}</td>
+              <td class="mono cell-ellipsis" :title="row.validUntil">{{ row.validUntil }}</td>
+              <td class="cell-ellipsis" :title="row.filingStatus">
+                <span class="tag tag-compact" :class="row.isError ? 'pink' : row.isFilteredEmpty ? 'gray' : row.filingStatus.includes('通过') ? 'green' : 'orange'">
                   {{ row.filingStatus }}
                 </span>
               </td>
@@ -2276,6 +2294,9 @@ onUnmounted(() => {
 .annuity-export-select { width: 132px; }
 .annuity-export-select :deep(.theme-select) { display: block; width: 100%; }
 .annuity-export-select :deep(.theme-select-trigger) { width: 100%; height: 36px; border-radius: 10px; border-color: #eadff0; font-size: 12.5px; }
+.annuity-year-select { width: 116px; flex: 0 0 auto; }
+.annuity-year-select :deep(.theme-select) { display: block; width: 100%; min-width: 0; }
+.annuity-year-select :deep(.theme-select-trigger) { width: 100%; min-width: 0; box-sizing: border-box; height: 36px; border-radius: 10px; border-color: #eadff0; font-size: 13px; }
 .annuity-history-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; border: 1px solid #f3e7ee; background: #fffbfd; }
 .annuity-history-item strong { display: block; font-size: 13px; }
 .annuity-history-item small { display: block; margin-top: 2px; font-size: 11.5px; color: var(--sub); }
@@ -2307,8 +2328,6 @@ onUnmounted(() => {
 .annuity-table-wrap { overflow-x: hidden; border: 1px solid #f3e7ee; border-radius: 12px; }
 .annuity-fit-table { width: 100%; table-layout: fixed; border-collapse: collapse; }
 .annuity-fit-table th, .annuity-fit-table td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 8px 6px; font-size: 12px; vertical-align: middle; }
-.cell-main { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--text); }
-.cell-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--sub); margin-top: 2px; }
 .cell-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tag-compact { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 7px; font-size: 11px; }
 .annuity-empty-cell { text-align: center !important; padding: 28px !important; color: var(--sub); }

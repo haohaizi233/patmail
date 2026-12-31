@@ -2,7 +2,11 @@ import { TextReader, Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } from '@zip.
 import { downloadXlsxSheets, xlsxBookBytes, type XlsxSheet } from '../customer/xlsx-table'
 import { downloadNamedBlob } from '../utils/download-blob'
 import type { EasyNearestAnnualFee } from './easy-source'
-import type { FeeReductionCaseResult } from './fee-reduction-filing'
+import {
+  filterFeeReductionResultsByYearRange,
+  type FeeReductionCaseResult,
+  type FeeReductionYearRange,
+} from './fee-reduction-filing'
 import type { PatentFeeRecord } from './fee-model'
 import {
   formatConfidenceLabel,
@@ -379,9 +383,24 @@ export function buildAnnuityWorkbookSheets(
   return [officialListSheet, summarySheet, casesSheet, feesSheet, matrixSheet, risksSheet, failsSheet, legendSheet]
 }
 
+export interface FeeReductionExportOptions {
+  yearRange?: FeeReductionYearRange
+  referenceYear?: number
+}
+
 export function buildFeeReductionWorkbookSheets(
   results: readonly FeeReductionCaseResult[],
+  options?: FeeReductionExportOptions,
 ): XlsxSheet[] {
+  const effectiveResults =
+    options?.yearRange && options.yearRange !== 'all'
+      ? filterFeeReductionResultsByYearRange(results, options.yearRange, options.referenceYear)
+      : results.map(item => ({
+          ...item,
+          rawRecordCount: item.records.length,
+          filteredOutCount: 0,
+        }))
+
   const summaryRows: string[][] = [
     ['序号', '备案人名称', '备案证件号码', '备案日期', '备案年度', '备案有效日', '备案状态'],
   ]
@@ -389,8 +408,14 @@ export function buildFeeReductionWorkbookSheets(
     ['序号', '业务类型', '备案人类型', '备案人名称', '备案证件号码', '备案证件类型', '备案日期', '备案年度', '备案有效日', '备案状态', '查询时间'],
   ]
   let seq = 1
-  for (const item of results) {
+  for (const item of effectiveResults) {
     if (item.records.length === 0) {
+      const emptyStatus =
+        item.executionStatus === 'SUCCEEDED' && item.rawRecordCount > 0
+          ? `所选年度无记录（历史共 ${item.rawRecordCount} 条）`
+          : item.outcome === 'no_record'
+            ? '未查到备案记录'
+            : (item.errorMessage || formatExecutionStatusLabel(item.executionStatus))
       summaryRows.push([
         String(seq),
         asTextCell(item.filerName),
@@ -398,7 +423,7 @@ export function buildFeeReductionWorkbookSheets(
         '',
         '',
         '',
-        asTextCell(item.outcome === 'no_record' ? '未查到备案记录' : (item.errorMessage || formatExecutionStatusLabel(item.executionStatus))),
+        asTextCell(emptyStatus),
       ])
       detailRows.push([
         String(seq),
@@ -410,7 +435,7 @@ export function buildFeeReductionWorkbookSheets(
         '',
         '',
         '',
-        asTextCell(item.outcome === 'no_record' ? '未查到备案记录' : (item.errorMessage || formatExecutionStatusLabel(item.executionStatus))),
+        asTextCell(emptyStatus),
         asTextCell(formatLocalDateTime(item.observedAt)),
       ])
       seq += 1
@@ -448,9 +473,12 @@ export function buildFeeReductionWorkbookSheets(
   ]
 }
 
-export function exportFeeReductionReportXlsx(results: readonly FeeReductionCaseResult[]): void {
+export function exportFeeReductionReportXlsx(
+  results: readonly FeeReductionCaseResult[],
+  options?: FeeReductionExportOptions,
+): void {
   const datePart = new Date().toISOString().slice(0, 10)
-  downloadXlsxSheets(buildFeeReductionWorkbookSheets(results), `官网费减备案情况核查报告_${datePart}.xlsx`)
+  downloadXlsxSheets(buildFeeReductionWorkbookSheets(results, options), `官网费减备案情况核查报告_${datePart}.xlsx`)
 }
 
 export function exportAnnuityReportXlsx(

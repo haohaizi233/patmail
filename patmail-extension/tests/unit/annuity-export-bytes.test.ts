@@ -6,6 +6,7 @@ import {
   buildAnnuityWorkbookSheets,
   buildFeeReductionWorkbookSheets,
 } from '../../src/annuity/export'
+import { filterFeeReductionResultsByYearRange, type FeeReductionCaseResult } from '../../src/annuity/fee-reduction-filing'
 import type { PatentFeeRecord } from '../../src/annuity/fee-model'
 import { buildIdentityBatch } from '../../src/annuity/identity'
 import type { AnnuityCaseResult, AnnuityVerificationTask } from '../../src/annuity/store'
@@ -218,5 +219,66 @@ describe('R06 byte-level XLSX export and sanitized evidence ZIP verification', (
     expect(parsed[0].name).toBe('官网费减备案情况清单')
     expect(parsed[0].rows[1][6]).toBe('响应存在畸形记录')
     expect(parsed[0].rows[1][6]).not.toBe('未查到备案记录')
+  })
+
+  it('filters Table 2 fee-reduction results by year range without mutating source records and exports filtered XLSX', async () => {
+    const baseRecord = {
+      businessType: '费减备案',
+      filerType: '企业',
+      filerName: '合成示例公司',
+      idNumber: '91000000000000000X',
+      idType: '统一社会信用代码',
+      validUntil: '2026-12-31',
+      filingStatus: '审核通过',
+      filingStatusCode: 1,
+    }
+    const source: FeeReductionCaseResult[] = [
+      {
+        key: 'k-multi',
+        filerName: '合成示例公司',
+        idNumber: '91000000000000000X',
+        executionStatus: 'SUCCEEDED',
+        outcome: 'has_records',
+        observedAt: OBS,
+        records: [
+          { ...baseRecord, filingYear: '2027', filingDate: '2026-11-10' },
+          { ...baseRecord, filingYear: '2026', filingDate: '2026-01-10' },
+          { ...baseRecord, filingYear: '2024', filingDate: '2024-03-01' },
+          { ...baseRecord, filingYear: null, filingDate: '2022-05-20' },
+          { ...baseRecord, filingYear: '2020', filingDate: '2020-02-01' },
+        ],
+      },
+      {
+        key: 'k-hist-only',
+        filerName: '历史企业',
+        idNumber: '91000000000000000Y',
+        executionStatus: 'SUCCEEDED',
+        outcome: 'has_records',
+        observedAt: OBS,
+        records: [{ ...baseRecord, filerName: '历史企业', idNumber: '91000000000000000Y', filingYear: '2021', filingDate: '2021-06-01' }],
+      },
+    ]
+
+    const thisYear = filterFeeReductionResultsByYearRange(source, 'this_year', 2026)
+    expect(thisYear[0].records.map(r => r.filingYear)).toEqual(['2026'])
+    expect(thisYear[1].records).toHaveLength(0)
+    expect(thisYear[1].rawRecordCount).toBe(1)
+
+    const last3 = filterFeeReductionResultsByYearRange(source, 'last_3_years', 2026)
+    expect(last3[0].records.map(r => r.filingYear)).toEqual(['2027', '2026', '2024'])
+
+    const last5 = filterFeeReductionResultsByYearRange(source, 'last_5_years', 2026)
+    expect(last5[0].records.map(r => r.filingYear ?? r.filingDate?.slice(0, 4))).toEqual(['2027', '2026', '2024', '2022'])
+
+    const all = filterFeeReductionResultsByYearRange(source, 'all', 2026)
+    expect(all[0].records).toHaveLength(5)
+    // Original source records remain unmutated
+    expect(source[0].records).toHaveLength(5)
+
+    const filteredSheets = buildFeeReductionWorkbookSheets(source, { yearRange: 'this_year', referenceYear: 2026 })
+    const parsed = await readXlsxSheets(xlsxBookBytes(filteredSheets))
+    expect(parsed[0].rows).toHaveLength(3) // header + 1 matched + 1 history-only notice row
+    expect(parsed[0].rows[1][4]).toBe('2026')
+    expect(parsed[0].rows[2][6]).toBe('所选年度无记录（历史共 1 条）')
   })
 })
