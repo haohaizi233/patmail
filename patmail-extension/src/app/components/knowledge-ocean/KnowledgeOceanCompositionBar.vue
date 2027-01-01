@@ -14,6 +14,7 @@ const props = defineProps<{
   selectedStepId: string | null
   heldStepId: string | null
   cameraFocused?: boolean
+  handoffEnabled?: boolean
   moveError?: string | null
   pendingRemove?: { stepId: string; preview: RemoveStepPreview } | null
 }>()
@@ -29,6 +30,7 @@ const emit = defineEmits<{
   'cancel-remove': []
   'clear-move-error': []
   'toggle-focus': []
+  'open-handoff': []
   undo: []
   redo: []
   exit: []
@@ -111,6 +113,15 @@ watch(
           :disabled="draft.future.length === 0"
           @click="emit('redo')"
         >重做</button>
+        <button
+          v-if="handoffEnabled"
+          type="button"
+          class="ko-btn ko-btn-sm is-active"
+          style="margin-left:8px;"
+          data-testid="ko-composition-open-handoff"
+          :disabled="draft.steps.length === 0"
+          @click="emit('open-handoff')"
+        >检查并交给编辑器</button>
         <button type="button" class="ko-btn ko-btn-sm" @click="collapsed = !collapsed">
           {{ collapsed ? '展开步骤' : '收起步骤' }}
         </button>

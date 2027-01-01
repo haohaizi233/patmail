@@ -15,9 +15,11 @@ import {
 import {
   isKnowledgeOceanChangeSummaryEnabled,
   isKnowledgeOceanCompositionEnabled,
+  isKnowledgeOceanHandoffEnabled,
   isKnowledgeOceanImpactAnalysisEnabled,
   isKnowledgeOceanRuntimeReplayEnabled,
 } from '../../../knowledge-ocean/explorer-gate'
+import { buildHandoffReview, type HandoffProposal, type HandoffReviewSummary } from '../../../knowledge-ocean/composition/handoff-proposal'
 import { buildCapabilityCatalog } from '../../../knowledge-ocean/composition/catalog-adapter'
 import {
   addDraftInput,
@@ -79,6 +81,7 @@ import KnowledgeOceanCapabilityCatalog from './KnowledgeOceanCapabilityCatalog.v
 import KnowledgeOceanCompositionBar from './KnowledgeOceanCompositionBar.vue'
 import KnowledgeOceanCompositionInspector from './KnowledgeOceanCompositionInspector.vue'
 import KnowledgeOceanFallback2D from './KnowledgeOceanFallback2D.vue'
+import KnowledgeOceanHandoffReview from './KnowledgeOceanHandoffReview.vue'
 import KnowledgeOceanImpactDrawer from './KnowledgeOceanImpactDrawer.vue'
 import KnowledgeOceanReplayBar from './KnowledgeOceanReplayBar.vue'
 import {
@@ -91,10 +94,15 @@ import './knowledge-ocean-explorer.css'
 
 const props = defineProps<{
   active: boolean
+  handoffBusy?: boolean
+  handoffSubmitError?: string
 }>()
 
 const emit = defineEmits<{
   back: []
+  'request-handoff': [payload: { proposal: HandoffProposal; humanConfirmed: boolean; scopeToken: string }]
+  'scope-invalidated': []
+  'handoff-gate-disabled': []
 }>()
 
 declare const __PATMAIL_ENABLE_E2E_TEST_HOOKS__: boolean | undefined
@@ -130,11 +138,15 @@ const pickCandidates = shallowRef<Array<{ nodeId: string; distance: number }>>([
 const impactAnalysisEnabled = ref(isKnowledgeOceanImpactAnalysisEnabled())
 const changeSummaryEnabled = ref(isKnowledgeOceanChangeSummaryEnabled())
 const compositionEnabled = ref(isKnowledgeOceanCompositionEnabled())
+const handoffEnabled = ref(isKnowledgeOceanHandoffEnabled())
 const sidebarTab = ref<'all' | 'assets' | 'changes' | 'capabilities'>('all')
 
 // Phase 14.5 read-only capability composition preview (strictly in-memory, OFF by default)
 const sidebarRef = ref<HTMLElement | null>(null)
 const compositionActive = ref(false)
+const handoffReviewOpen = ref(false)
+let compositionSessionSeq = 1
+const compositionScopeToken = ref(`ko-scope-${compositionSessionSeq}`)
 const compositionSearchQuery = ref('')
 const compositionCatalogFilter = ref<CapabilityFilterMode>('all')
 const compositionDraft = shallowRef<DraftState>(createEmptyDraft())
@@ -406,6 +418,16 @@ const compositionSelectedCapability = computed(() => {
 const compositionSelectedStep = computed(() => {
   if (!compositionSelectedStepId.value) return null
   return compositionDraft.value.steps.find(s => s.stepId === compositionSelectedStepId.value) ?? null
+})
+
+const compositionHandoffReview = computed<HandoffReviewSummary | null>(() => {
+  if (!handoffEnabled.value || !handoffReviewOpen.value || !compositionActive.value || !compositionCatalog.value) {
+    return null
+  }
+  return buildHandoffReview(compositionDraft.value, compositionCatalog.value, {
+    scopeToken: compositionScopeToken.value,
+    sourceRevision: compositionDraft.value.revision ?? 0,
+  })
 })
 
 const compositionVisualOverlay = computed<CompositionVisualOverlay | null>(() => {
@@ -967,6 +989,10 @@ function onReplayJumpFailure(): void {
 
 function resetCompositionMemory(): void {
   compositionActive.value = false
+  handoffReviewOpen.value = false
+  compositionSessionSeq += 1
+  compositionScopeToken.value = `ko-scope-${compositionSessionSeq}`
+  emit('scope-invalidated')
   compositionSearchQuery.value = ''
   compositionCatalogFilter.value = 'all'
   compositionDraft.value = resetDraft()
@@ -1368,6 +1394,11 @@ function handleAccountScopeInvalidation(reason: string): void {
     savedCompositionSnapshot !== null
   ) {
     resetCompositionMemory()
+  } else {
+    handoffReviewOpen.value = false
+    compositionSessionSeq += 1
+    compositionScopeToken.value = `ko-scope-${compositionSessionSeq}`
+    emit('scope-invalidated')
   }
   if (!replayActive.value) {
     runtimeReader.invalidateScope(reason)
@@ -1436,6 +1467,10 @@ function syncDiagnostics(): void {
     impactDrawerTab: impactDrawerTab.value,
     assetResultCount: sharedAssetRows.value.length,
     compositionEnabled: compositionEnabled.value,
+    handoffEnabled: handoffEnabled.value,
+    handoffReviewOpen: handoffReviewOpen.value,
+    handoffReadiness: compositionHandoffReview.value?.canOpenTempEditor ? 'ready' : 'blocked',
+    compositionScopeToken: compositionScopeToken.value,
     compositionActive: compositionActive.value,
     compositionState: compositionAssessment.value.state,
     compositionStepCount: compositionDraft.value.steps.length,
@@ -1871,7 +1906,47 @@ function isEditableEventTarget(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
 }
 
+function openHandoffReview(): void {
+  handoffEnabled.value = isKnowledgeOceanHandoffEnabled()
+  if (!handoffEnabled.value) {
+    emit('handoff-gate-disabled')
+    return
+  }
+  if (!compositionActive.value || compositionDraft.value.steps.length === 0) return
+  handoffReviewOpen.value = true
+  rightCollapsed.value = false
+  syncDiagnostics()
+}
+
+function closeHandoffReview(): void {
+  handoffReviewOpen.value = false
+  compositionHeldStepId.value = null
+  syncDiagnostics()
+}
+
+function onHandoffLocate(payload: { stepId: string; parameterKey?: string }): void {
+  onCompositionSelectStep(payload.stepId)
+  compositionHeldStepId.value = payload.stepId
+  syncDiagnostics()
+}
+
+function onHandoffSubmit(payload: { humanConfirmed: boolean }): void {
+  if (!compositionHandoffReview.value) return
+  if (!isKnowledgeOceanHandoffEnabled()) {
+    handoffEnabled.value = false
+    handoffReviewOpen.value = false
+    emit('handoff-gate-disabled')
+    return
+  }
+  emit('request-handoff', {
+    proposal: compositionHandoffReview.value.proposal,
+    humanConfirmed: payload.humanConfirmed,
+    scopeToken: compositionScopeToken.value,
+  })
+}
+
 function onWindowKeyDown(ev: KeyboardEvent): void {
+  if (!props.active) return
   if (compositionActive.value && !isEditableEventTarget(ev.target)) {
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z' && !ev.shiftKey) {
       ev.preventDefault()
@@ -1885,6 +1960,10 @@ function onWindowKeyDown(ev: KeyboardEvent): void {
     }
   }
   if (ev.key === 'Escape') {
+    if (handoffReviewOpen.value) {
+      closeHandoffReview()
+      return
+    }
     if (compositionHeldStepId.value) {
       compositionHeldStepId.value = null
       syncDiagnostics()
@@ -2081,12 +2160,33 @@ watch(compositionVisualOverlay, overlay => {
   syncDiagnostics()
 })
 
+function onWindowStorage(ev: StorageEvent): void {
+  const nextComp = isKnowledgeOceanCompositionEnabled()
+  const nextHandoff = isKnowledgeOceanHandoffEnabled()
+  if (nextComp !== compositionEnabled.value) {
+    compositionEnabled.value = nextComp
+  }
+  if (nextHandoff !== handoffEnabled.value) {
+    handoffEnabled.value = nextHandoff
+    if (!nextHandoff) {
+      handoffReviewOpen.value = false
+      emit('handoff-gate-disabled')
+    }
+    syncDiagnostics()
+  } else if (ev.key && ev.key.includes('knowledgeOcean.handoff') && !nextHandoff) {
+    handoffReviewOpen.value = false
+    emit('handoff-gate-disabled')
+    syncDiagnostics()
+  }
+}
+
 onMounted(() => {
   reducedMotionMq = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null
   reducedMotionMq?.addEventListener?.('change', onReducedMotionChange)
   window.addEventListener('keydown', onWindowKeyDown)
   window.addEventListener('blur', onWindowBlur)
   window.addEventListener('pointerup', onStagePointerUp)
+  window.addEventListener('storage', onWindowStorage)
   document.addEventListener('visibilitychange', onVisibilityChange)
 
   if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
@@ -2211,6 +2311,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWindowKeyDown)
   window.removeEventListener('blur', onWindowBlur)
   window.removeEventListener('pointerup', onStagePointerUp)
+  window.removeEventListener('storage', onWindowStorage)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   unsubscribeController?.()
   unsubscribeController = null
@@ -2848,6 +2949,7 @@ onBeforeUnmount(() => {
         :selected-step-id="compositionSelectedStepId"
         :held-step-id="compositionHeldStepId"
         :camera-focused="compositionCameraFocused"
+        :handoff-enabled="handoffEnabled"
         :move-error="compositionMoveError"
         :pending-remove="compositionPendingRemove"
         @select-step="onCompositionSelectStep"
@@ -2860,6 +2962,7 @@ onBeforeUnmount(() => {
         @cancel-remove="onCompositionCancelRemove"
         @clear-move-error="compositionMoveError = ''"
         @toggle-focus="toggleCompositionFocusCamera"
+        @open-handoff="openHandoffReview"
         @undo="onCompositionUndo"
         @redo="onCompositionRedo"
         @exit="requestExitComposition('composition')"
@@ -2894,8 +2997,18 @@ onBeforeUnmount(() => {
 
       <div v-if="compositionNotice" class="ko-error-banner" role="alert">{{ compositionNotice }}</div>
 
+      <KnowledgeOceanHandoffReview
+        v-if="handoffEnabled && handoffReviewOpen && compositionHandoffReview"
+        :review="compositionHandoffReview"
+        :busy="props.handoffBusy"
+        :submit-error="props.handoffSubmitError"
+        @close="closeHandoffReview"
+        @locate="onHandoffLocate"
+        @submit="onHandoffSubmit"
+      />
+
       <KnowledgeOceanCompositionInspector
-        v-if="compositionEnabled && compositionActive && compositionCatalog"
+        v-else-if="compositionEnabled && compositionActive && compositionCatalog"
         :catalog-index="compositionCatalog"
         :draft="compositionDraft"
         :assessment="compositionAssessment"
