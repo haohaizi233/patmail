@@ -16,11 +16,13 @@ import {
   type ImpactGraphLike,
 } from '../../../src/knowledge-ocean/ocean-impact-core.mjs'
 import {
+  analyzeSingleAssetImpact,
   compareImpactBetweenSnapshots,
   renderImpactMarkdown,
   verifyImpactReportIntegrity,
   writeImpactArtifacts,
 } from '../../../scripts/architecture/knowledge-ocean/ocean-impact.mjs'
+import { canonicalJson, sha256Hex } from '../../../scripts/architecture/knowledge-ocean/ocean-privacy.mjs'
 import {
   computeSnapshotDigest,
   type OceanEdge,
@@ -849,5 +851,192 @@ describe('Phase 14.4-A3/A4 credible reverse-impact engine & CLI (I04-I12)', () =
     expect(
       (partial.seedImpacts as Array<{ seedId: string; presence: string }>).find(s => s.seedId === fileSeedId)?.presence,
     ).toBe('insufficient_evidence')
+  })
+
+  it('R2: rejects damaged snapshots across all entrypoints while preserving valid isolated nodes', () => {
+    const ev = makeEvidence(evId(1), 'patmail-extension/src/iso.ts', 1)
+    const nodes: OceanNode[] = [
+      { id: 'module:iso', kind: 'module', label: 'iso', provenance: 'static-ast', repoRelativePath: ev.repoRelativePath, evidenceIds: [ev.id] },
+      { id: 'module:a', kind: 'module', label: 'a', provenance: 'static-ast', evidenceIds: [ev.id] },
+    ]
+    const edges: OceanEdge[] = [
+      { id: 'e:a-iso', from: 'module:a', to: 'module:iso', kind: 'imports', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+    ]
+    const validIsolated = makeSnapshot({
+      sourceCommit: 'c'.repeat(40),
+      nodes: [nodes[0]],
+      edges: [],
+      evidence: [ev],
+    })
+    const isoReport = analyzeSingleAssetImpact(validIsolated, 'module:iso')
+    const isoScope = isoReport.scope as { targetStatus: string; coverage: string }
+    expect(isoScope.targetStatus).toBe('isolated_no_references')
+    expect(isoScope.coverage).toBe('complete')
+
+    const validSnap = makeSnapshot({ sourceCommit: 'd'.repeat(40), nodes, edges, evidence: [ev] })
+    const damagedSnap = structuredClone(validSnap)
+    // Remove an edge without updating manifest digest/counts (simulates C4)
+    damagedSnap.graph.edges = []
+
+    expect(() => analyzeSingleAssetImpact(damagedSnap, 'module:iso')).toThrow(/SNAPSHOT_VALIDATION_FAILED|validation failed/i)
+    expect(() => compareImpactBetweenSnapshots(validSnap, damagedSnap)).toThrow(/SNAPSHOT_VALIDATION_FAILED|validation failed/i)
+    const validReport = compareImpactBetweenSnapshots(validSnap, validSnap)
+    const verifyDamaged = verifyImpactReportIntegrity(validReport, { baseSnapshot: validSnap, headSnapshot: damagedSnap })
+    expect(verifyDamaged.ok).toBe(false)
+    expect(verifyDamaged.errors.some(e => e.code.startsWith('HEAD_SNAPSHOT_INVALID:'))).toBe(true)
+
+    const tmp = mkdtempSync(join(tmpdir(), 'ko-r2-cli-'))
+    try {
+      const snapDir = join(tmp, 'damaged')
+      mkdirSync(snapDir, { recursive: true })
+      writeFileSync(join(snapDir, 'manifest.json'), JSON.stringify(damagedSnap.manifest, null, 2))
+      writeFileSync(join(snapDir, 'graph.json'), JSON.stringify(damagedSnap.graph, null, 2))
+      writeFileSync(join(snapDir, 'evidence.json'), JSON.stringify(damagedSnap.evidence, null, 2))
+      writeFileSync(join(snapDir, 'diagnostics.json'), JSON.stringify(damagedSnap.diagnostics, null, 2))
+      const repPath = join(tmp, 'report.json')
+      writeFileSync(repPath, canonicalJson(validReport, 2))
+
+      const runCli = (args: string[]) => {
+        try {
+          const stdout = execFileSync(process.execPath, [CLI_PATH, ...args], { encoding: 'utf8', stdio: 'pipe' })
+          return { status: 0, stdout, stderr: '' }
+        } catch (err) {
+          const e = err as { status?: number; stdout?: string; stderr?: string }
+          return { status: e.status ?? -1, stdout: String(e.stdout ?? ''), stderr: String(e.stderr ?? '') }
+        }
+      }
+      const assetRes = runCli(['asset', 'module:iso', '--in', snapDir, '--strict-complete'])
+      expect(assetRes.status).toBe(2)
+      expect(assetRes.stderr).toMatch(/SNAPSHOT_VALIDATION_FAILED|DIGEST_MISMATCH|COUNT_MISMATCH/)
+      const cmpRes = runCli(['compare', '--base', snapDir, '--head', snapDir])
+      expect(cmpRes.status).toBe(2)
+      expect(cmpRes.stderr).toMatch(/SNAPSHOT_VALIDATION_FAILED|DIGEST_MISMATCH|COUNT_MISMATCH/)
+      const verRes = runCli(['verify', '--in', repPath, '--head', snapDir])
+      expect(verRes.status).toBe(3)
+      expect(`${verRes.stdout}\n${verRes.stderr}`).toContain('HEAD_SNAPSHOT_INVALID:')
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('R2: catches all 6 C5 negative mutations, cross-owner reasons, missing callsite edge, and discloses verificationScope', () => {
+    const ev = makeEvidence(evId(1), 'patmail-extension/src/shared.ts', 1)
+    const nodes: OceanNode[] = [
+      { id: 'module:shared', kind: 'module', label: 'shared', provenance: 'static-ast', repoRelativePath: ev.repoRelativePath, evidenceIds: [ev.id] },
+      { id: 'entry:e1', kind: 'entry', label: 'e1', provenance: 'static-ast', evidenceIds: [ev.id] },
+      { id: 'entry:e2', kind: 'entry', label: 'e2', provenance: 'static-ast', evidenceIds: [ev.id] },
+      { id: 'workflow:wf1', kind: 'workflow', label: 'wf1', provenance: 'static-ast', evidenceIds: [ev.id] },
+      { id: 'workflow:wf2', kind: 'workflow', label: 'wf2', provenance: 'static-ast', evidenceIds: [ev.id] },
+    ]
+    const baseEdges: OceanEdge[] = [
+      { id: 'e:w1', from: 'workflow:wf1', to: 'entry:e1', kind: 'opensEntry', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+      { id: 'e:w2', from: 'workflow:wf2', to: 'entry:e2', kind: 'opensEntry', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+      { id: 'e:1s', from: 'entry:e1', to: 'module:shared', kind: 'loads', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+    ]
+    const headEdges: OceanEdge[] = [
+      ...baseEdges,
+      { id: 'e:2s', from: 'entry:e2', to: 'module:shared', kind: 'loads', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+    ]
+    const base = makeSnapshot({ sourceCommit: '1'.repeat(40), nodes, edges: baseEdges, evidence: [ev] })
+    const head = makeSnapshot({ sourceCommit: '2'.repeat(40), nodes, edges: headEdges, evidence: [ev] })
+    const otherHead = makeSnapshot({ sourceCommit: '3'.repeat(40), nodes, edges: headEdges, evidence: [ev] })
+
+    const report = compareImpactBetweenSnapshots(base, head, {
+      fileChanges: [{ status: 'modified', rawStatus: 'M', path: 'patmail-extension/src/shared.ts' }],
+      fileAnalysisMode: 'manifest',
+    })
+    const noSnapCheck = verifyImpactReportIntegrity(report)
+    expect(noSnapCheck.ok).toBe(true)
+    expect(noSnapCheck.verificationScope).toBe('structure_and_digest_only')
+    expect(noSnapCheck.warnings.length).toBeGreaterThan(0)
+
+    const withRecomputedDigest = (mutated: Record<string, unknown>) => {
+      const { reportDigest: _old, ...core } = mutated
+      return { ...core, reportDigest: sha256Hex(canonicalJson(core)) }
+    }
+
+    const mutations: Array<{ name: string; expectedCode: string; mutate: (r: Record<string, unknown>) => void }> = [
+      {
+        name: 'empty reasons',
+        expectedCode: 'EMPTY_WORKFLOW_REASONS',
+        mutate: r => {
+          ;(r.byWorkflow as Array<{ reasons: unknown[] }>)[0].reasons = []
+        },
+      },
+      {
+        name: 'nonexistent seed',
+        expectedCode: 'INVALID_WORKFLOW_REASON_SEED',
+        mutate: r => {
+          ;(r.byWorkflow as Array<{ reasons: Array<{ seedId: string }> }>)[0].reasons[0].seedId = 'seed:ghost'
+        },
+      },
+      {
+        name: 'contradictory file total',
+        expectedCode: 'FILE_TOTAL_MISMATCH',
+        mutate: r => {
+          ;(r.fileSummary as { totalChangedFiles: number }).totalChangedFiles += 1
+        },
+      },
+      {
+        name: 'wrong head commit',
+        expectedCode: 'HEAD_COMMIT_MISMATCH',
+        mutate: r => {
+          ;(r.head as { sourceCommit: string }).sourceCommit = 'f'.repeat(40)
+        },
+      },
+      {
+        name: 'missing byWorkflow',
+        expectedCode: 'MISSING_BY_WORKFLOW',
+        mutate: r => {
+          delete r.byWorkflow
+        },
+      },
+      {
+        name: 'cross-owner borrowed reason',
+        expectedCode: 'CROSS_OWNER_REASON_BORROWED',
+        mutate: r => {
+          const wfs = r.byWorkflow as Array<{ workflowId: string; reasons: Array<{ seedId: string; side: string; confidenceGrade: string }> }>
+          const wf2 = wfs.find(w => w.workflowId === 'workflow:wf2')
+          if (!wf2) throw new Error('expected wf2')
+          wf2.reasons.push({ seedId: 'seed:edge_added:e:2s', side: 'head_only', confidenceGrade: 'A' })
+          const wf1 = wfs.find(w => w.workflowId === 'workflow:wf1')
+          if (!wf1) throw new Error('expected wf1')
+          wf1.reasons.push({ seedId: 'seed:edge_added:e:2s', side: 'head_only', confidenceGrade: 'A' })
+        },
+      },
+    ]
+
+    for (const m of mutations) {
+      const rawMutated = structuredClone<Record<string, unknown>>(report)
+      m.mutate(rawMutated)
+      const rawCheck = verifyImpactReportIntegrity(rawMutated, { baseSnapshot: base, headSnapshot: head })
+      expect(rawCheck.ok, `${m.name} (raw digest)`).toBe(false)
+      expect(rawCheck.errors.some(e => e.code === 'REPORT_DIGEST_MISMATCH'), `${m.name} digest mismatch`).toBe(true)
+
+      const recomputed = withRecomputedDigest(rawMutated)
+      const structCheck = verifyImpactReportIntegrity(recomputed, { baseSnapshot: base, headSnapshot: head })
+      expect(structCheck.ok, `${m.name} (recomputed digest)`).toBe(false)
+      expect(
+        structCheck.errors.some(e => e.code === m.expectedCode),
+        `${m.name} expected ${m.expectedCode}, got ${structCheck.errors.map(e => e.code).join(',')}`,
+      ).toBe(true)
+    }
+
+    // Unchanged report verified against a snapshot with a different sourceCommit
+    const diffHeadCheck = verifyImpactReportIntegrity(report, { baseSnapshot: base, headSnapshot: otherHead })
+    expect(diffHeadCheck.ok).toBe(false)
+    expect(diffHeadCheck.errors.some(e => e.code === 'HEAD_COMMIT_MISMATCH')).toBe(true)
+
+    // Missing callsite edge in witness
+    const edgeMutated = structuredClone<Record<string, unknown>>(report)
+    const edgeSeed = (edgeMutated.seedImpacts as Array<{ granularity: string; headScope?: { witnesses?: Array<{ edgeIds: string[] }> } }>).find(
+      s => s.granularity === 'semantic_edge' && (s.headScope?.witnesses?.length ?? 0) > 0,
+    )
+    expect(edgeSeed).toBeTruthy()
+    const w = edgeSeed!.headScope!.witnesses![0]
+    w.edgeIds = w.edgeIds.filter(id => id !== 'e:2s')
+    const edgeCheck = verifyImpactReportIntegrity(withRecomputedDigest(edgeMutated), { baseSnapshot: base, headSnapshot: head })
+    expect(edgeCheck.ok).toBe(false)
+    expect(edgeCheck.errors.some(e => e.code === 'WITNESS_MISSING_CALLSITE_EDGE')).toBe(true)
   })
 })

@@ -44,6 +44,11 @@ export declare function verifyImpactReportIntegrity(
     baseSnapshot?: OceanSnapshot | null
     headSnapshot?: OceanSnapshot | null
   },
-): { ok: boolean; errors: Array<{ code: string; reason: string; safeLocation: string }> }
+): {
+  ok: boolean
+  errors: Array<{ code: string; reason: string; safeLocation: string }>
+  verificationScope: 'full_with_snapshots' | 'structure_and_digest_only'
+  warnings: string[]
+}
 
 export type { ScopeReport }

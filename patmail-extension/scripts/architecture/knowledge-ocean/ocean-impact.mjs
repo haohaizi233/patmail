@@ -17,6 +17,7 @@ import { diffKnowledgeOceanSnapshots } from './ocean-diff.mjs'
 import { classifyChangedFilesAndSeeds, validateImpactSnapshotInputs } from './ocean-impact-changes.mjs'
 import { canonicalJson, escapeMarkdownCell, sha256Hex } from './ocean-privacy.mjs'
 import { compareStable } from './ocean-rules.mjs'
+import { validateKnowledgeOceanSnapshot } from './ocean-validator.mjs'
 
 function buildSnapshotMeta(snapshot, ref = null, sha = null) {
   if (!snapshot) return null
@@ -122,6 +123,21 @@ function computePriorityTier(reasons) {
 }
 
 export function analyzeSingleAssetImpact(snapshot, assetId, options = {}) {
+  const side = options.side ?? 'head'
+  const validation = validateImpactSnapshotInputs({
+    ...(side === 'base'
+      ? { baseSnapshot: snapshot, baseSha: options.baseSha ?? null }
+      : { headSnapshot: snapshot, headSha: options.headSha ?? null }),
+    requireRefMatch: options.requireRefMatch !== false,
+  })
+  if (!validation.ok) {
+    const err = new Error(
+      `Impact snapshot validation failed: ${validation.errors.map(e => `${e.code}: ${e.reason}`).join('; ')}`,
+    )
+    err.code = 'SNAPSHOT_VALIDATION_FAILED'
+    err.errors = validation.errors
+    throw err
+  }
   const index = createGraphImpactIndex(snapshot.graph, snapshot.evidence)
   const budgets = {
     maxDepth: options.maxDepth ?? DEFAULT_IMPACT_BUDGETS.maxDepth,
@@ -130,7 +146,6 @@ export function analyzeSingleAssetImpact(snapshot, assetId, options = {}) {
     maxWitnessesPerWorkflow: options.maxWitnessesPerWorkflow ?? DEFAULT_IMPACT_BUDGETS.maxWitnessesPerWorkflow,
     maxDrawLinks: options.maxDrawLinks ?? DEFAULT_IMPACT_BUDGETS.maxDrawLinks,
   }
-  const side = options.side ?? 'head'
   const includeTypeOnly = options.includeTypeOnly === true
   const scope = analyzeAssetImpact(index, assetId, { ...budgets, side, includeTypeOnly })
 
@@ -568,8 +583,31 @@ export function renderImpactMarkdown(report) {
 }
 
 export function verifyImpactReportIntegrity(report, options = {}) {
+  const errors = []
+  const warnings = []
+  const hasBase = Boolean(options.baseSnapshot)
+  const hasHead = Boolean(options.headSnapshot)
+  if (hasBase) {
+    const bv = validateKnowledgeOceanSnapshot(options.baseSnapshot)
+    if (!bv.ok) {
+      for (const e of bv.errors.slice(0, 10)) {
+        errors.push({ code: `BASE_SNAPSHOT_INVALID:${e.code}`, reason: e.reason, safeLocation: e.safeLocation })
+      }
+    }
+  }
+  if (hasHead) {
+    const hv = validateKnowledgeOceanSnapshot(options.headSnapshot)
+    if (!hv.ok) {
+      for (const e of hv.errors.slice(0, 10)) {
+        errors.push({ code: `HEAD_SNAPSHOT_INVALID:${e.code}`, reason: e.reason, safeLocation: e.safeLocation })
+      }
+    }
+  }
+  if (!hasBase && !hasHead) {
+    warnings.push('未提供 base/head 快照，本次仅校验报告结构、内部关系与字节摘要，未复验图谱证据链。')
+  }
   const baseCheck = verifyImpactReport(report, options)
-  const errors = [...baseCheck.errors]
+  errors.push(...baseCheck.errors)
   if (report && typeof report === 'object') {
     const { reportDigest, ...core } = report
     const expectedDigest = sha256Hex(canonicalJson(core))
@@ -581,7 +619,12 @@ export function verifyImpactReportIntegrity(report, options = {}) {
       })
     }
   }
-  return { ok: errors.length === 0, errors }
+  return {
+    ok: errors.length === 0,
+    errors,
+    verificationScope: hasBase || hasHead ? 'full_with_snapshots' : 'structure_and_digest_only',
+    warnings,
+  }
 }
 
 export function writeImpactArtifacts(report, outDir, runMeta = {}) {

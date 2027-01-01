@@ -227,6 +227,9 @@ function commitMatchesSha(snapshotCommit, expectedSha) {
     .trim()
     .toLowerCase()
   if (!s || !e) return false
+  if (GIT_SHA40_RE.test(e)) {
+    return s === e
+  }
   if (s === e) return true
   if (s.length >= 7 && e.startsWith(s)) return true
   if (e.length >= 7 && s.startsWith(e)) return true
