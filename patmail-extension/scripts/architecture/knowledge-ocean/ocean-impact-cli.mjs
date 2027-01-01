@@ -153,6 +153,15 @@ function main() {
         ...(maxEdgesRaw ? { maxInspectedEdges: Number(maxEdgesRaw) } : {}),
       })
 
+      const selfCheck = verifyImpactReportIntegrity(report, { baseSnapshot, headSnapshot })
+      if (!selfCheck.ok) {
+        process.stderr.write(
+          `[ocean:impact compare] internal consistency check failed: ${JSON.stringify(selfCheck.errors.slice(0, 5))}\n`,
+        )
+        process.exitCode = 3
+        return
+      }
+
       if (outDir) {
         const safeOut = assertAllowedPath(outDir, allowedRoots)
         writeImpactArtifacts(report, safeOut, { mode: 'compare', fileAnalysisMode })

@@ -1,8 +1,20 @@
 export type ImpactSide = 'base' | 'head'
 export type ImpactCoverage = 'complete' | 'partial' | 'unavailable'
 export type ImpactGrade = 'confirmed' | 'conditional'
+export type ImpactDisposition =
+  | 'analyzed'
+  | 'excluded_non_traversable'
+  | 'excluded_type_only'
+  | 'unverified_candidate'
+  | 'target_missing'
 export type ImpactTargetStatus =
-  'unknown_target' | 'isolated_no_references' | 'candidate_only' | 'credible_impact' | 'budget_limited'
+  | 'unknown_target'
+  | 'isolated_no_references'
+  | 'candidate_only'
+  | 'credible_impact'
+  | 'budget_limited'
+  | 'excluded_by_rule'
+  | 'excluded_type_only'
 
 export interface ImpactBudgets {
   maxDepth: number
@@ -26,9 +38,12 @@ export interface ImpactWitness {
 export interface ScopeReport {
   side: ImpactSide
   targetId: string
+  disposition: ImpactDisposition
+  exclusionReason: string | null
   targetStatus: ImpactTargetStatus
   coverage: ImpactCoverage
   reasons: string[]
+  typeDependencyAnalyzed?: boolean
   directReferrerCount: number
   directWorkflowIds: string[]
   confirmedWorkflowIds: string[]

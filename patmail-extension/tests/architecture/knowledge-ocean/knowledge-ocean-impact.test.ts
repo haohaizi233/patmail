@@ -520,7 +520,7 @@ describe('Phase 14.4-A3/A4 credible reverse-impact engine & CLI (I04-I12)', () =
   it('tracks deleted edges from base snapshot, guarantees determinism, and leaks no absolute paths (I11, I12)', () => {
     const ev = makeEvidence(evId(1), 'patmail-extension/src/wf.ts', 1)
     const nodes: OceanNode[] = [
-      { id: 'module:shared', kind: 'module', label: 'shared', provenance: 'static-ast', evidenceIds: [ev.id] },
+      { id: 'module:shared', kind: 'module', label: 'shared', provenance: 'static-ast', repoRelativePath: ev.repoRelativePath, evidenceIds: [ev.id] },
       { id: 'entry:alpha', kind: 'entry', label: 'alphaEntry', provenance: 'static-ast', evidenceIds: [ev.id] },
       { id: 'workflow:alpha', kind: 'workflow', label: 'alpha', provenance: 'static-ast', evidenceIds: [ev.id] },
     ]
@@ -715,4 +715,139 @@ describe('Phase 14.4-A3/A4 credible reverse-impact engine & CLI (I04-I12)', () =
       }
     },
   )
+
+  it('R1: separates excluded edges, type-only imports, unverified candidates, and missing edges from coverage gaps', () => {
+    const graph: ImpactGraphLike = {
+      nodes: [
+        { id: 'module:m', kind: 'module' },
+        { id: 'symbol:s', kind: 'symbol' },
+        { id: 'module:t', kind: 'module' },
+      ],
+      edges: [
+        { id: 'e:contains', from: 'module:m', to: 'symbol:s', kind: 'contains', resolution: 'confirmed', evidenceIds: [evId(1)] },
+        { id: 'e:type', from: 'module:m', to: 'module:t', kind: 'importsType', resolution: 'confirmed', evidenceIds: [evId(2)] },
+        { id: 'e:cand', from: 'module:m', to: 'module:t', kind: 'imports', resolution: 'candidate', evidenceIds: [evId(3)] },
+      ],
+    }
+    const index = createGraphImpactIndex(graph, [])
+
+    const c = analyzeEdgeCallsiteImpact(index, graph.edges[0])
+    expect(c).toMatchObject({
+      disposition: 'excluded_non_traversable',
+      targetStatus: 'excluded_by_rule',
+      coverage: 'complete',
+      reasons: [],
+      exclusionReason: 'non_traversable_edge_kind:contains',
+    })
+
+    const ty = analyzeEdgeCallsiteImpact(index, graph.edges[1])
+    expect(ty).toMatchObject({
+      disposition: 'excluded_type_only',
+      targetStatus: 'excluded_type_only',
+      coverage: 'complete',
+      reasons: [],
+      exclusionReason: 'type_only_import',
+    })
+
+    const tyIncluded = analyzeEdgeCallsiteImpact(index, graph.edges[1], { includeTypeOnly: true })
+    expect(tyIncluded.disposition).toBe('analyzed')
+    expect(tyIncluded.typeDependencyAnalyzed).toBe(true)
+
+    const cand = analyzeEdgeCallsiteImpact(index, graph.edges[2])
+    expect(cand).toMatchObject({
+      disposition: 'unverified_candidate',
+      targetStatus: 'candidate_only',
+      coverage: 'complete',
+      reasons: [],
+      exclusionReason: 'edge_resolution_candidate',
+    })
+
+    const missing = analyzeEdgeCallsiteImpact(index, {
+      id: 'e:missing',
+      from: 'module:nope',
+      to: 'module:t',
+      kind: 'imports',
+      resolution: 'confirmed',
+    })
+    expect(missing).toMatchObject({
+      disposition: 'target_missing',
+      targetStatus: 'unknown_target',
+      coverage: 'unavailable',
+      reasons: ['edge_missing_or_invalid'],
+    })
+  })
+
+  it('R1: accounts for excludedChanges and enforces per-workflow side honesty under partial head coverage', () => {
+    const ev = makeEvidence(evId(1), 'patmail-extension/src/shared.ts', 1)
+    const nodes: OceanNode[] = [
+      { id: 'module:shared', kind: 'module', label: 'shared', provenance: 'static-ast', repoRelativePath: ev.repoRelativePath, evidenceIds: [ev.id] },
+      { id: 'module:other', kind: 'module', label: 'other', provenance: 'static-ast', evidenceIds: [ev.id] },
+      { id: 'entry:e1', kind: 'entry', label: 'e1', provenance: 'static-ast', evidenceIds: [ev.id] },
+      { id: 'entry:e2', kind: 'entry', label: 'e2', provenance: 'static-ast', evidenceIds: [ev.id] },
+      { id: 'entry:e3', kind: 'entry', label: 'e3', provenance: 'static-ast', evidenceIds: [ev.id] },
+      { id: 'workflow:wf1', kind: 'workflow', label: 'wf1', provenance: 'static-ast', evidenceIds: [ev.id] },
+      { id: 'workflow:wf2', kind: 'workflow', label: 'wf2', provenance: 'static-ast', evidenceIds: [ev.id] },
+      { id: 'workflow:wf3', kind: 'workflow', label: 'wf3', provenance: 'static-ast', evidenceIds: [ev.id] },
+    ]
+    const baseEdges: OceanEdge[] = [
+      { id: 'e:w1', from: 'workflow:wf1', to: 'entry:e1', kind: 'opensEntry', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+      { id: 'e:w2', from: 'workflow:wf2', to: 'entry:e2', kind: 'opensEntry', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+      { id: 'e:1s', from: 'entry:e1', to: 'module:shared', kind: 'loads', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+      { id: 'e:2s', from: 'entry:e2', to: 'module:shared', kind: 'loads', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+    ]
+    const headEdges: OceanEdge[] = [
+      { id: 'e:w2', from: 'workflow:wf2', to: 'entry:e2', kind: 'opensEntry', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+      { id: 'e:w3', from: 'workflow:wf3', to: 'entry:e3', kind: 'opensEntry', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+      { id: 'e:2s', from: 'entry:e2', to: 'module:shared', kind: 'loads', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+      { id: 'e:3s', from: 'entry:e3', to: 'module:shared', kind: 'loads', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+      { id: 'e:type', from: 'module:other', to: 'module:shared', kind: 'importsType', resolution: 'confirmed', basis: 'static-import', evidenceIds: [ev.id] },
+    ]
+    const base = makeSnapshot({ sourceCommit: 'a'.repeat(40), nodes, edges: baseEdges, evidence: [ev] })
+    const head = makeSnapshot({ sourceCommit: 'b'.repeat(40), nodes, edges: headEdges, evidence: [ev] })
+
+    const full = compareImpactBetweenSnapshots(base, head, {
+      fileChanges: [{ status: 'modified', rawStatus: 'M', path: 'patmail-extension/src/shared.ts' }],
+      fileAnalysisMode: 'manifest',
+    })
+    expect(verifyImpactReportIntegrity(full, { baseSnapshot: base, headSnapshot: head }).ok).toBe(true)
+    const excluded = full.excludedChanges as Array<{ edgeKind: string; disposition: string }>
+    expect(excluded.some(e => e.edgeKind === 'importsType' && e.disposition === 'excluded_type_only')).toBe(true)
+
+    const accounting = full.seedAccounting as {
+      totalSeeds: number
+      analyzedCredible: number
+      analyzedZeroCredible: number
+      excludedByRule: number
+      excludedTypeOnly: number
+      unverifiedCandidate: number
+      partialOrUnavailable: number
+    }
+    expect(
+      accounting.analyzedCredible +
+        accounting.analyzedZeroCredible +
+        accounting.excludedByRule +
+        accounting.excludedTypeOnly +
+        accounting.unverifiedCandidate +
+        accounting.partialOrUnavailable,
+    ).toBe(accounting.totalSeeds)
+
+    const fileSeedId = 'seed:file_module_modified:patmail-extension/src/shared.ts'
+    const wfRows = full.byWorkflow as Array<{ workflowId: string; reasons: Array<{ seedId: string; side: string }> }>
+    const sideOf = (wfId: string) => wfRows.find(w => w.workflowId === wfId)?.reasons.find(r => r.seedId === fileSeedId)?.side
+    expect(sideOf('workflow:wf1')).toBe('base_only')
+    expect(sideOf('workflow:wf2')).toBe('both')
+    expect(sideOf('workflow:wf3')).toBe('head_only')
+
+    // Under maxDepth=1, head is truncated (partial) -> wf1 MUST be insufficient_evidence, never base_only!
+    const partial = compareImpactBetweenSnapshots(base, head, {
+      fileChanges: [{ status: 'modified', rawStatus: 'M', path: 'patmail-extension/src/shared.ts' }],
+      fileAnalysisMode: 'manifest',
+      maxDepth: 1,
+    })
+    expect(verifyImpactReportIntegrity(partial, { baseSnapshot: base, headSnapshot: head }).ok).toBe(true)
+    expect(partial.byWorkflow).toBeDefined()
+    expect(
+      (partial.seedImpacts as Array<{ seedId: string; presence: string }>).find(s => s.seedId === fileSeedId)?.presence,
+    ).toBe('insufficient_evidence')
+  })
 })

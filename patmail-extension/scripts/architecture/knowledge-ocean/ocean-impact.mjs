@@ -33,18 +33,46 @@ function buildSnapshotMeta(snapshot, ref = null, sha = null) {
   }
 }
 
+function isRuleExcludedDisposition(disposition) {
+  return disposition === 'excluded_non_traversable' || disposition === 'excluded_type_only'
+}
+
+function summarizeSeedDisposition(baseScope, headScope) {
+  const scopes = [baseScope, headScope].filter(Boolean)
+  if (scopes.length === 0) return 'unresolved_file_evidence'
+  if (scopes.every(s => s.disposition === 'excluded_type_only')) return 'excluded_type_only'
+  if (scopes.every(s => isRuleExcludedDisposition(s.disposition))) return 'excluded_non_traversable'
+  if (scopes.every(s => s.disposition === 'unverified_candidate')) return 'unverified_candidate'
+  if (scopes.every(s => s.disposition === 'target_missing')) return 'target_missing'
+  return 'analyzed'
+}
+
+function explainExclusion(disposition, edgeKind, exclusionReason) {
+  if (disposition === 'excluded_type_only') {
+    return '纯类型导入（importsType），默认不纳入运行时影响；如需查看可传入 --include-types。'
+  }
+  if (edgeKind) {
+    return `结构/元数据边（${edgeKind}）不进入运行时调用依赖通路。`
+  }
+  return `按规则排除：${String(exclusionReason ?? disposition)}`
+}
+
 function classifyPresence(baseScope, headScope) {
   if (!baseScope && !headScope) {
     return 'insufficient_evidence'
   }
-  const bCov = baseScope?.coverage
-  const hCov = headScope?.coverage
-  const bCred = new Set(baseScope?.allCredibleWorkflowIds ?? [])
-  const hCred = new Set(headScope?.allCredibleWorkflowIds ?? [])
-
-  if ((baseScope && bCov !== 'complete') || (headScope && hCov !== 'complete')) {
+  const scopes = [baseScope, headScope].filter(Boolean)
+  if (scopes.some(s => s.coverage !== 'complete')) {
     return 'insufficient_evidence'
   }
+  if (scopes.every(s => isRuleExcludedDisposition(s.disposition))) {
+    return 'excluded_by_rule'
+  }
+  if (scopes.every(s => s.disposition === 'unverified_candidate')) {
+    return 'unverified_candidate'
+  }
+  const bCred = new Set(baseScope?.allCredibleWorkflowIds ?? [])
+  const hCred = new Set(headScope?.allCredibleWorkflowIds ?? [])
   const inBase = bCred.size > 0
   const inHead = hCred.size > 0
   if (inBase && inHead) return 'in_both'
@@ -165,7 +193,46 @@ export function compareImpactBetweenSnapshots(baseSnapshot, headSnapshot, option
   const headEdgeMap = new Map((headSnapshot?.graph?.edges ?? []).map(e => [e.id, e]))
 
   const seedImpacts = []
+  const excludedChanges = []
   const byWorkflowMap = new Map()
+  const seedAccounting = {
+    totalSeeds: classified.seeds.length,
+    analyzedCredible: 0,
+    analyzedZeroCredible: 0,
+    excludedByRule: 0,
+    excludedTypeOnly: 0,
+    unverifiedCandidate: 0,
+    partialOrUnavailable: 0,
+    bySide: {
+      base: {
+        analyzed: 0,
+        excludedNonTraversable: 0,
+        excludedTypeOnly: 0,
+        unverifiedCandidate: 0,
+        partial: 0,
+        unavailable: 0,
+      },
+      head: {
+        analyzed: 0,
+        excludedNonTraversable: 0,
+        excludedTypeOnly: 0,
+        unverifiedCandidate: 0,
+        partial: 0,
+        unavailable: 0,
+      },
+    },
+  }
+
+  const recordSideAccounting = (sideKey, scope) => {
+    if (!scope) return
+    const bucket = seedAccounting.bySide[sideKey]
+    if (scope.coverage === 'unavailable') bucket.unavailable += 1
+    else if (scope.coverage === 'partial') bucket.partial += 1
+    else if (scope.disposition === 'excluded_type_only') bucket.excludedTypeOnly += 1
+    else if (scope.disposition === 'excluded_non_traversable') bucket.excludedNonTraversable += 1
+    else if (scope.disposition === 'unverified_candidate') bucket.unverifiedCandidate += 1
+    else bucket.analyzed += 1
+  }
 
   const recordWorkflowReason = (workflowId, item) => {
     let entry = byWorkflowMap.get(workflowId)
@@ -209,6 +276,43 @@ export function compareImpactBetweenSnapshots(baseSnapshot, headSnapshot, option
     }
 
     const presence = classifyPresence(baseScope, headScope)
+    const disposition = summarizeSeedDisposition(baseScope, headScope)
+    recordSideAccounting('base', baseScope)
+    recordSideAccounting('head', headScope)
+
+    for (const [sideKey, scope, edgeMap] of [
+      ['base', baseScope, baseEdgeMap],
+      ['head', headScope, headEdgeMap],
+    ]) {
+      if (!scope || !isRuleExcludedDisposition(scope.disposition)) continue
+      const edgeObj = seed.edgeId ? edgeMap.get(seed.edgeId) : null
+      excludedChanges.push({
+        seedId: seed.seedId,
+        kind: seed.kind,
+        side: sideKey,
+        ...(seed.edgeId ? { edgeId: seed.edgeId } : {}),
+        ...(edgeObj?.kind ? { edgeKind: edgeObj.kind } : {}),
+        ...(seed.fromId ? { fromId: seed.fromId } : {}),
+        ...(seed.toId ? { toId: seed.toId } : {}),
+        disposition: scope.disposition,
+        exclusionReason: scope.exclusionReason,
+        explanation: explainExclusion(scope.disposition, edgeObj?.kind, scope.exclusionReason),
+      })
+    }
+
+    const anyIncomplete =
+      (!baseScope && !headScope) ||
+      (baseScope && baseScope.coverage !== 'complete') ||
+      (headScope && headScope.coverage !== 'complete')
+    const anyCredible =
+      (baseScope?.allCredibleWorkflowIds?.length ?? 0) > 0 || (headScope?.allCredibleWorkflowIds?.length ?? 0) > 0
+    if (anyIncomplete) seedAccounting.partialOrUnavailable += 1
+    else if (disposition === 'excluded_type_only') seedAccounting.excludedTypeOnly += 1
+    else if (disposition === 'excluded_non_traversable') seedAccounting.excludedByRule += 1
+    else if (disposition === 'unverified_candidate') seedAccounting.unverifiedCandidate += 1
+    else if (anyCredible) seedAccounting.analyzedCredible += 1
+    else seedAccounting.analyzedZeroCredible += 1
+
     seedImpacts.push({
       seedId: seed.seedId,
       kind: seed.kind,
@@ -220,6 +324,7 @@ export function compareImpactBetweenSnapshots(baseSnapshot, headSnapshot, option
       ...(seed.edgeId ? { edgeId: seed.edgeId } : {}),
       ...(seed.fromId ? { fromId: seed.fromId } : {}),
       ...(seed.toId ? { toId: seed.toId } : {}),
+      disposition,
       presence,
       baseScope,
       headScope,
@@ -229,7 +334,23 @@ export function compareImpactBetweenSnapshots(baseSnapshot, headSnapshot, option
     const headWfs = new Set(headScope?.allCredibleWorkflowIds ?? [])
     const allWfs = [...new Set([...baseWfs, ...headWfs])].sort(compareStable)
     for (const wfId of allWfs) {
-      const wfSide = baseWfs.has(wfId) && headWfs.has(wfId) ? 'both' : baseWfs.has(wfId) ? 'base_only' : 'head_only'
+      let wfSide = 'both'
+      let uncertaintyReason = null
+      if (baseWfs.has(wfId) && headWfs.has(wfId)) {
+        wfSide = 'both'
+      } else if (baseWfs.has(wfId) && !headWfs.has(wfId)) {
+        if (seed.sideScope === 'base' || (headScope && headScope.coverage === 'complete')) {
+          wfSide = 'base_only'
+        } else {
+          wfSide = 'insufficient_evidence'
+          uncertaintyReason = 'head_coverage_incomplete'
+        }
+      } else if (seed.sideScope === 'head' || (baseScope && baseScope.coverage === 'complete')) {
+        wfSide = 'head_only'
+      } else {
+        wfSide = 'insufficient_evidence'
+        uncertaintyReason = 'base_coverage_incomplete'
+      }
       const baseGrade = baseScope?.confirmedWorkflowIds.includes(wfId)
         ? 'confirmed'
         : baseScope?.conditionalOnlyWorkflowIds.includes(wfId)
@@ -249,6 +370,7 @@ export function compareImpactBetweenSnapshots(baseSnapshot, headSnapshot, option
         ...(seed.nodeId ? { nodeId: seed.nodeId } : {}),
         ...(seed.edgeId ? { edgeId: seed.edgeId } : {}),
         side: wfSide,
+        ...(uncertaintyReason ? { knownInBase: baseWfs.has(wfId), knownInHead: headWfs.has(wfId), uncertaintyReason } : {}),
         baseGrade,
         headGrade,
       })
@@ -309,6 +431,8 @@ export function compareImpactBetweenSnapshots(baseSnapshot, headSnapshot, option
       : null,
     seeds: classified.seeds,
     seedImpacts,
+    excludedChanges: excludedChanges.sort((a, b) => compareStable(a.seedId, b.seedId) || compareStable(a.side, b.side)),
+    seedAccounting,
     byWorkflow,
     gaps: [...new Set(gaps)].sort(compareStable),
     disclaimer:
@@ -327,6 +451,7 @@ export function hasPartialOrUnavailableCoverage(report) {
     return report.scope?.coverage !== 'complete'
   }
   for (const si of report.seedImpacts ?? []) {
+    if (!si.baseScope && !si.headScope) return true
     if (si.baseScope && si.baseScope.coverage !== 'complete') return true
     if (si.headScope && si.headScope.coverage !== 'complete') return true
   }
@@ -423,6 +548,16 @@ export function renderImpactMarkdown(report) {
     lines.push(
       `| \`${escapeMarkdownCell(w.workflowId)}\`（${escapeMarkdownCell(w.label)}） | \`${w.priority}\` | ${w.reasons.length} | ${escapeMarkdownCell(w.existingTestPaths.length > 0 ? w.existingTestPaths.join(', ') : w.testStatus)} |`,
     )
+  }
+  if ((report.excludedChanges ?? []).length > 0) {
+    lines.push('', `## 规则排除项（${report.excludedChanges.length} 条，不进入可信回归清单）`, '')
+    lines.push('| 种子 | 侧 | 类型 | 处置 | 说明 |')
+    lines.push('| --- | --- | --- | --- | --- |')
+    for (const ex of report.excludedChanges) {
+      lines.push(
+        `| \`${escapeMarkdownCell(ex.seedId)}\` | \`${ex.side}\` | \`${escapeMarkdownCell(ex.edgeKind ?? ex.kind)}\` | \`${ex.disposition}\` | ${escapeMarkdownCell(ex.explanation)} |`,
+      )
+    }
   }
   if ((report.gaps ?? []).length > 0) {
     lines.push('', '## 覆盖缺口与说明', '')

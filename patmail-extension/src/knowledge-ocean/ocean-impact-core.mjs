@@ -13,7 +13,7 @@
 import { RESOLUTION_RANK, compareStable, weakestResolution } from './ocean-canonical.mjs'
 
 export const IMPACT_SCHEMA_VERSION = 1
-export const IMPACT_ANALYSIS_VERSION = '14.4.0-impact-v1'
+export const IMPACT_ANALYSIS_VERSION = '14.4.1-impact-r1'
 
 export const DEFAULT_IMPACT_BUDGETS = Object.freeze({
   maxDepth: 40,
@@ -365,6 +365,8 @@ function buildScopeReport({
     return {
       side,
       targetId,
+      disposition: 'target_missing',
+      exclusionReason: null,
       targetStatus: 'unknown_target',
       coverage: 'unavailable',
       reasons: ['target_not_found'],
@@ -524,6 +526,8 @@ function buildScopeReport({
   return {
     side,
     targetId,
+    disposition: 'analyzed',
+    exclusionReason: null,
     targetStatus,
     coverage,
     reasons,
@@ -562,44 +566,93 @@ export function analyzeAssetImpact(index, assetId, options = {}) {
 /**
  * Callsite-scoped edge impact: traces strictly upstream of `edge.from` so sibling callers
  * referencing the same `edge.to` target are never falsely implicated.
+ * Cleanly separates rule exclusions (`excluded_non_traversable`, `excluded_type_only`),
+ * unverified candidates (`unverified_candidate`), and missing/invalid edges (`target_missing`)
+ * from coverage/truncation `reasons`.
  */
 export function analyzeEdgeCallsiteImpact(index, edge, options = {}) {
   const includeTypeOnly = options.includeTypeOnly === true
-  if (!edge || !isImpactTraversableEdge(edge, includeTypeOnly) || !isCredibleGrade(edge.resolution)) {
+  const side = options.side ?? 'head'
+  const emptyBase = {
+    side,
+    targetId: String(edge?.to ?? edge?.id ?? ''),
+    directReferrerCount: 0,
+    directWorkflowIds: [],
+    confirmedWorkflowIds: [],
+    conditionalOnlyWorkflowIds: [],
+    allCredibleWorkflowIds: [],
+    indirectOnlyWorkflowIds: [],
+    unverifiedWorkflowIds: [],
+    typeOnlyWorkflowIds: [],
+    visitedNodeCount: 0,
+    inspectedEdgeCount: 0,
+    evidenceCount: 0,
+    witnesses: [],
+    witnessesTruncated: false,
+    omittedWitnessCount: 0,
+  }
+  if (
+    !edge ||
+    typeof edge.from !== 'string' ||
+    typeof edge.to !== 'string' ||
+    !index.nodesById.has(edge.from) ||
+    !index.nodesById.has(edge.to)
+  ) {
     return {
-      side: options.side ?? 'head',
-      targetId: String(edge?.to ?? edge?.id ?? ''),
-      targetStatus: 'candidate_only',
-      coverage: 'complete',
-      reasons: ['edge_non_traversable_or_non_credible'],
-      directReferrerCount: 0,
-      directWorkflowIds: [],
-      confirmedWorkflowIds: [],
-      conditionalOnlyWorkflowIds: [],
-      allCredibleWorkflowIds: [],
-      indirectOnlyWorkflowIds: [],
-      unverifiedWorkflowIds: [],
-      typeOnlyWorkflowIds: [],
-      visitedNodeCount: 0,
-      inspectedEdgeCount: 0,
-      evidenceCount: 0,
-      witnesses: [],
-      witnessesTruncated: false,
-      omittedWitnessCount: 0,
+      ...emptyBase,
+      disposition: 'target_missing',
+      exclusionReason: null,
+      targetStatus: 'unknown_target',
+      coverage: 'unavailable',
+      reasons: ['edge_missing_or_invalid'],
     }
   }
-  return buildScopeReport({
+  if (edge.kind === 'importsType' && !includeTypeOnly) {
+    return {
+      ...emptyBase,
+      disposition: 'excluded_type_only',
+      exclusionReason: 'type_only_import',
+      targetStatus: 'excluded_type_only',
+      coverage: 'complete',
+      reasons: [],
+    }
+  }
+  if (!isImpactTraversableEdge(edge, includeTypeOnly)) {
+    return {
+      ...emptyBase,
+      disposition: 'excluded_non_traversable',
+      exclusionReason: `non_traversable_edge_kind:${String(edge.kind ?? 'unknown')}`,
+      targetStatus: 'excluded_by_rule',
+      coverage: 'complete',
+      reasons: [],
+    }
+  }
+  if (!isCredibleGrade(edge.resolution)) {
+    return {
+      ...emptyBase,
+      disposition: 'unverified_candidate',
+      exclusionReason: `edge_resolution_${String(edge.resolution ?? 'unresolved')}`,
+      targetStatus: 'candidate_only',
+      coverage: 'complete',
+      reasons: [],
+    }
+  }
+  const report = buildScopeReport({
     index,
     targetId: edge.to,
     startNodeId: edge.from,
     seedPrefixEdges: [edge],
-    side: options.side ?? 'head',
+    side,
     includeTypeOnly,
     maxDepth: options.maxDepth,
     maxVisitedNodes: options.maxVisitedNodes,
     maxInspectedEdges: options.maxInspectedEdges,
     maxWitnessesPerWorkflow: options.maxWitnessesPerWorkflow,
   })
+  if (edge.kind === 'importsType' && includeTypeOnly) {
+    return { ...report, typeDependencyAnalyzed: true }
+  }
+  return report
 }
 
 /**
@@ -744,6 +797,33 @@ function verifyScopeReportEntry(scope, index, expectedSide, errors, label) {
       reason: `${label} claims complete coverage despite reasons: ${scope.reasons.join(',')}`,
       safeLocation: label,
     })
+  }
+  if (
+    (scope.coverage === 'partial' || scope.coverage === 'unavailable') &&
+    (!Array.isArray(scope.reasons) || scope.reasons.length === 0)
+  ) {
+    errors.push({
+      code: 'MISSING_COVERAGE_REASON',
+      reason: `${label} claims ${scope.coverage} coverage without reasons`,
+      safeLocation: label,
+    })
+  }
+  const excludedDispositions = new Set(['excluded_non_traversable', 'excluded_type_only', 'unverified_candidate'])
+  if (excludedDispositions.has(scope.disposition)) {
+    if (typeof scope.exclusionReason !== 'string' || !scope.exclusionReason) {
+      errors.push({
+        code: 'MISSING_EXCLUSION_REASON',
+        reason: `${label} has disposition ${scope.disposition} without exclusionReason`,
+        safeLocation: label,
+      })
+    }
+    if (Array.isArray(scope.allCredibleWorkflowIds) && scope.allCredibleWorkflowIds.length > 0) {
+      errors.push({
+        code: 'EXCLUDED_SCOPE_HAS_CREDIBLE_WORKFLOWS',
+        reason: `${label} is excluded (${scope.disposition}) yet lists credible workflows`,
+        safeLocation: label,
+      })
+    }
   }
   const confirmed = new Set(scope.confirmedWorkflowIds ?? [])
   const conditionalOnly = new Set(scope.conditionalOnlyWorkflowIds ?? [])
