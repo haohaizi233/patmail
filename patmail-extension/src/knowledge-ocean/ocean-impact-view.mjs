@@ -697,23 +697,85 @@ export function deriveAssetImpactDetail(domainView, assetId, options = {}) {
   }
 }
 
+export const PRIORITY_LABELS_ZH = Object.freeze({
+  P1_callsite_change: '高 · 调用关系有变',
+  P2_semantic_node: '中 · 语义节点有改动',
+  P3_file_level: '低 · 文件实现有改动',
+  P4_manual_review: '待核实',
+})
+
+export const REASON_KIND_LABELS_ZH = Object.freeze({
+  edge_added: '调用关系新增',
+  edge_removed: '调用关系已删除',
+  edge_updated: '调用关系有变',
+  node_added: '语义节点新增',
+  node_removed: '语义节点已删除',
+  node_updated: '语义节点有改动',
+  file_module_added: '文件实现新增',
+  file_module_modified: '文件实现有改动',
+  file_module_deleted: '文件已删除',
+  file_module_renamed: '文件已重命名',
+})
+
+export const REASON_SIDE_LABELS_ZH = Object.freeze({
+  base_only: '仅旧版',
+  head_only: '仅新版',
+  both: '两版均有',
+  insufficient_evidence: '证据不足/仅部分覆盖',
+})
+
+export function formatPriorityLabelZh(priority) {
+  return PRIORITY_LABELS_ZH[priority] ?? '待核实'
+}
+
+export function formatReasonLabelZh(reason) {
+  if (!reason || typeof reason !== 'object') return '待核实'
+  const base = REASON_KIND_LABELS_ZH[reason.kind] ?? '待核实'
+  const sideLabel = reason.side ? REASON_SIDE_LABELS_ZH[reason.side] ?? '' : ''
+  const grade = reason.headGrade ?? reason.baseGrade ?? null
+  const gradeTag = grade === 'conditional' ? '仅条件分支' : grade === 'candidate' ? '待核实' : ''
+  return [base, sideLabel, gradeTag].filter(Boolean).join(' · ')
+}
+
 export function formatDesensitizedRegressionSummaryText(impactSummary) {
   if (!impactSummary || !Array.isArray(impactSummary.byWorkflow)) {
-    return '暂无版本变更摘要。'
+    return ''
   }
+  const base = impactSummary.baseCommit ? impactSummary.baseCommit.slice(0, 12) : '无基线'
+  const head = impactSummary.headCommit ? impactSummary.headCommit.slice(0, 12) : '未知'
   const lines = [
     'PatMail 知识海洋 · 回归建议摘要（脱敏纯文本）',
-    `基线: ${impactSummary.baseCommit ?? 'none'} · 当前: ${impactSummary.headCommit ?? 'none'}`,
-    `模式: ${impactSummary.fileAnalysisMode ?? 'graph_only'} · 改动文件: ${impactSummary.totalChangedFiles ?? 0}`,
-    `摘要: ${String(impactSummary.reportDigest ?? '').slice(0, 16)}`,
-    '',
+    `对比范围: ${base} → ${head}`,
+    `分析模式: ${impactSummary.fileAnalysisMode ?? 'graph_only'} · 改动文件: ${impactSummary.totalChangedFiles ?? 0}`,
+    `覆盖状态: ${impactSummary.coverageStatus === 'partial' ? '覆盖有限，仍需人工核对' : '当前范围内完整'}`,
+    `报告摘要: ${String(impactSummary.reportDigest ?? '').slice(0, 16)}`,
   ]
-  for (const row of impactSummary.byWorkflow) {
-    lines.push(
-      `- [${row.priority}] ${row.label} (${row.workflowId}) · 原因 ${row.reasonCount} 条 · 用例: ${row.testStatus}`,
-    )
-    for (const r of (row.reasons ?? []).slice(0, 5)) {
-      lines.push(`  · ${r.kind}: ${r.filePath ?? r.edgeId ?? r.nodeId ?? r.seedId}`)
+  if (impactSummary.fileAnalysisNotice) {
+    lines.push(`范围说明: ${impactSummary.fileAnalysisNotice}`)
+  }
+  if (Array.isArray(impactSummary.gaps) && impactSummary.gaps.length > 0) {
+    lines.push('覆盖缺口:')
+    for (const g of impactSummary.gaps.slice(0, 10)) {
+      lines.push(`  - ${g}`)
+    }
+  }
+  lines.push('')
+  if (impactSummary.byWorkflow.length === 0) {
+    lines.push('当前范围未发现可证实的工作流。这不代表无需回归，请结合覆盖缺口人工核对。')
+  } else {
+    for (const row of impactSummary.byWorkflow) {
+      const shown = (row.reasons ?? []).length
+      const total = row.reasonCount ?? shown
+      const truncSuffix =
+        total > shown
+          ? `（已显示 ${shown} / ${total} 条原因，其余 ${total - shown} 条请运行 ocean:impact 查看完整报告）`
+          : `（共 ${total} 条原因）`
+      lines.push(
+        `- [${formatPriorityLabelZh(row.priority)}] ${row.label} ${truncSuffix} · 用例: ${row.testStatus}`,
+      )
+      for (const r of row.reasons ?? []) {
+        lines.push(`  · ${formatReasonLabelZh(r)}: ${r.filePath ?? r.edgeId ?? r.nodeId ?? r.seedId}`)
+      }
     }
   }
   if (impactSummary.disclaimer) {

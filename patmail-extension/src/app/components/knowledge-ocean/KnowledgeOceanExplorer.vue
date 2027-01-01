@@ -21,6 +21,8 @@ import { createOceanImpactSummaryLoader } from '../../../knowledge-ocean/ocean-i
 import {
   deriveAssetImpactDetail,
   formatDesensitizedRegressionSummaryText,
+  formatPriorityLabelZh,
+  formatReasonLabelZh,
   searchOceanAssetsRanked,
   type OceanImpactSummaryPayload,
 } from '../../../knowledge-ocean/ocean-impact-view.mjs'
@@ -98,8 +100,9 @@ const impactDrawerTab = ref<'scope' | 'evidence' | 'reuse'>('scope')
 const previousAssetId = ref<string | null>(null)
 const expandedRegressionWfId = ref('')
 const impactSummary = shallowRef<OceanImpactSummaryPayload | null>(null)
-const impactSummaryStatus = ref<'idle' | 'loading' | 'ok' | 'not_provided' | 'invalid'>('idle')
+const impactSummaryStatus = ref<'idle' | 'loading' | 'ok' | 'not_provided' | 'mismatch' | 'invalid'>('idle')
 const impactSummaryError = ref('')
+const impactSummaryErrorCode = ref('')
 const summaryLoader = createOceanImpactSummaryLoader()
 let summaryAbort: AbortController | null = null
 let activeSummarySeq = 0
@@ -902,6 +905,7 @@ function syncDiagnostics(): void {
     activeNodeIds: uiState.value?.highlight.activeNodeIds ?? [],
     pairedWorkflowId: uiState.value?.highlight.pairedWorkflowId ?? null,
     impactSummaryStatus: impactSummaryStatus.value,
+    impactSummaryErrorCode: impactSummaryErrorCode.value,
     impactDrawerTab: impactDrawerTab.value,
     assetResultCount: sharedAssetRows.value.length,
   }
@@ -987,11 +991,23 @@ function applyLoadedBundle(bundle: OceanLayoutBundle): void {
   syncDiagnostics()
 }
 
+function clearImpactSummaryState(
+  nextStatus: 'idle' | 'loading' | 'ok' | 'not_provided' | 'mismatch' | 'invalid' = 'idle',
+  errorMsg = '',
+  errorCode = '',
+): void {
+  impactSummary.value = null
+  impactSummaryStatus.value = nextStatus
+  impactSummaryError.value = errorMsg
+  impactSummaryErrorCode.value = errorCode
+  expandedRegressionWfId.value = ''
+  copyFeedback.value = ''
+  assetChangedOnly.value = false
+}
+
 async function loadChangeSummaryForCurrentView(): Promise<void> {
   if (!changeSummaryEnabled.value || !lastLoadedPointer || !domainView.value) {
-    impactSummary.value = null
-    impactSummaryStatus.value = 'not_provided'
-    impactSummaryError.value = ''
+    clearImpactSummaryState('not_provided')
     syncDiagnostics()
     return
   }
@@ -999,29 +1015,39 @@ async function loadChangeSummaryForCurrentView(): Promise<void> {
   const ac = new AbortController()
   summaryAbort = ac
   const seq = ++activeSummarySeq
-  impactSummaryStatus.value = 'loading'
-  impactSummaryError.value = ''
-  impactSummary.value = null
+  const expectedLoadSeq = activeLoadSeq
+  const expectedView = viewMode.value
+  const expectedContentId = lastLoadedPointer.contentId
+  const expectedHeadCommit = domainView.value.projection.sourceCommit ?? ''
+  clearImpactSummaryState('loading')
+  syncDiagnostics()
   const res = await summaryLoader.loadImpactSummary(
-    viewMode.value,
+    expectedView,
     lastLoadedPointer,
     domainView.value.projection.sourceDigest ?? '',
-    { signal: ac.signal },
+    { signal: ac.signal, expectedHeadCommit },
   )
-  if (isDisposed || seq !== activeSummarySeq) return
+  if (
+    isDisposed ||
+    seq !== activeSummarySeq ||
+    expectedLoadSeq !== activeLoadSeq ||
+    viewMode.value !== expectedView ||
+    lastLoadedPointer?.contentId !== expectedContentId
+  ) {
+    return
+  }
   if (res.status === 'aborted') return
   if (res.status === 'ok' && res.summary) {
     impactSummary.value = res.summary
     impactSummaryStatus.value = 'ok'
     impactSummaryError.value = ''
+    impactSummaryErrorCode.value = ''
   } else if (res.status === 'not_provided') {
-    impactSummary.value = null
-    impactSummaryStatus.value = 'not_provided'
-    impactSummaryError.value = ''
+    clearImpactSummaryState('not_provided')
+  } else if (res.status === 'mismatch') {
+    clearImpactSummaryState('mismatch', res.errorMessage ?? '报告与当前图谱不匹配', res.errorCode ?? 'SUMMARY_HEAD_COMMIT_MISMATCH')
   } else {
-    impactSummary.value = null
-    impactSummaryStatus.value = 'invalid'
-    impactSummaryError.value = res.errorMessage ?? '变更摘要校验失败'
+    clearImpactSummaryState('invalid', res.errorMessage ?? '报告校验未通过', res.errorCode ?? 'SUMMARY_INVALID')
   }
   syncDiagnostics()
 }
@@ -1047,8 +1073,14 @@ function onReturnPreviousAsset(): void {
   if (prev) controller?.pinNode(prev)
 }
 
+function isReasonNodeVisible(nodeId: string | undefined): boolean {
+  return Boolean(nodeId && domainView.value?.nodeById.has(nodeId))
+}
+
 function onCopyRegressionSummary(): void {
+  if (impactSummaryStatus.value !== 'ok' || !impactSummary.value) return
   const text = formatDesensitizedRegressionSummaryText(impactSummary.value)
+  if (!text) return
   copySafeLocator(text)
 }
 
@@ -1058,9 +1090,7 @@ async function loadOceanView(targetView: OceanViewMode, forceReload = false): Pr
   summaryAbort?.abort()
   summaryLoader.invalidate()
   activeSummarySeq += 1
-  impactSummary.value = null
-  impactSummaryStatus.value = 'idle'
-  impactSummaryError.value = ''
+  clearImpactSummaryState('idle')
   const seq = ++activeLoadSeq
   viewMode.value = targetView
   loading.value = true
@@ -1841,16 +1871,25 @@ onBeforeUnmount(() => {
         <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
           <div class="ko-section-label" style="margin:0;">本次变更回归建议</div>
           <button
-            v-if="impactSummary"
+            v-if="impactSummaryStatus === 'ok' && impactSummary"
             type="button"
             class="ko-btn ko-btn-sm"
             data-testid="ko-copy-regression-summary"
             @click="onCopyRegressionSummary"
           >复制脱敏建议</button>
         </div>
-        <div v-if="impactSummaryStatus === 'loading'" class="ko-notice-banner">正在校验并加载变更摘要…</div>
-        <div v-else-if="impactSummaryStatus === 'invalid'" class="ko-error-banner" role="alert">
-          变更摘要校验失败：{{ impactSummaryError }}
+        <div v-if="impactSummaryStatus === 'loading'" class="ko-notice-banner" data-testid="ko-changes-loading" role="status">
+          正在核验来源…
+        </div>
+        <div v-else-if="impactSummaryStatus === 'mismatch'" class="ko-error-banner" data-testid="ko-changes-mismatch" role="alert">
+          <div><strong>报告与当前图谱不匹配</strong></div>
+          <div>{{ impactSummaryError }}</div>
+          <div style="font-size:10px;color:#cbd5e1;margin-top:4px;">已拦截展示与复制；静态反查与二维/三维视图仍可正常使用。</div>
+        </div>
+        <div v-else-if="impactSummaryStatus === 'invalid'" class="ko-error-banner" data-testid="ko-changes-invalid" role="alert">
+          <div><strong>报告校验未通过</strong></div>
+          <div>{{ impactSummaryError }}</div>
+          <div style="font-size:10px;color:#cbd5e1;margin-top:4px;">已拦截展示与复制；静态反查与二维/三维视图仍可正常使用。</div>
         </div>
         <div v-else-if="impactSummaryStatus !== 'ok' || !impactSummary" class="ko-notice-banner" data-testid="ko-changes-not-provided">
           未提供对照快照，当前仍可进行静态反查与复用检索。
@@ -1860,6 +1899,19 @@ onBeforeUnmount(() => {
             基线 {{ (impactSummary.baseCommit ?? 'none').slice(0, 8) }} → {{ (impactSummary.headCommit ?? 'none').slice(0, 8) }}
             · {{ impactSummary.totalChangedFiles }} 文件
           </div>
+          <div
+            v-if="impactSummary.coverageStatus === 'partial' || impactSummary.gaps.length > 0"
+            class="ko-cap-banner"
+            data-testid="ko-changes-partial-banner"
+            role="status"
+          >
+            <div><strong>覆盖有限，仍需人工核对</strong></div>
+            <div v-for="(gap, gIdx) in impactSummary.gaps.slice(0, 6)" :key="gIdx" style="font-size:10px;margin-top:2px;">• {{ gap }}</div>
+          </div>
+          <div v-if="impactSummary.byWorkflow.length === 0" class="ko-notice-banner" data-testid="ko-changes-empty">
+            <div><strong>当前范围未发现可证实的工作流</strong></div>
+            <div style="font-size:10px;margin-top:4px;">空静态结果不代表无需回归，请结合比较范围与覆盖说明人工核对。</div>
+          </div>
           <div v-for="row in impactSummary.byWorkflow" :key="row.workflowId" class="ko-card" style="padding:6px;">
             <button
               type="button"
@@ -1868,22 +1920,45 @@ onBeforeUnmount(() => {
               @click="expandedRegressionWfId = expandedRegressionWfId === row.workflowId ? '' : row.workflowId"
             >
               <span>{{ row.label }}</span>
-              <span class="ko-badge-cond">{{ row.priority }} · {{ row.reasonCount }}</span>
+              <span class="ko-badge-cond">
+                {{ formatPriorityLabelZh(row.priority) }} ·
+                {{ row.reasonCount > row.reasons.length ? `已显示 ${row.reasons.length} / ${row.reasonCount} 条` : `${row.reasonCount} 条原因` }}
+              </span>
             </button>
             <div v-if="expandedRegressionWfId === row.workflowId" style="margin-top:4px;font-size:10px;">
               <div>测试状态：{{ row.testStatus }}</div>
-              <div v-for="r in row.reasons" :key="r.seedId" class="ko-mono" style="margin-top:2px;">
-                {{ r.kind }} ·
-                <button
-                  v-if="r.nodeId"
-                  type="button"
-                  class="ko-inline-node"
-                  @click="controller?.pinNode(r.nodeId)"
-                >{{ r.nodeId }}</button>
-                <span v-else>{{ r.filePath ?? r.edgeId ?? r.seedId }}</span>
+              <div
+                v-if="row.reasonCount > row.reasons.length"
+                class="ko-cap-banner"
+                data-testid="ko-reason-truncated-notice"
+                style="margin:4px 0;font-size:10px;"
+              >
+                已显示 {{ row.reasons.length }} / {{ row.reasonCount }} 条原因，其余 {{ row.reasonCount - row.reasons.length }} 条请运行 ocean:impact 查看完整报告。
               </div>
+              <div v-for="r in row.reasons" :key="r.seedId" style="margin-top:3px;">
+                <div>{{ formatReasonLabelZh(r) }}</div>
+                <div class="ko-mono" style="color:#93b4ec;">
+                  <span v-if="r.kind === 'edge_removed' || r.side === 'base_only'" data-testid="ko-reason-base-only">
+                    旧版已删除调用点（仅旧版存在）· {{ r.edgeId ?? r.nodeId ?? r.seedId }}
+                  </span>
+                  <button
+                    v-else-if="isReasonNodeVisible(r.nodeId)"
+                    type="button"
+                    class="ko-inline-node"
+                    @click="controller?.pinNode(r.nodeId!)"
+                  >{{ r.nodeId }}</button>
+                  <span v-else data-testid="ko-reason-node-missing">
+                    {{ r.filePath ?? r.edgeId ?? r.nodeId ?? r.seedId }}（不在当前视图可见节点内）
+                  </span>
+                </div>
+              </div>
+              <details style="margin-top:4px;color:#94a3b8;">
+                <summary>技术明细</summary>
+                <div class="ko-mono">优先级代码：{{ row.priority }} · {{ row.workflowId }}</div>
+              </details>
             </div>
           </div>
+          <div v-if="copyFeedback" style="color:#86efac;font-size:10px;">{{ copyFeedback }}</div>
         </div>
       </div>
 

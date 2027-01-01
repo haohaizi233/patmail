@@ -16,6 +16,8 @@ import { createOceanImpactSummaryLoader } from '../../../src/knowledge-ocean/oce
 import {
   deriveAssetImpactDetail,
   formatDesensitizedRegressionSummaryText,
+  formatPriorityLabelZh,
+  formatReasonLabelZh,
   searchOceanAssetsRanked,
   validateImpactSummaryPayload,
   verifyImpactSummaryDigestAsync,
@@ -475,5 +477,57 @@ describe('Phase 14.4-B impact view, search ranking, pair isolation & summary loa
     )
     expect(rejectRes.status).toBe('invalid')
     expect(rejectRes.errorCode).toBe('SUMMARY_SIZE_EXCEEDED')
+  })
+
+  it('R4: formats Chinese priority/reason labels, 13+ reason truncation notice, and empty-result warning', async () => {
+    expect(formatPriorityLabelZh('P1_callsite_change')).toBe('高 · 调用关系有变')
+    expect(formatPriorityLabelZh('P3_file_level')).toBe('低 · 文件实现有改动')
+    expect(
+      formatReasonLabelZh({
+        seedId: 's1',
+        kind: 'edge_removed',
+        granularity: 'semantic_edge',
+        side: 'base_only',
+        baseGrade: 'conditional',
+        headGrade: null,
+      }),
+    ).toContain('仅条件分支')
+
+    const reasons = Array.from({ length: 12 }, (_, i) => ({
+      seedId: `seed:file_module_modified:patmail-extension/src/f${i}.ts`,
+      kind: 'file_module_modified',
+      granularity: 'file_module',
+      side: 'both',
+      filePath: `patmail-extension/src/f${i}.ts`,
+      baseGrade: 'confirmed',
+      headGrade: 'confirmed',
+    }))
+    const truncSummary = await makeSignedSummary({
+      coverageStatus: 'partial',
+      gaps: ['存在动态导入缺口'],
+      byWorkflow: [
+        {
+          workflowId: 'workflow:alpha',
+          label: 'Alpha流程',
+          priority: 'P3_file_level',
+          reasonCount: 15,
+          totalReasonCount: 15,
+          truncatedReasonCount: 3,
+          reasons,
+          testStatus: '待补用例',
+        },
+      ],
+    })
+    const text = formatDesensitizedRegressionSummaryText(truncSummary)
+    expect(text).toContain('低 · 文件实现有改动')
+    expect(text).toContain('已显示 12 / 15 条原因')
+    expect(text).toContain('覆盖有限，仍需人工核对')
+    expect(text).toContain('存在动态导入缺口')
+
+    const emptySummary = await makeSignedSummary({ byWorkflow: [] })
+    const emptyText = formatDesensitizedRegressionSummaryText(emptySummary)
+    expect(emptyText).toContain('当前范围未发现可证实的工作流')
+    expect(emptyText).toContain('不代表无需回归')
+    expect(formatDesensitizedRegressionSummaryText(null)).toBe('')
   })
 })

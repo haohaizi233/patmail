@@ -205,6 +205,13 @@ export declare function deriveAssetImpactDetail(
   },
 ): AssetImpactDetail | null
 
+export declare const PRIORITY_LABELS_ZH: Readonly<Record<string, string>>
+export declare const REASON_KIND_LABELS_ZH: Readonly<Record<string, string>>
+export declare const REASON_SIDE_LABELS_ZH: Readonly<Record<string, string>>
+
+export declare function formatPriorityLabelZh(priority: string): string
+export declare function formatReasonLabelZh(reason: ImpactSummaryReason): string
+
 export declare function formatDesensitizedRegressionSummaryText(
   impactSummary: OceanImpactSummaryPayload | null | undefined,
 ): string
