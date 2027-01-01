@@ -11,15 +11,16 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   locate: [payload: { stepId: string; parameterKey?: string }]
-  submit: [payload: { humanConfirmed: boolean }]
+  submit: [payload: { humanConfirmed: boolean; lastLocatedStepId?: string | null }]
 }>()
 
 const humanConfirmed = ref(false)
+const lastLocatedStepId = ref<string | null>(null)
 const expandedStepIds = ref<Record<string, boolean>>({})
 
-// Reset explicit human confirmation whenever proposal scope, revision, or blocking state changes
+// Reset explicit human confirmation whenever proposal identity, scope, revision, catalog, or blocking/review counts change
 watch(
-  () => `${props.review.proposal.scopeToken}:${props.review.proposal.sourceRevision}:${props.review.blockingCount}:${props.review.reviewCount}`,
+  () => `${props.review.proposal.proposalId}:${props.review.proposal.scopeToken}:${props.review.proposal.sourceRevision}:${props.review.proposal.catalogSignature}:${props.review.blockingCount}:${props.review.reviewCount}`,
   () => {
     humanConfirmed.value = false
   },
@@ -34,12 +35,18 @@ function toggleStepDetail(stepId: string): void {
 
 function onLocateItem(item: HandoffReviewItem): void {
   if (!item.stepId) return
+  lastLocatedStepId.value = item.stepId
   emit('locate', { stepId: item.stepId, parameterKey: item.parameterKey })
+}
+
+function onLocateStep(stepId: string): void {
+  lastLocatedStepId.value = stepId
+  emit('locate', { stepId })
 }
 
 function onSubmit(): void {
   if (!props.review.canOpenTempEditor || !humanConfirmed.value || props.busy) return
-  emit('submit', { humanConfirmed: true })
+  emit('submit', { humanConfirmed: true, lastLocatedStepId: lastLocatedStepId.value })
 }
 </script>
 
@@ -86,11 +93,9 @@ function onSubmit(): void {
     </div>
 
     <div class="ko-handoff-counts" data-testid="ko-handoff-counts">
-      <span>步骤：<strong>{{ review.stepCount }}</strong></span>
-      <span>步骤连线：<strong>{{ review.stepLinkCount }}</strong></span>
-      <span>输入符号：<strong>{{ review.inputCount }}</strong></span>
-      <span>阻断：<strong>{{ review.blockingCount }}</strong></span>
-      <span>待核对：<strong>{{ review.reviewCount }}</strong></span>
+      <span><strong>{{ review.stepCount }} 个步骤 · {{ review.stepLinkCount }} 条连接 · {{ review.inputCount }} 个输入</strong></span>
+      <span>待核对 <strong>{{ review.reviewCount }}</strong> 项</span>
+      <span>阻断 <strong>{{ review.blockingCount }}</strong> 项</span>
     </div>
 
     <div class="ko-cap-banner" data-testid="ko-handoff-artifact-notice" style="font-size:11px;line-height:1.45;">
@@ -165,12 +170,15 @@ function onSubmit(): void {
           <div style="font-size:11px;color:#cbd5e1;">
             上游连线 {{ s.stepLinkCount }} · 输入引用 {{ s.inputRefCount }} · 常量 {{ s.constCount }}
           </div>
+          <ul v-if="s.bindingLines?.length" style="margin:2px 0 2px 14px;padding:0;font-size:10px;color:#e2e8f0;line-height:1.45;">
+            <li v-for="line in s.bindingLines" :key="line.parameterKey">{{ line.sentenceZh }}</li>
+          </ul>
           <div style="font-size:10px;color:#94a3b8;">{{ s.note }}</div>
           <div style="display:flex;gap:6px;margin-top:2px;">
             <button
               type="button"
               class="ko-btn ko-btn-sm"
-              @click="emit('locate', { stepId: s.stepId })"
+              @click="onLocateStep(s.stepId)"
             >定位步骤</button>
             <button
               type="button"

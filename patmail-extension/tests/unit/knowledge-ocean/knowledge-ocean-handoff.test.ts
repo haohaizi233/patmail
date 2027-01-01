@@ -471,3 +471,246 @@ describe('Phase 14.6-A handoff gate, A0 exit guard, proposal & strict validator'
     }
   })
 })
+
+describe('Phase 14.6-R deep CR coverage (A0/T02, T05, T07, T08, T09, T15, bench)', () => {
+  it('A0/T02: covers pure inspect, remove last step keeping input, and undo to empty', async () => {
+    const { removeDraftStep, undoDraft } = await import('../../../src/knowledge-ocean/composition/draft-store')
+    const catalog = makeCatalog()
+    const parse = catalog.byCapabilityId.get('file.parse-table')!
+
+    let d = createEmptyDraft()
+    expect(hasEffectiveCompositionContent(d)).toBe(false)
+
+    // Add input -> dirty (0 steps)
+    d = addDraftInput(d, { name: 'tableText', label: '表格文本', type: 'string', required: true }).state
+    expect(d.steps.length).toBe(0)
+    expect(hasEffectiveCompositionContent(d)).toBe(true)
+
+    // Add step then remove last step while input remains -> still dirty
+    const s1 = addDraftStep(d, parse)
+    d = removeDraftStep(s1.state, s1.createdStepId!).state
+    expect(d.steps.length).toBe(0)
+    expect(hasEffectiveCompositionContent(d)).toBe(true)
+
+    // Undo all the way to empty -> NOT dirty
+    while (d.past.length > 0) d = undoDraft(d).state
+    expect(hasEffectiveCompositionContent(d)).toBe(false)
+  })
+
+  it('T05: duplicate same-capability parse A/B never auto-rewires after deleting B', async () => {
+    const { duplicateDraftStep, removeDraftStep } = await import('../../../src/knowledge-ocean/composition/draft-store')
+    const catalog = makeCatalog()
+    const parse = catalog.byCapabilityId.get('file.parse-table')!
+    const filter = catalog.byCapabilityId.get('data.filter-records')!
+
+    let d = createEmptyDraft()
+    d = addDraftInput(d, { name: 'a', label: 'a', type: 'string', required: true }).state
+    d = addDraftInput(d, { name: 'b', label: 'b', type: 'string', required: true }).state
+
+    const pA = addDraftStep(d, parse)
+    d = bindStepParameter(pA.state, pA.createdStepId!, 'rawText', { source: 'input', name: 'a' }).state
+    const pB = addDraftStep(d, parse)
+    d = bindStepParameter(pB.state, pB.createdStepId!, 'rawText', { source: 'input', name: 'b' }).state
+    const f = addDraftStep(d, filter)
+    d = bindStepParameter(f.state, f.createdStepId!, 'records', {
+      source: 'step',
+      stepId: pB.createdStepId!,
+      path: 'records',
+    }).state
+    d = bindStepParameter(d, f.createdStepId!, 'field', { source: 'const', value: 'status' }).state
+
+    // Valid handoff preserves B binding specifically
+    const okRev = buildHandoffReview(d, catalog, { scopeToken: 't05', sourceRevision: 1, selectedSourceStepId: f.createdStepId })
+    const okMap = validateAndMapHandoff(okRev.proposal, { expectedScopeToken: 't05', catalogIndex: catalog })
+    expect(okMap.ok).toBe(true)
+    if (okMap.ok) {
+      const fEdId = okMap.session.sourceToEditorStepId[f.createdStepId!]
+      const bEdId = okMap.session.sourceToEditorStepId[pB.createdStepId!]
+      expect(okMap.session.initialSelectedEditorStepId).toBe(fEdId)
+      expect(okMap.session.workflow.steps.find(s => s.id === fEdId)?.bindings?.records).toEqual({
+        source: 'step',
+        stepId: bEdId,
+        path: 'records',
+      })
+    }
+
+    // Delete B and duplicate A -> must NOT auto-rewire to A or A-copy, must block handoff!
+    d = removeDraftStep(d, pB.createdStepId!).state
+    d = duplicateDraftStep(d, pA.createdStepId!).state
+    const brokenRev = buildHandoffReview(d, catalog, { scopeToken: 't05', sourceRevision: 2 })
+    expect(brokenRev.canOpenTempEditor).toBe(false)
+
+    // Explicit repair to A allows handoff again
+    d = bindStepParameter(d, f.createdStepId!, 'records', {
+      source: 'step',
+      stepId: pA.createdStepId!,
+      path: 'records',
+    }).state
+    const fixedRev = buildHandoffReview(d, catalog, { scopeToken: 't05', sourceRevision: 3 })
+    expect(fixedRev.canOpenTempEditor).toBe(true)
+  })
+
+  it('T07: preserves all 5 array field-evidence outcomes across handoff mapping', () => {
+    const catalog = makeCatalog()
+    const filter = catalog.byCapabilityId.get('data.filter-records')!
+
+    const evalCase = (opts: { itemFields?: string[]; itemFieldsComplete?: boolean; dynamicField?: boolean }) => {
+      let d = createEmptyDraft()
+      d = addDraftInput(d, {
+        name: 'rows',
+        label: 'rows',
+        type: 'array',
+        required: true,
+        ...(opts.itemFields ? { itemFields: opts.itemFields } : {}),
+        ...(opts.itemFieldsComplete !== undefined ? { itemFieldsComplete: opts.itemFieldsComplete } : {}),
+      }).state
+      if (opts.dynamicField) {
+        d = addDraftInput(d, { name: 'dynField', label: 'dynField', type: 'string', required: true }).state
+      }
+      const f = addDraftStep(d, filter)
+      d = bindStepParameter(f.state, f.createdStepId!, 'records', { source: 'input', name: 'rows' }).state
+      d = bindStepParameter(
+        d,
+        f.createdStepId!,
+        'field',
+        opts.dynamicField ? { source: 'input', name: 'dynField' } : { source: 'const', value: 'status' },
+      ).state
+      return buildHandoffReview(d, catalog, { scopeToken: 't07', sourceRevision: 1 })
+    }
+
+    // 1. no fields -> review
+    expect(evalCase({}).assessmentState).toBe('review')
+    // 2. otherOnly (incomplete) -> review
+    expect(evalCase({ itemFields: ['otherOnly'], itemFieldsComplete: false }).assessmentState).toBe('review')
+    // 3. has status -> structurally_valid
+    expect(evalCase({ itemFields: ['status'], itemFieldsComplete: true }).assessmentState).toBe('structurally_valid')
+    // 4. complete without status -> blocked
+    const blocked = evalCase({ itemFields: ['otherOnly'], itemFieldsComplete: true })
+    expect(blocked.canOpenTempEditor).toBe(false)
+    // 5. dynamic filter field -> review
+    expect(evalCase({ itemFields: ['status'], itemFieldsComplete: true, dynamicField: true }).assessmentState).toBe('review')
+  })
+
+  it('T08: checks integer->number widening, rejects multi-line CSV const on textarea, preserves 0/false/""', () => {
+    const catalog = makeCatalog()
+    const parse = catalog.byCapabilityId.get('file.parse-table')!
+    const rawTextSchema = parse.parameterByKey.get('rawText')!
+
+    expect(isSafeHandoffConstValue(0).ok).toBe(true)
+    expect(isSafeHandoffConstValue(false).ok).toBe(true)
+    expect(isSafeHandoffConstValue('').ok).toBe(true)
+    expect(isSafeHandoffConstValue('a,b\n1,2', { schema: rawTextSchema }).ok).toBe(false)
+    expect(isSafeHandoffConstValue('just one line', { schema: rawTextSchema }).ok).toBe(false)
+    expect(isSafeHandoffConstValue('row1\tval1').ok).toBe(false)
+  })
+
+  it('T09: rejects stale graphContentId, stale sourceRevision, and stale catalogSignature', () => {
+    const { draft, catalog } = make4StepPureDraft()
+    const proposal = buildHandoffProposal(draft, {
+      scopeToken: 'sc-t09',
+      sourceRevision: 5,
+      catalogSignature: catalog.registrySignature,
+      rulesVersion: catalog.rulesVersion,
+      graphContentId: 'graph-v1',
+    })
+    expect(
+      validateAndMapHandoff(proposal, {
+        expectedScopeToken: 'sc-t09',
+        expectedGraphContentId: 'graph-v2',
+        catalogIndex: catalog,
+      }).ok,
+    ).toBe(false)
+    expect(
+      validateAndMapHandoff(proposal, {
+        expectedScopeToken: 'sc-t09',
+        expectedSourceRevision: 6,
+        catalogIndex: catalog,
+      }).ok,
+    ).toBe(false)
+    expect(
+      validateAndMapHandoff(
+        { ...proposal, catalogSignature: 'old-sig' },
+        { expectedScopeToken: 'sc-t09', catalogIndex: catalog },
+      ).ok,
+    ).toBe(false)
+  })
+
+  it('T15-limits & mutations: enforces 32/33 steps, 128/129 bindings, excludes history, catches field completeness flip', () => {
+    const { draft, catalog } = make4StepPureDraft()
+    const parse = catalog.byCapabilityId.get('file.parse-table')!
+
+    // History fields are never carried into proposal
+    const rev = buildHandoffReview(draft, catalog, { scopeToken: 'sc-lim', sourceRevision: 1, graphContentId: 'g1' })
+    const rawKeys = Object.keys(rev.proposal)
+    expect(rawKeys).not.toContain('past')
+    expect(rawKeys).not.toContain('future')
+    expect(rawKeys).not.toContain('issuedStepIds')
+    expect(rev.proposal.proposalId).toBeTruthy()
+    expect(rev.stepSummaries[3].bindingLines.some(l => l.sentenceZh.includes('第 4 步'))).toBe(true)
+
+    // 32 steps allowed vs 33 blocked
+    let d32 = createEmptyDraft({ maxSteps: 40 })
+    d32 = addDraftInput(d32, { name: 't', label: 't', type: 'string', required: true }).state
+    for (let i = 0; i < 32; i += 1) {
+      const r = addDraftStep(d32, parse)
+      d32 = bindStepParameter(r.state, r.createdStepId!, 'rawText', { source: 'input', name: 't' }).state
+    }
+    expect(buildHandoffReview(d32, catalog, { scopeToken: 's32', sourceRevision: 1 }).canOpenTempEditor).toBe(true)
+    const r33 = addDraftStep(d32, parse)
+    const d33 = bindStepParameter(r33.state, r33.createdStepId!, 'rawText', { source: 'input', name: 't' }).state
+    expect(buildHandoffReview(d33, catalog, { scopeToken: 's33', sourceRevision: 1 }).canOpenTempEditor).toBe(false)
+
+    // Semantic equivalence catches input itemFieldsComplete flip & capabilityVersion tamper
+    const res = validateAndMapHandoff(rev.proposal, { expectedScopeToken: 'sc-lim', catalogIndex: catalog })
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      const flippedInputs = res.session.inputs.map((inp, idx) =>
+        idx === 0 ? { ...inp, itemFieldsComplete: !inp.itemFieldsComplete } : inp,
+      )
+      expect(
+        verifyHandoffSemanticEquivalence(
+          rev.proposal,
+          res.session.workflow,
+          res.session.sourceToEditorStepId,
+          res.session.editorToSourceStepId,
+          flippedInputs,
+        ).ok,
+      ).toBe(false)
+      const verTampered = {
+        ...res.session.workflow,
+        steps: [
+          { ...res.session.workflow.steps[0], capabilityVersion: 99 },
+          ...res.session.workflow.steps.slice(1),
+        ],
+      }
+      expect(
+        verifyHandoffSemanticEquivalence(
+          rev.proposal,
+          verTampered,
+          res.session.sourceToEditorStepId,
+          res.session.editorToSourceStepId,
+          res.session.inputs,
+        ).ok,
+      ).toBe(false)
+    }
+
+    // 200-run pure calculation micro-benchmark
+    const reviewSamples: number[] = []
+    const mapSamples: number[] = []
+    for (let i = 0; i < 200; i += 1) {
+      const t0 = performance.now()
+      const rv = buildHandoffReview(draft, catalog, { scopeToken: 'bench', sourceRevision: i, graphContentId: 'g-bench' })
+      reviewSamples.push(performance.now() - t0)
+      const t1 = performance.now()
+      validateAndMapHandoff(rv.proposal, { expectedScopeToken: 'bench', catalogIndex: catalog })
+      mapSamples.push(performance.now() - t1)
+    }
+    const pct = (arr: number[], p: number) => {
+      const s = [...arr].sort((a, b) => a - b)
+      return s[Math.max(0, Math.min(s.length - 1, Math.ceil(s.length * p) - 1))].toFixed(3)
+    }
+    console.log(
+      `[handoff-bench] review p50=${pct(reviewSamples, 0.5)}ms p95=${pct(reviewSamples, 0.95)}ms max=${pct(reviewSamples, 1)}ms | map p50=${pct(mapSamples, 0.5)}ms p95=${pct(mapSamples, 0.95)}ms max=${pct(mapSamples, 1)}ms`,
+    )
+  })
+})

@@ -100,7 +100,16 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   back: []
-  'request-handoff': [payload: { proposal: HandoffProposal; humanConfirmed: boolean; scopeToken: string }]
+  'request-handoff': [
+    payload: {
+      proposal: HandoffProposal
+      humanConfirmed: boolean
+      scopeToken: string
+      graphContentId: string
+      sourceRevision: number
+      selectedSourceStepId: string | null
+    },
+  ]
   'scope-invalidated': []
   'handoff-gate-disabled': []
 }>()
@@ -427,6 +436,8 @@ const compositionHandoffReview = computed<HandoffReviewSummary | null>(() => {
   return buildHandoffReview(compositionDraft.value, compositionCatalog.value, {
     scopeToken: compositionScopeToken.value,
     sourceRevision: compositionDraft.value.revision ?? 0,
+    graphContentId: domainView.value?.manifest.contentId ?? '',
+    selectedSourceStepId: compositionSelectedStepId.value,
   })
 })
 
@@ -1903,7 +1914,10 @@ function onStageWheel(ev: WheelEvent): void {
 function isEditableEventTarget(target: EventTarget | null): boolean {
   if (!target || !(target instanceof HTMLElement)) return false
   const tag = target.tagName
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (target.isContentEditable) return true
+  if (target.closest?.('[role="dialog"], [role="alertdialog"]')) return true
+  return false
 }
 
 function openHandoffReview(): void {
@@ -1930,7 +1944,7 @@ function onHandoffLocate(payload: { stepId: string; parameterKey?: string }): vo
   syncDiagnostics()
 }
 
-function onHandoffSubmit(payload: { humanConfirmed: boolean }): void {
+function onHandoffSubmit(payload: { humanConfirmed: boolean; lastLocatedStepId?: string | null }): void {
   if (!compositionHandoffReview.value) return
   if (!isKnowledgeOceanHandoffEnabled()) {
     handoffEnabled.value = false
@@ -1938,10 +1952,20 @@ function onHandoffSubmit(payload: { humanConfirmed: boolean }): void {
     emit('handoff-gate-disabled')
     return
   }
+  const graphContentId = domainView.value?.manifest.contentId ?? ''
+  const sourceRevision = compositionDraft.value.revision ?? 0
+  const selectedSourceStepId = payload.lastLocatedStepId ?? compositionSelectedStepId.value
+  const proposal =
+    selectedSourceStepId !== compositionHandoffReview.value.proposal.selectedSourceStepId
+      ? { ...compositionHandoffReview.value.proposal, selectedSourceStepId }
+      : compositionHandoffReview.value.proposal
   emit('request-handoff', {
-    proposal: compositionHandoffReview.value.proposal,
+    proposal,
     humanConfirmed: payload.humanConfirmed,
     scopeToken: compositionScopeToken.value,
+    graphContentId,
+    sourceRevision,
+    selectedSourceStepId,
   })
 }
 

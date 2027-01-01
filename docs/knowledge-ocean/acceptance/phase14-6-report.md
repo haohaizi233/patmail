@@ -10,7 +10,8 @@
 | `14.6-A` | `7ec92f67` | 交接开关（默认关/fail-closed）、A0 退出保护修复、纯提案契约 `handoff-proposal.ts`、严格校验与等价映射 `validate-and-map-handoff.ts`、单元测试 |
 | `14.6-B` | `418955ff` | 只读交接检查抽屉 `KnowledgeOceanHandoffReview.vue`、`KnowledgeOceanCompositionBar.vue` 入口按钮、点击定位高亮、作用域/存储/Esc/active 守卫 |
 | `14.6-C` | `9ffb2557` | `WorkflowCapabilityEditor.vue` 临时交接模式、`WorkflowPage.vue` 独立内存 `handoffSession`、A3 `deskState` 隔离修复、切号/开关关闭即时清空、隔离单元测试 |
-| `14.6-D` | （本报告所在提交） | `WorkflowWorkspace` `#steps` 具名插槽修复、架构隔离测试扩展、E2E 分片接入、`knowledge-ocean-handoff.e2e.mjs`、契约与验收报告 |
+| `14.6-D` | `9cb07095` | `WorkflowWorkspace` `#steps` 具名插槽修复、架构隔离测试扩展、E2E 分片接入、`knowledge-ocean-handoff.e2e.mjs`、契约与验收报告 |
+| `14.6-R` | （本报告所在提交） | 深度 CR 加固：`proposalId`/`graphContentId`/`selectedSourceStepId`、参数级常量安全与禁止多行正文常量、中文绑定句式、字段完整性等价校验、空步骤禁用提示、自动选中刚定位步骤、临时草稿/步骤标题可编辑、真实 120ms 定时器 A3 测试、全量 §7 矩阵与 `chrome108` 9/9 E2E 复核（含修复 `isEditableEventTarget` 误拦运行回放按钮 `ArrowRight` 回归） |
 
 ## 2. 验收矩阵（T01–T18 + A0–A3）
 
@@ -50,8 +51,10 @@
 | `pnpm --dir patmail-extension ocean:scan` | `0` | 2995 nodes, 9634 edges, 11849 evidence, 0 failedFiles |
 | `pnpm --dir patmail-extension ocean:check` | `0` | `ok: true, errors: []` |
 | `pnpm --dir patmail-extension exec vitest run tests/architecture/knowledge-ocean` | `0` | 13/13 文件，74/74 通过（含 `handoff-proposal.ts` 与 `KnowledgeOceanHandoffReview.vue` 隔离） |
-| `pnpm --dir patmail-extension exec vitest run tests/unit/knowledge-ocean --maxWorkers=2` | `0` | 7/7 文件，65/65 通过 |
-| `pnpm --dir patmail-extension exec vitest run tests/integration/e2e-shards.test.ts` | `0` | 4/4 通过 |
+| `pnpm --dir patmail-extension exec vitest run tests/unit/knowledge-ocean tests/unit/workflow/capabilities-engine.test.ts tests/unit/qa-reaccept.test.ts tests/integration/e2e-shards.test.ts --maxWorkers=2` | `0` | 10/10 文件，88/88 通过（含 `handoff-bench`） |
+| `pnpm --dir patmail-extension exec vitest run tests/unit/telemetry tests/integration/telemetry-e2e-runtime.test.ts --maxWorkers=1` | `0` | 57/57 文件，331/331 通过（50k IDB 写入+读取+认领 `24.070s` vs 90s 上限） |
+| `pnpm --dir patmail-extension test:e2e:chrome108`（加修后复测 `replay` + `handoff`） | `0` | 9/9 兼容组场景全部通过（`extension`、`limits`、`workflow-center-v3`、`qihu360-pdf-compat`、`explorer`、`impact`、`composition`、`handoff`、`runtime-replay`） |
+| `pnpm --dir patmail-extension docs:check` | `0` | 0 errors, 0 legacyIssues, 0 grandfathered |
 | `pnpm --dir patmail-extension architecture:check` | `0` | 25/25 文件，109/109 通过 |
 | `pnpm --dir patmail-extension typecheck` | `0` | 0 错误 |
 | `pnpm --dir patmail-extension lint` | `0` | ESLint 基线门禁通过（0 errors, 0 warnings） |
@@ -70,13 +73,16 @@
 
 ## 4. 分阶段性能数据（`default` vs `chrome108`）
 
-### 4.1 交接流程（`knowledge-ocean-handoff.e2e.mjs`）
+### 4.1 交接流程（`knowledge-ocean-handoff.e2e.mjs`，20 轮分阶段测量）
 
-| 指标 | `default` | `chrome108` |
+| 指标 | `default` | `chrome108`（修后复测） |
 | --- | --- | --- |
-| 冷打开探索器（`coldOpenP95Ms`） | `710 ms` | `581 ms` |
-| 热打开核对抽屉（n=20） | `p50=139 ms / p95=544 ms / max=1005 ms` | `p50=130 ms / p95=585 ms / max=684 ms` |
-| 打开临时编辑器并干净返回循环（n=21） | `p50=780 ms / p95=902 ms / max=1605 ms` | `p50=339 ms / p95=910 ms / max=1260 ms` |
+| 页面冷启（`coldPageLoad`, n=20） | `p50=496.7 ms / p95=1204.6 ms / max=1209.2 ms` | `p50=484.0 ms / p95=1166.2 ms / max=9834.5 ms` |
+| 进入海洋（`coldEnterOcean`, n=20） | `p50=999.3 ms / p95=1072.5 ms / max=1143.6 ms` | `p50=987.8 ms / p95=1048.8 ms / max=1102.8 ms` |
+| 热打开核对抽屉（`warmReviewOpen`, n=20） | `p50=477.1 ms / p95=661.0 ms / max=665.6 ms` | `p50=468.9 ms / p95=659.7 ms / max=6093.7 ms` |
+| 打开临时编辑器（`handoffOpenEditor`, n=20） | `p50=473.9 ms / p95=495.5 ms / max=501.7 ms` | `p50=476.1 ms / p95=491.2 ms / max=1517.7 ms` |
+| 退出返回原预演（`handoffReturnOcean`, n=20） | `p50=40.8 ms / p95=196.0 ms / max=220.9 ms` | `p50=39.2 ms / p95=199.4 ms / max=201.3 ms` |
+| 纯计算基准（`handoff-bench`, n=200） | `review p50=0.038 / p95=0.075 ms`；`map p50=0.063 / p95=0.133 ms` | 同左（纯 JS） |
 | 20 轮前后资源计数（`trackedResources`） | `225 → 225`（0 泄漏） | `225 → 225`（0 泄漏） |
 | 零持久化 / 控制台报错 | `true / 0` | `true / 0` |
 

@@ -120,8 +120,14 @@ watch(
           style="margin-left:8px;"
           data-testid="ko-composition-open-handoff"
           :disabled="draft.steps.length === 0"
+          :title="draft.steps.length === 0 ? '请先加入至少 1 个能力步骤后再交接检查' : '检查当前预演并可打开临时编辑草稿'"
           @click="emit('open-handoff')"
         >检查并交给编辑器</button>
+        <span
+          v-if="handoffEnabled && draft.steps.length === 0"
+          data-testid="ko-composition-handoff-disabled-reason"
+          style="font-size:10px;color:#94a3b8;margin-left:2px;"
+        >需至少 1 步</span>
         <button type="button" class="ko-btn ko-btn-sm" @click="collapsed = !collapsed">
           {{ collapsed ? '展开步骤' : '收起步骤' }}
         </button>

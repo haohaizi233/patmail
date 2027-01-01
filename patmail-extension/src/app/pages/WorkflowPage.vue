@@ -212,6 +212,9 @@ function handleHandoffRequest(payload: {
   proposal: HandoffProposal
   humanConfirmed: boolean
   scopeToken: string
+  graphContentId?: string
+  sourceRevision?: number
+  selectedSourceStepId?: string | null
 }): void {
   if (handoffBusy.value) return
   if (!isKnowledgeOceanHandoffEnabled()) {
@@ -224,6 +227,9 @@ function handleHandoffRequest(payload: {
   try {
     const res = validateAndMapHandoff(payload.proposal, {
       expectedScopeToken: payload.scopeToken,
+      ...(payload.graphContentId !== undefined ? { expectedGraphContentId: payload.graphContentId } : {}),
+      ...(payload.sourceRevision !== undefined ? { expectedSourceRevision: payload.sourceRevision } : {}),
+      existingWorkflowIds: new Set(catalog.value.workflows.map(w => w.id)),
       requireHumanConfirmed: true,
       humanConfirmed: payload.humanConfirmed,
     })
@@ -235,13 +241,36 @@ function handleHandoffRequest(payload: {
       return
     }
     handoffSession.value = res.session
-    handoffSelectedStepId.value = res.session.workflow.steps[0]?.id ?? ''
+    handoffSelectedStepId.value = res.session.initialSelectedEditorStepId || res.session.workflow.steps[0]?.id || ''
     handoffDirty.value = false
     handoffExitConfirmOpen.value = false
     handoffNotice.value = ''
   } finally {
     handoffBusy.value = false
   }
+}
+
+function onHandoffUpdateDraftTitle(nextLabel: string): void {
+  const s = handoffSession.value
+  if (!s) return
+  handoffSession.value = {
+    ...s,
+    workflow: { ...s.workflow, label: nextLabel.slice(0, 80) },
+  }
+  handoffDirty.value = true
+}
+
+function onHandoffUpdateStepTitle(stepId: string, nextTitle: string): void {
+  const s = handoffSession.value
+  if (!s) return
+  const nextSteps = s.workflow.steps.map(st =>
+    st.id === stepId ? { ...st, title: nextTitle.slice(0, 60) } : st,
+  )
+  handoffSession.value = {
+    ...s,
+    workflow: { ...s.workflow, steps: nextSteps },
+  }
+  handoffDirty.value = true
 }
 
 function requestCloseHandoffEditor(): void {
@@ -843,6 +872,7 @@ onBeforeUnmount(() => {
     chrome.storage.onChanged.removeListener(handoffStorageChangeListener as Parameters<typeof chrome.storage.onChanged.removeListener>[0])
     handoffStorageChangeListener = null
   }
+  clearHandoffSessionImmediate('')
   flushDeskState()
 })
 
@@ -1920,7 +1950,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       <p v-if="handoffNotice" class="workflow-alarm" data-testid="workflow-handoff-notice" role="alert">{{ handoffNotice }}</p>
 
       <div v-if="handoffExitConfirmOpen" class="card" data-testid="workflow-handoff-exit-confirm" role="alertdialog" aria-label="放弃临时修改确认" style="margin-bottom:12px;border-color:#dc2626;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-        <span>当前临时草稿有未保存的会话修改，放弃并返回原知识海洋预演？</span>
+        <span>放弃临时编辑并返回原预演？原预演会保留，在这里的修改将丢失。</span>
         <span style="display:flex;gap:8px;">
           <button
             ref="handoffKeepEditingBtn"
@@ -1957,6 +1987,28 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
         </div>
 
         <section class="card flow-editor">
+          <div class="flow-actions" style="margin-bottom:8px;flex-wrap:wrap;">
+            <label style="display:flex;flex-direction:column;gap:2px;font-size:12px;flex:1;min-width:180px;">
+              临时草稿名称
+              <input
+                type="text"
+                maxlength="80"
+                data-testid="workflow-handoff-title-input"
+                :value="handoffSession.workflow.label"
+                @input="onHandoffUpdateDraftTitle(($event.target as HTMLInputElement).value)"
+              />
+            </label>
+            <label v-if="handoffSelectedStep" style="display:flex;flex-direction:column;gap:2px;font-size:12px;flex:1;min-width:180px;">
+              当前步骤名称
+              <input
+                type="text"
+                maxlength="60"
+                data-testid="workflow-handoff-step-title-input"
+                :value="handoffSelectedStep.title"
+                @input="onHandoffUpdateStepTitle(handoffSelectedStep!.id, ($event.target as HTMLInputElement).value)"
+              />
+            </label>
+          </div>
           <div v-if="handoffSelectedStep" class="flow-actions" style="margin-bottom:8px;">
             <button
               type="button"

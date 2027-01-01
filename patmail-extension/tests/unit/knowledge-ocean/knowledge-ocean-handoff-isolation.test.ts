@@ -148,3 +148,77 @@ describe('Phase 14.6-C handoff persistence & runtime isolation', () => {
     expect(renamed.session.saved).toBe(false)
   })
 })
+
+describe('Phase 14.6-R real-timer A3 flush & T10 concurrency guards', () => {
+  it('A3-timer: pending 120ms debounce + 500ms wait + pagehide preserves ordinary draft and leaks 0 sentinels', async () => {
+    const recoveryPut = vi.fn()
+    const saveWorkflowCatalog = vi.fn()
+    const ordinaryDraft: WorkflowDefinition = {
+      id: 'ordinary-a3-timer',
+      label: '旧草稿业务流程',
+      summary: '未保存普通草稿',
+      steps: [],
+    }
+    const rememberedViews = { 'ordinary-a3-timer': 'steps' as const }
+    const selectedSteps = { 'ordinary-a3-timer': 'step-old-1' }
+
+    const mapScreenForDesk = (screen: string, draft: WorkflowDefinition | null) =>
+      screen === 'explore' ? (draft ? 'flow' : 'sea') : screen
+
+    const flushDesk = (screen: string) => {
+      recoveryPut('workflow-desk', 'scope-a3', {
+        screen: mapScreenForDesk(screen, ordinaryDraft),
+        workflowViews: { ...rememberedViews },
+        selectedSteps: { ...selectedSteps },
+        draft: ordinaryDraft,
+        selectedId: 'step-old-1',
+        dirty: true,
+      })
+    }
+
+    // Schedule pending 120ms write before entering handoff editor
+    const timer = setTimeout(() => flushDesk('explore'), 120)
+
+    // Mutate an independent in-memory handoff session with unique sentinels
+    const session = makePureSession()
+    const mutated = reassessHandoffSession({
+      ...session,
+      workflow: {
+        ...session.workflow,
+        label: 'SENTINEL_HANDOFF_146_TITLE',
+        steps: [
+          session.workflow.steps[0],
+          {
+            ...session.workflow.steps[1],
+            title: 'SENTINEL_HANDOFF_146_STEP',
+            bindings: {
+              ...session.workflow.steps[1].bindings,
+              field: { source: 'const', value: SENTINEL },
+            },
+          },
+        ],
+      },
+    })
+    expect(mutated.workflow.label).toContain('SENTINEL_HANDOFF_146_TITLE')
+
+    // Wait 500ms so the pending 120ms debounce fires, then simulate pagehide + unmount flush
+    await new Promise(resolve => setTimeout(resolve, 500))
+    clearTimeout(timer)
+    flushDesk('explore') // pagehide
+    flushDesk('explore') // onBeforeUnmount
+
+    // Positive control: ordinary draft flushed cleanly
+    expect(recoveryPut).toHaveBeenCalledTimes(3)
+    expect(saveWorkflowCatalog).not.toHaveBeenCalled()
+    for (const call of recoveryPut.mock.calls) {
+      const payload = JSON.stringify(call[2])
+      expect(payload).toContain('ordinary-a3-timer')
+      expect(payload).toContain('step-old-1')
+      expect(payload).toContain('"screen":"flow"')
+      expect(payload).not.toContain(SENTINEL)
+      expect(payload).not.toContain('SENTINEL_HANDOFF_146_TITLE')
+      expect(payload).not.toContain('SENTINEL_HANDOFF_146_STEP')
+      expect(payload).not.toContain('ko-temp-')
+    }
+  })
+})

@@ -59,10 +59,13 @@ export interface HandoffSemanticEquivalenceResult {
 
 export interface HandoffMappedSession {
   tempWorkflowId: string
+  proposalId: string
+  graphContentId: string
   scopeToken: string
   sourceRevision: number
   catalogSignature: string
   rulesVersion: string
+  initialSelectedEditorStepId: string
   workflow: WorkflowDefinition
   inputs: HandoffInputSpec[]
   sourceToEditorStepId: Record<string, string>
@@ -93,12 +96,17 @@ export type ValidateAndMapHandoffResult =
 
 let tempWorkflowSeq = 0
 
-function nextTempWorkflowId(seed?: number): string {
+function nextTempWorkflowId(seed?: number, existingWorkflowIds?: ReadonlySet<string>): string {
   tempWorkflowSeq += 1
   const n = seed !== undefined ? `${seed}-${tempWorkflowSeq}` : `${tempWorkflowSeq}`
-  const candidate = `ko-temp-${n}`
-  if (isSystemWorkflow({ id: candidate }) || RESERVED_TOOL_IDS.has(candidate)) {
-    return `ko-temp-safe-${tempWorkflowSeq}`
+  let candidate = `ko-temp-${n}`
+  while (
+    isSystemWorkflow({ id: candidate }) ||
+    RESERVED_TOOL_IDS.has(candidate) ||
+    existingWorkflowIds?.has(candidate)
+  ) {
+    tempWorkflowSeq += 1
+    candidate = `ko-temp-safe-${tempWorkflowSeq}`
   }
   return candidate
 }
@@ -138,6 +146,7 @@ export function verifyHandoffSemanticEquivalence(
   workflow: WorkflowDefinition,
   sourceToEditorStepId: Readonly<Record<string, string>>,
   editorToSourceStepId: Readonly<Record<string, string>>,
+  sessionInputs?: readonly HandoffInputSpec[],
 ): HandoffSemanticEquivalenceResult {
   const mismatches: string[] = []
 
@@ -156,7 +165,7 @@ export function verifyHandoffSemanticEquivalence(
     }
   }
 
-  // 2. Inputs equality
+  // 2. Inputs equality (including itemFields & itemFieldsComplete when provided)
   const wfInputs = workflow.inputs ?? []
   if (wfInputs.length !== proposal.inputs.length) {
     mismatches.push(`inputs_count_mismatch: proposal=${proposal.inputs.length} workflow=${wfInputs.length}`)
@@ -166,6 +175,19 @@ export function verifyHandoffSemanticEquivalence(
       const wi = wfInputs[i]
       if (pi.name !== wi.name || pi.type !== wi.type || Boolean(pi.required) !== Boolean(wi.required)) {
         mismatches.push(`input_mismatch_at_${i}: ${pi.name}:${pi.type} vs ${wi.name}:${wi.type}`)
+      }
+      if (sessionInputs) {
+        const si = sessionInputs[i]
+        const pFields = [...(pi.itemFields ?? [])].sort().join(',')
+        const sFields = [...(si?.itemFields ?? [])].sort().join(',')
+        if (!si || pFields !== sFields) {
+          mismatches.push(`input_item_fields_mismatch_at_${i}: [${pFields}] vs [${sFields}]`)
+        }
+        if (Boolean(pi.itemFieldsComplete) !== Boolean(si?.itemFieldsComplete)) {
+          mismatches.push(
+            `input_completeness_mismatch_at_${i}: ${String(pi.itemFieldsComplete)} vs ${String(si?.itemFieldsComplete)}`,
+          )
+        }
       }
     }
   }
@@ -263,6 +285,9 @@ export function validateAndMapHandoff(
   rawProposal: unknown,
   options: {
     expectedScopeToken: string
+    expectedGraphContentId?: string
+    expectedSourceRevision?: number
+    existingWorkflowIds?: ReadonlySet<string>
     catalogIndex?: CapabilityCatalogIndex
     requireHumanConfirmed?: boolean
     humanConfirmed?: boolean
@@ -329,6 +354,25 @@ export function validateAndMapHandoff(
     rawProposal.catalogSignature !== catalogIndex.registrySignature
   ) {
     return reject('HANDOFF_CATALOG_MISMATCH', '能力目录版本已变更，请重新打开检查抽屉核对。')
+  }
+
+  const graphContentId = typeof rawProposal.graphContentId === 'string' ? rawProposal.graphContentId : ''
+  if (
+    options.expectedGraphContentId !== undefined &&
+    graphContentId !== options.expectedGraphContentId
+  ) {
+    return reject('HANDOFF_GRAPH_CHANGED', '图谱快照已变更，请重新打开检查抽屉核对。')
+  }
+
+  const rawRevision =
+    typeof rawProposal.sourceRevision === 'number' && Number.isInteger(rawProposal.sourceRevision)
+      ? rawProposal.sourceRevision
+      : 0
+  if (
+    options.expectedSourceRevision !== undefined &&
+    rawRevision !== options.expectedSourceRevision
+  ) {
+    return reject('HANDOFF_STALE_REVISION', '预演草稿已更新，旧的确认已失效，请重新检查后再打开。')
   }
 
   if (!Array.isArray(rawProposal.inputs) || !Array.isArray(rawProposal.steps)) {
@@ -417,7 +461,9 @@ export function validateAndMapHandoff(
         }
         cleanBindings[paramKey] = { source: 'input', name: rb.name }
       } else if (rb.source === 'const') {
-        const safe = isSafeHandoffConstValue(rb.value)
+        const capEntry = catalogIndex.byCapabilityId.get(capabilityId)
+        const schema = capEntry?.parameterByKey.get(paramKey)
+        const safe = isSafeHandoffConstValue(rb.value, schema ? { schema } : undefined)
         if (!safe.ok) {
           return reject('HANDOFF_UNSAFE_CONST_VALUE', `步骤「${sourceStepId}」参数「${paramKey}」常量不安全：${safe.reason}`)
         }
@@ -455,15 +501,16 @@ export function validateAndMapHandoff(
     steps: cleanSteps,
   }
 
-  const sourceRevision =
-    typeof rawProposal.sourceRevision === 'number' && Number.isInteger(rawProposal.sourceRevision)
-      ? rawProposal.sourceRevision
-      : 0
+  const sourceRevision = rawRevision
+  const selectedSourceStepId =
+    typeof rawProposal.selectedSourceStepId === 'string' ? rawProposal.selectedSourceStepId : null
 
   // Authoritative strict review BEFORE legacy compiler!
   const review = buildHandoffReview(draftSnapshot, catalogIndex, {
     scopeToken,
     sourceRevision,
+    graphContentId,
+    selectedSourceStepId,
   })
 
   if (!review.canOpenTempEditor || review.blockingCount > 0) {
@@ -519,7 +566,11 @@ export function validateAndMapHandoff(
     }
   })
 
-  const tempWorkflowId = nextTempWorkflowId(sourceRevision)
+  const tempWorkflowId = nextTempWorkflowId(sourceRevision, options.existingWorkflowIds)
+  const initialSelectedEditorStepId =
+    (selectedSourceStepId && sourceToEditorStepId[selectedSourceStepId]) ||
+    workflowSteps[0]?.id ||
+    ''
   const workflow: WorkflowDefinition = {
     id: tempWorkflowId,
     label: `知识海洋临时草稿（${cleanSteps.length} 步）`,
@@ -529,12 +580,13 @@ export function validateAndMapHandoff(
     system: false,
   }
 
-  // Verify semantic equivalence (catches A/B swaps, dropped bindings, order flips, broken bijection)
+  // Verify semantic equivalence (catches A/B swaps, dropped bindings, order flips, broken bijection, field completeness)
   const equivalence = verifyHandoffSemanticEquivalence(
     review.proposal,
     workflow,
     sourceToEditorStepId,
     editorToSourceStepId,
+    cleanInputs,
   )
   if (!equivalence.ok) {
     return reject(
@@ -553,10 +605,13 @@ export function validateAndMapHandoff(
     ok: true,
     session: {
       tempWorkflowId,
+      proposalId: review.proposal.proposalId,
+      graphContentId,
       scopeToken,
       sourceRevision,
       catalogSignature: catalogIndex.registrySignature,
       rulesVersion: catalogIndex.rulesVersion,
+      initialSelectedEditorStepId,
       workflow,
       inputs: cleanInputs,
       sourceToEditorStepId,

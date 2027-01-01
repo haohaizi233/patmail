@@ -1,7 +1,7 @@
 // Pure Phase 14.6 handoff proposal contract & review builder.
 // Zero DOM, Vue, Three.js, storage, compiler, runtime, or editor imports.
 
-import type { ParameterBinding, ParameterType } from '../../workflow/capabilities/types'
+import type { CapabilityParameterSchema, ParameterBinding, ParameterType } from '../../workflow/capabilities/types'
 import { bareCapabilityId } from './catalog-adapter'
 import { evaluateTargetBinding, resolveRequiredRowFields, typeLabelZh } from './field-evidence'
 import type {
@@ -76,14 +76,27 @@ export interface HandoffFieldEvidenceEntry {
 
 export interface HandoffProposal {
   schemaVersion: typeof HANDOFF_SCHEMA_VERSION
+  proposalId: string
   scopeToken: string
   sourceRevision: number
+  graphContentId: string
   catalogSignature: string
   rulesVersion: string
+  selectedSourceStepId: string | null
   inputs: readonly HandoffInputSpec[]
   steps: readonly HandoffStepSpec[]
   executionAllowed: false
   saved: false
+}
+
+export interface HandoffStepBindingLine {
+  parameterKey: string
+  parameterLabel: string
+  sourceSummaryZh: string
+  sourceType: string
+  targetType: string
+  status: 'ok' | 'review' | 'blocked'
+  sentenceZh: string
 }
 
 export interface HandoffReviewItem {
@@ -112,6 +125,7 @@ export interface HandoffStepSummary {
   constCount: number
   status: 'ok' | 'review' | 'blocked'
   note: string
+  bindingLines: readonly HandoffStepBindingLine[]
 }
 
 export interface HandoffReviewSummary {
@@ -139,10 +153,58 @@ export interface HandoffReviewSummary {
   saved: false
 }
 
+const REF_PARAM_TYPES = new Set<string>([
+  'fileRef',
+  'directoryRef',
+  'artifactRef',
+  'resourceRef',
+  'expressionRef',
+])
+
+function safeDefaultEquals(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (a === undefined || b === undefined) return false
+  try {
+    return JSON.stringify(a) === JSON.stringify(b)
+  } catch {
+    return false
+  }
+}
+
 export function isSafeHandoffConstValue(
   value: unknown,
-  depth = 0,
+  options?: number | { depth?: number; schema?: CapabilityParameterSchema },
 ): { ok: true } | { ok: false; reason: string } {
+  const depth = typeof options === 'number' ? options : (options?.depth ?? 0)
+  const schema = typeof options === 'object' ? options?.schema : undefined
+
+  // Explicit parameter-schema safety gates (only at top level)
+  if (depth === 0 && schema) {
+    if (schema.defaultValue !== undefined && safeDefaultEquals(value, schema.defaultValue)) {
+      return { ok: true }
+    }
+    if (REF_PARAM_TYPES.has(schema.type)) {
+      return { ok: false, reason: `参数「${schema.label}」为引用类型（${schema.type}），不允许以常量交接` }
+    }
+    if (schema.uiWidget === 'textarea') {
+      return {
+        ok: false,
+        reason: `多行正文参数「${schema.label}」不允许作为常量交接，请改为已声明输入符号`,
+      }
+    }
+    if (schema.type === 'array' || schema.type === 'object') {
+      if (Array.isArray(value) && value.length === 0) {
+        return { ok: true }
+      }
+      if (value !== null && typeof value === 'object') {
+        return {
+          ok: false,
+          reason: `非默认对象/数组参数「${schema.label}」可能承载业务数据，请改为已声明输入符号`,
+        }
+      }
+    }
+  }
+
   if (depth > HANDOFF_LIMITS.maxConstDepth) {
     return { ok: false, reason: `常量嵌套深度超过上限（${HANDOFF_LIMITS.maxConstDepth}）` }
   }
@@ -160,6 +222,9 @@ export function isSafeHandoffConstValue(
         ok: false,
         reason: `常量文本长度超过上限（${HANDOFF_LIMITS.maxConstStringLength} 字符）`,
       }
+    }
+    if (/[\r\n\t]/.test(value)) {
+      return { ok: false, reason: '常量文本不能包含换行或制表符（疑似表格正文/业务内容），请改为输入符号' }
     }
     for (const pattern of SECRET_OR_PII_PATTERNS) {
       if (pattern.test(value)) {
@@ -226,6 +291,8 @@ export function buildHandoffProposal(
     sourceRevision: number
     catalogSignature: string
     rulesVersion: string
+    graphContentId?: string
+    selectedSourceStepId?: string | null
   },
 ): HandoffProposal {
   const inputs: HandoffInputSpec[] = draft.inputs.map(inp => ({
@@ -254,12 +321,22 @@ export function buildHandoffProposal(
       : {}),
   }))
 
+  const graphContentId = options.graphContentId ?? ''
+  const selectedSourceStepId =
+    options.selectedSourceStepId !== undefined
+      ? options.selectedSourceStepId
+      : (draft.selectedStepId ?? null)
+  const proposalId = `hop-${options.scopeToken}-${options.sourceRevision}-${graphContentId.slice(0, 12) || 'nogph'}-s${steps.length}i${inputs.length}`
+
   return {
     schemaVersion: HANDOFF_SCHEMA_VERSION,
+    proposalId,
     scopeToken: options.scopeToken,
     sourceRevision: options.sourceRevision,
+    graphContentId,
     catalogSignature: options.catalogSignature,
     rulesVersion: options.rulesVersion,
+    selectedSourceStepId,
     inputs,
     steps,
     executionAllowed: false,
@@ -357,6 +434,8 @@ export function buildHandoffReview(
   options: {
     scopeToken: string
     sourceRevision: number
+    graphContentId?: string
+    selectedSourceStepId?: string | null
   },
 ): HandoffReviewSummary {
   const proposal = buildHandoffProposal(draft, {
@@ -364,6 +443,8 @@ export function buildHandoffReview(
     sourceRevision: options.sourceRevision,
     catalogSignature: catalogIndex.registrySignature,
     rulesVersion: catalogIndex.rulesVersion,
+    graphContentId: options.graphContentId,
+    selectedSourceStepId: options.selectedSourceStepId,
   })
 
   const extraDiagnostics: CompositionDiagnostic[] = []
@@ -469,7 +550,8 @@ export function buildHandoffReview(
       if (rawBinding.source === 'step') {
         totalStepLinks += 1
       } else if (rawBinding.source === 'const') {
-        const safeCheck = isSafeHandoffConstValue(rawBinding.value)
+        const schema = entry?.parameterByKey.get(paramKey)
+        const safeCheck = isSafeHandoffConstValue(rawBinding.value, schema ? { schema } : undefined)
         if (!safeCheck.ok) {
           extraDiagnostics.push({
             code: 'HANDOFF_UNSAFE_CONST_VALUE',
@@ -610,6 +692,15 @@ export function buildHandoffReview(
     finalState = 'structurally_valid'
   }
 
+  const stepOrderById = new Map<string, number>()
+  const stepById = new Map<string, DraftStep>()
+  draft.steps.forEach((s, idx) => {
+    stepOrderById.set(s.stepId, idx + 1)
+    stepById.set(s.stepId, s)
+  })
+  const inputByName = new Map<string, DraftInputDeclaration>()
+  for (const inp of draft.inputs) inputByName.set(inp.name, inp)
+
   const stepSummaries: HandoffStepSummary[] = draft.steps.map((step: DraftStep, i: number) => {
     const capId = bareCapabilityId(step.capabilityId)
     const entry = catalogIndex.byCapabilityId.get(capId)
@@ -620,6 +711,44 @@ export function buildHandoffReview(
     const hasBlock = dedupedBlocking.some(it => it.stepId === step.stepId)
     const hasRev = dedupedReview.some(it => it.stepId === step.stepId)
     const requiredParamCount = entry?.requiredInputs.length ?? 0
+
+    const bindingLines: HandoffStepBindingLine[] = Object.entries(step.bindings ?? {}).map(([paramKey, b]) => {
+      const schema = entry?.parameterByKey.get(paramKey)
+      const parameterLabel = schema?.label ?? paramKey
+      const targetType = schema ? typeLabelZh(schema.type) : '未知'
+      const paramBlock = dedupedBlocking.some(it => it.stepId === step.stepId && it.parameterKey === paramKey)
+      const paramRev = dedupedReview.some(it => it.stepId === step.stepId && it.parameterKey === paramKey)
+      const status: 'ok' | 'review' | 'blocked' = paramBlock ? 'blocked' : paramRev ? 'review' : 'ok'
+      let sourceSummaryZh = '未知来源'
+      let sourceType = '未知'
+      let sentenceZh = ''
+
+      if (b.source === 'step') {
+        const upOrder = stepOrderById.get(b.stepId)
+        const upStep = stepById.get(b.stepId)
+        const upEntry = upStep ? catalogIndex.byCapabilityId.get(bareCapabilityId(upStep.capabilityId)) : undefined
+        const outTypeRaw = upEntry?.outputTypeByKey.get(b.path.split('.')[0])
+        sourceType = outTypeRaw ? typeLabelZh(outTypeRaw) : '未知'
+        sourceSummaryZh = upOrder && upStep ? `第 ${upOrder} 步「${upStep.title}」的 ${b.path}` : `上游 ${b.stepId} 的 ${b.path}`
+        sentenceZh = `第 ${i + 1} 步的「${parameterLabel}」来自${sourceSummaryZh}（${sourceType} → ${targetType}）`
+      } else if (b.source === 'input') {
+        const inp = inputByName.get(b.name)
+        sourceType = inp ? typeLabelZh(inp.type) : '未声明'
+        sourceSummaryZh = `声明输入「${b.name}」`
+        sentenceZh = `第 ${i + 1} 步的「${parameterLabel}」来自${sourceSummaryZh}（${sourceType} → ${targetType}）`
+      } else if (b.source === 'const') {
+        sourceType = '配置常量'
+        const valText = typeof b.value === 'string' ? (b.value === '' ? '空字符串' : b.value) : String(b.value)
+        sourceSummaryZh = `常量「${valText}」`
+        sentenceZh = `第 ${i + 1} 步的「${parameterLabel}」使用${sourceSummaryZh}（${targetType}）`
+      } else {
+        sourceSummaryZh = `不支持的来源（${b.source}）`
+        sentenceZh = `第 ${i + 1} 步的「${parameterLabel}」使用${sourceSummaryZh}`
+      }
+
+      return { parameterKey: paramKey, parameterLabel, sourceSummaryZh, sourceType, targetType, status, sentenceZh }
+    })
+
     return {
       order: i + 1,
       stepId: step.stepId,
@@ -639,6 +768,7 @@ export function buildHandoffReview(
         : hasRev
           ? `需人工核对（${entry?.requiredInputs.map(p => typeLabelZh(p.type)).slice(0, 2).join('、') || '字段与约束'}）`
           : '结构检查通过（未执行）',
+      bindingLines,
     }
   })
 
