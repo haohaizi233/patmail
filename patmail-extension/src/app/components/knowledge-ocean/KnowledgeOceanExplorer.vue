@@ -146,6 +146,7 @@ const compositionNotice = ref('')
 const compositionMoveError = ref('')
 const compositionPendingRemove = shallowRef<{ stepId: string; preview: RemoveStepPreview } | null>(null)
 const compositionExitConfirmTarget = ref<'composition' | 'workbench' | 'route' | null>(null)
+const pendingRouteTarget = ref<string | null>(null)
 const compositionCameraFocused = ref(false)
 const compositionUserMovedCamera = ref(false)
 const compositionProjection = shallowRef<CompositionScreenProjection>({
@@ -1064,11 +1065,19 @@ function requestExitComposition(target: 'composition' | 'workbench' | 'route'): 
 
 function confirmDiscardComposition(): void {
   const target = compositionExitConfirmTarget.value ?? 'composition'
+  const routeTarget = pendingRouteTarget.value
   compositionExitConfirmTarget.value = null
+  pendingRouteTarget.value = null
   if (target === 'workbench') {
     resetCompositionMemory()
     syncDiagnostics()
     emit('back')
+    return
+  }
+  if (target === 'route' && routeTarget) {
+    resetCompositionMemory()
+    syncDiagnostics()
+    location.hash = `#${routeTarget}`
     return
   }
   exitComposition()
@@ -1076,6 +1085,7 @@ function confirmDiscardComposition(): void {
 
 function cancelExitComposition(): void {
   compositionExitConfirmTarget.value = null
+  pendingRouteTarget.value = null
   syncDiagnostics()
 }
 
@@ -1940,6 +1950,8 @@ function onVisibilityChange(): void {
     clearHoldTimer()
     resetSidebarHoldState()
     pointerDownInfo = null
+    compositionHeldStepId.value = null
+    compositionPreviewCandidate.value = null
     controller?.cancelTransient('hidden')
     if (replayPlaying.value) {
       stopReplayPlayback('paused')
@@ -2034,11 +2046,19 @@ function onFallbackCameraDelta(patch: Partial<OceanCameraState>): void {
 }
 
 watch(() => [props.active, activeRoute.value], ([isActive, route]) => {
+  if (isActive && route !== '/workflow' && typeof route === 'string' && isCompositionDirty()) {
+    pendingRouteTarget.value = route
+    location.hash = '#/workflow'
+    requestExitComposition('route')
+    return
+  }
   if (isActive && route === '/workflow') {
     engine?.resume()
   } else {
     clearHoldTimer()
     pointerDownInfo = null
+    compositionHeldStepId.value = null
+    compositionPreviewCandidate.value = null
     controller?.cancelTransient('route-hidden')
     engine?.pause()
   }

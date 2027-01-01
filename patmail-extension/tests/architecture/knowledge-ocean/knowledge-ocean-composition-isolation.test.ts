@@ -15,6 +15,7 @@ const FORBIDDEN_TRANSITIVE_TARGETS = new Set([
 const COMPOSITION_ROOTS = [
   'knowledge-ocean/composition/types.ts',
   'knowledge-ocean/composition/catalog-adapter.ts',
+  'knowledge-ocean/composition/field-evidence.ts',
   'knowledge-ocean/composition/validator.ts',
   'knowledge-ocean/composition/candidates.ts',
   'knowledge-ocean/composition/draft-store.ts',
@@ -38,9 +39,28 @@ function collectReachable(graph: Map<string, Set<string>>, start: string): Set<s
   return visited
 }
 
-describe('Phase 14.5-D read-only composition isolation', () => {
-  it('ensures zero transitive runtime path from composition modules or UI to executors, xlsx, storage, or telemetry writers', { timeout: 60_000 }, () => {
+function findForbiddenViolations(
+  adjacency: Map<string, Set<string>>,
+  roots: readonly string[],
+  forbiddenTargets: ReadonlySet<string>,
+): Array<{ root: string; hits: string[] }> {
+  const violations: Array<{ root: string; hits: string[] }> = []
+  for (const root of roots) {
+    const reachable = collectReachable(adjacency, root)
+    const hits = [...reachable].filter(target => forbiddenTargets.has(target)).sort()
+    if (hits.length > 0) violations.push({ root, hits })
+  }
+  return violations
+}
+
+describe('Phase 14.5-D/R read-only composition isolation', () => {
+  it('verifies scanned roots are non-empty and enforces zero transitive runtime path to executors, xlsx, storage, or telemetry writers', { timeout: 60_000 }, () => {
     const inventory = scanProjectDependencies()
+    const fileSet = new Set<string>(
+      (inventory.files ?? []).map((f: { file: string }) => f.file),
+    )
+    expect(fileSet.size).toBeGreaterThan(0)
+
     const adjacency = new Map<string, Set<string>>()
     for (const edge of inventory.edges) {
       if (edge.isTypeOnly || !edge.to) continue
@@ -52,11 +72,16 @@ describe('Phase 14.5-D read-only composition isolation', () => {
       set.add(edge.to)
     }
 
+    // Positive non-vacuous scan assertion: every composition root MUST exist in scanned inventory
     for (const root of COMPOSITION_ROOTS) {
-      const reachable = collectReachable(adjacency, root)
-      const hits = [...reachable].filter(target => FORBIDDEN_TRANSITIVE_TARGETS.has(target))
-      expect(hits, `${root} must not reach forbidden runtime targets: ${hits.join(', ')}`).toEqual([])
+      expect(fileSet.has(root), `Expected composition root ${root} to be discovered in architecture scan`).toBe(true)
     }
+    // Non-type-only roots must actually contribute edges so empty graph cannot vacuously pass
+    expect(adjacency.get('knowledge-ocean/composition/validator.ts')?.size ?? 0).toBeGreaterThan(0)
+    expect(adjacency.get('knowledge-ocean/composition/field-evidence.ts')?.size ?? 0).toBeGreaterThan(0)
+
+    const violations = findForbiddenViolations(adjacency, COMPOSITION_ROOTS, FORBIDDEN_TRANSITIVE_TARGETS)
+    expect(violations, `Forbidden runtime paths found: ${JSON.stringify(violations)}`).toEqual([])
 
     // Pure composition modules must never import Vue, Three.js, or UI components
     for (const pureMod of COMPOSITION_ROOTS.filter(r => r.startsWith('knowledge-ocean/composition/'))) {
@@ -66,5 +91,24 @@ describe('Phase 14.5-D read-only composition isolation', () => {
       )
       expect(uiHits, `${pureMod} must remain pure (no Vue/Three/UI): ${uiHits.join(', ')}`).toEqual([])
     }
+  })
+
+  it('negative self-check: catches both direct and 2-hop transitive synthetic forbidden dependencies', () => {
+    const syntheticGraph = new Map<string, Set<string>>([
+      ['knowledge-ocean/composition/validator.ts', new Set(['workflow/capabilities/runtime.ts'])],
+      ['knowledge-ocean/composition/field-evidence.ts', new Set(['synthetic/bridge.ts'])],
+      ['synthetic/bridge.ts', new Set(['telemetry/persistence/indexed-db.ts'])],
+    ])
+    const caught = findForbiddenViolations(syntheticGraph, COMPOSITION_ROOTS, FORBIDDEN_TRANSITIVE_TARGETS)
+    expect(caught).toEqual([
+      {
+        root: 'knowledge-ocean/composition/field-evidence.ts',
+        hits: ['telemetry/persistence/indexed-db.ts'],
+      },
+      {
+        root: 'knowledge-ocean/composition/validator.ts',
+        hits: ['workflow/capabilities/runtime.ts'],
+      },
+    ])
   })
 })

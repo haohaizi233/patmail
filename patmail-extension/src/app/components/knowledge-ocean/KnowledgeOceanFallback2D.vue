@@ -224,6 +224,8 @@ function draw(): void {
     ? new Set(props.compositionOverlay!.steps.filter(s => s.isHighlighted).map(s => s.graphNodeId))
     : null
 
+  const canvasTopOffset = Math.max(0, Math.round(canvas.offsetTop || 0))
+
   for (const [nodeId, sp] of entries) {
     const node = props.domainView.nodeById.get(nodeId)
     if (!node) continue
@@ -258,7 +260,7 @@ function draw(): void {
         text: `${node.label}${suffix}`,
         disambiguatedText: `${props.domainView.getNodeDisplayLabel(node)}${suffix}`,
         x: sp.x,
-        y: sp.y - r - 4,
+        y: sp.y + canvasTopOffset - r - 4,
         depth: sp.depth,
         priority: isFail ? 1000 : props.domainView.placementById.get(nodeId)?.priority ?? 50,
         kind: node.kind,
@@ -272,7 +274,6 @@ function draw(): void {
   }
   // Composition preview overlay (shared DOM marker layer avoids canvas/label overlap)
   const comp = props.compositionOverlay?.active ? props.compositionOverlay : null
-  const canvasTopOffset = 42
   let reservedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = []
   if (comp) {
     const markerCandidates: CompositionMarkerCandidate[] = []
@@ -385,17 +386,12 @@ function draw(): void {
     'labelsUpdated',
     placeScreenLabels(labelCandidates, {
       width: w,
-      height: h,
+      height: h + canvasTopOffset,
       padding: 12,
       safeTop: canvasTopOffset + 6,
       safeBottom: comp ? 118 : 12,
       maxLabels: w >= 1600 ? 44 : 28,
-      reservedBoxes: reservedBoxes.map(b => ({
-        x1: b.x1,
-        y1: b.y1 - canvasTopOffset,
-        x2: b.x2,
-        y2: b.y2 - canvasTopOffset,
-      })),
+      reservedBoxes,
     }),
   )
 }

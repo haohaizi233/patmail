@@ -194,10 +194,40 @@ watch(
           <span v-else-if="s.status === 'review'" class="ko-badge-cond">?</span>
         </button>
         <span class="ko-composition-step-actions">
-          <button type="button" class="ko-btn ko-btn-sm" :disabled="idx === 0" title="左移" @click.stop="emit('move-step', s.stepId, idx - 1)">←</button>
-          <button type="button" class="ko-btn ko-btn-sm" :disabled="idx === overlaySteps.length - 1" title="右移" @click.stop="emit('move-step', s.stepId, idx + 1)">→</button>
-          <button type="button" class="ko-btn ko-btn-sm" title="复制步骤" @click.stop="emit('duplicate-step', s.stepId)">⧉</button>
-          <button type="button" class="ko-btn ko-btn-sm" title="移除步骤" @click.stop="emit('remove-step', s.stepId)">×</button>
+          <button
+            type="button"
+            class="ko-btn ko-btn-sm"
+            :disabled="idx === 0"
+            title="左移"
+            aria-label="左移"
+            :data-testid="`ko-composition-move-left-${s.stepId}`"
+            @click.stop="emit('move-step', s.stepId, idx - 1)"
+          >←</button>
+          <button
+            type="button"
+            class="ko-btn ko-btn-sm"
+            :disabled="idx === overlaySteps.length - 1"
+            title="右移"
+            aria-label="右移"
+            :data-testid="`ko-composition-move-right-${s.stepId}`"
+            @click.stop="emit('move-step', s.stepId, idx + 1)"
+          >→</button>
+          <button
+            type="button"
+            class="ko-btn ko-btn-sm"
+            title="复制步骤"
+            aria-label="复制步骤"
+            :data-testid="`ko-composition-dup-${s.stepId}`"
+            @click.stop="emit('duplicate-step', s.stepId)"
+          >⧉</button>
+          <button
+            type="button"
+            class="ko-btn ko-btn-sm"
+            title="移除步骤"
+            aria-label="移除步骤"
+            :data-testid="`ko-composition-remove-${s.stepId}`"
+            @click.stop="emit('remove-step', s.stepId)"
+          >×</button>
         </span>
       </div>
     </div>
