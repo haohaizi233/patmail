@@ -14,6 +14,42 @@ export const KNOWLEDGE_OCEAN_IMPACT_DISABLE_STORAGE_KEY = 'patmail.knowledgeOcea
 export const KNOWLEDGE_OCEAN_CHANGE_SUMMARY_ENABLED = true
 export const KNOWLEDGE_OCEAN_CHANGE_SUMMARY_DISABLE_STORAGE_KEY = 'patmail.knowledgeOcean.changeSummary.disabled'
 
+/** Read-only workflow capability composition preview is OFF by default (explicit opt-in). */
+export const KNOWLEDGE_OCEAN_COMPOSITION_ENABLED = false
+export const KNOWLEDGE_OCEAN_COMPOSITION_ENABLE_STORAGE_KEY = 'patmail.knowledgeOcean.composition.enabled'
+export const KNOWLEDGE_OCEAN_COMPOSITION_DISABLE_STORAGE_KEY = 'patmail.knowledgeOcean.composition.disabled'
+
+export function isKnowledgeOceanCompositionEnabled(): boolean {
+  if (!isKnowledgeOceanExplorerEnabled()) return false
+  try {
+    if (typeof globalThis.localStorage !== 'undefined') {
+      if (globalThis.localStorage.getItem(KNOWLEDGE_OCEAN_COMPOSITION_DISABLE_STORAGE_KEY) === '1') {
+        return false
+      }
+      if (globalThis.localStorage.getItem(KNOWLEDGE_OCEAN_COMPOSITION_ENABLE_STORAGE_KEY) === '1') {
+        return true
+      }
+    }
+  } catch {
+    return false
+  }
+  return KNOWLEDGE_OCEAN_COMPOSITION_ENABLED
+}
+
+export function setKnowledgeOceanCompositionEnabled(enabled: boolean): void {
+  try {
+    if (typeof globalThis.localStorage === 'undefined') return
+    if (enabled) {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_COMPOSITION_DISABLE_STORAGE_KEY)
+      globalThis.localStorage.setItem(KNOWLEDGE_OCEAN_COMPOSITION_ENABLE_STORAGE_KEY, '1')
+    } else {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_COMPOSITION_ENABLE_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+}
+
 export function isKnowledgeOceanImpactAnalysisEnabled(): boolean {
   if (!KNOWLEDGE_OCEAN_IMPACT_ANALYSIS_ENABLED || !isKnowledgeOceanExplorerEnabled()) return false
   try {
