@@ -43,6 +43,7 @@ import type {
   DraftState,
   RemoveStepPreview,
 } from '../../../knowledge-ocean/composition/types'
+import { evaluateTargetBinding } from '../../../knowledge-ocean/composition/field-evidence'
 import { assessCompositionDraft } from '../../../knowledge-ocean/composition/validator'
 import type { ParameterBinding } from '../../../workflow/capabilities/types'
 import { createOceanImpactSummaryLoader } from '../../../knowledge-ocean/ocean-impact-summary-loader'
@@ -1023,7 +1024,34 @@ function onCompositionAddInput(input: DraftInputDeclaration): void {
 }
 
 function onCompositionBindParam(stepId: string, parameterKey: string, binding: ParameterBinding): void {
-  const res = bindStepParameter(compositionDraft.value, stepId, parameterKey, binding)
+  if (compositionCatalog.value) {
+    const step = compositionDraft.value.steps.find(s => s.stepId === stepId)
+    const entry = step ? compositionCatalog.value.byCapabilityId.get(step.capabilityId) : null
+    if (entry) {
+      const decision = evaluateTargetBinding({
+        draft: compositionDraft.value,
+        targetEntry: entry,
+        targetStepId: stepId,
+        parameterKey,
+        binding,
+        catalogIndex: compositionCatalog.value,
+        checkOrderAndCycle: true,
+      })
+      if (!decision.allowed) {
+        compositionNotice.value = decision.reason
+        syncDiagnostics()
+        return
+      }
+      if (decision.isSameBinding) {
+        compositionNotice.value = ''
+        syncDiagnostics()
+        return
+      }
+    }
+  }
+  const res = bindStepParameter(compositionDraft.value, stepId, parameterKey, binding, {
+    prevSelectedStepId: compositionSelectedStepId.value,
+  })
   if (!res.ok) {
     compositionNotice.value = res.message ?? '无法绑定参数'
     return

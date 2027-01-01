@@ -1,11 +1,13 @@
 // Pure, deterministic, explainable candidate recommender for a selected output port.
-// Ranks exact & clear matches first, then conditional/review items, tie-broken stably by
-// capabilityId, version, and parameterKey. Never uses usage telemetry or name similarity.
+// Consumes the EXACT same evaluateTargetBinding decision engine as validator.ts,
+// trial connect, input buttons, and overlay.ts. Never duplicates row-field rules.
 
-import { checkTypeCompatibility, typeLabelZh } from './validator'
+import { bareCapabilityId } from './catalog-adapter'
+import { evaluateTargetBinding } from './field-evidence'
 import type {
   CandidateConnection,
   CandidateRecommendationResult,
+  CapabilityCatalogEntry,
   CapabilityCatalogIndex,
   DraftSnapshot,
   ReviewState,
@@ -13,21 +15,6 @@ import type {
 
 function compareStable(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
-}
-
-function reviewForEntry(entry: { operationType: string | null; maturity: string | null; requiredContext: readonly string[] }): ReviewState {
-  if (entry.operationType === 'write' || entry.operationType === 'internal' || entry.maturity === 'restricted') {
-    return 'blocked'
-  }
-  if (
-    entry.operationType === 'manual' ||
-    entry.maturity === 'adaptable' ||
-    entry.maturity === 'coupled' ||
-    entry.requiredContext.length > 0
-  ) {
-    return 'needs_review'
-  }
-  return 'clear'
 }
 
 function sortCandidates(list: CandidateConnection[]): CandidateConnection[] {
@@ -60,7 +47,7 @@ export function recommendCandidatesForOutput(params: {
   if (!sourceStep) {
     return { recommended: [], unknown: [], incompatible: [] }
   }
-  const sourceEntry = catalogIndex.byCapabilityId.get(sourceStep.capabilityId)
+  const sourceEntry = catalogIndex.byCapabilityId.get(bareCapabilityId(sourceStep.capabilityId))
   const sourceType = sourceEntry?.outputTypeByKey.get(outputKey)
   if (!sourceEntry || !sourceType) {
     return { recommended: [], unknown: [], incompatible: [] }
@@ -71,13 +58,15 @@ export function recommendCandidatesForOutput(params: {
   const incompatible: CandidateConnection[] = []
 
   const considerTarget = (
-    targetEntry: typeof sourceEntry,
+    targetEntry: CapabilityCatalogEntry,
     targetStepId: string | null,
-    existingBindings: Record<string, import('../../workflow/capabilities/types').ParameterBinding> | null,
   ) => {
     if (!targetEntry.inRegistry || !targetEntry.definition) return
-    const review = reviewForEntry(targetEntry)
-    if (review === 'blocked') {
+    if (
+      targetEntry.operationType === 'write' ||
+      targetEntry.operationType === 'internal' ||
+      targetEntry.maturity === 'restricted'
+    ) {
       incompatible.push({
         sourceStepId,
         outputKey,
@@ -91,7 +80,7 @@ export function recommendCandidatesForOutput(params: {
         targetType: '',
         compatibility: 'mismatch',
         review: 'blocked',
-        reason: `目标能力受限或为写入/内部操作，禁止加入可确认预演路径。`,
+        reason: '目标能力受限或为写入/内部操作，禁止加入可确认预演路径。',
         missingConditions: [],
         existingBinding: null,
         isNewStep: targetStepId === null,
@@ -101,22 +90,16 @@ export function recommendCandidatesForOutput(params: {
 
     for (const param of targetEntry.definition.parameterSchema) {
       if (param.readonly && param.allowOverride === false) continue
-      const compat = checkTypeCompatibility(sourceType, param.type)
-      const missingConditions: string[] = []
-      if (review === 'needs_review') {
-        if (targetEntry.operationType === 'manual') missingConditions.push('需要人工确认')
-        if (targetEntry.requiredContext.length > 0) missingConditions.push(`需要上下文 ${targetEntry.requiredContext.join(', ')}`)
-      }
-      if (sourceType === 'array' && param.type === 'array') {
-        if (targetEntry.capabilityId === 'data.filter-records' && param.key === 'records') {
-          missingConditions.push('需确认记录包含过滤字段（默认 status）')
-        } else if (targetEntry.capabilityId === 'data.deduplicate-records' && param.key === 'records') {
-          missingConditions.push('需确认记录包含去重主键（默认 caseVolume）')
-        } else if (targetEntry.capabilityId === 'file.extract-wenhao' && param.key === 'records') {
-          missingConditions.push('需确认记录包含 fileName / caseVolume / customerVolume')
-        }
-      }
-      const existingBinding = existingBindings?.[param.key] ?? null
+      const decision = evaluateTargetBinding({
+        draft,
+        targetEntry,
+        targetStepId,
+        parameterKey: param.key,
+        binding: { source: 'step', stepId: sourceStepId, path: outputKey },
+        catalogIndex,
+        checkOrderAndCycle: targetStepId !== null,
+      })
+
       const candidate: CandidateConnection = {
         sourceStepId,
         outputKey,
@@ -128,18 +111,15 @@ export function recommendCandidatesForOutput(params: {
         targetParameterKey: param.key,
         targetParameterLabel: param.label,
         targetType: param.type,
-        compatibility: compat.compatibility,
-        review,
-        reason:
-          compat.compatibility === 'mismatch'
-            ? `${sourceEntry.title}的 ${outputKey} 是${typeLabelZh(sourceType)}，${targetEntry.title}的 ${param.key} 需要${typeLabelZh(param.type)}`
-            : compat.reason,
-        missingConditions,
-        existingBinding,
+        compatibility: decision.compatibility,
+        review: decision.review,
+        reason: decision.reason,
+        missingConditions: [...decision.missingConditions],
+        existingBinding: decision.existingBinding,
         isNewStep: targetStepId === null,
       }
-      if (compat.compatibility === 'match') recommended.push(candidate)
-      else if (compat.compatibility === 'unknown') unknown.push(candidate)
+      if (decision.compatibility === 'match' && decision.allowed) recommended.push(candidate)
+      else if (decision.compatibility === 'unknown' && decision.allowed) unknown.push(candidate)
       else incompatible.push(candidate)
     }
   }
@@ -147,14 +127,14 @@ export function recommendCandidatesForOutput(params: {
   // Existing downstream steps (excluding self & upstream steps to avoid cycles/back-edges)
   for (let i = sourceIdx + 1; i < draft.steps.length; i += 1) {
     const step = draft.steps[i]
-    const entry = catalogIndex.byCapabilityId.get(step.capabilityId)
-    if (entry) considerTarget(entry, step.stepId, step.bindings)
+    const entry = catalogIndex.byCapabilityId.get(bareCapabilityId(step.capabilityId))
+    if (entry) considerTarget(entry, step.stepId)
   }
 
   // New capability steps from the registry
   for (const entry of catalogIndex.entries) {
     if (!entry.inRegistry || !entry.definition) continue
-    considerTarget(entry, null, null)
+    considerTarget(entry, null)
   }
 
   return {

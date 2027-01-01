@@ -1,13 +1,21 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { recommendCandidatesForOutput } from '../../../knowledge-ocean/composition/candidates'
-import { typeLabelZh } from '../../../knowledge-ocean/composition/validator'
+import {
+  describeBindingZh,
+  evaluateTargetBinding,
+  serializeBinding,
+  typeLabelZh,
+  verifyPendingProposal,
+  type BindingEntryPoint,
+  type PendingBindingProposal,
+} from '../../../knowledge-ocean/composition/field-evidence'
 import type {
   CandidateConnection,
   CapabilityCatalogEntry,
   CapabilityCatalogIndex,
   DraftInputDeclaration,
-  DraftSnapshot,
+  DraftState,
   DraftStep,
   PreviewAssessment,
 } from '../../../knowledge-ocean/composition/types'
@@ -15,11 +23,12 @@ import type { ParameterBinding, ParameterType } from '../../../workflow/capabili
 
 const props = defineProps<{
   catalogIndex: CapabilityCatalogIndex
-  draft: DraftSnapshot
+  draft: DraftState
   assessment: PreviewAssessment
   selectedCapability: CapabilityCatalogEntry | null
   selectedStep: DraftStep | null
   selectedOutputKey: string | null
+  viewMode?: string
 }>()
 
 const emit = defineEmits<{
@@ -37,8 +46,9 @@ const newInputName = ref('tableText')
 const newInputType = ref<ParameterType>('string')
 const newInputFields = ref('')
 const showIncompatible = ref(false)
-const pendingConflict = ref<CandidateConnection | null>(null)
+const pendingProposal = ref<PendingBindingProposal | null>(null)
 const trialError = ref<{ message: string; sourceLabel: string; targetLabel: string } | null>(null)
+const trialNotice = ref<string>('')
 const trialTargetParam = ref('records')
 const trialSourceRef = ref('')
 
@@ -47,6 +57,11 @@ const activeEntry = computed<CapabilityCatalogEntry | null>(() => {
     return props.catalogIndex.byCapabilityId.get(props.selectedStep.capabilityId) ?? null
   }
   return props.selectedCapability
+})
+
+const allActiveParams = computed(() => {
+  if (!activeEntry.value) return []
+  return [...activeEntry.value.requiredInputs, ...activeEntry.value.optionalParameters]
 })
 
 const stepDiagnostics = computed(() => {
@@ -80,7 +95,11 @@ const trialOutputOptions = computed(() => {
 
 const candidates = computed(() => {
   if (!props.selectedStep || !props.selectedOutputKey) {
-    return { recommended: [] as CandidateConnection[], unknown: [] as CandidateConnection[], incompatible: [] as CandidateConnection[] }
+    return {
+      recommended: [] as CandidateConnection[],
+      unknown: [] as CandidateConnection[],
+      incompatible: [] as CandidateConnection[],
+    }
   }
   return recommendCandidatesForOutput({
     draft: props.draft,
@@ -89,6 +108,26 @@ const candidates = computed(() => {
     catalogIndex: props.catalogIndex,
   })
 })
+
+function clearTransient(resetTrialTarget = false): void {
+  pendingProposal.value = null
+  trialError.value = null
+  trialNotice.value = ''
+  trialSourceRef.value = ''
+  if (resetTrialTarget && allActiveParams.value.length > 0) {
+    const hasRecords = allActiveParams.value.some(p => p.key === 'records')
+    trialTargetParam.value = hasRecords ? 'records' : allActiveParams.value[0].key
+  }
+  emit('preview-candidate', null)
+}
+
+// Scope Inspector transient state strictly to (selectedStepId, draft.revision, viewMode)
+watch(
+  () => [props.selectedStep?.stepId ?? null, props.draft.revision, props.viewMode ?? 'business'],
+  ([newStepId], [oldStepId]) => {
+    clearTransient(newStepId !== oldStepId)
+  },
+)
 
 function submitInputDecl(): void {
   const name = newInputName.value.trim()
@@ -107,78 +146,223 @@ function submitInputDecl(): void {
 }
 
 function bindingSummary(b: ParameterBinding | undefined): string {
-  if (!b) return '未绑定'
-  if (b.source === 'input') return `输入: ${b.name}`
-  if (b.source === 'variable') return `变量: ${b.name}`
-  if (b.source === 'step') return `步骤: ${b.stepId}.${b.path}`
-  if (b.source === 'const') return `常量: ${typeof b.value === 'string' ? (b.value || '""') : String(b.value)}`
-  if (b.source === 'context') return `上下文: ${b.key}`
-  if (b.source === 'template') return `模板: ${b.templateId}.${b.field}`
-  return '未知来源'
+  return describeBindingZh(b)
 }
 
-function onTryConnect(): void {
+function makePreviewCandidateFromDecision(
+  sourceStepId: string,
+  outputKey: string,
+  targetEntry: CapabilityCatalogEntry,
+  targetStepId: string | null,
+  parameterKey: string,
+  decision: ReturnType<typeof evaluateTargetBinding>,
+): CandidateConnection {
+  const paramSchema = targetEntry.parameterByKey.get(parameterKey)
+  return {
+    sourceStepId,
+    outputKey,
+    sourceType: decision.sourceEvidence.type ?? 'unknown',
+    targetCapabilityId: targetEntry.capabilityId,
+    targetCapabilityTitle: targetEntry.title,
+    targetCapabilityVersion: targetEntry.version ?? 1,
+    targetStepId,
+    targetParameterKey: parameterKey,
+    targetParameterLabel: paramSchema?.label ?? parameterKey,
+    targetType: paramSchema?.type ?? 'unknown',
+    compatibility: decision.compatibility,
+    review: decision.review,
+    reason: decision.reason,
+    missingConditions: [...decision.missingConditions],
+    existingBinding: decision.existingBinding,
+    isNewStep: targetStepId === null,
+  }
+}
+
+/**
+ * Unified proposal state machine shared by ALL 4 connection entrypoints:
+ * candidate cards, trial dropdown, input symbol buttons, and keyboard triggers.
+ */
+function proposeBinding(params: {
+  entryPoint: BindingEntryPoint
+  targetEntry: CapabilityCatalogEntry
+  targetStepId: string | null
+  parameterKey: string
+  binding: ParameterBinding
+  sourceStepId: string | null
+  outputKey: string | null
+}): void {
   trialError.value = null
-  if (!props.selectedStep || !activeEntry.value) return
-  const picked = trialOutputOptions.value.find(o => o.value === trialSourceRef.value)
-  if (!picked) return
-  const targetSchema = activeEntry.value.parameterByKey.get(trialTargetParam.value)
-  if (!targetSchema) return
-  if (picked.type === targetSchema.type || (picked.type === 'integer' && targetSchema.type === 'number')) {
-    emit('bind-param', props.selectedStep.stepId, trialTargetParam.value, {
-      source: 'step',
-      stepId: picked.stepId,
-      path: picked.outputKey,
-    })
+  trialNotice.value = ''
+  pendingProposal.value = null
+
+  const { entryPoint, targetEntry, targetStepId, parameterKey, binding, sourceStepId, outputKey } = params
+  const decision = evaluateTargetBinding({
+    draft: props.draft,
+    targetEntry,
+    targetStepId,
+    parameterKey,
+    binding,
+    catalogIndex: props.catalogIndex,
+    checkOrderAndCycle: targetStepId !== null,
+  })
+  const sourceLabel = describeBindingZh(binding)
+  const targetLabel = `${targetStepId ?? targetEntry.capabilityId}.${parameterKey}`
+
+  // Same binding: info notice, 0 history push
+  if (decision.isSameBinding) {
+    trialNotice.value = `已连接相同来源：${sourceLabel} → ${targetLabel}（未新增历史）`
     emit('preview-candidate', null)
     return
   }
-  const srcStep = props.draft.steps.find(s => s.stepId === picked.stepId)
-  const srcTitle = srcStep?.title ?? picked.stepId
-  trialError.value = {
-    sourceLabel: `${picked.stepId}.${picked.outputKey}`,
-    targetLabel: `${props.selectedStep.stepId}.${trialTargetParam.value}`,
-    message: `${srcTitle}的 ${picked.outputKey} 是${typeLabelZh(picked.type)}，${activeEntry.value.title}的 ${trialTargetParam.value} 需要${typeLabelZh(targetSchema.type)}`,
+
+  // Blocked / mismatch / cycle / forbidden: reject without mutating draft or losing old binding!
+  if (!decision.allowed) {
+    trialError.value = {
+      sourceLabel,
+      targetLabel,
+      message: decision.reason,
+    }
+    if (sourceStepId && outputKey) {
+      emit(
+        'preview-candidate',
+        makePreviewCandidateFromDecision(sourceStepId, outputKey, targetEntry, targetStepId, parameterKey, decision),
+      )
+    } else {
+      emit('preview-candidate', null)
+    }
+    return
   }
-  emit('preview-candidate', {
+
+  const proposal: PendingBindingProposal = {
+    draftRevision: props.draft.revision,
+    entryPoint,
+    sourceStepId,
+    outputKey,
+    targetCapabilityId: targetEntry.capabilityId,
+    targetStepId,
+    targetParameterKey: parameterKey,
+    binding,
+    originalBindingSignature: serializeBinding(decision.existingBinding),
+    isNewStep: targetStepId === null,
+    decision,
+    sourceLabel,
+    targetLabel,
+  }
+
+  // Existing different binding ALWAYS requires explicit confirmation across ALL entrypoints
+  if (decision.requiresConfirmReplace) {
+    pendingProposal.value = proposal
+    if (sourceStepId && outputKey) {
+      emit(
+        'preview-candidate',
+        makePreviewCandidateFromDecision(sourceStepId, outputKey, targetEntry, targetStepId, parameterKey, decision),
+      )
+    }
+    return
+  }
+
+  // Trial dropdown NEVER mutates draft on click — shows preview requiring explicit confirm
+  if (entryPoint === 'trial') {
+    pendingProposal.value = proposal
+    if (sourceStepId && outputKey) {
+      emit(
+        'preview-candidate',
+        makePreviewCandidateFromDecision(sourceStepId, outputKey, targetEntry, targetStepId, parameterKey, decision),
+      )
+    }
+    return
+  }
+
+  // Unbound legal target from candidate card / input button commits directly once
+  commitProposal(proposal)
+}
+
+function commitProposal(proposal: PendingBindingProposal): void {
+  const verified = verifyPendingProposal(proposal, props.draft, props.catalogIndex)
+  if (!verified.ok) {
+    pendingProposal.value = null
+    trialError.value = {
+      sourceLabel: proposal.sourceLabel,
+      targetLabel: proposal.targetLabel,
+      message: verified.message,
+    }
+    emit('preview-candidate', null)
+    return
+  }
+  pendingProposal.value = null
+  trialError.value = null
+  trialNotice.value = ''
+  if (proposal.isNewStep && proposal.sourceStepId && proposal.outputKey) {
+    const targetEntry = props.catalogIndex.byCapabilityId.get(proposal.targetCapabilityId)
+    if (!targetEntry) return
+    emit(
+      'connect-candidate',
+      makePreviewCandidateFromDecision(
+        proposal.sourceStepId,
+        proposal.outputKey,
+        targetEntry,
+        null,
+        proposal.targetParameterKey,
+        verified.decision,
+      ),
+    )
+    emit('preview-candidate', null)
+    return
+  }
+  if (!proposal.targetStepId) return
+  emit('bind-param', proposal.targetStepId, proposal.targetParameterKey, proposal.binding)
+  emit('preview-candidate', null)
+}
+
+function onTryConnect(): void {
+  if (!props.selectedStep || !activeEntry.value) return
+  const picked = trialOutputOptions.value.find(o => o.value === trialSourceRef.value)
+  if (!picked) return
+  proposeBinding({
+    entryPoint: 'trial',
+    targetEntry: activeEntry.value,
+    targetStepId: props.selectedStep.stepId,
+    parameterKey: trialTargetParam.value,
+    binding: { source: 'step', stepId: picked.stepId, path: picked.outputKey },
     sourceStepId: picked.stepId,
     outputKey: picked.outputKey,
-    sourceType: picked.type,
-    targetCapabilityId: activeEntry.value.capabilityId,
-    targetCapabilityTitle: activeEntry.value.title,
-    targetCapabilityVersion: activeEntry.value.version ?? 1,
-    targetStepId: props.selectedStep.stepId,
-    targetParameterKey: trialTargetParam.value,
-    targetParameterLabel: targetSchema.label,
-    targetType: targetSchema.type,
-    compatibility: 'mismatch',
-    review: 'blocked',
-    reason: trialError.value.message,
-    missingConditions: [],
-    existingBinding: props.selectedStep.bindings[trialTargetParam.value] ?? null,
-    isNewStep: false,
   })
 }
 
+function onClickBindInput(paramKey: string, inputName: string): void {
+  if (!props.selectedStep || !activeEntry.value) return
+  proposeBinding({
+    entryPoint: 'input_button',
+    targetEntry: activeEntry.value,
+    targetStepId: props.selectedStep.stepId,
+    parameterKey: paramKey,
+    binding: { source: 'input', name: inputName },
+    sourceStepId: null,
+    outputKey: null,
+  })
+}
+
+function onClickCandidateConnect(c: CandidateConnection, entryPoint: BindingEntryPoint = 'candidate'): void {
+  const targetEntry = props.catalogIndex.byCapabilityId.get(c.targetCapabilityId)
+  if (!targetEntry) return
+  proposeBinding({
+    entryPoint,
+    targetEntry,
+    targetStepId: c.targetStepId,
+    parameterKey: c.targetParameterKey,
+    binding: { source: 'step', stepId: c.sourceStepId, path: c.outputKey },
+    sourceStepId: c.sourceStepId,
+    outputKey: c.outputKey,
+  })
+}
+
+function confirmPendingProposal(): void {
+  if (!pendingProposal.value) return
+  commitProposal(pendingProposal.value)
+}
+
 function cancelTrial(): void {
-  trialError.value = null
-  emit('preview-candidate', null)
-}
-
-function onClickCandidateConnect(c: CandidateConnection): void {
-  if (c.existingBinding && !c.isNewStep) {
-    pendingConflict.value = c
-    return
-  }
-  emit('connect-candidate', c)
-  emit('preview-candidate', null)
-}
-
-function confirmConflictReplace(): void {
-  if (!pendingConflict.value) return
-  emit('connect-candidate', pendingConflict.value)
-  pendingConflict.value = null
-  emit('preview-candidate', null)
+  clearTransient(false)
 }
 </script>
 
@@ -237,6 +421,78 @@ function confirmConflictReplace(): void {
       </div>
     </div>
 
+    <!-- Unified transient feedback (error / same-binding notice / replace or trial confirm) -->
+    <div
+      v-if="trialError"
+      class="ko-error-banner"
+      data-testid="ko-composition-trial-error"
+      role="alert"
+      style="font-size:10px;"
+    >
+      <div><strong>无法连接</strong>：{{ trialError.message }}</div>
+      <div class="ko-mono">{{ trialError.sourceLabel }} → {{ trialError.targetLabel }}</div>
+      <button
+        type="button"
+        class="ko-btn ko-btn-sm"
+        style="margin-top:4px;"
+        data-testid="ko-composition-trial-cancel"
+        @click="cancelTrial"
+      >取消试连</button>
+    </div>
+
+    <div
+      v-if="trialNotice"
+      class="ko-notice-banner"
+      data-testid="ko-composition-trial-same"
+      role="status"
+      style="font-size:10px;"
+    >
+      <div>{{ trialNotice }}</div>
+    </div>
+
+    <div
+      v-if="pendingProposal"
+      class="ko-cap-banner"
+      :data-testid="pendingProposal.decision.requiresConfirmReplace ? 'ko-composition-replace-confirm' : 'ko-composition-trial-confirm'"
+      role="alert"
+      style="font-size:10px;"
+    >
+      <template v-if="pendingProposal.decision.requiresConfirmReplace">
+        <div>
+          <strong>确认替换绑定？</strong>
+          目标参数 <strong>{{ pendingProposal.targetParameterKey }}</strong> 原绑定为
+          <span class="ko-mono">{{ describeBindingZh(pendingProposal.decision.existingBinding) }}</span>，
+          拟替换为 <span class="ko-mono">{{ pendingProposal.sourceLabel }}</span>。
+        </div>
+        <div v-if="pendingProposal.decision.replaceImpactSummary" style="margin-top:3px;color:#fde68a;">
+          影响：{{ pendingProposal.decision.replaceImpactSummary }}
+        </div>
+      </template>
+      <template v-else>
+        <div>
+          <strong>试连预览（未写入）</strong>：
+          <span class="ko-mono">{{ pendingProposal.sourceLabel }} → {{ pendingProposal.targetLabel }}</span>
+        </div>
+      </template>
+      <div v-if="pendingProposal.decision.missingConditions.length" style="margin-top:3px;color:#fde68a;">
+        待核对：{{ pendingProposal.decision.missingConditions.join('；') }}
+      </div>
+      <div style="display:flex;gap:6px;margin-top:5px;">
+        <button
+          type="button"
+          class="ko-btn ko-btn-sm is-active"
+          :data-testid="pendingProposal.decision.requiresConfirmReplace ? 'ko-composition-confirm-replace' : 'ko-composition-confirm-connect'"
+          @click="confirmPendingProposal"
+        >{{ pendingProposal.decision.requiresConfirmReplace ? '确认替换' : '确认连接' }}</button>
+        <button
+          type="button"
+          class="ko-btn ko-btn-sm"
+          :data-testid="pendingProposal.decision.requiresConfirmReplace ? 'ko-composition-cancel-replace' : 'ko-composition-trial-cancel'"
+          @click="cancelTrial"
+        >取消</button>
+      </div>
+    </div>
+
     <!-- Selected Capability or Draft Step -->
     <div v-if="activeEntry" class="ko-card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
@@ -267,21 +523,21 @@ function confirmConflictReplace(): void {
 
       <!-- Inputs / Parameters -->
       <div class="ko-section-label">必需输入与可选参数（{{ activeEntry.requiredInputs.length }} 必填 / {{ activeEntry.optionalParameters.length }} 可选）</div>
-      <div v-for="param in [...activeEntry.requiredInputs, ...activeEntry.optionalParameters]" :key="param.key" class="ko-card" style="padding:6px;background:rgba(10,20,42,0.75);">
+      <div v-for="param in allActiveParams" :key="param.key" class="ko-card" style="padding:6px;background:rgba(10,20,42,0.75);">
         <div style="display:flex;justify-content:space-between;gap:4px;font-size:11px;">
           <span><strong>{{ param.label }}</strong> <span class="ko-mono">({{ param.key }})</span></span>
           <span :class="param.required ? 'ko-badge-cond' : 'ko-badge-count'">{{ typeLabelZh(param.type) }}</span>
         </div>
-        <div v-if="selectedStep" style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-top:3px;font-size:10px;">
+        <div v-if="selectedStep" style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-top:3px;font-size:10px;flex-wrap:wrap;">
           <span class="ko-mono">{{ bindingSummary(selectedStep.bindings[param.key]) }}</span>
-          <span style="display:flex;gap:4px;">
+          <span style="display:flex;gap:4px;flex-wrap:wrap;">
             <button
               v-for="inp in draft.inputs"
               :key="inp.name"
               type="button"
               class="ko-btn ko-btn-sm"
               :data-testid="`ko-composition-bind-${selectedStep.stepId}-${param.key}-input-${inp.name}`"
-              @click="emit('bind-param', selectedStep.stepId, param.key, { source: 'input', name: inp.name })"
+              @click="onClickBindInput(param.key, inp.name)"
             >绑 {{ inp.name }}</button>
             <button
               v-if="selectedStep.bindings[param.key]"
@@ -293,7 +549,7 @@ function confirmConflictReplace(): void {
         </div>
       </div>
 
-      <!-- Trial connect helper (allows testing incompatible connections like parse.total -> filter.records) -->
+      <!-- Trial connect helper (never mutates draft directly; routes through unified state machine) -->
       <div v-if="selectedStep && trialOutputOptions.length" class="ko-card" style="padding:6px;margin-top:4px;background:rgba(15,28,56,0.8);">
         <div style="font-size:10px;color:#93b4ec;margin-bottom:3px;">试连上游输出</div>
         <div style="display:flex;gap:4px;flex-wrap:wrap;">
@@ -302,16 +558,9 @@ function confirmConflictReplace(): void {
             <option v-for="o in trialOutputOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
           </select>
           <select v-model="trialTargetParam" class="ko-select" style="height:24px;font-size:10px;" data-testid="ko-composition-trial-target">
-            <option v-for="p in [...activeEntry.requiredInputs, ...activeEntry.optionalParameters]" :key="p.key" :value="p.key">{{ p.key }}</option>
+            <option v-for="p in allActiveParams" :key="p.key" :value="p.key">{{ p.key }}</option>
           </select>
           <button type="button" class="ko-btn ko-btn-sm" data-testid="ko-composition-trial-apply" @click="onTryConnect">试连</button>
-        </div>
-        <div v-if="trialError" class="ko-error-banner" data-testid="ko-composition-trial-error" role="alert" style="margin-top:4px;font-size:10px;">
-          <div><strong>无法连接</strong>：{{ trialError.message }}</div>
-          <div class="ko-mono">{{ trialError.sourceLabel }} → {{ trialError.targetLabel }}</div>
-          <button type="button" class="ko-btn ko-btn-sm" style="margin-top:4px;" data-testid="ko-composition-trial-cancel" @click="cancelTrial">
-            取消试连
-          </button>
         </div>
       </div>
 
@@ -338,6 +587,8 @@ function confirmConflictReplace(): void {
           style="padding:5px;margin-top:3px;font-size:10px;"
           @mouseenter="emit('preview-candidate', c)"
           @mouseleave="emit('preview-candidate', null)"
+          @focusin="emit('preview-candidate', c)"
+          @focusout="emit('preview-candidate', null)"
         >
           <div style="display:flex;justify-content:space-between;gap:4px;">
             <span><strong>{{ c.targetCapabilityTitle }}</strong>.{{ c.targetParameterKey }}</span>
@@ -350,7 +601,8 @@ function confirmConflictReplace(): void {
             class="ko-btn ko-btn-sm is-active"
             style="margin-top:3px;"
             :data-testid="`ko-composition-connect-${c.targetCapabilityId}-${c.targetParameterKey}`"
-            @click="onClickCandidateConnect(c)"
+            @click="onClickCandidateConnect(c, 'candidate')"
+            @keydown.enter.prevent="onClickCandidateConnect(c, 'keyboard')"
           >{{ c.isNewStep ? '加入并连接' : '连接' }}</button>
         </div>
 
@@ -360,14 +612,6 @@ function confirmConflictReplace(): void {
             • {{ bad.targetCapabilityTitle }}<template v-if="bad.targetParameterKey">.{{ bad.targetParameterKey }}</template>：{{ bad.reason }}
           </div>
         </details>
-      </div>
-    </div>
-
-    <div v-if="pendingConflict" class="ko-cap-banner" role="alert" style="font-size:10px;">
-      <div>目标参数 <strong>{{ pendingConflict.targetParameterKey }}</strong> 已绑定，确认替换？</div>
-      <div style="display:flex;gap:6px;margin-top:4px;">
-        <button type="button" class="ko-btn ko-btn-sm is-active" @click="confirmConflictReplace">确认替换</button>
-        <button type="button" class="ko-btn ko-btn-sm" @click="pendingConflict = null">取消</button>
       </div>
     </div>
 

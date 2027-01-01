@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { buildCapabilityCatalog } from '../../../src/knowledge-ocean/composition/catalog-adapter'
+import { recommendCandidatesForOutput } from '../../../src/knowledge-ocean/composition/candidates'
 import {
   addDraftInput,
   addDraftStep,
+  addDraftVariable,
   addStepAndBind,
   bindStepParameter,
   createEmptyDraft,
@@ -14,6 +16,12 @@ import {
   removeDraftStep,
   undoDraft,
 } from '../../../src/knowledge-ocean/composition/draft-store'
+import {
+  evaluateTargetBinding,
+  serializeBinding,
+  verifyPendingProposal,
+  type PendingBindingProposal,
+} from '../../../src/knowledge-ocean/composition/field-evidence'
 import { deriveCompositionOverlay } from '../../../src/knowledge-ocean/composition/overlay'
 import type { DraftState } from '../../../src/knowledge-ocean/composition/types'
 import { assessCompositionDraft } from '../../../src/knowledge-ocean/composition/validator'
@@ -373,5 +381,218 @@ describe('Phase 14.5-R1 identity, history, and safe move/delete model (R01, R05,
         }
       }
     }
+  })
+})
+
+describe('Phase 14.5-R2 unified field evidence, matrix & binding confirmation (R02, R03, R04)', () => {
+  const makeRowsDraft = (source: 'input' | 'variable', itemFields?: string[], itemFieldsComplete?: boolean) => {
+    let s = createEmptyDraft()
+    if (source === 'input') {
+      s = addDraftInput(s, {
+        name: 'rows',
+        label: 'rows',
+        type: 'array',
+        required: true,
+        ...(itemFields ? { itemFields } : {}),
+        ...(itemFieldsComplete ? { itemFieldsComplete } : {}),
+      }).state
+    } else {
+      s = addDraftVariable(s, {
+        name: 'rows',
+        label: 'rows',
+        type: 'array',
+        ...(itemFields ? { itemFields } : {}),
+        ...(itemFieldsComplete ? { itemFieldsComplete } : {}),
+      }).state
+    }
+    const f = addDraftStep(s, cap('data.filter-records'), { stepId: 'filter' })
+    return bindStepParameter(f.state, 'filter', 'records', { source, name: 'rows' }).state
+  }
+
+  it('R02 matrix: unifies input, variable, step, and const array row-field checks identically', () => {
+    // 1. rows:array undeclared -> review status (NOT structurally_valid)
+    const undeclared = assessCompositionDraft(makeRowsDraft('input'), catalog)
+    expect(undeclared.state).toBe('review')
+    expect(undeclared.diagnostics.some(d => d.code === 'UNCONFIRMED_ARRAY_ITEM_FIELDS' && d.message.includes('status'))).toBe(true)
+
+    // 2. rows:array only otherOnly -> review status (NOT structurally_valid)
+    const otherOnly = assessCompositionDraft(makeRowsDraft('input', ['otherOnly']), catalog)
+    expect(otherOnly.state).toBe('review')
+    expect(otherOnly.diagnostics.some(d => d.code === 'UNCONFIRMED_ARRAY_ITEM_FIELDS' && d.message.includes('status'))).toBe(true)
+
+    // 3. rows:array with status -> clears status warning
+    const withStatus = assessCompositionDraft(makeRowsDraft('input', ['status']), catalog)
+    expect(withStatus.state).toBe('structurally_valid')
+    expect(withStatus.diagnostics.some(d => d.code === 'UNCONFIRMED_ARRAY_ITEM_FIELDS')).toBe(false)
+
+    // 4. rows:array with status (no caseVolume) through filter -> dedup still needs caseVolume
+    let chain = makeRowsDraft('input', ['status'])
+    const dStep = addStepAndBind(chain, cap('data.deduplicate-records'), 'records', {
+      source: 'step',
+      stepId: 'filter',
+      path: 'records',
+    })
+    chain = dStep.state
+    const dId = dStep.createdStepId!
+    const chainAssess = assessCompositionDraft(chain, catalog)
+    expect(chainAssess.state).toBe('review')
+    expect(chainAssess.diagnostics.some(d => d.stepId === dId && d.message.includes('caseVolume'))).toBe(true)
+    const chainOverlay = deriveCompositionOverlay(chain, chainAssess, null)
+    const f2dLink = chainOverlay.links.find(l => l.fromStepId === 'filter' && l.toStepId === dId)
+    // Container compatibility is 'match', while field review is 'needs_review'
+    expect(f2dLink?.compatibility).toBe('match')
+    expect(f2dLink?.review).toBe('needs_review')
+
+    // Recommender agrees with validator & overlay on caseVolume
+    const rec = recommendCandidatesForOutput({
+      draft: chain,
+      sourceStepId: 'filter',
+      outputKey: 'records',
+      catalogIndex: catalog,
+    })
+    const dedupCand = rec.recommended.find(c => c.targetStepId === dId && c.targetParameterKey === 'records')
+    expect(dedupCand?.compatibility).toBe('match')
+    expect(dedupCand?.review).toBe('needs_review')
+    expect(dedupCand?.missingConditions.some(m => m.includes('caseVolume'))).toBe(true)
+
+    // 5. Declaring status + caseVolume through filter -> dedup -> export clears all field warnings
+    let full = makeRowsDraft('input', ['status', 'caseVolume'])
+    const fd = addStepAndBind(full, cap('data.deduplicate-records'), 'records', {
+      source: 'step',
+      stepId: 'filter',
+      path: 'records',
+    })
+    full = addStepAndBind(fd.state, cap('excel.export-sheet'), 'records', {
+      source: 'step',
+      stepId: fd.createdStepId!,
+      path: 'records',
+    }).state
+    const fullAssess = assessCompositionDraft(full, catalog)
+    expect(fullAssess.state).toBe('structurally_valid')
+    expect(fullAssess.diagnostics.some(d => d.code === 'UNCONFIRMED_ARRAY_ITEM_FIELDS')).toBe(false)
+
+    // 6. Variable declaration produces identical result to input declaration
+    expect(assessCompositionDraft(makeRowsDraft('variable'), catalog).state).toBe('review')
+    expect(assessCompositionDraft(makeRowsDraft('variable', ['otherOnly']), catalog).state).toBe('review')
+    expect(assessCompositionDraft(makeRowsDraft('variable', ['status']), catalog).state).toBe('structurally_valid')
+
+    // 7. integer / boolean / string -> records:array blocked
+    for (const badType of ['integer', 'boolean', 'string'] as const) {
+      let bd = createEmptyDraft()
+      bd = addDraftInput(bd, { name: 'bad', label: 'bad', type: badType, required: true }).state
+      bd = addDraftStep(bd, cap('data.filter-records'), { stepId: 'filter' }).state
+      const dec = evaluateTargetBinding({
+        draft: bd,
+        targetEntry: cap('data.filter-records'),
+        targetStepId: 'filter',
+        parameterKey: 'records',
+        binding: { source: 'input', name: 'bad' },
+        catalogIndex: catalog,
+      })
+      expect(dec.allowed).toBe(false)
+      expect(dec.compatibility).toBe('mismatch')
+      expect(dec.review).toBe('blocked')
+    }
+
+    // 8. Nested field name or dynamic non-const filter.field keeps needs_review
+    let nested = makeRowsDraft('input', ['meta.status'])
+    expect(assessCompositionDraft(nested, catalog).state).toBe('review')
+    nested = addDraftVariable(nested, { name: 'dynField', label: 'dynField', type: 'string' }).state
+    nested = bindStepParameter(nested, 'filter', 'field', { source: 'variable', name: 'dynField' }).state
+    const dynAssess = assessCompositionDraft(nested, catalog)
+    expect(dynAssess.state).toBe('review')
+    expect(dynAssess.diagnostics.some(d => d.code === 'UNCONFIRMED_ARRAY_ITEM_FIELDS')).toBe(true)
+
+    // Explicit complete closed schema without required field blocks
+    const closed = assessCompositionDraft(makeRowsDraft('input', ['otherOnly'], true), catalog)
+    expect(closed.state).toBe('invalid')
+    expect(closed.diagnostics.some(d => d.code === 'MISSING_REQUIRED_ROW_FIELD')).toBe(true)
+  })
+
+  it('R03 & R04: computes replace impact summary, rejects invalid input without losing existing link, and guards stale proposals', () => {
+    let s = createEmptyDraft()
+    s = addDraftInput(s, { name: 'tableText', label: 'tableText', type: 'string', required: true }).state
+    const p = addDraftStep(s, cap('file.parse-table'))
+    const pId = p.createdStepId!
+    s = bindStepParameter(p.state, pId, 'rawText', { source: 'input', name: 'tableText' }).state
+    const f = addStepAndBind(s, cap('data.filter-records'), 'records', { source: 'step', stepId: pId, path: 'records' })
+    const fId = f.createdStepId!
+    const d = addStepAndBind(f.state, cap('data.deduplicate-records'), 'records', { source: 'step', stepId: fId, path: 'records' })
+    const dId = d.createdStepId!
+    const e = addStepAndBind(d.state, cap('excel.export-sheet'), 'records', { source: 'step', stepId: dId, path: 'records' })
+    const eId = e.createdStepId!
+    s = e.state
+
+    // R03: Trial parse.records -> export.records detects existing dedup binding & skipped intermediate steps
+    const trialDecision = evaluateTargetBinding({
+      draft: s,
+      targetEntry: cap('excel.export-sheet'),
+      targetStepId: eId,
+      parameterKey: 'records',
+      binding: { source: 'step', stepId: pId, path: 'records' },
+      catalogIndex: catalog,
+    })
+    expect(trialDecision.allowed).toBe(true)
+    expect(trialDecision.requiresConfirmReplace).toBe(true)
+    expect(trialDecision.skippedIntermediateSteps.map(x => x.stepId)).toEqual([fId, dId])
+    expect(trialDecision.replaceImpactSummary).toContain('记录条件过滤')
+    expect(trialDecision.replaceImpactSummary).toContain('记录去重')
+
+    // Build proposal at revision R
+    const proposal: PendingBindingProposal = {
+      draftRevision: s.revision,
+      entryPoint: 'trial',
+      sourceStepId: pId,
+      outputKey: 'records',
+      targetCapabilityId: 'excel.export-sheet',
+      targetStepId: eId,
+      targetParameterKey: 'records',
+      binding: { source: 'step', stepId: pId, path: 'records' },
+      originalBindingSignature: serializeBinding(trialDecision.existingBinding),
+      isNewStep: false,
+      decision: trialDecision,
+      sourceLabel: `${pId}.records`,
+      targetLabel: `${eId}.records`,
+    }
+    expect(verifyPendingProposal(proposal, s, catalog).ok).toBe(true)
+
+    // Mutate draft -> stale proposal MUST be rejected!
+    const mutated = bindStepParameter(s, fId, 'equals', { source: 'const', value: 'active' }).state
+    const staleCheck = verifyPendingProposal(proposal, mutated, catalog)
+    expect(staleCheck.ok).toBe(false)
+    if (!staleCheck.ok) expect(staleCheck.errorCode).toBe('STALE_PROPOSAL')
+
+    // Confirm valid proposal replaces binding in 1 history entry; 1 Undo restores dedup
+    const replaced = bindStepParameter(s, eId, 'records', proposal.binding).state
+    expect(replaced.steps.find(x => x.stepId === eId)?.bindings.records).toEqual({
+      source: 'step',
+      stepId: pId,
+      path: 'records',
+    })
+    const undone = undoDraft(replaced).state
+    expect(undone.steps.find(x => x.stepId === eId)?.bindings.records).toEqual({
+      source: 'step',
+      stepId: dId,
+      path: 'records',
+    })
+
+    // Same-binding click is a no-op (0 history push)
+    const noopBind = bindStepParameter(s, eId, 'records', { source: 'step', stepId: dId, path: 'records' })
+    expect(noopBind.ok).toBe(true)
+    expect(noopBind.noop).toBe(true)
+    expect(noopBind.state.past.length).toBe(s.past.length)
+
+    // R04: tableText:string -> filter.records:array is rejected by evaluateTargetBinding
+    const badInput = evaluateTargetBinding({
+      draft: s,
+      targetEntry: cap('data.filter-records'),
+      targetStepId: fId,
+      parameterKey: 'records',
+      binding: { source: 'input', name: 'tableText' },
+      catalogIndex: catalog,
+    })
+    expect(badInput.allowed).toBe(false)
+    expect(badInput.reason).toContain('文本')
+    expect(badInput.reason).toContain('数组')
   })
 })

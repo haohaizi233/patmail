@@ -161,6 +161,9 @@ export function deriveCompositionOverlay(
         continue
       }
       const hasErr = linkDiags.some(d => d.level === 'error')
+      const hasUnknownType = linkDiags.some(
+        d => d.code === 'TYPE_COMPATIBILITY_UNKNOWN' || d.code === 'UNDECLARED_NESTED_PATH',
+      )
       const hasWarn = linkDiags.some(d => d.level === 'warning')
       links.push({
         id,
@@ -173,7 +176,7 @@ export function deriveCompositionOverlay(
         fromPosition: fromOv.worldPosition,
         toPosition: toOv?.worldPosition ?? null,
         origin: 'draft',
-        compatibility: hasErr ? 'mismatch' : hasWarn ? 'unknown' : 'match',
+        compatibility: hasErr ? 'mismatch' : hasUnknownType ? 'unknown' : 'match',
         review: hasErr ? 'blocked' : hasWarn ? 'needs_review' : 'clear',
         label: `预演 · ${b.path} → ${paramKey}`,
         reason: linkDiags[0]?.message,
