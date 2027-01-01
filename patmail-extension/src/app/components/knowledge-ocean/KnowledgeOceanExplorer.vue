@@ -1915,14 +1915,16 @@ onBeforeUnmount(() => {
           <div v-for="row in impactSummary.byWorkflow" :key="row.workflowId" class="ko-card" style="padding:6px;">
             <button
               type="button"
-              class="ko-link-btn"
-              style="display:flex;justify-content:space-between;align-items:center;gap:4px;"
+              class="ko-link-btn ko-regression-row-btn"
+              :aria-expanded="expandedRegressionWfId === row.workflowId"
               @click="expandedRegressionWfId = expandedRegressionWfId === row.workflowId ? '' : row.workflowId"
             >
-              <span>{{ row.label }}</span>
-              <span class="ko-badge-cond">
-                {{ formatPriorityLabelZh(row.priority) }} ·
-                {{ row.reasonCount > row.reasons.length ? `已显示 ${row.reasons.length} / ${row.reasonCount} 条` : `${row.reasonCount} 条原因` }}
+              <span class="ko-regression-row-title">{{ row.label }}</span>
+              <span class="ko-regression-row-meta">
+                <span class="ko-badge-cond">{{ formatPriorityLabelZh(row.priority) }}</span>
+                <span class="ko-badge-count">
+                  {{ row.reasonCount > row.reasons.length ? `已显示 ${row.reasons.length} / ${row.reasonCount} 条` : `${row.reasonCount} 条原因` }}
+                </span>
               </span>
             </button>
             <div v-if="expandedRegressionWfId === row.workflowId" style="margin-top:4px;font-size:10px;">
@@ -1937,7 +1939,7 @@ onBeforeUnmount(() => {
               </div>
               <div v-for="r in row.reasons" :key="r.seedId" style="margin-top:3px;">
                 <div>{{ formatReasonLabelZh(r) }}</div>
-                <div class="ko-mono" style="color:#93b4ec;">
+                <div class="ko-mono ko-regression-reason-path" style="color:#93b4ec;">
                   <span v-if="r.kind === 'edge_removed' || r.side === 'base_only'" data-testid="ko-reason-base-only">
                     旧版已删除调用点（仅旧版存在）· {{ r.edgeId ?? r.nodeId ?? r.seedId }}
                   </span>

@@ -687,14 +687,47 @@ export function verifyImpactWitness(index, witness, options = {}) {
   if (!index.nodesById.has(witness.targetId)) {
     push('WITNESS_MISSING_TARGET', `Target node not found: ${String(witness.targetId)}`, String(witness.targetId))
   }
+  if (options.expectedTargetId && witness.targetId !== options.expectedTargetId) {
+    push(
+      'WITNESS_TARGET_MISMATCH',
+      `Witness targetId (${String(witness.targetId)}) != expected targetId (${options.expectedTargetId})`,
+      String(witness.workflowId),
+    )
+  }
   const nodeIds = Array.isArray(witness.nodeIds) ? witness.nodeIds : []
   const edgeIds = Array.isArray(witness.edgeIds) ? witness.edgeIds : []
+  if (edgeIds.length === 0 && witness.workflowId !== witness.targetId) {
+    push(
+      'WITNESS_EMPTY_PATH',
+      `Witness for ${String(witness.workflowId)} -> ${String(witness.targetId)} must not have an empty edge path`,
+      String(witness.workflowId),
+    )
+  }
   if (nodeIds.length === 0 || nodeIds[0] !== witness.workflowId || nodeIds[nodeIds.length - 1] !== witness.targetId) {
     push(
       'WITNESS_ENDPOINT_MISMATCH',
       'Witness nodeIds must start at workflowId and end at targetId',
       String(witness.workflowId),
     )
+  } else if (options.expectedTargetId && nodeIds[nodeIds.length - 1] !== options.expectedTargetId) {
+    push(
+      'WITNESS_ENDPOINT_MISMATCH',
+      `Witness path end (${nodeIds[nodeIds.length - 1]}) != expected targetId (${options.expectedTargetId})`,
+      String(witness.workflowId),
+    )
+  }
+  if (options.expectedCallsiteEdge) {
+    const expEdge = options.expectedCallsiteEdge
+    const lastEdgeId = edgeIds[edgeIds.length - 1]
+    const lastFrom = nodeIds[nodeIds.length - 2]
+    const lastTo = nodeIds[nodeIds.length - 1]
+    if (lastEdgeId !== expEdge.id || lastFrom !== expEdge.from || lastTo !== expEdge.to) {
+      push(
+        'WITNESS_CALLSITE_ENDPOINT_MISMATCH',
+        `Witness tail (${String(lastFrom)} -[${String(lastEdgeId)}]-> ${String(lastTo)}) != callsite edge (${expEdge.from} -[${expEdge.id}]-> ${expEdge.to})`,
+        String(witness.workflowId),
+      )
+    }
   }
   if (nodeIds.length !== edgeIds.length + 1) {
     push('WITNESS_CHAIN_LENGTH_MISMATCH', 'nodeIds.length must equal edgeIds.length + 1', String(witness.workflowId))
@@ -786,10 +819,61 @@ function scanForAbsolutePaths(obj, errors, pathLabel = 'report') {
   }
 }
 
-function verifyScopeReportEntry(scope, index, expectedSide, errors, label) {
+function deriveExpectedTargetForSeedSide(srcSeed, side, index) {
+  if (!srcSeed || typeof srcSeed !== 'object') return { targetId: null, expectedNodeIds: [] }
+  if (srcSeed.granularity === 'file_level') {
+    const sidePath =
+      side === 'base'
+        ? (srcSeed.oldFilePath ?? (srcSeed.kind === 'file_module_added' ? null : srcSeed.filePath ?? null))
+        : (srcSeed.kind === 'file_module_removed' ? null : srcSeed.filePath ?? null)
+    const declaredIds = side === 'base' ? (srcSeed.baseNodeIds ?? []) : (srcSeed.headNodeIds ?? [])
+    if (index && sidePath) {
+      const matches = []
+      for (const n of index.nodesById.values()) {
+        if (n.repoRelativePath === sidePath) matches.push(n.id)
+      }
+      matches.sort(compareStable)
+      return {
+        targetId: matches[0] ?? (declaredIds[0] ?? null),
+        expectedNodeIds: matches,
+        sidePath,
+        declaredIds,
+      }
+    }
+    return {
+      targetId: declaredIds[0] ?? null,
+      expectedNodeIds: declaredIds,
+      sidePath,
+      declaredIds,
+    }
+  }
+  if (srcSeed.granularity === 'semantic_node') {
+    return { targetId: srcSeed.nodeId ?? null, expectedNodeIds: srcSeed.nodeId ? [srcSeed.nodeId] : [] }
+  }
+  if (srcSeed.granularity === 'semantic_edge') {
+    if (index && srcSeed.edgeId) {
+      const edge = index.edgesById.get(srcSeed.edgeId)
+      if (!edge) {
+        return { targetId: srcSeed.toId ?? null, edgeMissingInGraph: true, callsiteEdge: null }
+      }
+      return { targetId: edge.to, edgeMissingInGraph: false, callsiteEdge: { id: edge.id, from: edge.from, to: edge.to } }
+    }
+    return { targetId: srcSeed.toId ?? null, edgeMissingInGraph: false, callsiteEdge: null }
+  }
+  return { targetId: null, expectedNodeIds: [] }
+}
+
+function verifyScopeReportEntry(scope, index, expectedSide, errors, label, extra = {}) {
   if (!scope || typeof scope !== 'object') {
     errors.push({ code: 'INVALID_SCOPE_REPORT', reason: `${label} is missing`, safeLocation: label })
     return
+  }
+  if (extra.expectedTargetId && scope.targetId !== extra.expectedTargetId) {
+    errors.push({
+      code: 'SCOPE_TARGET_MISMATCH',
+      reason: `${label}.targetId (${String(scope.targetId ?? '')}) != expected targetId (${extra.expectedTargetId})`,
+      safeLocation: `${label}.targetId`,
+    })
   }
   if (scope.coverage === 'complete' && Array.isArray(scope.reasons) && scope.reasons.length > 0) {
     errors.push({
@@ -845,10 +929,33 @@ function verifyScopeReportEntry(scope, index, expectedSide, errors, label) {
       safeLocation: label,
     })
   }
+  const expectedWitnessTarget = extra.expectedTargetId ?? scope.targetId ?? null
+  for (const w of scope.witnesses ?? []) {
+    if (expectedWitnessTarget && w?.targetId !== expectedWitnessTarget) {
+      errors.push({
+        code: 'WITNESS_TARGET_MISMATCH',
+        reason: `${label} witness for ${String(w?.workflowId ?? '')} has targetId (${String(w?.targetId ?? '')}) != expected (${expectedWitnessTarget})`,
+        safeLocation: label,
+      })
+    }
+    const wNodes = Array.isArray(w?.nodeIds) ? w.nodeIds : []
+    if (wNodes.length > 0 && w?.targetId && wNodes[wNodes.length - 1] !== w.targetId) {
+      errors.push({
+        code: 'WITNESS_ENDPOINT_MISMATCH',
+        reason: `${label} witness path end (${String(wNodes[wNodes.length - 1])}) != witness targetId (${String(w.targetId)})`,
+        safeLocation: label,
+      })
+    }
+  }
   if (index) {
     const witnessedWfs = new Set()
     for (const w of scope.witnesses ?? []) {
-      const check = verifyImpactWitness(index, w, { expectedSide })
+      const check = verifyImpactWitness(index, w, {
+        expectedSide,
+        expectedTargetId: expectedWitnessTarget,
+        expectedCallsiteEdge: extra.callsiteEdge ?? null,
+        includeTypeOnly: extra.includeTypeOnly === true,
+      })
       if (!check.ok) errors.push(...check.errors)
       if (w?.workflowId) witnessedWfs.add(w.workflowId)
     }
@@ -981,7 +1088,10 @@ export function verifyImpactReport(report, options = {}) {
     const side = report.scope.side === 'base' ? 'base' : 'head'
     const snap = side === 'base' ? options.baseSnapshot ?? options.headSnapshot : options.headSnapshot ?? options.baseSnapshot
     verifySnapshotHeaderBinding(side, report[side], snap, errors)
-    verifyScopeReportEntry(report.scope, headIdx ?? baseIdx, side, errors, 'scope')
+    verifyScopeReportEntry(report.scope, side === 'base' ? (baseIdx ?? headIdx) : (headIdx ?? baseIdx), side, errors, 'scope', {
+      expectedTargetId: typeof report.assetId === 'string' && report.assetId ? report.assetId : null,
+      includeTypeOnly: report.parameters?.includeTypeOnly === true,
+    })
     return { ok: errors.length === 0, errors }
   }
 
@@ -1079,6 +1189,7 @@ export function verifyImpactReport(report, options = {}) {
   const expectedWfReasons = new Map() // wfId -> Map<seedId, { kind, side, baseGrade, headGrade }>
   const seedOwners = new Map() // seedId -> Set<wfId>
 
+  const includeTypeOnly = report.parameters?.includeTypeOnly === true
   for (const entry of seedImpacts ?? []) {
     if (!entry?.seedId) {
       errors.push({ code: 'INVALID_SEED_IMPACT', reason: 'seedImpact missing seedId', safeLocation: 'seedImpacts' })
@@ -1089,8 +1200,67 @@ export function verifyImpactReport(report, options = {}) {
     }
     impactBySeedId.set(entry.seedId, entry)
 
+    const srcSeed = seedById.get(entry.seedId)
+    if (srcSeed) {
+      for (const field of ['granularity', 'kind', 'nodeId', 'edgeId', 'filePath']) {
+        if ((entry[field] ?? null) !== (srcSeed[field] ?? null)) {
+          errors.push({
+            code: 'SEED_IMPACT_METADATA_MISMATCH',
+            reason: `seedImpacts[${entry.seedId}].${field} (${String(entry[field] ?? '')}) != seeds.${field} (${String(srcSeed[field] ?? '')})`,
+            safeLocation: `seedImpacts[${entry.seedId}].${field}`,
+          })
+        }
+      }
+      if (srcSeed.sideScope === 'head' && entry.baseScope) {
+        errors.push({
+          code: 'SCOPE_SIDE_CONFLICT',
+          reason: `seedImpacts[${entry.seedId}] declares sideScope=head yet includes baseScope`,
+          safeLocation: `seedImpacts[${entry.seedId}].baseScope`,
+        })
+      }
+      if (srcSeed.sideScope === 'base' && entry.headScope) {
+        errors.push({
+          code: 'SCOPE_SIDE_CONFLICT',
+          reason: `seedImpacts[${entry.seedId}] declares sideScope=base yet includes headScope`,
+          safeLocation: `seedImpacts[${entry.seedId}].headScope`,
+        })
+      }
+      if (srcSeed.granularity === 'semantic_node' && srcSeed.nodeId) {
+        const expectedSeedId = `seed:${srcSeed.kind}:${srcSeed.nodeId}`
+        if (srcSeed.seedId !== expectedSeedId) {
+          errors.push({
+            code: 'SEED_ID_MISMATCH',
+            reason: `semantic_node seedId (${srcSeed.seedId}) != expected (${expectedSeedId})`,
+            safeLocation: `seeds[${srcSeed.seedId}]`,
+          })
+        }
+      }
+      if (srcSeed.granularity === 'semantic_edge' && srcSeed.edgeId) {
+        const expectedSeedId = `seed:${srcSeed.kind}:${srcSeed.edgeId}`
+        if (srcSeed.seedId !== expectedSeedId) {
+          errors.push({
+            code: 'SEED_ID_MISMATCH',
+            reason: `semantic_edge seedId (${srcSeed.seedId}) != expected (${expectedSeedId})`,
+            safeLocation: `seeds[${srcSeed.seedId}]`,
+          })
+        }
+      }
+    }
+
     if (entry.baseScope) {
-      verifyScopeReportEntry(entry.baseScope, baseIdx, 'base', errors, `seedImpacts[${entry.seedId}].baseScope`)
+      const expBase = deriveExpectedTargetForSeedSide(srcSeed ?? entry, 'base', baseIdx)
+      if (srcSeed?.granularity === 'semantic_edge' && entry.baseScope.disposition === 'analyzed' && expBase.edgeMissingInGraph) {
+        errors.push({
+          code: 'SEED_EDGE_MISSING_IN_GRAPH',
+          reason: `seedImpacts[${entry.seedId}].baseScope references edge ${String(entry.edgeId ?? '')} missing in base graph`,
+          safeLocation: `seedImpacts[${entry.seedId}].baseScope`,
+        })
+      }
+      verifyScopeReportEntry(entry.baseScope, baseIdx, 'base', errors, `seedImpacts[${entry.seedId}].baseScope`, {
+        expectedTargetId: expBase.targetId,
+        callsiteEdge: entry.baseScope.disposition === 'analyzed' ? expBase.callsiteEdge ?? null : null,
+        includeTypeOnly,
+      })
       if (entry.granularity === 'semantic_edge' && entry.edgeId) {
         for (const w of entry.baseScope.witnesses ?? []) {
           if (!Array.isArray(w.edgeIds) || !w.edgeIds.includes(entry.edgeId)) {
@@ -1104,7 +1274,19 @@ export function verifyImpactReport(report, options = {}) {
       }
     }
     if (entry.headScope) {
-      verifyScopeReportEntry(entry.headScope, headIdx, 'head', errors, `seedImpacts[${entry.seedId}].headScope`)
+      const expHead = deriveExpectedTargetForSeedSide(srcSeed ?? entry, 'head', headIdx)
+      if (srcSeed?.granularity === 'semantic_edge' && entry.headScope.disposition === 'analyzed' && expHead.edgeMissingInGraph) {
+        errors.push({
+          code: 'SEED_EDGE_MISSING_IN_GRAPH',
+          reason: `seedImpacts[${entry.seedId}].headScope references edge ${String(entry.edgeId ?? '')} missing in head graph`,
+          safeLocation: `seedImpacts[${entry.seedId}].headScope`,
+        })
+      }
+      verifyScopeReportEntry(entry.headScope, headIdx, 'head', errors, `seedImpacts[${entry.seedId}].headScope`, {
+        expectedTargetId: expHead.targetId,
+        callsiteEdge: entry.headScope.disposition === 'analyzed' ? expHead.callsiteEdge ?? null : null,
+        includeTypeOnly,
+      })
       if (entry.granularity === 'semantic_edge' && entry.edgeId) {
         for (const w of entry.headScope.witnesses ?? []) {
           if (!Array.isArray(w.edgeIds) || !w.edgeIds.includes(entry.edgeId)) {
@@ -1118,7 +1300,6 @@ export function verifyImpactReport(report, options = {}) {
       }
     }
 
-    const srcSeed = seedById.get(entry.seedId)
     const sideScope = srcSeed?.sideScope ?? (entry.baseScope && entry.headScope ? 'both' : entry.baseScope ? 'base' : 'head')
     const baseWfs = new Set(entry.baseScope?.allCredibleWorkflowIds ?? [])
     const headWfs = new Set(entry.headScope?.allCredibleWorkflowIds ?? [])

@@ -213,6 +213,52 @@
   background: rgba(120, 68, 18, 0.42);
 }
 
+.ko-regression-row-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+  padding: 4px 6px;
+}
+
+.ko-regression-row-title {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: #f0f6ff;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.ko-regression-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+}
+
+.ko-badge-count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(51, 65, 85, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: #cbd5e1;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.ko-regression-reason-path {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .ko-row-main {
   flex: 1;
   min-width: 0;

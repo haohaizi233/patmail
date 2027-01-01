@@ -184,6 +184,7 @@ function validateAndLoadImpactReport({
   const verify = verifyImpactReportIntegrity(rawReport, {
     baseSnapshot: baseSnapshotForVerify,
     headSnapshot,
+    requireFullSnapshots: true,
   })
   if (!verify.ok) {
     const codes = verify.errors

@@ -1039,4 +1039,166 @@ describe('Phase 14.4-A3/A4 credible reverse-impact engine & CLI (I04-I12)', () =
     expect(edgeCheck.ok).toBe(false)
     expect(edgeCheck.errors.some(e => e.code === 'WITNESS_MISSING_CALLSITE_EDGE')).toBe(true)
   })
+
+  it('G1 & G2: binds witness targets per side, rejects cross-target borrows, and reports honest verificationScope', () => {
+    const evA = makeEvidence(evId(1), 'patmail-extension/src/file-a.ts', 1)
+    const evB = makeEvidence(evId(2), 'patmail-extension/src/file-b.ts', 1)
+    const nodes: OceanNode[] = [
+      { id: 'module:file-a', kind: 'module', label: 'file-a', provenance: 'static-ast', repoRelativePath: evA.repoRelativePath, evidenceIds: [evA.id] },
+      { id: 'module:file-b', kind: 'module', label: 'file-b', provenance: 'static-ast', repoRelativePath: evB.repoRelativePath, evidenceIds: [evB.id] },
+      { id: 'entry:e1', kind: 'entry', label: 'e1', provenance: 'static-ast', evidenceIds: [evA.id] },
+      { id: 'workflow:wf1', kind: 'workflow', label: 'wf1', provenance: 'static-ast', evidenceIds: [evA.id] },
+    ]
+    const edges: OceanEdge[] = [
+      { id: 'e:w1-e1', from: 'workflow:wf1', to: 'entry:e1', kind: 'opensEntry', resolution: 'confirmed', basis: 'static-import', evidenceIds: [evA.id] },
+      { id: 'e:e1-a', from: 'entry:e1', to: 'module:file-a', kind: 'loads', resolution: 'confirmed', basis: 'static-import', evidenceIds: [evA.id] },
+      { id: 'e:e1-b', from: 'entry:e1', to: 'module:file-b', kind: 'loads', resolution: 'confirmed', basis: 'static-import', evidenceIds: [evB.id] },
+    ]
+    const base = makeSnapshot({ sourceCommit: 'a'.repeat(40), nodes, edges, evidence: [evA, evB] })
+    const head = makeSnapshot({ sourceCommit: 'b'.repeat(40), nodes, edges, evidence: [evA, evB] })
+
+    const report = compareImpactBetweenSnapshots(base, head, {
+      fileChanges: [
+        { status: 'modified', rawStatus: 'M', path: 'patmail-extension/src/file-a.ts' },
+        { status: 'modified', rawStatus: 'M', path: 'patmail-extension/src/file-b.ts' },
+      ],
+      fileAnalysisMode: 'manifest',
+    })
+
+    // Positive control
+    const fullCheck = verifyImpactReportIntegrity(report, { baseSnapshot: base, headSnapshot: head })
+    expect(fullCheck.ok).toBe(true)
+    expect(fullCheck.verificationScope).toBe('full_with_snapshots')
+    expect(fullCheck.warnings).toHaveLength(0)
+
+    // G2 matrix: 0-side, base-only, head-only, requireFullSnapshots
+    const zeroSide = verifyImpactReportIntegrity(report)
+    expect(zeroSide.ok).toBe(true)
+    expect(zeroSide.verificationScope).toBe('structure_and_digest_only')
+    expect(zeroSide.warnings.length).toBeGreaterThan(0)
+
+    const baseOnly = verifyImpactReportIntegrity(report, { baseSnapshot: base })
+    expect(baseOnly.ok).toBe(true)
+    expect(baseOnly.verificationScope).toBe('partial_with_snapshots')
+    expect(baseOnly.warnings.some(w => w.includes('head'))).toBe(true)
+
+    const headOnly = verifyImpactReportIntegrity(report, { headSnapshot: head })
+    expect(headOnly.ok).toBe(true)
+    expect(headOnly.verificationScope).toBe('partial_with_snapshots')
+    expect(headOnly.warnings.some(w => w.includes('base'))).toBe(true)
+
+    const strictBaseOnly = verifyImpactReportIntegrity(report, { baseSnapshot: base, requireFullSnapshots: true })
+    expect(strictBaseOnly.ok).toBe(false)
+    expect(strictBaseOnly.errors.some(e => e.code === 'INCOMPLETE_VERIFICATION_SCOPE')).toBe(true)
+
+    // Single-asset report scope check (correct side vs wrong side)
+    const assetReport = analyzeSingleAssetImpact(head, 'module:file-a')
+    expect(verifyImpactReportIntegrity(assetReport, { headSnapshot: head }).verificationScope).toBe('full_with_snapshots')
+    const wrongSideAsset = verifyImpactReportIntegrity(assetReport, { baseSnapshot: base })
+    expect(wrongSideAsset.verificationScope).toBe('partial_with_snapshots')
+    expect(wrongSideAsset.warnings.length).toBeGreaterThan(0)
+
+    const resign = (mut: Record<string, unknown>) => {
+      const { reportDigest: _old, ...core } = mut
+      return { ...core, reportDigest: sha256Hex(canonicalJson(core)) }
+    }
+
+    // G1.1: Replace only witness with same workflow's valid witness for file-b
+    const swapWitness = structuredClone<Record<string, unknown>>(report)
+    const siA = (swapWitness.seedImpacts as Array<Record<string, unknown>>).find(s => s.filePath === 'patmail-extension/src/file-a.ts')!
+    const siB = (swapWitness.seedImpacts as Array<Record<string, unknown>>).find(s => s.filePath === 'patmail-extension/src/file-b.ts')!
+    const headA = siA.headScope as { targetId: string; witnesses: Array<Record<string, unknown>> }
+    const headB = siB.headScope as { targetId: string; witnesses: Array<Record<string, unknown>> }
+    headA.witnesses = structuredClone(headB.witnesses)
+    const rSwapWitness = verifyImpactReportIntegrity(resign(swapWitness), { baseSnapshot: base, headSnapshot: head })
+    expect(rSwapWitness.ok).toBe(false)
+    expect(rSwapWitness.errors.some(e => e.code === 'WITNESS_TARGET_MISMATCH')).toBe(true)
+
+    // G1.2: Replace both scope.targetId and witness while keeping seed intact
+    const swapScopeAndWitness = structuredClone<Record<string, unknown>>(report)
+    const siA2 = (swapScopeAndWitness.seedImpacts as Array<Record<string, unknown>>).find(s => s.filePath === 'patmail-extension/src/file-a.ts')!
+    const siB2 = (swapScopeAndWitness.seedImpacts as Array<Record<string, unknown>>).find(s => s.filePath === 'patmail-extension/src/file-b.ts')!
+    siA2.headScope = structuredClone(siB2.headScope)
+    const rSwapScope = verifyImpactReportIntegrity(resign(swapScopeAndWitness), { baseSnapshot: base, headSnapshot: head })
+    expect(rSwapScope.ok).toBe(false)
+    expect(rSwapScope.errors.some(e => e.code === 'SCOPE_TARGET_MISMATCH')).toBe(true)
+
+    // G1.3: Mutate entry metadata + scope + witness while original seeds stay intact
+    const swapEntry = structuredClone<Record<string, unknown>>(report)
+    const siA3 = (swapEntry.seedImpacts as Array<Record<string, unknown>>).find(s => s.filePath === 'patmail-extension/src/file-a.ts')!
+    const siB3 = (swapEntry.seedImpacts as Array<Record<string, unknown>>).find(s => s.filePath === 'patmail-extension/src/file-b.ts')!
+    siA3.filePath = siB3.filePath
+    siA3.nodeId = siB3.nodeId
+    siA3.headScope = structuredClone(siB3.headScope)
+    const rSwapEntry = verifyImpactReportIntegrity(resign(swapEntry), { baseSnapshot: base, headSnapshot: head })
+    expect(rSwapEntry.ok).toBe(false)
+    expect(rSwapEntry.errors.some(e => e.code === 'SEED_IMPACT_METADATA_MISMATCH')).toBe(true)
+
+    // G1.4: Base-side mismatch
+    const swapBase = structuredClone<Record<string, unknown>>(report)
+    const siA4 = (swapBase.seedImpacts as Array<Record<string, unknown>>).find(s => s.filePath === 'patmail-extension/src/file-a.ts')!
+    const siB4 = (swapBase.seedImpacts as Array<Record<string, unknown>>).find(s => s.filePath === 'patmail-extension/src/file-b.ts')!
+    ;(siA4.baseScope as { witnesses: unknown[] }).witnesses = structuredClone((siB4.baseScope as { witnesses: unknown[] }).witnesses)
+    const rSwapBase = verifyImpactReportIntegrity(resign(swapBase), { baseSnapshot: base, headSnapshot: head })
+    expect(rSwapBase.ok).toBe(false)
+    expect(rSwapBase.errors.some(e => e.code === 'WITNESS_TARGET_MISMATCH')).toBe(true)
+
+    // G1.5: Valid rename & valid deleted edge still pass full verification
+    const evOld = makeEvidence(evId(3), 'patmail-extension/src/old-name.ts', 1)
+    const evNew = makeEvidence(evId(4), 'patmail-extension/src/new-name.ts', 1)
+    const renameBase = makeSnapshot({
+      sourceCommit: 'c'.repeat(40),
+      nodes: [
+        { id: 'module:old', kind: 'module', label: 'old', provenance: 'static-ast', repoRelativePath: evOld.repoRelativePath, evidenceIds: [evOld.id] },
+        { id: 'entry:e1', kind: 'entry', label: 'e1', provenance: 'static-ast', evidenceIds: [evOld.id] },
+        { id: 'workflow:wf1', kind: 'workflow', label: 'wf1', provenance: 'static-ast', evidenceIds: [evOld.id] },
+      ],
+      edges: [
+        { id: 'e:w1-e1', from: 'workflow:wf1', to: 'entry:e1', kind: 'opensEntry', resolution: 'confirmed', basis: 'static-import', evidenceIds: [evOld.id] },
+        { id: 'e:e1-old', from: 'entry:e1', to: 'module:old', kind: 'loads', resolution: 'confirmed', basis: 'static-import', evidenceIds: [evOld.id] },
+      ],
+      evidence: [evOld],
+    })
+    const renameHead = makeSnapshot({
+      sourceCommit: 'd'.repeat(40),
+      nodes: [
+        { id: 'module:new', kind: 'module', label: 'new', provenance: 'static-ast', repoRelativePath: evNew.repoRelativePath, evidenceIds: [evNew.id] },
+        { id: 'entry:e1', kind: 'entry', label: 'e1', provenance: 'static-ast', evidenceIds: [evNew.id] },
+        { id: 'workflow:wf1', kind: 'workflow', label: 'wf1', provenance: 'static-ast', evidenceIds: [evNew.id] },
+      ],
+      edges: [],
+      evidence: [evNew],
+    })
+    const renameReport = compareImpactBetweenSnapshots(renameBase, renameHead, {
+      fileChanges: [{ status: 'renamed', rawStatus: 'R100', path: evNew.repoRelativePath, oldPath: evOld.repoRelativePath }],
+      fileAnalysisMode: 'manifest',
+    })
+    const renameCheck = verifyImpactReportIntegrity(renameReport, { baseSnapshot: renameBase, headSnapshot: renameHead })
+    expect(renameCheck.ok, JSON.stringify(renameCheck.errors)).toBe(true)
+    expect(renameCheck.verificationScope).toBe('full_with_snapshots')
+
+    // CLI verify exit 3 on cross-target witness swap
+    const tmp = mkdtempSync(join(tmpdir(), 'ko-g1-cli-'))
+    try {
+      const bDir = join(tmp, 'base')
+      const hDir = join(tmp, 'head')
+      for (const [d, s] of [
+        [bDir, base],
+        [hDir, head],
+      ] as const) {
+        mkdirSync(d, { recursive: true })
+        writeFileSync(join(d, 'manifest.json'), JSON.stringify(s.manifest, null, 2))
+        writeFileSync(join(d, 'graph.json'), JSON.stringify(s.graph, null, 2))
+        writeFileSync(join(d, 'evidence.json'), JSON.stringify(s.evidence, null, 2))
+        writeFileSync(join(d, 'diagnostics.json'), JSON.stringify(s.diagnostics, null, 2))
+      }
+      const badPath = join(tmp, 'wrong-target.json')
+      writeFileSync(badPath, canonicalJson(resign(swapWitness), 2))
+      const verRes = runCli(['verify', '--in', badPath, '--base', bDir, '--head', hDir])
+      expect(verRes.status).toBe(3)
+      expect(`${verRes.stdout}\n${verRes.stderr}`).toContain('WITNESS_TARGET_MISMATCH')
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

@@ -619,9 +619,43 @@ export function verifyImpactReportIntegrity(report, options = {}) {
       }
     }
   }
-  if (!hasBase && !hasHead) {
-    warnings.push('未提供 base/head 快照，本次仅校验报告结构、内部关系与字节摘要，未复验图谱证据链。')
+
+  let verificationScope = 'structure_and_digest_only'
+  if (report?.mode === 'asset') {
+    const requiredSide = report.scope?.side === 'base' ? 'base' : 'head'
+    const hasRequired = requiredSide === 'base' ? hasBase : hasHead
+    if (hasRequired) {
+      verificationScope = 'full_with_snapshots'
+    } else if (hasBase || hasHead) {
+      verificationScope = 'partial_with_snapshots'
+      warnings.push(`单资产报告需要 ${requiredSide} 侧快照，当前仅提供另一侧，未完成目标证据链复验。`)
+    } else {
+      warnings.push('未提供快照，本次仅校验报告结构、内部关系与字节摘要，未复验图谱证据链。')
+    }
+  } else {
+    const needsBase = Boolean(report?.base)
+    if (!hasBase && !hasHead) {
+      verificationScope = 'structure_and_digest_only'
+      warnings.push('未提供 base/head 快照，本次仅校验报告结构、内部关系与字节摘要，未复验图谱证据链。')
+    } else if (needsBase && !hasBase) {
+      verificationScope = 'partial_with_snapshots'
+      warnings.push('缺少 base 快照，未复验旧版图谱证据链。')
+    } else if (!hasHead) {
+      verificationScope = 'partial_with_snapshots'
+      warnings.push('缺少 head 快照，未复验新版图谱证据链。')
+    } else {
+      verificationScope = 'full_with_snapshots'
+    }
   }
+
+  if (options.requireFullSnapshots === true && verificationScope !== 'full_with_snapshots') {
+    errors.push({
+      code: 'INCOMPLETE_VERIFICATION_SCOPE',
+      reason: `要求完整双侧快照验证，实际范围仅为 ${verificationScope}`,
+      safeLocation: 'verificationScope',
+    })
+  }
+
   const baseCheck = verifyImpactReport(report, options)
   errors.push(...baseCheck.errors)
   if (report && typeof report === 'object') {
@@ -638,7 +672,7 @@ export function verifyImpactReportIntegrity(report, options = {}) {
   return {
     ok: errors.length === 0,
     errors,
-    verificationScope: hasBase || hasHead ? 'full_with_snapshots' : 'structure_and_digest_only',
+    verificationScope,
     warnings,
   }
 }

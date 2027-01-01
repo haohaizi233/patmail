@@ -43,11 +43,12 @@ export declare function verifyImpactReportIntegrity(
   options?: {
     baseSnapshot?: OceanSnapshot | null
     headSnapshot?: OceanSnapshot | null
+    requireFullSnapshots?: boolean
   },
 ): {
   ok: boolean
   errors: Array<{ code: string; reason: string; safeLocation: string }>
-  verificationScope: 'full_with_snapshots' | 'structure_and_digest_only'
+  verificationScope: 'full_with_snapshots' | 'partial_with_snapshots' | 'structure_and_digest_only'
   warnings: string[]
 }
 
