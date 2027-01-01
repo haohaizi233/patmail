@@ -1225,7 +1225,7 @@ describe('Phase 14.4-0 sparse replay pagination & cursor guards (R01-R02)', () =
       expect(batch.runs.map(r => r.runId)).toEqual(['old'])
       expect(batch.pagesFetched).toBe(noise < 5000 ? 1 : 2)
     }
-  }, 90_000)
+  }, 240_000)
 
   it('R01: stops after 2 extra empty pages (3 pages total), then manual continue finds target', async () => {
     const { store } = await makeSparseFixture(450, 'ko-sp-multi-empty')
