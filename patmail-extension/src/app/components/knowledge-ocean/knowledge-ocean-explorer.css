@@ -259,6 +259,141 @@
   word-break: break-word;
 }
 
+.ko-cap-catalog,
+.ko-comp-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ko-cap-card {
+  padding: 8px;
+  gap: 4px;
+}
+
+.ko-cap-card.is-active {
+  border-color: #38bdf8;
+  background: rgba(24, 52, 98, 0.85);
+}
+
+.ko-cap-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.ko-cap-card-title {
+  font-size: 12px;
+  line-height: 1.35;
+  color: #f0f6ff;
+  word-break: break-word;
+}
+
+.ko-composition-bar {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 34px;
+  z-index: 12;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(11, 22, 44, 0.94);
+  border: 1px solid rgba(96, 165, 250, 0.42);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.4);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ko-composition-bar-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ko-composition-steps-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.ko-composition-step-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 5px;
+  border-radius: 8px;
+  background: rgba(22, 38, 72, 0.9);
+  border: 1px solid rgba(52, 211, 153, 0.5);
+  flex-shrink: 0;
+}
+
+.ko-composition-step-chip.is-selected {
+  border-color: #38bdf8;
+  background: rgba(28, 60, 112, 0.95);
+}
+
+.ko-composition-step-chip.is-held {
+  border-color: #f59e0b;
+  background: rgba(120, 68, 18, 0.55);
+}
+
+.ko-composition-step-chip.is-error {
+  border-color: #f87171;
+}
+
+.ko-composition-step-chip.is-review {
+  border-color: #fbbf24;
+}
+
+.ko-composition-step-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: #f1f5f9;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 4px;
+  white-space: nowrap;
+}
+
+.ko-composition-step-btn:focus-visible {
+  outline: 2px solid #7dd3fc;
+  border-radius: 4px;
+}
+
+.ko-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.25);
+  border: 1px solid rgba(52, 211, 153, 0.7);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.ko-composition-step-actions {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.ko-composition-step-actions .ko-btn-sm {
+  height: 20px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+
 .ko-row-main {
   flex: 1;
   min-width: 0;

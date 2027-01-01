@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import type { CompositionVisualOverlay } from '../../../knowledge-ocean/composition/types'
 import { projectWorldToScreen } from '../../../knowledge-ocean/ocean-camera-math.mjs'
 import type { OceanDomainView, OceanHighlightState } from '../../../knowledge-ocean/ocean-domain-view.mjs'
 import type { OceanCameraState } from '../../../knowledge-ocean/ocean-interaction-controller.mjs'
@@ -20,6 +21,7 @@ const props = defineProps<{
     recoveredNodeIds: readonly string[]
     unknownNodeIds: readonly string[]
   } | null
+  compositionOverlay?: CompositionVisualOverlay | null
   reason?: string | null
   webglAvailable: boolean
 }>()
@@ -250,6 +252,61 @@ function draw(): void {
       })
     }
   }
+  // Composition preview overlay (derived strictly from draft bindings; zero mutation to v2 projection)
+  const comp = props.compositionOverlay?.active ? props.compositionOverlay : null
+  if (comp) {
+    const drawCompLink = (
+      from: [number, number, number] | null,
+      to: [number, number, number] | null,
+      color: string,
+      dashed: boolean,
+      alpha: number,
+    ) => {
+      if (!from || !to) return
+      const a = projectWorldToScreen(from, w, h, cam)
+      const b = projectWorldToScreen(to, w, h, cam)
+      if (!a.inFrustum && !b.inFrustum) return
+      ctx.save()
+      ctx.globalAlpha = alpha
+      ctx.strokeStyle = color
+      ctx.lineWidth = 2.4
+      if (dashed) ctx.setLineDash([6, 4])
+      ctx.beginPath()
+      ctx.moveTo(a.x, a.y)
+      ctx.quadraticCurveTo((a.x + b.x) / 2, (a.y + b.y) / 2 - 22, b.x, b.y)
+      ctx.stroke()
+      ctx.restore()
+    }
+    for (const l of comp.links) {
+      const col = l.compatibility === 'mismatch' ? '#f87171' : l.review === 'needs_review' ? '#fbbf24' : '#34d399'
+      drawCompLink(l.fromPosition, l.toPosition, col, l.compatibility !== 'match' || l.review === 'needs_review', l.isHighlighted ? 0.95 : 0.22)
+    }
+    if (comp.previewLink) {
+      const pl = comp.previewLink
+      drawCompLink(pl.fromPosition, pl.toPosition, pl.compatibility === 'mismatch' ? '#f87171' : '#7dd3fc', true, 0.85)
+    }
+    for (const s of comp.steps) {
+      if (!s.worldPosition) continue
+      const sp = projectWorldToScreen(s.worldPosition, w, h, cam)
+      if (!sp.inFrustum) continue
+      ctx.save()
+      ctx.globalAlpha = s.isHighlighted ? 1 : 0.28
+      ctx.strokeStyle = s.status === 'error' || s.status === 'blocked' ? '#f87171' : s.status === 'review' ? '#fbbf24' : '#34d399'
+      ctx.lineWidth = s.isHeld || s.isSelected ? 3 : 2
+      ctx.beginPath()
+      ctx.arc(sp.x, sp.y, 12, 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.fillStyle = '#0a1428'
+      ctx.fill()
+      ctx.fillStyle = '#f8fafc'
+      ctx.font = 'bold 11px sans-serif'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(String(s.order), sp.x, sp.y)
+      ctx.restore()
+    }
+  }
+
   screenPoints = nextPoints
   emit(
     'labelsUpdated',
@@ -343,7 +400,7 @@ onBeforeUnmount(() => {
   resizeObserver = null
 })
 
-watch(() => [props.domainView, props.highlight, props.camera, props.searchMatchIds, props.includeUnverified, props.runtimeOverlay], draw, { deep: true })
+watch(() => [props.domainView, props.highlight, props.camera, props.searchMatchIds, props.includeUnverified, props.runtimeOverlay, props.compositionOverlay], draw, { deep: true })
 </script>
 
 <template>

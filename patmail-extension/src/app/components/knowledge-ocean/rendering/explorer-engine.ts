@@ -61,6 +61,7 @@ import type {
   OceanVisibleNode,
 } from '../../../../knowledge-ocean/ocean-domain-view.mjs'
 import type { OceanCameraState } from '../../../../knowledge-ocean/ocean-interaction-controller.mjs'
+import type { CompositionVisualOverlay } from '../../../../knowledge-ocean/composition/types'
 import { placeScreenLabels, type LabelCandidate, type LabelPlacementResult } from './label-placer'
 
 export interface ExplorerEngineCallbacks {
@@ -128,6 +129,7 @@ function createAssetGeometry(kind: string): BufferGeometry {
 export class KnowledgeOceanExplorerEngine {
   private readonly resources = new OceanResourceManager()
   private readonly beamResources = new OceanResourceManager()
+  private readonly compositionResources = new OceanResourceManager()
   private readonly stateMachine = new OceanRendererStateMachine(2)
   private readonly adaptive = new OceanAdaptiveQuality('balanced')
   private readonly raycaster = new Raycaster()
@@ -146,6 +148,7 @@ export class KnowledgeOceanExplorerEngine {
   private includeUnverified = false
   private searchMatchIds = new Set<string>()
   private runtimeOverlay: ReplayVisualOverlay | null = null
+  private compositionOverlay: CompositionVisualOverlay | null = null
   private cameraState: OceanCameraState = { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0 }
 
   private worldGroup: Group | null = null
@@ -153,6 +156,7 @@ export class KnowledgeOceanExplorerEngine {
   private workflowGroup: Group | null = null
   private assetGroup: Group | null = null
   private beamGroup: Group | null = null
+  private compositionGroup: Group | null = null
   private pulsePoints: Points | null = null
   private pulsePositions: Float32Array | null = null
   private pulseCurves: Array<{ curve: QuadraticBezierCurve3; speed: number; phase: number }> = []
@@ -279,7 +283,8 @@ export class KnowledgeOceanExplorerEngine {
     this.workflowGroup = new Group()
     this.assetGroup = new Group()
     this.beamGroup = new Group()
-    this.worldGroup.add(this.sectorGroup, this.workflowGroup, this.assetGroup, this.beamGroup)
+    this.compositionGroup = new Group()
+    this.worldGroup.add(this.sectorGroup, this.workflowGroup, this.assetGroup, this.beamGroup, this.compositionGroup)
     this.scene.add(this.worldGroup)
 
     this.reusableBeamMats = {
@@ -351,6 +356,81 @@ export class KnowledgeOceanExplorerEngine {
     this.applyNodeEmphasis()
     this.scheduler?.invalidate('scene')
     this.updateLabels(true)
+  }
+
+  setCompositionOverlay(overlay: CompositionVisualOverlay | null): void {
+    this.compositionOverlay = overlay && overlay.active ? overlay : null
+    this.rebuildCompositionOverlay()
+    this.scheduler?.invalidate('scene')
+  }
+
+  private rebuildCompositionOverlay(): void {
+    if (!this.compositionGroup) return
+    this.clearGroup(this.compositionGroup)
+    this.compositionResources.disposeAll()
+    const ov = this.compositionOverlay
+    if (!ov || !ov.active) return
+
+    const ringGeo = this.compositionResources.track(new RingGeometry(0.45, 0.62, 24))
+    ringGeo.rotateX(-Math.PI / 2)
+    for (const s of ov.steps) {
+      if (!s.worldPosition) continue
+      const colorHex =
+        s.status === 'error' || s.status === 'blocked'
+          ? 0xf87171
+          : s.status === 'review'
+            ? 0xfbbf24
+            : s.isHeld || s.isSelected
+              ? 0x38bdf8
+              : 0x34d399
+      const mat = this.compositionResources.track(
+        new MeshBasicMaterial({
+          color: colorHex,
+          transparent: true,
+          opacity: s.isHighlighted ? 0.92 : 0.25,
+          side: DoubleSide,
+          depthWrite: false,
+        }),
+      )
+      const mesh = new Mesh(ringGeo, mat)
+      mesh.position.set(s.worldPosition[0], s.worldPosition[1] + 0.12, s.worldPosition[2])
+      this.compositionGroup.add(mesh)
+    }
+
+    const drawLink = (
+      from: [number, number, number] | null,
+      to: [number, number, number] | null,
+      colorHex: number,
+      dashed: boolean,
+      opacity: number,
+    ): void => {
+      if (!from || !to) return
+      const src = new Vector3(from[0], from[1], from[2])
+      const dst = new Vector3(to[0], to[1], to[2])
+      const mid = new Vector3().addVectors(src, dst).multiplyScalar(0.5)
+      mid.y += Math.max(0.8, src.distanceTo(dst) * 0.18)
+      const curve = new QuadraticBezierCurve3(src, mid, dst)
+      const geo = this.compositionResources.track(new BufferGeometry().setFromPoints(curve.getPoints(20)))
+      const mat = dashed
+        ? this.compositionResources.track(
+            new LineDashedMaterial({ color: colorHex, dashSize: 0.26, gapSize: 0.2, transparent: true, opacity }),
+          )
+        : this.compositionResources.track(new LineBasicMaterial({ color: colorHex, transparent: true, opacity }))
+      const line = new Line(geo, mat)
+      if (dashed) line.computeLineDistances()
+      this.compositionGroup?.add(line)
+    }
+
+    for (const l of ov.links) {
+      const col = l.compatibility === 'mismatch' ? 0xf87171 : l.review === 'needs_review' ? 0xfbbf24 : 0x34d399
+      const dashed = l.compatibility !== 'match' || l.review === 'needs_review'
+      drawLink(l.fromPosition, l.toPosition, col, dashed, l.isHighlighted ? 0.92 : 0.2)
+    }
+    if (ov.previewLink) {
+      const pl = ov.previewLink
+      const col = pl.compatibility === 'mismatch' ? 0xf87171 : 0x7dd3fc
+      drawLink(pl.fromPosition, pl.toPosition, col, true, 0.85)
+    }
   }
 
   setCameraState(camState: OceanCameraState): void {
@@ -497,7 +577,7 @@ export class KnowledgeOceanExplorerEngine {
       triangles: info?.triangles ?? 0,
       fps: sch.fps,
       p95FrameMs: sch.p95FrameMs,
-      trackedResources: this.resources.count + this.beamResources.count,
+      trackedResources: this.resources.count + this.beamResources.count + this.compositionResources.count,
       renderedFrames: sch.renderedFrames,
       rafCallbacks: sch.rafCallbacks,
     }
@@ -516,6 +596,8 @@ export class KnowledgeOceanExplorerEngine {
       this.boundContextRestored = null
     }
     this.clearDynamicGroups()
+    if (this.compositionGroup) this.clearGroup(this.compositionGroup)
+    this.compositionResources.disposeAll()
     this.beamResources.disposeAll()
     this.resources.disposeAll()
     if (this.renderer) {

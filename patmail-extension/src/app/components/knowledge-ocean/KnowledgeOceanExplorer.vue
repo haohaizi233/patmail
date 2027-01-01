@@ -14,9 +14,33 @@ import {
 } from '../../../knowledge-ocean/ocean-interaction-controller.mjs'
 import {
   isKnowledgeOceanChangeSummaryEnabled,
+  isKnowledgeOceanCompositionEnabled,
   isKnowledgeOceanImpactAnalysisEnabled,
   isKnowledgeOceanRuntimeReplayEnabled,
 } from '../../../knowledge-ocean/explorer-gate'
+import { buildCapabilityCatalog } from '../../../knowledge-ocean/composition/catalog-adapter'
+import {
+  addDraftInput,
+  addDraftStep,
+  bindStepParameter,
+  createEmptyDraft,
+  duplicateDraftStep,
+  moveDraftStep,
+  redoDraft,
+  removeDraftStep,
+  resetDraft,
+  unbindStepParameter,
+  undoDraft,
+} from '../../../knowledge-ocean/composition/draft-store'
+import { deriveCompositionOverlay } from '../../../knowledge-ocean/composition/overlay'
+import type {
+  CandidateConnection,
+  CompositionVisualOverlay,
+  DraftInputDeclaration,
+  DraftState,
+} from '../../../knowledge-ocean/composition/types'
+import { assessCompositionDraft } from '../../../knowledge-ocean/composition/validator'
+import type { ParameterBinding } from '../../../workflow/capabilities/types'
 import { createOceanImpactSummaryLoader } from '../../../knowledge-ocean/ocean-impact-summary-loader'
 import {
   deriveAssetImpactDetail,
@@ -44,6 +68,9 @@ import type { ReplayRunSummary } from '../../../telemetry/persistence/indexed-db
 import type { RunIdentitySnapshot } from '../../../telemetry/identity/contracts'
 import { WORKFLOW_CATEGORIES } from '../../../workflow/registry/metadata'
 import type { OceanQuality } from '../workflow-ocean/rendering/render-scheduler'
+import KnowledgeOceanCapabilityCatalog from './KnowledgeOceanCapabilityCatalog.vue'
+import KnowledgeOceanCompositionBar from './KnowledgeOceanCompositionBar.vue'
+import KnowledgeOceanCompositionInspector from './KnowledgeOceanCompositionInspector.vue'
 import KnowledgeOceanFallback2D from './KnowledgeOceanFallback2D.vue'
 import KnowledgeOceanImpactDrawer from './KnowledgeOceanImpactDrawer.vue'
 import KnowledgeOceanReplayBar from './KnowledgeOceanReplayBar.vue'
@@ -91,7 +118,24 @@ const pickCandidates = shallowRef<Array<{ nodeId: string; distance: number }>>([
 // Phase 14.4 static asset impact analysis & optional change-summary state (independent gates)
 const impactAnalysisEnabled = ref(isKnowledgeOceanImpactAnalysisEnabled())
 const changeSummaryEnabled = ref(isKnowledgeOceanChangeSummaryEnabled())
-const sidebarTab = ref<'all' | 'assets' | 'changes'>('all')
+const compositionEnabled = ref(isKnowledgeOceanCompositionEnabled())
+const sidebarTab = ref<'all' | 'assets' | 'changes' | 'capabilities'>('all')
+
+// Phase 14.5 read-only capability composition preview (strictly in-memory, OFF by default)
+const compositionActive = ref(false)
+const compositionSearchQuery = ref('')
+const compositionDraft = shallowRef<DraftState>(createEmptyDraft())
+const compositionSelectedCapId = ref<string | null>(null)
+const compositionSelectedStepId = ref<string | null>(null)
+const compositionSelectedOutputKey = ref<string | null>(null)
+const compositionHeldStepId = ref<string | null>(null)
+const compositionPreviewCandidate = shallowRef<CandidateConnection | null>(null)
+const compositionNotice = ref('')
+let savedCompositionSnapshot: {
+  sidebarTab: 'all' | 'assets' | 'changes' | 'capabilities'
+  lockedNodeId: string | null
+  camera: OceanCameraState
+} | null = null
 const assetKindFilter = ref('')
 const assetSharedOnly = ref(false)
 const assetCredibilityFilter = ref<'all' | 'confirmed' | 'conditional'>('all')
@@ -304,6 +348,51 @@ const activeExpandedOwnerProof = computed(() => {
 const replayFrame = computed(() => {
   if (!replayActive.value || !replayTimeline.value) return null
   return getReplayFrameState(replayTimeline.value, replayStepIndex.value)
+})
+
+const compositionCatalog = computed(() => {
+  if (!compositionEnabled.value || (sidebarTab.value !== 'capabilities' && !compositionActive.value)) {
+    return null
+  }
+  return buildCapabilityCatalog({ domainView: domainView.value })
+})
+
+const compositionAssessment = computed(() => {
+  if (!compositionCatalog.value) {
+    return { state: 'incomplete' as const, diagnostics: [], executionAllowed: false as const, summaryText: '尚未开始预演 · 未执行' }
+  }
+  return assessCompositionDraft(compositionDraft.value, compositionCatalog.value)
+})
+
+const compositionSelectedCapability = computed(() => {
+  if (!compositionCatalog.value || !compositionSelectedCapId.value) return null
+  return compositionCatalog.value.byCapabilityId.get(compositionSelectedCapId.value) ?? null
+})
+
+const compositionSelectedStep = computed(() => {
+  if (!compositionSelectedStepId.value) return null
+  return compositionDraft.value.steps.find(s => s.stepId === compositionSelectedStepId.value) ?? null
+})
+
+const compositionVisualOverlay = computed<CompositionVisualOverlay | null>(() => {
+  if (!compositionEnabled.value || !compositionActive.value || !compositionCatalog.value) return null
+  const pc = compositionPreviewCandidate.value
+  return deriveCompositionOverlay(compositionDraft.value, compositionAssessment.value, domainView.value, {
+    selectedStepId: compositionSelectedStepId.value,
+    heldStepId: compositionHeldStepId.value,
+    previewCandidate: pc
+      ? {
+          fromStepId: pc.sourceStepId,
+          fromOutput: pc.outputKey,
+          toStepId: pc.targetStepId,
+          toCapabilityId: pc.targetCapabilityId,
+          toParameter: pc.targetParameterKey,
+          compatibility: pc.compatibility,
+          review: pc.review,
+          reason: pc.reason,
+        }
+      : null,
+  })
 })
 
 const replayVisualOverlay = computed<ReplayVisualOverlay | null>(() => {
@@ -842,7 +931,190 @@ function onReplayJumpFailure(): void {
   replayStepIndex.value = replayTimeline.value.firstFailureStepIndex
 }
 
+function resetCompositionMemory(): void {
+  compositionActive.value = false
+  compositionDraft.value = resetDraft()
+  compositionSelectedCapId.value = null
+  compositionSelectedStepId.value = null
+  compositionSelectedOutputKey.value = null
+  compositionHeldStepId.value = null
+  compositionPreviewCandidate.value = null
+  compositionNotice.value = ''
+  savedCompositionSnapshot = null
+  engine?.setCompositionOverlay(null)
+}
+
+function enterCompositionIfNeeded(): void {
+  if (!compositionEnabled.value) return
+  if (replayActive.value) exitReplay()
+  if (!compositionActive.value) {
+    if (uiState.value) {
+      savedCompositionSnapshot = {
+        sidebarTab: sidebarTab.value,
+        lockedNodeId: uiState.value.lockedNodeId,
+        camera: { ...uiState.value.camera },
+      }
+    }
+    compositionActive.value = true
+  }
+}
+
+function exitComposition(): void {
+  const snap = savedCompositionSnapshot
+  resetCompositionMemory()
+  if (snap && controller) {
+    sidebarTab.value = snap.sidebarTab === 'capabilities' ? 'all' : snap.sidebarTab
+    if (snap.lockedNodeId && domainView.value?.nodeById.has(snap.lockedNodeId)) {
+      controller.pinNode(snap.lockedNodeId)
+    } else {
+      controller.unpin()
+    }
+    controller.setCamera(snap.camera)
+  } else {
+    sidebarTab.value = 'all'
+  }
+  syncDiagnostics()
+}
+
+function onCompositionInspect(capabilityId: string): void {
+  enterCompositionIfNeeded()
+  compositionSelectedStepId.value = null
+  compositionSelectedOutputKey.value = null
+  compositionSelectedCapId.value = capabilityId
+  compositionPreviewCandidate.value = null
+  syncDiagnostics()
+}
+
+function onCompositionAddCapability(capabilityId: string): void {
+  if (!compositionCatalog.value) return
+  enterCompositionIfNeeded()
+  const entry = compositionCatalog.value.byCapabilityId.get(capabilityId)
+  if (!entry) return
+  const res = addDraftStep(compositionDraft.value, entry)
+  if (!res.ok) {
+    compositionNotice.value = res.message ?? '无法加入预演'
+    return
+  }
+  compositionDraft.value = res.state
+  compositionSelectedCapId.value = capabilityId
+  compositionSelectedStepId.value = res.createdStepId ?? null
+  compositionSelectedOutputKey.value = null
+  compositionNotice.value = ''
+  syncDiagnostics()
+}
+
+function onCompositionAddInput(input: DraftInputDeclaration): void {
+  const res = addDraftInput(compositionDraft.value, input)
+  if (!res.ok) {
+    compositionNotice.value = res.message ?? '无法声明输入'
+    return
+  }
+  compositionDraft.value = res.state
+  compositionNotice.value = ''
+  syncDiagnostics()
+}
+
+function onCompositionBindParam(stepId: string, parameterKey: string, binding: ParameterBinding): void {
+  const res = bindStepParameter(compositionDraft.value, stepId, parameterKey, binding)
+  if (!res.ok) {
+    compositionNotice.value = res.message ?? '无法绑定参数'
+    return
+  }
+  compositionDraft.value = res.state
+  compositionNotice.value = ''
+  syncDiagnostics()
+}
+
+function onCompositionUnbindParam(stepId: string, parameterKey: string): void {
+  const res = unbindStepParameter(compositionDraft.value, stepId, parameterKey)
+  if (res.ok) compositionDraft.value = res.state
+  syncDiagnostics()
+}
+
+function onCompositionConnectCandidate(candidate: CandidateConnection): void {
+  if (!compositionCatalog.value) return
+  let state = compositionDraft.value
+  let targetStepId = candidate.targetStepId
+  if (!targetStepId) {
+    const entry = compositionCatalog.value.byCapabilityId.get(candidate.targetCapabilityId)
+    if (!entry) return
+    const added = addDraftStep(state, entry)
+    if (!added.ok || !added.createdStepId) {
+      compositionNotice.value = added.message ?? '无法加入目标步骤'
+      return
+    }
+    state = added.state
+    targetStepId = added.createdStepId
+  }
+  const bound = bindStepParameter(state, targetStepId, candidate.targetParameterKey, {
+    source: 'step',
+    stepId: candidate.sourceStepId,
+    path: candidate.outputKey,
+  })
+  if (!bound.ok) {
+    compositionNotice.value = bound.message ?? '无法建立连接'
+    return
+  }
+  compositionDraft.value = bound.state
+  compositionSelectedStepId.value = targetStepId
+  compositionSelectedOutputKey.value = null
+  compositionPreviewCandidate.value = null
+  syncDiagnostics()
+}
+
+function onCompositionSelectStep(stepId: string): void {
+  compositionSelectedStepId.value = stepId
+  const s = compositionDraft.value.steps.find(item => item.stepId === stepId)
+  if (s) compositionSelectedCapId.value = s.capabilityId
+  compositionSelectedOutputKey.value = null
+  compositionPreviewCandidate.value = null
+  syncDiagnostics()
+}
+
+function onCompositionMoveStep(stepId: string, targetIndex: number): void {
+  const res = moveDraftStep(compositionDraft.value, stepId, targetIndex)
+  if (res.ok) compositionDraft.value = res.state
+  syncDiagnostics()
+}
+
+function onCompositionDuplicateStep(stepId: string): void {
+  const res = duplicateDraftStep(compositionDraft.value, stepId)
+  if (!res.ok) {
+    compositionNotice.value = res.message ?? '无法复制步骤'
+    return
+  }
+  compositionDraft.value = res.state
+  compositionSelectedStepId.value = res.createdStepId ?? compositionSelectedStepId.value
+  syncDiagnostics()
+}
+
+function onCompositionRemoveStep(stepId: string): void {
+  const res = removeDraftStep(compositionDraft.value, stepId)
+  if (!res.ok) return
+  compositionDraft.value = res.state
+  if (compositionSelectedStepId.value === stepId) {
+    compositionSelectedStepId.value = compositionDraft.value.steps[0]?.stepId ?? null
+  }
+  if (compositionHeldStepId.value === stepId) compositionHeldStepId.value = null
+  syncDiagnostics()
+}
+
+function onCompositionUndo(): void {
+  const res = undoDraft(compositionDraft.value)
+  if (res.ok) compositionDraft.value = res.state
+  syncDiagnostics()
+}
+
+function onCompositionRedo(): void {
+  const res = redoDraft(compositionDraft.value)
+  if (res.ok) compositionDraft.value = res.state
+  syncDiagnostics()
+}
+
 function handleAccountScopeInvalidation(reason: string): void {
+  if (compositionActive.value) {
+    resetCompositionMemory()
+  }
   if (!replayActive.value) {
     runtimeReader.invalidateScope(reason)
     return
@@ -908,6 +1180,14 @@ function syncDiagnostics(): void {
     impactSummaryErrorCode: impactSummaryErrorCode.value,
     impactDrawerTab: impactDrawerTab.value,
     assetResultCount: sharedAssetRows.value.length,
+    compositionEnabled: compositionEnabled.value,
+    compositionActive: compositionActive.value,
+    compositionState: compositionAssessment.value.state,
+    compositionStepCount: compositionDraft.value.steps.length,
+    compositionLinkCount: compositionVisualOverlay.value?.links.length ?? 0,
+    compositionHeldStepId: compositionHeldStepId.value,
+    compositionDiagnosticCount: compositionAssessment.value.diagnostics.length,
+    compositionErrorCodes: compositionAssessment.value.diagnostics.filter(d => d.level === 'error').map(d => d.code),
   }
 }
 
@@ -1052,10 +1332,13 @@ async function loadChangeSummaryForCurrentView(): Promise<void> {
   syncDiagnostics()
 }
 
-function setSidebarTab(next: 'all' | 'assets' | 'changes'): void {
+function setSidebarTab(next: 'all' | 'assets' | 'changes' | 'capabilities'): void {
   sidebarTab.value = next
   if (next === 'changes' && impactSummaryStatus.value === 'idle') {
     void loadChangeSummaryForCurrentView()
+  }
+  if (next === 'capabilities' && compositionEnabled.value) {
+    syncDiagnostics()
   }
 }
 
@@ -1309,7 +1592,28 @@ function isEditableEventTarget(target: EventTarget | null): boolean {
 }
 
 function onWindowKeyDown(ev: KeyboardEvent): void {
+  if (compositionActive.value && !isEditableEventTarget(ev.target)) {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z' && !ev.shiftKey) {
+      ev.preventDefault()
+      onCompositionUndo()
+      return
+    }
+    if ((ev.ctrlKey || ev.metaKey) && (ev.key.toLowerCase() === 'y' || (ev.shiftKey && ev.key.toLowerCase() === 'z'))) {
+      ev.preventDefault()
+      onCompositionRedo()
+      return
+    }
+  }
   if (ev.key === 'Escape') {
+    if (compositionHeldStepId.value) {
+      compositionHeldStepId.value = null
+      syncDiagnostics()
+      return
+    }
+    if (compositionPreviewCandidate.value) {
+      compositionPreviewCandidate.value = null
+      return
+    }
     if (uiState.value?.heldWorkflowId) {
       controller?.releaseHold()
       return
@@ -1349,6 +1653,8 @@ function onWindowBlur(): void {
   clearHoldTimer()
   resetSidebarHoldState()
   pointerDownInfo = null
+  compositionHeldStepId.value = null
+  compositionPreviewCandidate.value = null
   controller?.cancelTransient('blur')
 }
 
@@ -1468,6 +1774,11 @@ watch(replayVisualOverlay, overlay => {
   syncDiagnostics()
 })
 
+watch(compositionVisualOverlay, overlay => {
+  engine?.setCompositionOverlay(overlay)
+  syncDiagnostics()
+})
+
 onMounted(() => {
   reducedMotionMq = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null
   reducedMotionMq?.addEventListener?.('change', onReducedMotionChange)
@@ -1584,6 +1895,7 @@ onBeforeUnmount(() => {
   activeAbort?.abort()
   summaryAbort?.abort()
   summaryLoader.invalidate()
+  resetCompositionMemory()
   clearReplayData('unmount')
   if (storageChangeListener && typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
     chrome.storage.onChanged.removeListener(storageChangeListener as Parameters<typeof chrome.storage.onChanged.removeListener>[0])
@@ -1769,10 +2081,30 @@ onBeforeUnmount(() => {
           data-testid="ko-sidebar-tab-changes"
           @click="setSidebarTab('changes')"
         >本次变更</button>
+        <button
+          v-if="compositionEnabled"
+          type="button"
+          role="tab"
+          class="ko-chip"
+          :class="{ 'is-active': sidebarTab === 'capabilities' }"
+          :aria-selected="sidebarTab === 'capabilities'"
+          data-testid="ko-sidebar-tab-capabilities"
+          @click="setSidebarTab('capabilities')"
+        >能力</button>
       </div>
 
-      <div v-show="sidebarTab !== 'changes'" v-if="domainView && domainView.categories.length" class="ko-section-label">业务分区</div>
-      <div v-if="domainView" class="ko-chip-row">
+      <KnowledgeOceanCapabilityCatalog
+        v-if="compositionEnabled && sidebarTab === 'capabilities' && compositionCatalog"
+        v-model:search-query="compositionSearchQuery"
+        :entries="compositionCatalog.entries"
+        :selected-capability-id="compositionSelectedCapId"
+        @inspect="onCompositionInspect"
+        @add="onCompositionAddCapability"
+        @clear-search="compositionSearchQuery = ''"
+      />
+
+      <div v-show="sidebarTab !== 'changes' && sidebarTab !== 'capabilities'" v-if="domainView && domainView.categories.length" class="ko-section-label">业务分区</div>
+      <div v-show="sidebarTab !== 'capabilities'" v-if="domainView" class="ko-chip-row">
         <button
           type="button"
           class="ko-chip"
@@ -1823,7 +2155,7 @@ onBeforeUnmount(() => {
         <p v-if="!loading && workflowRows.length === 0" class="ko-notice-banner">无匹配工作流</p>
       </div>
 
-      <div v-show="sidebarTab !== 'changes'" class="ko-section-label">共享资产（点击反查引用工作流）</div>
+      <div v-show="sidebarTab !== 'changes' && sidebarTab !== 'capabilities'" class="ko-section-label">共享资产（点击反查引用工作流）</div>
       <div v-if="sidebarTab === 'assets' && impactAnalysisEnabled" class="ko-asset-filters" data-testid="ko-asset-filters">
         <select v-model="assetKindFilter" class="ko-select ko-select-sm" data-testid="ko-asset-kind-filter" aria-label="资产类型筛选">
           <option value="">全部类型</option>
@@ -1843,7 +2175,7 @@ onBeforeUnmount(() => {
           仅变更
         </label>
       </div>
-      <div v-show="sidebarTab !== 'changes'" class="ko-list" data-testid="ko-asset-list">
+      <div v-show="sidebarTab !== 'changes' && sidebarTab !== 'capabilities'" class="ko-list" data-testid="ko-asset-list">
         <div
           v-for="asset in sharedAssetRows"
           :key="asset.id"
@@ -2004,6 +2336,7 @@ onBeforeUnmount(() => {
         :search-match-ids="searchMatchIds"
         :include-unverified="uiState.includeUnverified"
         :runtime-overlay="replayVisualOverlay"
+        :composition-overlay="compositionVisualOverlay"
         :reason="webglFallbackReason"
         :webgl-available="true"
         @retry3d="retry3D"
@@ -2092,6 +2425,24 @@ onBeforeUnmount(() => {
         @exit="exitReplay"
       />
 
+      <KnowledgeOceanCompositionBar
+        v-if="compositionEnabled && compositionActive && !replayActive"
+        :draft="compositionDraft"
+        :assessment="compositionAssessment"
+        :overlay-steps="compositionVisualOverlay?.steps ?? []"
+        :selected-step-id="compositionSelectedStepId"
+        :held-step-id="compositionHeldStepId"
+        @select-step="onCompositionSelectStep"
+        @hold-step="id => { compositionHeldStepId = id; syncDiagnostics() }"
+        @release-step="() => { compositionHeldStepId = null; syncDiagnostics() }"
+        @move-step="onCompositionMoveStep"
+        @duplicate-step="onCompositionDuplicateStep"
+        @remove-step="onCompositionRemoveStep"
+        @undo="onCompositionUndo"
+        @redo="onCompositionRedo"
+        @exit="exitComposition"
+      />
+
       <div v-show="!replayActive" class="ko-hud-bottom">
         <span>拖拽旋转 · Shift/右键平移 · 滚轮缩放 · 短按锁定 · 长按临时光路 · 实线: 确定依赖 · 虚线: 条件依赖 · Esc 退出</span>
         <span v-if="hiddenLabelCount > 0">已折叠 {{ hiddenLabelCount }} 个重叠标签</span>
@@ -2119,7 +2470,27 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <template v-if="focusNode && uiState && domainView">
+      <div v-if="compositionNotice" class="ko-error-banner" role="alert">{{ compositionNotice }}</div>
+
+      <KnowledgeOceanCompositionInspector
+        v-if="compositionEnabled && compositionActive && compositionCatalog"
+        :catalog-index="compositionCatalog"
+        :draft="compositionDraft"
+        :assessment="compositionAssessment"
+        :selected-capability="compositionSelectedCapability"
+        :selected-step="compositionSelectedStep"
+        :selected-output-key="compositionSelectedOutputKey"
+        @select-output="k => { compositionSelectedOutputKey = k }"
+        @preview-candidate="c => { compositionPreviewCandidate = c }"
+        @add-input="onCompositionAddInput"
+        @bind-param="onCompositionBindParam"
+        @unbind-param="onCompositionUnbindParam"
+        @connect-candidate="onCompositionConnectCandidate"
+        @add-capability="onCompositionAddCapability"
+        @select-step="onCompositionSelectStep"
+      />
+
+      <template v-else-if="focusNode && uiState && domainView">
         <div class="ko-card">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
             <strong style="font-size:13px;">{{ focusNode.label }}</strong>
