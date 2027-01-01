@@ -834,6 +834,10 @@ export function redoDraft(state: DraftState): DraftTransitionResult {
   }
 }
 
+export function hasEffectiveCompositionContent(draft: DraftSnapshot): boolean {
+  return draft.steps.length > 0 || draft.inputs.length > 0 || draft.variables.length > 0
+}
+
 export function resetDraft(limits: Partial<DraftLimits> = {}): DraftState {
   return createEmptyDraft(limits)
 }

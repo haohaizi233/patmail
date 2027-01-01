@@ -26,6 +26,7 @@ import {
   bindStepParameter,
   createEmptyDraft,
   duplicateDraftStep,
+  hasEffectiveCompositionContent,
   moveDraftStep,
   previewMoveStep,
   previewRemoveStep,
@@ -1046,7 +1047,7 @@ function exitComposition(): void {
 }
 
 function isCompositionDirty(): boolean {
-  return compositionActive.value && compositionDraft.value.dirty && compositionDraft.value.steps.length > 0
+  return compositionActive.value && hasEffectiveCompositionContent(compositionDraft.value)
 }
 
 function requestExitComposition(target: 'composition' | 'workbench' | 'route'): void {
@@ -2619,7 +2620,7 @@ onBeforeUnmount(() => {
           <div>{{ loadError }}</div>
           <div style="display:flex;gap:8px;">
             <button type="button" class="ko-btn ko-btn-sm" @click="loadOceanView(viewMode, true)">重试加载</button>
-            <button type="button" class="ko-btn ko-btn-sm ko-btn-back" @click="emit('back')">返回工作台</button>
+            <button type="button" class="ko-btn ko-btn-sm ko-btn-back" @click="requestExitComposition('workbench')">返回工作台</button>
           </div>
         </div>
       </div>
@@ -2878,7 +2879,7 @@ onBeforeUnmount(() => {
         <div v-if="rolledBackFromNotice" style="margin-top:4px;color:#fde68a;">{{ rolledBackFromNotice }}</div>
         <div style="display:flex;gap:6px;margin-top:6px;">
           <button type="button" class="ko-btn ko-btn-sm" @click="loadOceanView(viewMode, true)">重试加载</button>
-          <button type="button" class="ko-btn ko-btn-sm ko-btn-back" @click="emit('back')">返回工作台</button>
+          <button type="button" class="ko-btn ko-btn-sm ko-btn-back" @click="requestExitComposition('workbench')">返回工作台</button>
         </div>
       </div>
 

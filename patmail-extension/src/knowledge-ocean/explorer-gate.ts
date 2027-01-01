@@ -19,6 +19,42 @@ export const KNOWLEDGE_OCEAN_COMPOSITION_ENABLED = false
 export const KNOWLEDGE_OCEAN_COMPOSITION_ENABLE_STORAGE_KEY = 'patmail.knowledgeOcean.composition.enabled'
 export const KNOWLEDGE_OCEAN_COMPOSITION_DISABLE_STORAGE_KEY = 'patmail.knowledgeOcean.composition.disabled'
 
+/** Reviewable handoff from ocean composition preview to isolated temporary workflow editor (OFF by default). */
+export const KNOWLEDGE_OCEAN_HANDOFF_ENABLED = false
+export const KNOWLEDGE_OCEAN_HANDOFF_ENABLE_STORAGE_KEY = 'patmail.knowledgeOcean.handoff.enabled'
+export const KNOWLEDGE_OCEAN_HANDOFF_DISABLE_STORAGE_KEY = 'patmail.knowledgeOcean.handoff.disabled'
+
+export function isKnowledgeOceanHandoffEnabled(): boolean {
+  if (!isKnowledgeOceanExplorerEnabled() || !isKnowledgeOceanCompositionEnabled()) return false
+  try {
+    if (typeof globalThis.localStorage !== 'undefined') {
+      if (globalThis.localStorage.getItem(KNOWLEDGE_OCEAN_HANDOFF_DISABLE_STORAGE_KEY) === '1') {
+        return false
+      }
+      if (globalThis.localStorage.getItem(KNOWLEDGE_OCEAN_HANDOFF_ENABLE_STORAGE_KEY) === '1') {
+        return true
+      }
+    }
+  } catch {
+    return false
+  }
+  return KNOWLEDGE_OCEAN_HANDOFF_ENABLED
+}
+
+export function setKnowledgeOceanHandoffEnabled(enabled: boolean): void {
+  try {
+    if (typeof globalThis.localStorage === 'undefined') return
+    if (enabled) {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_HANDOFF_DISABLE_STORAGE_KEY)
+      globalThis.localStorage.setItem(KNOWLEDGE_OCEAN_HANDOFF_ENABLE_STORAGE_KEY, '1')
+    } else {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_HANDOFF_ENABLE_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+}
+
 export function isKnowledgeOceanCompositionEnabled(): boolean {
   if (!isKnowledgeOceanExplorerEnabled()) return false
   try {
