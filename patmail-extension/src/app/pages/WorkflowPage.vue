@@ -1894,6 +1894,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
     <WorkflowWorkspace
       workflow-id=""
       :active="true"
+      :show-steps="true"
       :show-guide="false"
       :show-use="false"
       view="steps"
@@ -1902,6 +1903,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       :art="bg('让重复工作变简单.png')"
       @back="requestCloseHandoffEditor"
     >
+      <template #steps>
       <section class="card" data-testid="workflow-handoff-banner" role="status" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;border-color:#d97706;">
         <div>
           <strong>来自知识海洋 · 仅本次会话 · 未保存 · 未执行</strong>
@@ -1992,6 +1994,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
           />
         </section>
       </div>
+      </template>
     </WorkflowWorkspace>
   </div>
   <div

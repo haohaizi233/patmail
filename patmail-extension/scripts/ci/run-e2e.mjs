@@ -62,6 +62,7 @@ const SUITES = {
   'knowledge-ocean-explorer': { file: 'tests/e2e/knowledge-ocean-explorer.e2e.mjs', needs: [] },
   'knowledge-ocean-impact': { file: 'tests/e2e/knowledge-ocean-impact.e2e.mjs', needs: [] },
   'knowledge-ocean-composition': { file: 'tests/e2e/knowledge-ocean-composition.e2e.mjs', needs: [] },
+  'knowledge-ocean-handoff': { file: 'tests/e2e/knowledge-ocean-handoff.e2e.mjs', needs: [] },
   'knowledge-ocean-runtime-replay': {
     file: 'tests/e2e/knowledge-ocean-runtime-replay.e2e.mjs',
     needs: [],
@@ -100,6 +101,7 @@ const GROUPS = {
     'knowledge-ocean-explorer',
     'knowledge-ocean-impact',
     'knowledge-ocean-composition',
+    'knowledge-ocean-handoff',
     'knowledge-ocean-runtime-replay',
   ],
   full: [
@@ -123,6 +125,7 @@ const GROUPS = {
     'knowledge-ocean-explorer',
     'knowledge-ocean-impact',
     'knowledge-ocean-composition',
+    'knowledge-ocean-handoff',
     'knowledge-ocean-runtime-replay',
     'workflow-center-v3',
     'workflow-drag-realtime',

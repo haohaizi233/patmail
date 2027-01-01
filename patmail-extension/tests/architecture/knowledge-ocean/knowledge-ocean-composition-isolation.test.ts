@@ -3,6 +3,8 @@ import { scanProjectDependencies } from '../../../scripts/architecture/architect
 
 const FORBIDDEN_TRANSITIVE_TARGETS = new Set([
   'workflow/capabilities/runtime.ts',
+  'workflow/capabilities/compiler.ts',
+  'workflow/catalog-store.ts',
   'workflow/runtime/execution-runtime.ts',
   'customer/xlsx-table.ts',
   'workflow/mismatch-check.ts',
@@ -20,9 +22,11 @@ const COMPOSITION_ROOTS = [
   'knowledge-ocean/composition/candidates.ts',
   'knowledge-ocean/composition/draft-store.ts',
   'knowledge-ocean/composition/overlay.ts',
+  'knowledge-ocean/composition/handoff-proposal.ts',
   'app/components/knowledge-ocean/KnowledgeOceanCapabilityCatalog.vue',
   'app/components/knowledge-ocean/KnowledgeOceanCompositionInspector.vue',
   'app/components/knowledge-ocean/KnowledgeOceanCompositionBar.vue',
+  'app/components/knowledge-ocean/KnowledgeOceanHandoffReview.vue',
 ]
 
 function collectReachable(graph: Map<string, Set<string>>, start: string): Set<string> {
