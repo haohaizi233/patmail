@@ -295,10 +295,12 @@ describe('Phase 14.5-B static composition validator, recommender, draft store & 
     dia = bindStepParameter(dia, 'f2', 'records', { source: 'step', stepId: 'parse', path: 'records' }).state
     expect(assessCompositionDraft(dia, catalog).diagnostics.some(d => d.code === 'CYCLE_DETECTED')).toBe(false)
 
-    // Move preview warns about affected upstream/downstream
+    // Move preview warns about affected upstream/downstream and blocks illegal move before mutating
     const moveImpact = previewMoveStep(dia, 'parse', 2)
+    expect(moveImpact.allowed).toBe(false)
     expect(moveImpact.affectedDownstream.sort()).toEqual(['f1', 'f2'])
-    expect(moveDraftStep(dia, 'parse', 2).ok).toBe(true)
+    expect(moveDraftStep(dia, 'parse', 2).ok).toBe(false)
+    expect(moveDraftStep(dia, 'f1', 2).ok).toBe(true)
   })
 
   it('T07, T08, T09: checks versions, falsy const values, all 6 binding sources, path guards, and risk separation', () => {

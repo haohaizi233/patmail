@@ -22,10 +22,13 @@ import { buildCapabilityCatalog } from '../../../knowledge-ocean/composition/cat
 import {
   addDraftInput,
   addDraftStep,
+  addStepAndBind,
   bindStepParameter,
   createEmptyDraft,
   duplicateDraftStep,
   moveDraftStep,
+  previewMoveStep,
+  previewRemoveStep,
   redoDraft,
   removeDraftStep,
   resetDraft,
@@ -38,6 +41,7 @@ import type {
   CompositionVisualOverlay,
   DraftInputDeclaration,
   DraftState,
+  RemoveStepPreview,
 } from '../../../knowledge-ocean/composition/types'
 import { assessCompositionDraft } from '../../../knowledge-ocean/composition/validator'
 import type { ParameterBinding } from '../../../workflow/capabilities/types'
@@ -131,6 +135,8 @@ const compositionSelectedOutputKey = ref<string | null>(null)
 const compositionHeldStepId = ref<string | null>(null)
 const compositionPreviewCandidate = shallowRef<CandidateConnection | null>(null)
 const compositionNotice = ref('')
+const compositionMoveError = ref('')
+const compositionPendingRemove = shallowRef<{ stepId: string; preview: RemoveStepPreview } | null>(null)
 let savedCompositionSnapshot: {
   sidebarTab: 'all' | 'assets' | 'changes' | 'capabilities'
   lockedNodeId: string | null
@@ -940,6 +946,8 @@ function resetCompositionMemory(): void {
   compositionHeldStepId.value = null
   compositionPreviewCandidate.value = null
   compositionNotice.value = ''
+  compositionMoveError.value = ''
+  compositionPendingRemove.value = null
   savedCompositionSnapshot = null
   engine?.setCompositionOverlay(null)
 }
@@ -1033,32 +1041,48 @@ function onCompositionUnbindParam(stepId: string, parameterKey: string): void {
 
 function onCompositionConnectCandidate(candidate: CandidateConnection): void {
   if (!compositionCatalog.value) return
-  let state = compositionDraft.value
-  let targetStepId = candidate.targetStepId
-  if (!targetStepId) {
-    const entry = compositionCatalog.value.byCapabilityId.get(candidate.targetCapabilityId)
-    if (!entry) return
-    const added = addDraftStep(state, entry)
-    if (!added.ok || !added.createdStepId) {
-      compositionNotice.value = added.message ?? '无法加入目标步骤'
-      return
-    }
-    state = added.state
-    targetStepId = added.createdStepId
-  }
-  const bound = bindStepParameter(state, targetStepId, candidate.targetParameterKey, {
+  compositionMoveError.value = ''
+  compositionPendingRemove.value = null
+  const binding: ParameterBinding = {
     source: 'step',
     stepId: candidate.sourceStepId,
     path: candidate.outputKey,
-  })
+  }
+  if (!candidate.targetStepId) {
+    const entry = compositionCatalog.value.byCapabilityId.get(candidate.targetCapabilityId)
+    if (!entry) return
+    const res = addStepAndBind(compositionDraft.value, entry, candidate.targetParameterKey, binding, {
+      prevSelectedStepId: compositionSelectedStepId.value,
+    })
+    if (!res.ok || !res.createdStepId) {
+      compositionNotice.value = res.message ?? '无法加入并连接步骤'
+      return
+    }
+    compositionDraft.value = res.state
+    compositionSelectedStepId.value = res.createdStepId
+    compositionSelectedCapId.value = entry.capabilityId
+    compositionSelectedOutputKey.value = null
+    compositionPreviewCandidate.value = null
+    compositionNotice.value = ''
+    syncDiagnostics()
+    return
+  }
+  const bound = bindStepParameter(
+    compositionDraft.value,
+    candidate.targetStepId,
+    candidate.targetParameterKey,
+    binding,
+    { prevSelectedStepId: compositionSelectedStepId.value },
+  )
   if (!bound.ok) {
     compositionNotice.value = bound.message ?? '无法建立连接'
     return
   }
   compositionDraft.value = bound.state
-  compositionSelectedStepId.value = targetStepId
+  compositionSelectedStepId.value = candidate.targetStepId
   compositionSelectedOutputKey.value = null
   compositionPreviewCandidate.value = null
+  compositionNotice.value = ''
   syncDiagnostics()
 }
 
@@ -1068,46 +1092,119 @@ function onCompositionSelectStep(stepId: string): void {
   if (s) compositionSelectedCapId.value = s.capabilityId
   compositionSelectedOutputKey.value = null
   compositionPreviewCandidate.value = null
+  compositionMoveError.value = ''
   syncDiagnostics()
 }
 
 function onCompositionMoveStep(stepId: string, targetIndex: number): void {
-  const res = moveDraftStep(compositionDraft.value, stepId, targetIndex)
-  if (res.ok) compositionDraft.value = res.state
+  const preview = previewMoveStep(compositionDraft.value, stepId, targetIndex)
+  if (!preview.allowed) {
+    compositionMoveError.value = preview.reason ?? '移动将破坏步骤依赖顺序，已保留原顺序。'
+    syncDiagnostics()
+    return
+  }
+  const res = moveDraftStep(compositionDraft.value, stepId, targetIndex, {
+    prevSelectedStepId: compositionSelectedStepId.value,
+  })
+  if (!res.ok) {
+    compositionMoveError.value = res.message ?? '移动失败，已保留原顺序。'
+    syncDiagnostics()
+    return
+  }
+  compositionMoveError.value = ''
+  compositionDraft.value = res.state
   syncDiagnostics()
 }
 
 function onCompositionDuplicateStep(stepId: string): void {
-  const res = duplicateDraftStep(compositionDraft.value, stepId)
+  compositionMoveError.value = ''
+  compositionPendingRemove.value = null
+  const res = duplicateDraftStep(compositionDraft.value, stepId, {
+    prevSelectedStepId: compositionSelectedStepId.value,
+  })
   if (!res.ok) {
     compositionNotice.value = res.message ?? '无法复制步骤'
     return
   }
   compositionDraft.value = res.state
   compositionSelectedStepId.value = res.createdStepId ?? compositionSelectedStepId.value
+  compositionNotice.value = ''
   syncDiagnostics()
 }
 
-function onCompositionRemoveStep(stepId: string): void {
-  const res = removeDraftStep(compositionDraft.value, stepId)
+function executeRemoveStep(stepId: string): void {
+  const res = removeDraftStep(compositionDraft.value, stepId, {
+    prevSelectedStepId: compositionSelectedStepId.value,
+  })
+  compositionPendingRemove.value = null
   if (!res.ok) return
   compositionDraft.value = res.state
+  compositionMoveError.value = ''
   if (compositionSelectedStepId.value === stepId) {
-    compositionSelectedStepId.value = compositionDraft.value.steps[0]?.stepId ?? null
+    const nextId = res.selectedStepId ?? compositionDraft.value.steps[0]?.stepId ?? null
+    compositionSelectedStepId.value = nextId
+    const nextStep = nextId ? compositionDraft.value.steps.find(s => s.stepId === nextId) : null
+    if (nextStep) compositionSelectedCapId.value = nextStep.capabilityId
   }
   if (compositionHeldStepId.value === stepId) compositionHeldStepId.value = null
   syncDiagnostics()
 }
 
+function onCompositionRemoveStep(stepId: string): void {
+  const preview = previewRemoveStep(compositionDraft.value, stepId)
+  if (preview.affectedConsumers.length > 0) {
+    compositionPendingRemove.value = { stepId, preview }
+    compositionMoveError.value = ''
+    syncDiagnostics()
+    return
+  }
+  executeRemoveStep(stepId)
+}
+
+function onCompositionConfirmRemove(stepId: string): void {
+  executeRemoveStep(stepId)
+}
+
+function onCompositionCancelRemove(): void {
+  compositionPendingRemove.value = null
+  syncDiagnostics()
+}
+
 function onCompositionUndo(): void {
+  compositionMoveError.value = ''
+  compositionPendingRemove.value = null
   const res = undoDraft(compositionDraft.value)
-  if (res.ok) compositionDraft.value = res.state
+  if (!res.ok) return
+  compositionDraft.value = res.state
+  const restoredId = res.selectedStepId ?? compositionDraft.value.steps[compositionDraft.value.steps.length - 1]?.stepId ?? null
+  compositionSelectedStepId.value = restoredId && compositionDraft.value.steps.some(s => s.stepId === restoredId)
+    ? restoredId
+    : compositionDraft.value.steps[0]?.stepId ?? null
+  const step = compositionSelectedStepId.value
+    ? compositionDraft.value.steps.find(s => s.stepId === compositionSelectedStepId.value)
+    : null
+  if (step) compositionSelectedCapId.value = step.capabilityId
+  compositionSelectedOutputKey.value = null
+  compositionPreviewCandidate.value = null
   syncDiagnostics()
 }
 
 function onCompositionRedo(): void {
+  compositionMoveError.value = ''
+  compositionPendingRemove.value = null
   const res = redoDraft(compositionDraft.value)
-  if (res.ok) compositionDraft.value = res.state
+  if (!res.ok) return
+  compositionDraft.value = res.state
+  const restoredId = res.selectedStepId ?? compositionDraft.value.steps[compositionDraft.value.steps.length - 1]?.stepId ?? null
+  compositionSelectedStepId.value = restoredId && compositionDraft.value.steps.some(s => s.stepId === restoredId)
+    ? restoredId
+    : compositionDraft.value.steps[0]?.stepId ?? null
+  const step = compositionSelectedStepId.value
+    ? compositionDraft.value.steps.find(s => s.stepId === compositionSelectedStepId.value)
+    : null
+  if (step) compositionSelectedCapId.value = step.capabilityId
+  compositionSelectedOutputKey.value = null
+  compositionPreviewCandidate.value = null
   syncDiagnostics()
 }
 
@@ -2432,12 +2529,17 @@ onBeforeUnmount(() => {
         :overlay-steps="compositionVisualOverlay?.steps ?? []"
         :selected-step-id="compositionSelectedStepId"
         :held-step-id="compositionHeldStepId"
+        :move-error="compositionMoveError"
+        :pending-remove="compositionPendingRemove"
         @select-step="onCompositionSelectStep"
         @hold-step="id => { compositionHeldStepId = id; syncDiagnostics() }"
         @release-step="() => { compositionHeldStepId = null; syncDiagnostics() }"
         @move-step="onCompositionMoveStep"
         @duplicate-step="onCompositionDuplicateStep"
         @remove-step="onCompositionRemoveStep"
+        @confirm-remove="onCompositionConfirmRemove"
+        @cancel-remove="onCompositionCancelRemove"
+        @clear-move-error="compositionMoveError = ''"
         @undo="onCompositionUndo"
         @redo="onCompositionRedo"
         @exit="exitComposition"

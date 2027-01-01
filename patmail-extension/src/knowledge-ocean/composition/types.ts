@@ -120,6 +120,7 @@ export interface DraftInputDeclaration {
   type: ParameterType
   required: boolean
   itemFields?: readonly string[]
+  itemFieldsComplete?: boolean
 }
 
 export interface DraftVariableDeclaration {
@@ -127,6 +128,14 @@ export interface DraftVariableDeclaration {
   label: string
   type: ParameterType
   itemFields?: readonly string[]
+  itemFieldsComplete?: boolean
+}
+
+export interface BrokenBindingRef {
+  previousStepId: string
+  previousStepTitle: string
+  previousPath: string
+  reason: 'upstream_removed'
 }
 
 export interface DraftStep {
@@ -135,8 +144,15 @@ export interface DraftStep {
   capabilityVersion: number
   title: string
   bindings: Record<string, ParameterBinding>
+  brokenBindings?: Record<string, BrokenBindingRef>
   declaredOutputItemFields?: Record<string, readonly string[]>
 }
+
+export type StepIdAllocator = (
+  capabilityId: string,
+  issuedIds: ReadonlySet<string>,
+  nextSeq: number,
+) => string
 
 export interface DraftLimits {
   maxSteps: number
@@ -148,6 +164,7 @@ export interface DraftSnapshot {
   inputs: readonly DraftInputDeclaration[]
   variables: readonly DraftVariableDeclaration[]
   steps: readonly DraftStep[]
+  selectedStepId?: string | null
 }
 
 export interface DraftState extends DraftSnapshot {
@@ -155,6 +172,9 @@ export interface DraftState extends DraftSnapshot {
   future: readonly DraftSnapshot[]
   limits: DraftLimits
   dirty: boolean
+  revision: number
+  nextStepSeq: number
+  issuedStepIds: readonly string[]
 }
 
 export interface DraftTransitionResult {
@@ -163,6 +183,39 @@ export interface DraftTransitionResult {
   errorCode?: string
   message?: string
   createdStepId?: string
+  selectedStepId?: string | null
+  noop?: boolean
+}
+
+export interface MoveStepBlocker {
+  stepId: string
+  title: string
+  parameterKeys: string[]
+}
+
+export interface MoveStepPreview {
+  allowed: boolean
+  fromIndex: number
+  targetIndex: number
+  minAllowedIndex: number
+  maxAllowedIndex: number
+  affectedUpstream: string[]
+  affectedDownstream: string[]
+  upstreamBlockers: MoveStepBlocker[]
+  downstreamBlockers: MoveStepBlocker[]
+  reason: string | null
+}
+
+export interface RemoveStepConsumer {
+  stepId: string
+  stepTitle: string
+  parameterKeys: string[]
+}
+
+export interface RemoveStepPreview {
+  dependentSteps: string[]
+  affectedConsumers: RemoveStepConsumer[]
+  summary: string
 }
 
 export interface CandidateConnection {
@@ -221,12 +274,14 @@ export interface CompositionOverlayLink {
   label: string
   reason?: string
   isHighlighted: boolean
+  isBroken?: boolean
 }
 
 export interface CompositionVisualOverlay {
   active: boolean
   steps: readonly CompositionOverlayStep[]
   links: readonly CompositionOverlayLink[]
+  brokenLinks: readonly CompositionOverlayLink[]
   previewLink: CompositionOverlayLink | null
   heldStepId: string | null
   selectedStepId: string | null

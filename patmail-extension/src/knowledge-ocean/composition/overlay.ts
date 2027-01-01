@@ -52,6 +52,7 @@ export function deriveCompositionOverlay(
       active: false,
       steps: [],
       links: [],
+      brokenLinks: [],
       previewLink: null,
       heldStepId: null,
       selectedStepId: null,
@@ -125,8 +126,9 @@ export function deriveCompositionOverlay(
     return ov
   })
 
-  // Derive confirmed preview links strictly from draft.bindings
+  // Derive confirmed preview links strictly from draft.bindings; separate broken/dangling refs
   const links: CompositionOverlayLink[] = []
+  const brokenLinks: CompositionOverlayLink[] = []
   for (const s of draft.steps) {
     for (const [paramKey, b] of Object.entries(s.bindings)) {
       if (b.source !== 'step') continue
@@ -136,17 +138,39 @@ export function deriveCompositionOverlay(
       const linkDiags = assessment.diagnostics.filter(
         d => d.link?.from.stepId === b.stepId && d.link?.to.stepId === s.stepId && d.link?.to.parameter === paramKey,
       )
+      if (!fromOv) {
+        const brokenInfo = s.brokenBindings?.[paramKey]
+        brokenLinks.push({
+          id,
+          fromStepId: b.stepId,
+          toStepId: s.stepId,
+          fromGraphNodeId: '',
+          toGraphNodeId: toOv?.graphNodeId ?? '',
+          fromOutput: b.path,
+          toParameter: paramKey,
+          fromPosition: null,
+          toPosition: toOv?.worldPosition ?? null,
+          origin: 'draft',
+          compatibility: 'mismatch',
+          review: 'blocked',
+          label: `失效 · ${brokenInfo?.previousStepTitle ?? b.stepId}.${b.path} → ${paramKey}`,
+          reason: linkDiags[0]?.message ?? `上游步骤 ${b.stepId} 已移除，失去来源`,
+          isHighlighted: !heldStepId || highlightedLinkIds.has(id) || s.stepId === heldStepId,
+          isBroken: true,
+        })
+        continue
+      }
       const hasErr = linkDiags.some(d => d.level === 'error')
       const hasWarn = linkDiags.some(d => d.level === 'warning')
       links.push({
         id,
         fromStepId: b.stepId,
         toStepId: s.stepId,
-        fromGraphNodeId: fromOv?.graphNodeId ?? '',
+        fromGraphNodeId: fromOv.graphNodeId,
         toGraphNodeId: toOv?.graphNodeId ?? '',
         fromOutput: b.path,
         toParameter: paramKey,
-        fromPosition: fromOv?.worldPosition ?? null,
+        fromPosition: fromOv.worldPosition,
         toPosition: toOv?.worldPosition ?? null,
         origin: 'draft',
         compatibility: hasErr ? 'mismatch' : hasWarn ? 'unknown' : 'match',
@@ -188,6 +212,7 @@ export function deriveCompositionOverlay(
     active: true,
     steps,
     links,
+    brokenLinks,
     previewLink,
     heldStepId,
     selectedStepId,

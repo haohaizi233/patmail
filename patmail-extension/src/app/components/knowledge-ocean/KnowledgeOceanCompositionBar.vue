@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import type { CompositionOverlayStep, DraftState, PreviewAssessment } from '../../../knowledge-ocean/composition/types'
+import type {
+  CompositionOverlayStep,
+  DraftState,
+  PreviewAssessment,
+  RemoveStepPreview,
+} from '../../../knowledge-ocean/composition/types'
 
 const props = defineProps<{
   draft: DraftState
@@ -8,6 +13,8 @@ const props = defineProps<{
   overlaySteps: readonly CompositionOverlayStep[]
   selectedStepId: string | null
   heldStepId: string | null
+  moveError?: string | null
+  pendingRemove?: { stepId: string; preview: RemoveStepPreview } | null
 }>()
 
 const emit = defineEmits<{
@@ -17,6 +24,9 @@ const emit = defineEmits<{
   'move-step': [stepId: string, targetIndex: number]
   'duplicate-step': [stepId: string]
   'remove-step': [stepId: string]
+  'confirm-remove': [stepId: string]
+  'cancel-remove': []
+  'clear-move-error': []
   undo: []
   redo: []
   exit: []
@@ -25,8 +35,14 @@ const emit = defineEmits<{
 const collapsed = ref(false)
 const confirmExit = ref(false)
 
-function onStepKeyDown(stepId: string, ev: KeyboardEvent): void {
-  if (ev.code === 'Space') {
+function onStepKeyDown(stepId: string, idx: number, ev: KeyboardEvent): void {
+  if (ev.altKey && ev.key === 'ArrowLeft') {
+    ev.preventDefault()
+    if (idx > 0) emit('move-step', stepId, idx - 1)
+  } else if (ev.altKey && ev.key === 'ArrowRight') {
+    ev.preventDefault()
+    if (idx < props.overlaySteps.length - 1) emit('move-step', stepId, idx + 1)
+  } else if (ev.code === 'Space') {
     ev.preventDefault()
     emit('hold-step', stepId)
   } else if (ev.key === 'Enter') {
@@ -95,6 +111,41 @@ function requestExit(): void {
       </span>
     </div>
 
+    <div
+      v-if="moveError"
+      class="ko-error-banner"
+      data-testid="ko-composition-move-error"
+      role="alert"
+      style="margin-top:4px;display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;"
+    >
+      <span>{{ moveError }}</span>
+      <button type="button" class="ko-btn ko-btn-sm" @click="emit('clear-move-error')">知道了</button>
+    </div>
+
+    <div
+      v-if="pendingRemove"
+      class="ko-cap-banner"
+      data-testid="ko-composition-remove-confirm"
+      role="alert"
+      style="margin-top:4px;display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;"
+    >
+      <span>{{ pendingRemove.preview.summary }}</span>
+      <span style="display:flex;gap:6px;flex-shrink:0;">
+        <button
+          type="button"
+          class="ko-btn ko-btn-sm ko-btn-back"
+          data-testid="ko-composition-confirm-remove"
+          @click="emit('confirm-remove', pendingRemove.stepId)"
+        >确认移除</button>
+        <button
+          type="button"
+          class="ko-btn ko-btn-sm is-active"
+          data-testid="ko-composition-cancel-remove"
+          @click="emit('cancel-remove')"
+        >取消</button>
+      </span>
+    </div>
+
     <div v-show="!collapsed" class="ko-composition-steps-row">
       <div v-if="overlaySteps.length === 0" style="font-size:11px;color:#94a3b8;">
         尚未加入步骤：从左侧「能力」栏点击「加入预演」。
@@ -119,7 +170,7 @@ function requestExit(): void {
           @pointerup="emit('release-step')"
           @pointercancel="emit('release-step')"
           @pointerleave="emit('release-step')"
-          @keydown="onStepKeyDown(s.stepId, $event)"
+          @keydown="onStepKeyDown(s.stepId, idx, $event)"
           @keyup="onStepKeyUp"
         >
           <span class="ko-step-num">{{ s.order }}</span>
