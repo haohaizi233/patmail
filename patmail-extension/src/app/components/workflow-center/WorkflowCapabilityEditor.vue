@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import ThemeSelect from '../../../shell/components/ThemeSelect.vue'
 import { downloadNamedBlob } from '../../../utils/download-blob'
+import type { HandoffInputSpec, HandoffReviewItem } from '../../../knowledge-ocean/composition/handoff-proposal'
+import type { PreviewAssessmentState } from '../../../knowledge-ocean/composition/types'
 import type { WorkflowDefinition, WorkflowStep } from '../../../workflow/catalog'
 import { compileWorkflowDefinition } from '../../../workflow/capabilities/compiler'
 import { getCapability, listCapabilities } from '../../../workflow/capabilities/registry'
@@ -19,6 +21,10 @@ const props = defineProps<{
   selectedStep?: WorkflowStep | null
   locked?: boolean
   mode?: 'edit' | 'run'
+  handoffMode?: boolean
+  handoffDiagnostics?: readonly HandoffReviewItem[]
+  handoffAssessmentState?: PreviewAssessmentState
+  handoffInputEvidence?: readonly HandoffInputSpec[]
 }>()
 
 const emit = defineEmits<{
@@ -26,9 +32,49 @@ const emit = defineEmits<{
   addStep: [capabilityId: string]
   updateBindings: [stepId: string, bindings: Record<string, ParameterBinding>]
   updateInputs: [inputs: WorkflowInputSpec[]]
+  renameInput: [oldName: string, newName: string]
+  updateInputFields: [name: string, fields: string[]]
+  locateDiagnostic: [payload: { stepId: string; parameterKey?: string }]
 }>()
 
-const capabilities = listCapabilities()
+const allCapabilities = listCapabilities()
+const capabilities = computed(() => {
+  if (!props.handoffMode) return allCapabilities
+  return allCapabilities.filter(
+    cap =>
+      cap.operationType === 'pure' &&
+      cap.maturity !== 'restricted' &&
+      cap.requiredContext.length === 0 &&
+      cap.requiredPermissions.length === 0,
+  )
+})
+const isRunMode = computed(() => !props.handoffMode && props.mode === 'run')
+const handoffStatusLabel = computed(() => {
+  if (props.handoffAssessmentState === 'invalid') return '存在阻断错误 · 未保存 · 未执行'
+  if (props.handoffAssessmentState === 'incomplete') return '缺少必需输入 · 未保存 · 未执行'
+  if (props.handoffAssessmentState === 'review') return '待人工核对 · 未保存 · 未执行'
+  return '已通过结构检查 · 未保存 · 未执行'
+})
+function inputFieldsText(name: string): string {
+  const entry = props.handoffInputEvidence?.find(i => i.name === name)
+  return entry?.itemFields?.join(', ') ?? ''
+}
+function onInputFieldsInput(name: string, raw: string): void {
+  const fields = raw
+    .split(/[,，\s]+/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  emit('updateInputFields', name, fields)
+}
+function onDiagnosticClick(item: HandoffReviewItem): void {
+  if (!item.stepId) return
+  emit('locateDiagnostic', { stepId: item.stepId, parameterKey: item.parameterKey })
+  void nextTick(() => {
+    if (!item.parameterKey) return
+    const target = document.querySelector(`[data-handoff-param-key="${item.stepId}:${item.parameterKey}"]`) as HTMLElement | null
+    target?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+  })
+}
 const jsonMode = ref(false)
 const jsonText = ref('')
 const jsonError = ref('')
@@ -112,7 +158,7 @@ function setConstValue(step: WorkflowStep, key: string, value: unknown): void {
 }
 
 function applyJsonBindings(): void {
-  if (!props.selectedStep) return
+  if (props.handoffMode || !props.selectedStep) return
   try {
     const parsed = JSON.parse(jsonText.value) as Record<string, ParameterBinding>
     jsonError.value = ''
@@ -160,7 +206,7 @@ function setRuntimeParameterOverride(stepId: string, key: string, value?: string
 }
 
 async function runWorkflow(): Promise<void> {
-  if (running.value) return
+  if (props.handoffMode || running.value) return
   running.value = true
   runResult.value = null
   progress.value = null
@@ -202,6 +248,7 @@ function cancelRun(): void {
 }
 
 function downloadArtifact(index: number): void {
+  if (props.handoffMode) return
   const art = runResult.value?.artifacts[index]
   if (!art) return
   const payload = art.data instanceof Uint8Array ? art.data.slice().buffer : JSON.stringify(art.data, null, 2)
@@ -212,24 +259,55 @@ function downloadArtifact(index: number): void {
 <template>
   <section class="card wfc-cap-panel" data-testid="workflow-capability-panel">
     <div class="wfc-cap-head">
-      <h3>{{ mode === 'run' ? '开放能力工作流执行器' : '开放能力与参数编排' }}</h3>
-      <span class="workflow-count-pill" :data-compile-status="plan.status">
+      <h3>{{ isRunMode ? '开放能力工作流执行器' : '开放能力与参数编排' }}</h3>
+      <span
+        v-if="handoffMode"
+        class="workflow-count-pill"
+        data-testid="wfc-handoff-status-pill"
+        :data-handoff-state="handoffAssessmentState ?? 'structurally_valid'"
+      >
+        {{ handoffStatusLabel }}
+      </span>
+      <span v-else class="workflow-count-pill" :data-compile-status="plan.status">
         {{ plan.runnable ? '编译通过 · 可执行' : `不可执行 (${plan.status})` }}
       </span>
     </div>
 
-    <ul v-if="plan.diagnostics.length" class="wfc-cap-diag" role="status">
+    <ul v-if="handoffMode && handoffDiagnostics?.length" class="wfc-cap-diag" data-testid="wfc-handoff-diag-list" role="status">
+      <li v-for="d in handoffDiagnostics" :key="d.id">
+        <button
+          type="button"
+          class="workflow-button"
+          data-testid="wfc-handoff-diag-item"
+          style="text-align:left;width:100%;"
+          :disabled="!d.stepId"
+          @click="onDiagnosticClick(d)"
+        >
+          [{{ d.severity === 'blocking' ? '阻断' : d.severity === 'review' ? '待核对' : '提示' }}] {{ d.message }}
+        </button>
+      </li>
+    </ul>
+    <ul v-else-if="!handoffMode && plan.diagnostics.length" class="wfc-cap-diag" role="status">
       <li v-for="(d, idx) in plan.diagnostics" :key="idx">{{ d.message }}</li>
     </ul>
 
-    <template v-if="mode !== 'run'">
+    <template v-if="!isRunMode">
       <div class="wfc-cap-section">
         <div class="wfc-cap-row">
           <strong>工作流级输入参数</strong>
           <button v-if="!locked" type="button" class="workflow-button" @click="addWorkflowInput">+ 新增输入参数</button>
         </div>
         <div v-for="(inp, idx) in workflow.inputs ?? []" :key="idx" class="wfc-cap-input-row">
-          <input v-model="inp.name" type="text" placeholder="变量名 (如 rawText)" :disabled="locked" @change="emit('update')">
+          <input
+            v-if="handoffMode"
+            :value="inp.name"
+            type="text"
+            placeholder="变量名 (如 rawText)"
+            :disabled="locked"
+            :data-testid="`wfc-input-name-${idx}`"
+            @change="e => emit('renameInput', inp.name, (e.target as HTMLInputElement).value)"
+          >
+          <input v-else v-model="inp.name" type="text" placeholder="变量名 (如 rawText)" :disabled="locked" @change="emit('update')">
           <input v-model="inp.label" type="text" placeholder="显示名称" :disabled="locked" @change="emit('update')">
           <ThemeSelect
             v-model="inp.type"
@@ -242,25 +320,39 @@ function downloadArtifact(index: number): void {
             :disabled="locked"
             aria-label="输入参数类型"
           />
+          <input
+            v-if="handoffMode && inp.type === 'array'"
+            :value="inputFieldsText(inp.name)"
+            type="text"
+            placeholder="字段列表 (逗号分隔)"
+            :data-testid="`wfc-input-fields-${inp.name}`"
+            :disabled="locked"
+            @change="e => onInputFieldsInput(inp.name, (e.target as HTMLInputElement).value)"
+          >
         </div>
       </div>
 
       <div v-if="selectedStep && selectedCap" class="wfc-cap-section">
         <div class="wfc-cap-row">
           <strong>步骤参数（{{ selectedCap.title }}）</strong>
-          <button type="button" class="workflow-button" @click="jsonMode = !jsonMode">
+          <button v-if="!handoffMode" type="button" class="workflow-button" @click="jsonMode = !jsonMode">
             {{ jsonMode ? '切换表单模式' : 'JSON 高级模式' }}
           </button>
         </div>
 
-        <div v-if="jsonMode" class="wfc-cap-json">
+        <div v-if="!handoffMode && jsonMode" class="wfc-cap-json">
           <textarea v-model="jsonText" rows="6" :disabled="locked" />
           <p v-if="jsonError" class="workflow-alarm">{{ jsonError }}</p>
           <button v-if="!locked" type="button" class="workflow-button workflow-button-primary" @click="applyJsonBindings">应用 JSON 绑定</button>
         </div>
 
         <div v-else class="wfc-cap-fields">
-          <div v-for="schema in selectedCap.parameterSchema" :key="schema.key" class="wfc-cap-field">
+          <div
+            v-for="schema in selectedCap.parameterSchema"
+            :key="schema.key"
+            class="wfc-cap-field"
+            :data-handoff-param-key="`${selectedStep.id}:${schema.key}`"
+          >
             <div class="wfc-cap-field-head">
               <label>{{ schema.label }} <em v-if="schema.required">*</em></label>
               <ThemeSelect
@@ -304,6 +396,7 @@ function downloadArtifact(index: number): void {
               <input
                 v-else
                 type="text"
+                :data-testid="`wfc-param-const-${schema.key}`"
                 :value="typeof constValue(selectedStep, schema) === 'string' ? constValue(selectedStep, schema) : JSON.stringify(constValue(selectedStep, schema))"
                 :disabled="locked"
                 @input="e => setConstValue(selectedStep!, schema.key, parseRuntimeValue((e.target as HTMLInputElement).value, schema.type))"
@@ -361,7 +454,7 @@ function downloadArtifact(index: number): void {
       </div>
     </template>
 
-    <div v-if="mode === 'run'" class="wfc-cap-runner">
+    <div v-if="isRunMode" class="wfc-cap-runner">
       <div v-for="inp in workflow.inputs ?? []" :key="inp.name" class="wfc-cap-field">
         <label>{{ inp.label }} ({{ inp.name }})</label>
         <textarea

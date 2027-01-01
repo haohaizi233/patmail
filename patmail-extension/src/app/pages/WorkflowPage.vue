@@ -12,6 +12,17 @@ import WorkflowCenter from '../components/workflow-center/WorkflowCenter.vue'
 import WorkflowCapabilityEditor from '../components/workflow-center/WorkflowCapabilityEditor.vue'
 import WorkflowMetadataFields from '../components/workflow-center/WorkflowMetadataFields.vue'
 import { getCapability } from '../../workflow/capabilities/registry'
+import type { ParameterBinding, WorkflowInputSpec } from '../../workflow/capabilities/types'
+import { isKnowledgeOceanHandoffEnabled } from '../../knowledge-ocean/explorer-gate'
+import type { HandoffProposal } from '../../knowledge-ocean/composition/handoff-proposal'
+import { TELEMETRY_SCOPE_EPOCH_STORAGE_KEY } from '../../telemetry/contracts/storage-keys'
+import {
+  moveHandoffStep,
+  reassessHandoffSession,
+  renameHandoffInput,
+  validateAndMapHandoff,
+  type HandoffMappedSession,
+} from '../workflow-handoff/validate-and-map-handoff'
 import { oceanModeForScreen } from '../components/workflow-ocean/workflow-ocean-presentation'
 import type { WorkflowToolTarget } from '../../workflow/registry/presentation-types'
 import type { WorkflowRecord } from '../../workflow/registry/types'
@@ -164,6 +175,252 @@ const {
 } = useWorkflowViewMemory()
 
 const screen = ref<Screen>('sea')
+
+// Phase 14.6-C strictly in-memory isolated temporary handoff editor state.
+// NEVER stored in draft, selectedId, dirty, deskState(), recovery, localStorage, or catalog.
+const handoffSession = ref<HandoffMappedSession | null>(null)
+const handoffSelectedStepId = ref('')
+const handoffDirty = ref(false)
+const handoffBusy = ref(false)
+const handoffSubmitError = ref('')
+const handoffExitConfirmOpen = ref(false)
+const handoffNotice = ref('')
+let handoffScopeEpoch = 0
+let handoffStorageChangeListener: ((changes: Record<string, unknown>, area: string) => void) | null = null
+const handoffKeepEditingBtn = ref<HTMLButtonElement | null>(null)
+
+const handoffSelectedStep = computed(() =>
+  handoffSession.value?.workflow.steps.find(s => s.id === handoffSelectedStepId.value) ?? null,
+)
+const handoffAllDiagnostics = computed(() => {
+  if (!handoffSession.value) return []
+  return [...handoffSession.value.blockingItems, ...handoffSession.value.reviewItems]
+})
+
+function clearHandoffSessionImmediate(reason?: string): void {
+  handoffScopeEpoch += 1
+  handoffSession.value = null
+  handoffSelectedStepId.value = ''
+  handoffDirty.value = false
+  handoffBusy.value = false
+  handoffExitConfirmOpen.value = false
+  handoffNotice.value = ''
+  handoffSubmitError.value = reason ?? ''
+}
+
+function handleHandoffRequest(payload: {
+  proposal: HandoffProposal
+  humanConfirmed: boolean
+  scopeToken: string
+}): void {
+  if (handoffBusy.value) return
+  if (!isKnowledgeOceanHandoffEnabled()) {
+    clearHandoffSessionImmediate('交接开关已关闭，无法打开临时编辑草稿。')
+    return
+  }
+  const requestEpoch = handoffScopeEpoch
+  handoffBusy.value = true
+  handoffSubmitError.value = ''
+  try {
+    const res = validateAndMapHandoff(payload.proposal, {
+      expectedScopeToken: payload.scopeToken,
+      requireHumanConfirmed: true,
+      humanConfirmed: payload.humanConfirmed,
+    })
+    if (requestEpoch !== handoffScopeEpoch || !isKnowledgeOceanHandoffEnabled()) {
+      return
+    }
+    if (!res.ok) {
+      handoffSubmitError.value = res.message
+      return
+    }
+    handoffSession.value = res.session
+    handoffSelectedStepId.value = res.session.workflow.steps[0]?.id ?? ''
+    handoffDirty.value = false
+    handoffExitConfirmOpen.value = false
+    handoffNotice.value = ''
+  } finally {
+    handoffBusy.value = false
+  }
+}
+
+function requestCloseHandoffEditor(): void {
+  if (!handoffSession.value) return
+  if (handoffDirty.value) {
+    handoffExitConfirmOpen.value = true
+    void nextTick(() => {
+      handoffKeepEditingBtn.value?.focus()
+    })
+    return
+  }
+  handoffSession.value = null
+  handoffSelectedStepId.value = ''
+  handoffNotice.value = ''
+  handoffSubmitError.value = ''
+}
+
+function confirmDiscardHandoffEditor(): void {
+  handoffExitConfirmOpen.value = false
+  handoffDirty.value = false
+  handoffSession.value = null
+  handoffSelectedStepId.value = ''
+  handoffNotice.value = ''
+  handoffSubmitError.value = ''
+}
+
+function onHandoffUpdateBindings(stepId: string, bindings: Record<string, ParameterBinding>): void {
+  const s = handoffSession.value
+  if (!s) return
+  const nextSteps = s.workflow.steps.map(st => (st.id === stepId ? { ...st, bindings } : st))
+  handoffSession.value = reassessHandoffSession({
+    ...s,
+    workflow: { ...s.workflow, steps: nextSteps },
+  })
+  handoffDirty.value = true
+  handoffNotice.value = ''
+}
+
+function onHandoffUpdateInputs(inputs: WorkflowInputSpec[]): void {
+  const s = handoffSession.value
+  if (!s) return
+  const prevByName = new Map(s.inputs.map(i => [i.name, i]))
+  const nextHandoffInputs = inputs.map(inp => {
+    const prev = prevByName.get(inp.name)
+    return {
+      name: inp.name,
+      label: inp.label,
+      type: inp.type,
+      required: Boolean(inp.required),
+      ...(prev?.itemFields ? { itemFields: [...prev.itemFields] } : {}),
+      ...(prev?.itemFieldsComplete !== undefined ? { itemFieldsComplete: prev.itemFieldsComplete } : {}),
+    }
+  })
+  handoffSession.value = reassessHandoffSession({
+    ...s,
+    inputs: nextHandoffInputs,
+    workflow: { ...s.workflow, inputs },
+  })
+  handoffDirty.value = true
+}
+
+function onHandoffRenameInput(oldName: string, newName: string): void {
+  const s = handoffSession.value
+  if (!s) return
+  const res = renameHandoffInput(s, oldName, newName)
+  if (!res.ok) {
+    handoffNotice.value = res.message
+    return
+  }
+  handoffSession.value = res.session
+  handoffDirty.value = true
+  handoffNotice.value = ''
+}
+
+function onHandoffUpdateInputFields(name: string, fields: string[]): void {
+  const s = handoffSession.value
+  if (!s) return
+  const nextInputs = s.inputs.map(i =>
+    i.name === name ? { ...i, itemFields: fields, itemFieldsComplete: fields.length > 0 } : i,
+  )
+  handoffSession.value = reassessHandoffSession({
+    ...s,
+    inputs: nextInputs,
+  })
+  handoffDirty.value = true
+}
+
+function onHandoffAddStep(capabilityId: string): void {
+  const s = handoffSession.value
+  if (!s) return
+  const cap = getCapability(capabilityId)
+  if (
+    !cap ||
+    cap.operationType !== 'pure' ||
+    cap.maturity === 'restricted' ||
+    cap.requiredContext.length > 0 ||
+    cap.requiredPermissions.length > 0
+  ) {
+    handoffNotice.value = '临时交接草稿 v1 仅允许添加纯函数（pure）且无上下文/权限依赖的能力。'
+    return
+  }
+  const existingIds = new Set(s.workflow.steps.map(st => st.id))
+  let seq = s.workflow.steps.length + 1
+  let newId = `step-${seq}`
+  while (existingIds.has(newId)) {
+    seq += 1
+    newId = `step-${seq}`
+  }
+  const newStep: WorkflowStep = {
+    id: newId,
+    title: cap.title,
+    detail: cap.description,
+    params: [],
+    capabilityId: cap.id,
+    capabilityVersion: cap.version,
+    bindings: {},
+  }
+  const nextSourceToEd = { ...s.sourceToEditorStepId, [newId]: newId }
+  const nextEdToSource = { ...s.editorToSourceStepId, [newId]: newId }
+  handoffSession.value = reassessHandoffSession({
+    ...s,
+    sourceToEditorStepId: nextSourceToEd,
+    editorToSourceStepId: nextEdToSource,
+    workflow: {
+      ...s.workflow,
+      steps: [...s.workflow.steps, newStep],
+    },
+  })
+  handoffSelectedStepId.value = newId
+  handoffDirty.value = true
+  handoffNotice.value = ''
+}
+
+function onHandoffMoveStep(stepId: string, delta: -1 | 1): void {
+  const s = handoffSession.value
+  if (!s) return
+  const idx = s.workflow.steps.findIndex(st => st.id === stepId)
+  if (idx < 0) return
+  const res = moveHandoffStep(s, stepId, idx + delta)
+  if (!res.ok) {
+    handoffNotice.value = res.message
+    return
+  }
+  handoffSession.value = res.session
+  handoffDirty.value = true
+  handoffNotice.value = ''
+}
+
+function onHandoffRemoveStep(stepId: string): void {
+  const s = handoffSession.value
+  if (!s) return
+  const nextSteps = s.workflow.steps.filter(st => st.id !== stepId)
+  handoffSession.value = reassessHandoffSession({
+    ...s,
+    workflow: { ...s.workflow, steps: nextSteps },
+  })
+  if (handoffSelectedStepId.value === stepId) {
+    handoffSelectedStepId.value = nextSteps[0]?.id ?? ''
+  }
+  handoffDirty.value = true
+  handoffNotice.value = ''
+}
+
+function onHandoffLocateDiagnostic(payload: { stepId: string; parameterKey?: string }): void {
+  handoffSelectedStepId.value = payload.stepId
+  void nextTick(() => {
+    if (!payload.parameterKey) return
+    const target = document.querySelector(`[data-handoff-param-key="${payload.stepId}:${payload.parameterKey}"]`) as HTMLElement | null
+    target?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+  })
+}
+
+function onWindowStorageForHandoff(ev: StorageEvent): void {
+  if (!handoffSession.value) return
+  if (ev.key && !ev.key.includes('knowledgeOcean')) return
+  if (!isKnowledgeOceanHandoffEnabled()) {
+    clearHandoffSessionImmediate('')
+  }
+}
 const hagueView = ref<WorkflowViewTab>('use')
 const jihuaView = ref<WorkflowViewTab>('guide')
 const billingView = ref<WorkflowViewTab>('use')
@@ -392,7 +649,7 @@ function addCapabilityStep(capabilityId: string): void {
   dirty.value = true
 }
 function applyStarterPipeline(kind: 'scenario-a' | 'scenario-b'): void {
-  if (!draft.value || locked.value) return
+  if (handoffSession.value || !draft.value || locked.value) return
   if (kind === 'scenario-a') {
     draft.value.inputs = [
       { name: 'customer', label: '客户名称', type: 'string', required: false, defaultValue: '奇虎360' },
@@ -517,7 +774,7 @@ function validDraft(value: unknown): value is WorkflowDefinition {
 
 function deskState() {
   return {
-    screen: screen.value,
+    screen: screen.value === 'explore' ? (draft.value ? 'flow' as const : 'sea' as const) : screen.value,
     hagueView: hagueView.value === 'guide' ? 'guide' as const : 'use' as const,
     jihuaView: jihuaView.value === 'guide' ? 'guide' as const : 'use' as const,
     billingView: billingView.value === 'guide' ? 'guide' as const : 'use' as const,
@@ -558,6 +815,20 @@ function flushDeskState(): void {
 let stopCatalogWatch = (): void => {}
 function handlePageHide(): void { flushDeskState() }
 window.addEventListener('pagehide', handlePageHide)
+window.addEventListener('storage', onWindowStorageForHandoff)
+if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+  handoffStorageChangeListener = (changes, area) => {
+    if (area === 'local' && TELEMETRY_SCOPE_EPOCH_STORAGE_KEY in changes) {
+      clearHandoffSessionImmediate('')
+    }
+  }
+  chrome.storage.onChanged.addListener(handoffStorageChangeListener as Parameters<typeof chrome.storage.onChanged.addListener>[0])
+}
+watch(workspaceOperatorId, (next, prev) => {
+  if (prev && next !== prev) {
+    clearHandoffSessionImmediate('')
+  }
+})
 onBeforeUnmount(() => {
   cancelPendingSeaScrollRestore()
   if (screen.value === 'sea') saveCatalogScroll()
@@ -567,6 +838,11 @@ onBeforeUnmount(() => {
   }
   stopCatalogWatch()
   window.removeEventListener('pagehide', handlePageHide)
+  window.removeEventListener('storage', onWindowStorageForHandoff)
+  if (handoffStorageChangeListener && typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+    chrome.storage.onChanged.removeListener(handoffStorageChangeListener as Parameters<typeof chrome.storage.onChanged.removeListener>[0])
+    handoffStorageChangeListener = null
+  }
   flushDeskState()
 })
 
@@ -787,7 +1063,7 @@ function toggleSkill(id: string): void {
 }
 
 async function createFromOcean(): Promise<void> {
-  if (creating.value) return
+  if (handoffSession.value || creating.value) return
   if (!picked.value.length) {
     oceanNotice.value = '先从海洋里挑至少一件事。'
     return
@@ -807,7 +1083,7 @@ async function createFromOcean(): Promise<void> {
 }
 
 async function save(): Promise<void> {
-  if (!draft.value || saving.value || isSystemWorkflow(draft.value)) return
+  if (handoffSession.value || !draft.value || saving.value || isSystemWorkflow(draft.value)) return
   saving.value = true
   notice.value = ''
   const savedId = draft.value.id
@@ -833,6 +1109,7 @@ async function save(): Promise<void> {
 }
 
 async function copyFlow(flow: WorkflowDefinition): Promise<void> {
+  if (handoffSession.value) return
   const created = duplicateWorkflow(
     flow,
     catalog.value.workflows.map(item => item.id),
@@ -1596,9 +1873,126 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
   </div>
   <div
     v-if="screen === 'explore'"
+    v-show="!handoffSession"
     class="workflow-knowledge-ocean-explorer"
   >
-    <KnowledgeOceanExplorer :active="screen === 'explore'" @back="screen = 'sea'" />
+    <KnowledgeOceanExplorer
+      :active="screen === 'explore' && !handoffSession"
+      :handoff-busy="handoffBusy"
+      :handoff-submit-error="handoffSubmitError"
+      @back="screen = 'sea'"
+      @request-handoff="handleHandoffRequest"
+      @scope-invalidated="clearHandoffSessionImmediate('')"
+      @handoff-gate-disabled="clearHandoffSessionImmediate('交接开关已关闭，已返回知识海洋预演。')"
+    />
+  </div>
+  <div
+    v-if="screen === 'explore' && handoffSession"
+    class="workflow-handoff-editor-pane"
+    data-testid="workflow-handoff-editor"
+  >
+    <WorkflowWorkspace
+      workflow-id=""
+      :active="true"
+      :show-guide="false"
+      :show-use="false"
+      view="steps"
+      :title="handoffSession.workflow.label"
+      :description="handoffSession.workflow.summary"
+      :art="bg('让重复工作变简单.png')"
+      @back="requestCloseHandoffEditor"
+    >
+      <section class="card" data-testid="workflow-handoff-banner" role="status" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;border-color:#d97706;">
+        <div>
+          <strong>来自知识海洋 · 仅本次会话 · 未保存 · 未执行</strong>
+          <div style="font-size:12px;opacity:0.85;">临时编辑不会写入工作流目录、本地存储或恢复快照；不支持保存、复制、套用模板、JSON 高级模式或执行。</div>
+        </div>
+        <button
+          type="button"
+          class="ghost"
+          data-testid="workflow-handoff-back"
+          @click="requestCloseHandoffEditor"
+        >返回知识海洋预演</button>
+      </section>
+
+      <p v-if="handoffNotice" class="workflow-alarm" data-testid="workflow-handoff-notice" role="alert">{{ handoffNotice }}</p>
+
+      <div v-if="handoffExitConfirmOpen" class="card" data-testid="workflow-handoff-exit-confirm" role="alertdialog" aria-label="放弃临时修改确认" style="margin-bottom:12px;border-color:#dc2626;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+        <span>当前临时草稿有未保存的会话修改，放弃并返回原知识海洋预演？</span>
+        <span style="display:flex;gap:8px;">
+          <button
+            ref="handoffKeepEditingBtn"
+            type="button"
+            class="workflow-button workflow-button-primary"
+            data-testid="workflow-handoff-keep-editing"
+            @click="handoffExitConfirmOpen = false"
+          >继续编辑</button>
+          <button
+            type="button"
+            class="ghost"
+            data-testid="workflow-handoff-discard-exit"
+            @click="confirmDiscardHandoffEditor"
+          >放弃并返回原预演</button>
+        </span>
+      </div>
+
+      <div class="flow-board">
+        <div class="flow-steps">
+          <button
+            v-for="(step, index) in handoffSession.workflow.steps"
+            :key="step.id"
+            type="button"
+            class="flow-node"
+            :class="{ on: step.id === handoffSelectedStepId }"
+            :data-testid="`workflow-handoff-step-${step.id}`"
+            @click="handoffSelectedStepId = step.id"
+          >
+            <span>{{ index + 1 }}</span>
+            <b>{{ step.title }}</b>
+            <small>{{ step.capabilityId }}</small>
+          </button>
+          <p v-if="handoffSession.workflow.steps.length === 0" class="hint">当前临时草稿没有步骤。</p>
+        </div>
+
+        <section class="card flow-editor">
+          <div v-if="handoffSelectedStep" class="flow-actions" style="margin-bottom:8px;">
+            <button
+              type="button"
+              class="ghost"
+              :disabled="handoffSession.workflow.steps[0]?.id === handoffSelectedStep.id"
+              @click="onHandoffMoveStep(handoffSelectedStep.id, -1)"
+            >上移</button>
+            <button
+              type="button"
+              class="ghost"
+              :disabled="handoffSession.workflow.steps[handoffSession.workflow.steps.length - 1]?.id === handoffSelectedStep.id"
+              @click="onHandoffMoveStep(handoffSelectedStep.id, 1)"
+            >下移</button>
+            <button
+              type="button"
+              class="ghost"
+              @click="onHandoffRemoveStep(handoffSelectedStep.id)"
+            >移除步骤</button>
+          </div>
+          <WorkflowCapabilityEditor
+            :workflow="handoffSession.workflow"
+            :selected-step="handoffSelectedStep"
+            :handoff-mode="true"
+            :handoff-diagnostics="handoffAllDiagnostics"
+            :handoff-assessment-state="handoffSession.assessmentState"
+            :handoff-input-evidence="handoffSession.inputs"
+            mode="edit"
+            @update="handoffDirty = true"
+            @add-step="onHandoffAddStep"
+            @update-bindings="onHandoffUpdateBindings"
+            @update-inputs="onHandoffUpdateInputs"
+            @rename-input="onHandoffRenameInput"
+            @update-input-fields="onHandoffUpdateInputFields"
+            @locate-diagnostic="onHandoffLocateDiagnostic"
+          />
+        </section>
+      </div>
+    </WorkflowWorkspace>
   </div>
   <div
     v-if="mideaOaFeedbackMounted"
