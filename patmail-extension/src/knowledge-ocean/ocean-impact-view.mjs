@@ -7,18 +7,84 @@
 
 import { canonicalJson, compareStable, sha256HexBrowser } from './ocean-canonical.mjs'
 
-export const IMPACT_SUMMARY_SCHEMA_VERSION = 1
+export const IMPACT_SUMMARY_SCHEMA_VERSION = 2
 export const MAX_IMPACT_SUMMARY_BYTES = 2 * 1024 * 1024
 export const MAX_SUMMARY_WORKFLOWS = 200
 export const MAX_SUMMARY_REASONS_PER_WORKFLOW = 50
 export const MAX_SUMMARY_REMOVED_EDGES = 500
+export const MAX_SUMMARY_EXCLUDED_CHANGES = 500
+export const MAX_SUMMARY_GAPS = 100
+export const MAX_SUMMARY_DEPTH = 8
 
 const HEX64_RE = /^[a-f0-9]{64}$/
 const VALID_VIEWS = new Set(['business', 'engineering'])
 const ABSOLUTE_PATH_RE = /(?:^[A-Za-z]:[\\/]|^\/Users\/|^\/home\/|^\/var\/|^\\\\)/
+const ALLOWED_SUMMARY_KEYS = new Set([
+  'schemaVersion',
+  'analysisVersion',
+  'view',
+  'contentId',
+  'projectionDigest',
+  'sourceDigest',
+  'reportDigest',
+  'summaryDigest',
+  'baseCommit',
+  'headCommit',
+  'fileAnalysisMode',
+  'fileAnalysisNotice',
+  'totalChangedFiles',
+  'graphDiffSummary',
+  'seedAccounting',
+  'excludedChangesCount',
+  'excludedChanges',
+  'removedEdges',
+  'byWorkflow',
+  'gaps',
+  'coverageStatus',
+  'disclaimer',
+])
+const SOURCE_MISMATCH_CODES = new Set([
+  'SUMMARY_VIEW_MISMATCH',
+  'SUMMARY_CONTENT_ID_MISMATCH',
+  'SUMMARY_PROJECTION_DIGEST_MISMATCH',
+  'SUMMARY_SOURCE_DIGEST_MISMATCH',
+  'SUMMARY_HEAD_COMMIT_MISMATCH',
+])
+
+export function getUtf8ByteLength(str) {
+  if (typeof str !== 'string') return 0
+  return new TextEncoder().encode(str).byteLength
+}
+
+export function isSummarySourceMismatchError(code) {
+  return typeof code === 'string' && SOURCE_MISMATCH_CODES.has(code)
+}
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v)
+}
+
+function scanDepth(value, currentDepth, maxDepth, errors, pathLabel) {
+  if (value === null || typeof value !== 'object') return
+  if (currentDepth > maxDepth) {
+    errors.push({
+      code: 'SUMMARY_DEPTH_EXCEEDED',
+      message: `Nesting depth (${currentDepth}) exceeds maximum (${maxDepth}) at ${pathLabel}`,
+      path: pathLabel,
+    })
+    return
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      scanDepth(value[i], currentDepth + 1, maxDepth, errors, `${pathLabel}[${i}]`)
+      if (errors.some(e => e.code === 'SUMMARY_DEPTH_EXCEEDED')) return
+    }
+    return
+  }
+  for (const [k, v] of Object.entries(value)) {
+    scanDepth(v, currentDepth + 1, maxDepth, errors, `${pathLabel}.${k}`)
+    if (errors.some(e => e.code === 'SUMMARY_DEPTH_EXCEEDED')) return
+  }
 }
 
 function scanAbsolutePaths(value, errors, pathLabel) {
@@ -55,7 +121,19 @@ export function validateImpactSummaryPayload(payload, expected = {}) {
     push('INVALID_SUMMARY_SHAPE', 'Impact summary must be a plain object')
     return { ok: false, errors }
   }
-  if (payload.schemaVersion !== IMPACT_SUMMARY_SCHEMA_VERSION) {
+  scanDepth(payload, 0, MAX_SUMMARY_DEPTH, errors, 'impact-summary')
+  for (const key of Object.keys(payload)) {
+    if (!ALLOWED_SUMMARY_KEYS.has(key)) {
+      push('SUMMARY_UNKNOWN_FIELD', `Unexpected field in impact summary: ${key}`, key)
+    }
+  }
+  if (payload.schemaVersion === 1) {
+    push(
+      'SUMMARY_SCHEMA_UNSUPPORTED',
+      '旧版 schemaVersion=1 摘要缺少来源强绑定与规则排除对账，请重新生成',
+      'schemaVersion',
+    )
+  } else if (payload.schemaVersion !== IMPACT_SUMMARY_SCHEMA_VERSION) {
     push(
       'SUMMARY_SCHEMA_UNSUPPORTED',
       `Expected schemaVersion ${IMPACT_SUMMARY_SCHEMA_VERSION}, got ${String(payload.schemaVersion)}`,
@@ -85,8 +163,26 @@ export function validateImpactSummaryPayload(payload, expected = {}) {
   } else if (expected.projectionDigest && payload.projectionDigest !== expected.projectionDigest) {
     push('SUMMARY_PROJECTION_DIGEST_MISMATCH', 'Summary projectionDigest does not match active generation', 'projectionDigest')
   }
-  if (expected.sourceDigest && typeof payload.sourceDigest === 'string' && payload.sourceDigest !== expected.sourceDigest) {
+  if (typeof payload.sourceDigest !== 'string' || !HEX64_RE.test(payload.sourceDigest)) {
+    push('SUMMARY_INVALID_SOURCE_DIGEST', 'Invalid sourceDigest format', 'sourceDigest')
+  } else if (expected.sourceDigest && payload.sourceDigest !== expected.sourceDigest) {
     push('SUMMARY_SOURCE_DIGEST_MISMATCH', 'Summary sourceDigest does not match active snapshot', 'sourceDigest')
+  }
+  if (typeof payload.reportDigest !== 'string' || !HEX64_RE.test(payload.reportDigest)) {
+    push('SUMMARY_INVALID_REPORT_DIGEST', 'Invalid reportDigest format', 'reportDigest')
+  }
+  if (typeof payload.headCommit !== 'string' || payload.headCommit.length === 0) {
+    push('SUMMARY_MISSING_HEAD_COMMIT', 'Missing headCommit source binding', 'headCommit')
+  } else if (
+    expected.headCommit &&
+    expected.headCommit !== 'unknown' &&
+    payload.headCommit !== expected.headCommit
+  ) {
+    push(
+      'SUMMARY_HEAD_COMMIT_MISMATCH',
+      `Summary headCommit (${payload.headCommit}) does not match active sourceCommit (${expected.headCommit})`,
+      'headCommit',
+    )
   }
   if (typeof payload.summaryDigest !== 'string' || !HEX64_RE.test(payload.summaryDigest)) {
     push('SUMMARY_INVALID_DIGEST', 'Invalid summaryDigest format', 'summaryDigest')
@@ -107,11 +203,30 @@ export function validateImpactSummaryPayload(payload, expected = {}) {
         push('SUMMARY_INVALID_WORKFLOW_ROW', `Invalid workflow row at index ${i}`, `byWorkflow[${i}]`)
         continue
       }
+      if (row.reasons.length === 0) {
+        push('SUMMARY_EMPTY_WORKFLOW_REASONS', `Workflow ${row.workflowId} must have at least 1 reason`, `byWorkflow[${i}].reasons`)
+      }
       if (row.reasons.length > MAX_SUMMARY_REASONS_PER_WORKFLOW) {
         push(
           'SUMMARY_REASON_LIMIT_EXCEEDED',
           `Workflow ${row.workflowId} reasons (${row.reasons.length}) exceeds ${MAX_SUMMARY_REASONS_PER_WORKFLOW}`,
           `byWorkflow[${i}].reasons`,
+        )
+      }
+      if (typeof row.reasonCount !== 'number' || !Number.isInteger(row.reasonCount) || row.reasonCount < row.reasons.length) {
+        push(
+          'SUMMARY_REASON_COUNT_MISMATCH',
+          `Workflow ${row.workflowId} reasonCount (${String(row.reasonCount)}) must be >= reasons.length (${row.reasons.length})`,
+          `byWorkflow[${i}].reasonCount`,
+        )
+      } else if (
+        row.truncatedReasonCount !== undefined &&
+        row.truncatedReasonCount !== row.reasonCount - row.reasons.length
+      ) {
+        push(
+          'SUMMARY_REASON_COUNT_MISMATCH',
+          `Workflow ${row.workflowId} truncatedReasonCount (${String(row.truncatedReasonCount)}) must equal ${row.reasonCount - row.reasons.length}`,
+          `byWorkflow[${i}].truncatedReasonCount`,
         )
       }
     }
@@ -125,6 +240,30 @@ export function validateImpactSummaryPayload(payload, expected = {}) {
         'SUMMARY_REMOVED_EDGE_LIMIT_EXCEEDED',
         `removedEdges (${payload.removedEdges.length}) exceeds ${MAX_SUMMARY_REMOVED_EDGES}`,
         'removedEdges',
+      )
+    }
+  }
+
+  if (payload.excludedChanges !== undefined) {
+    if (!Array.isArray(payload.excludedChanges)) {
+      push('SUMMARY_INVALID_EXCLUDED_CHANGES', 'excludedChanges must be an array', 'excludedChanges')
+    } else if (payload.excludedChanges.length > MAX_SUMMARY_EXCLUDED_CHANGES) {
+      push(
+        'SUMMARY_EXCLUDED_CHANGES_LIMIT_EXCEEDED',
+        `excludedChanges (${payload.excludedChanges.length}) exceeds ${MAX_SUMMARY_EXCLUDED_CHANGES}`,
+        'excludedChanges',
+      )
+    }
+  }
+
+  if (payload.gaps !== undefined) {
+    if (!Array.isArray(payload.gaps)) {
+      push('SUMMARY_INVALID_GAPS', 'gaps must be an array', 'gaps')
+    } else if (payload.gaps.length > MAX_SUMMARY_GAPS) {
+      push(
+        'SUMMARY_GAPS_LIMIT_EXCEEDED',
+        `gaps (${payload.gaps.length}) exceeds ${MAX_SUMMARY_GAPS}`,
+        'gaps',
       )
     }
   }

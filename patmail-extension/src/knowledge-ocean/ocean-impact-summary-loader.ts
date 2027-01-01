@@ -5,12 +5,14 @@
 import type { OceanGenerationPointer, OceanViewMode } from './ocean-bundle-loader'
 import {
   MAX_IMPACT_SUMMARY_BYTES,
+  getUtf8ByteLength,
+  isSummarySourceMismatchError,
   validateImpactSummaryPayload,
   verifyImpactSummaryDigestAsync,
   type OceanImpactSummaryPayload,
 } from './ocean-impact-view.mjs'
 
-export type ImpactSummaryLoadStatus = 'ok' | 'not_provided' | 'invalid' | 'aborted'
+export type ImpactSummaryLoadStatus = 'ok' | 'not_provided' | 'mismatch' | 'invalid' | 'aborted'
 
 export interface ImpactSummaryLoadResult {
   status: ImpactSummaryLoadStatus
@@ -69,7 +71,7 @@ export function createOceanImpactSummaryLoader(options: OceanImpactSummaryLoader
     view: OceanViewMode,
     pointer: Pick<OceanGenerationPointer, 'contentId' | 'generationDir' | 'projectionDigest'>,
     sourceDigest: string,
-    loadOpts: { signal?: AbortSignal } = {},
+    loadOpts: { signal?: AbortSignal; expectedHeadCommit?: string } = {},
   ): Promise<ImpactSummaryLoadResult> {
     const seq = (seqByView.get(view) ?? 0) + 1
     seqByView.set(view, seq)
@@ -101,16 +103,28 @@ export function createOceanImpactSummaryLoader(options: OceanImpactSummaryLoader
           errorMessage: `加载变更摘要失败（HTTP ${response.status}）`,
         }
       }
+      const contentLengthHeader = response.headers?.get?.('content-length')
+      if (contentLengthHeader) {
+        const declaredBytes = Number(contentLengthHeader)
+        if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+          return {
+            status: 'invalid',
+            summary: null,
+            errorCode: 'SUMMARY_SIZE_EXCEEDED',
+            errorMessage: '变更摘要体积超出允许上限（按 UTF-8 字节计算）',
+          }
+        }
+      }
       const text = await response.text()
       if (!isLatest(view, seq)) {
         return { status: 'aborted', summary: null }
       }
-      if (text.length > maxBytes) {
+      if (getUtf8ByteLength(text) > maxBytes) {
         return {
           status: 'invalid',
           summary: null,
           errorCode: 'SUMMARY_SIZE_EXCEEDED',
-          errorMessage: '变更摘要体积超出允许上限',
+          errorMessage: '变更摘要体积超出允许上限（按 UTF-8 字节计算）',
         }
       }
       const parsed: unknown = JSON.parse(text)
@@ -119,8 +133,18 @@ export function createOceanImpactSummaryLoader(options: OceanImpactSummaryLoader
         contentId: pointer.contentId,
         projectionDigest: pointer.projectionDigest,
         sourceDigest: sourceDigest || undefined,
+        headCommit: loadOpts.expectedHeadCommit || undefined,
       })
       if (!struct.ok) {
+        const mismatchErr = struct.errors.find(e => isSummarySourceMismatchError(e.code))
+        if (mismatchErr) {
+          return {
+            status: 'mismatch',
+            summary: null,
+            errorCode: mismatchErr.code,
+            errorMessage: `报告与当前图谱不匹配：${mismatchErr.message}`,
+          }
+        }
         const first = struct.errors[0]
         return {
           status: 'invalid',

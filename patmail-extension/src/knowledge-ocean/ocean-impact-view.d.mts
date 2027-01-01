@@ -17,8 +17,21 @@ export interface ImpactSummaryWorkflowRow {
   label: string
   priority: string
   reasonCount: number
+  totalReasonCount?: number
+  truncatedReasonCount?: number
   reasons: ImpactSummaryReason[]
   testStatus: string
+}
+
+export interface ImpactSummaryExcludedChange {
+  seedId: string
+  kind: string
+  side: string
+  edgeId?: string
+  edgeKind?: string
+  disposition: string
+  exclusionReason: string | null
+  explanation: string
 }
 
 export interface ImpactSummaryRemovedEdge {
@@ -30,7 +43,7 @@ export interface ImpactSummaryRemovedEdge {
 }
 
 export interface OceanImpactSummaryPayload {
-  schemaVersion: 1
+  schemaVersion: 2
   analysisVersion: string
   view: 'business' | 'engineering'
   contentId: string
@@ -44,9 +57,13 @@ export interface OceanImpactSummaryPayload {
   fileAnalysisNotice: string | null
   totalChangedFiles: number
   graphDiffSummary: Record<string, unknown> | null
+  seedAccounting?: Record<string, unknown> | null
+  excludedChangesCount?: number
+  excludedChanges?: ImpactSummaryExcludedChange[]
   removedEdges: ImpactSummaryRemovedEdge[]
   byWorkflow: ImpactSummaryWorkflowRow[]
   gaps: string[]
+  coverageStatus?: 'complete' | 'partial'
   disclaimer: string
 }
 
@@ -144,15 +161,21 @@ export interface AssetImpactDetail {
   }
 }
 
-export declare const IMPACT_SUMMARY_SCHEMA_VERSION: 1
+export declare const IMPACT_SUMMARY_SCHEMA_VERSION: 2
 export declare const MAX_IMPACT_SUMMARY_BYTES: number
 export declare const MAX_SUMMARY_WORKFLOWS: number
 export declare const MAX_SUMMARY_REASONS_PER_WORKFLOW: number
 export declare const MAX_SUMMARY_REMOVED_EDGES: number
+export declare const MAX_SUMMARY_EXCLUDED_CHANGES: number
+export declare const MAX_SUMMARY_GAPS: number
+export declare const MAX_SUMMARY_DEPTH: number
+
+export declare function getUtf8ByteLength(str: string): number
+export declare function isSummarySourceMismatchError(code: string): boolean
 
 export declare function validateImpactSummaryPayload(
   payload: unknown,
-  expected?: { view?: string; contentId?: string; projectionDigest?: string; sourceDigest?: string },
+  expected?: { view?: string; contentId?: string; projectionDigest?: string; sourceDigest?: string; headCommit?: string },
 ): { ok: boolean; errors: Array<{ code: string; message: string; path: string }> }
 
 export declare function verifyImpactSummaryDigestAsync(

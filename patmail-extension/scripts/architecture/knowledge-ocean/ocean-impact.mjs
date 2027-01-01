@@ -479,6 +479,8 @@ export function buildCompactImpactSummary(report) {
     label: w.label,
     priority: w.priority,
     reasonCount: w.reasons.length,
+    totalReasonCount: w.reasons.length,
+    truncatedReasonCount: Math.max(0, w.reasons.length - 12),
     reasons: w.reasons.slice(0, 12).map(r => ({
       seedId: r.seedId,
       kind: r.kind,
@@ -501,6 +503,16 @@ export function buildCompactImpactSummary(report) {
       toId: s.toId,
       baseWorkflowIds: s.baseScope?.allCredibleWorkflowIds ?? [],
     }))
+  const excludedChanges = (report.excludedChanges ?? []).slice(0, 50).map(e => ({
+    seedId: e.seedId,
+    kind: e.kind,
+    side: e.side,
+    ...(e.edgeId ? { edgeId: e.edgeId } : {}),
+    ...(e.edgeKind ? { edgeKind: e.edgeKind } : {}),
+    disposition: e.disposition,
+    exclusionReason: e.exclusionReason ?? null,
+    explanation: e.explanation ?? '',
+  }))
   return {
     schemaVersion: IMPACT_SCHEMA_VERSION,
     analysisVersion: IMPACT_ANALYSIS_VERSION,
@@ -511,9 +523,13 @@ export function buildCompactImpactSummary(report) {
     fileAnalysisNotice: report.fileSummary?.fileAnalysisNotice ?? null,
     totalChangedFiles: report.fileSummary?.totalChangedFiles ?? 0,
     graphDiffSummary: report.graphDiffSummary ?? null,
+    seedAccounting: report.seedAccounting ?? null,
+    excludedChangesCount: (report.excludedChanges ?? []).length,
+    excludedChanges,
     removedEdges,
     byWorkflow,
     gaps: report.gaps ?? [],
+    coverageStatus: hasPartialOrUnavailableCoverage(report) ? 'partial' : 'complete',
     disclaimer: report.disclaimer,
   }
 }
