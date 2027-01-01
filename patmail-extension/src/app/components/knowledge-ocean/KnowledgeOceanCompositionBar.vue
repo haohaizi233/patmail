@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { nextTick, ref, watch } from 'vue'
 import type {
   CompositionOverlayStep,
   DraftState,
@@ -13,6 +13,7 @@ const props = defineProps<{
   overlaySteps: readonly CompositionOverlayStep[]
   selectedStepId: string | null
   heldStepId: string | null
+  cameraFocused?: boolean
   moveError?: string | null
   pendingRemove?: { stepId: string; preview: RemoveStepPreview } | null
 }>()
@@ -27,13 +28,14 @@ const emit = defineEmits<{
   'confirm-remove': [stepId: string]
   'cancel-remove': []
   'clear-move-error': []
+  'toggle-focus': []
   undo: []
   redo: []
   exit: []
 }>()
 
 const collapsed = ref(false)
-const confirmExit = ref(false)
+const stepsRowRef = ref<HTMLElement | null>(null)
 
 function onStepKeyDown(stepId: string, idx: number, ev: KeyboardEvent): void {
   if (ev.altKey && ev.key === 'ArrowLeft') {
@@ -58,13 +60,23 @@ function onStepKeyUp(ev: KeyboardEvent): void {
   }
 }
 
-function requestExit(): void {
-  if (props.draft.dirty && props.draft.steps.length > 0) {
-    confirmExit.value = true
-    return
+function onStepBlur(): void {
+  if (props.heldStepId) {
+    emit('release-step')
   }
-  emit('exit')
 }
+
+// Keep selected step scrolled into view inside horizontal step strip
+watch(
+  () => props.selectedStepId,
+  stepId => {
+    if (!stepId || !stepsRowRef.value) return
+    void nextTick(() => {
+      const btn = stepsRowRef.value?.querySelector(`[data-testid="ko-composition-step-${stepId}"]`) as HTMLElement | null
+      btn?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+    })
+  },
+)
 </script>
 
 <template>
@@ -76,7 +88,15 @@ function requestExit(): void {
           {{ draft.steps.length }} 步骤 · 候选/虚线 · 预演/实线 · 待核对/? · 不兼容/×
         </span>
       </div>
-      <div style="display:flex;align-items:center;gap:4px;">
+      <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+        <button
+          type="button"
+          class="ko-btn ko-btn-sm"
+          :class="{ 'is-active': cameraFocused }"
+          data-testid="ko-composition-focus-toggle"
+          :disabled="overlaySteps.length === 0"
+          @click="emit('toggle-focus')"
+        >{{ cameraFocused ? '回到全景' : '聚焦预演' }}</button>
         <button
           type="button"
           class="ko-btn ko-btn-sm"
@@ -98,17 +118,9 @@ function requestExit(): void {
           type="button"
           class="ko-btn ko-btn-sm ko-btn-back"
           data-testid="ko-composition-exit"
-          @click="requestExit"
+          @click="emit('exit')"
         >结束预演</button>
       </div>
-    </div>
-
-    <div v-if="confirmExit" class="ko-cap-banner" data-testid="ko-composition-exit-confirm" style="margin-top:4px;display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;">
-      <span>当前有未保存的内存预演草稿（刷新后不会保留），确认放弃？</span>
-      <span style="display:flex;gap:6px;">
-        <button type="button" class="ko-btn ko-btn-sm" data-testid="ko-composition-confirm-discard" @click="confirmExit = false; emit('exit')">放弃预演</button>
-        <button type="button" class="ko-btn ko-btn-sm is-active" @click="confirmExit = false">继续编辑</button>
-      </span>
     </div>
 
     <div
@@ -146,7 +158,7 @@ function requestExit(): void {
       </span>
     </div>
 
-    <div v-show="!collapsed" class="ko-composition-steps-row">
+    <div v-show="!collapsed" ref="stepsRowRef" class="ko-composition-steps-row">
       <div v-if="overlaySteps.length === 0" style="font-size:11px;color:#94a3b8;">
         尚未加入步骤：从左侧「能力」栏点击「加入预演」。
       </div>
@@ -169,7 +181,9 @@ function requestExit(): void {
           @pointerdown="emit('hold-step', s.stepId)"
           @pointerup="emit('release-step')"
           @pointercancel="emit('release-step')"
+          @lostpointercapture="emit('release-step')"
           @pointerleave="emit('release-step')"
+          @blur="onStepBlur"
           @keydown="onStepKeyDown(s.stepId, idx, $event)"
           @keyup="onStepKeyUp"
         >

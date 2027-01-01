@@ -222,3 +222,45 @@ export function deriveCompositionOverlay(
     offGraphSteps: steps.filter(s => !s.hasGraphAnchor),
   }
 }
+
+export function computeCompositionFocusCameraPatch(
+  overlay: CompositionVisualOverlay | null,
+  domainView: OceanDomainView | null,
+): { panX: number; panY: number; zoom: number; yaw: number; pitch: number } | null {
+  if (!domainView) return null
+  const positions: Array<[number, number, number]> = []
+  if (overlay) {
+    for (const s of overlay.steps) {
+      if (s.worldPosition) positions.push(s.worldPosition)
+    }
+  }
+  if (positions.length === 0) {
+    for (const p of domainView.layout?.placements ?? []) {
+      if (p.nodeId.startsWith('capability:')) positions.push(p.position)
+    }
+  }
+  if (positions.length === 0) return null
+
+  let minX = Infinity
+  let maxX = -Infinity
+  let minY = Infinity
+  let maxY = -Infinity
+  for (const [x, y] of positions) {
+    if (x < minX) minX = x
+    if (x > maxX) maxX = x
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
+  }
+  const cx = (minX + maxX) / 2
+  const cy = (minY + maxY) / 2
+  const span = Math.max(maxX - minX, maxY - minY, 2)
+  const look = domainView.layout.cameraPilot.lookAt
+  const zoom = Math.max(0.85, Math.min(2.15, 11.5 / Math.max(5.5, span + 3.2)))
+  return {
+    panX: Math.max(-30, Math.min(30, cx - look[0])),
+    panY: Math.max(-20, Math.min(20, cy - look[1])),
+    zoom: Number(zoom.toFixed(3)),
+    yaw: 0,
+    pitch: 0,
+  }
+}

@@ -23,6 +23,12 @@ import {
   type PendingBindingProposal,
 } from '../../../src/knowledge-ocean/composition/field-evidence'
 import { deriveCompositionOverlay } from '../../../src/knowledge-ocean/composition/overlay'
+import {
+  placeCompositionStepMarkers,
+  placeScreenLabels,
+  type CompositionMarkerCandidate,
+  type LabelCandidate,
+} from '../../../src/app/components/knowledge-ocean/rendering/label-placer'
 import type { DraftState } from '../../../src/knowledge-ocean/composition/types'
 import { assessCompositionDraft } from '../../../src/knowledge-ocean/composition/validator'
 
@@ -594,5 +600,61 @@ describe('Phase 14.5-R2 unified field evidence, matrix & binding confirmation (R
     expect(badInput.allowed).toBe(false)
     expect(badInput.reason).toContain('文本')
     expect(badInput.reason).toContain('数组')
+  })
+
+  it('R08: places 4 ordered step markers (and duplicates) inside safe viewport with 0 overlap against ordinary labels like 货不对板筛查', () => {
+    const overlap = (a: { x1: number; y1: number; x2: number; y2: number }, b: { x1: number; y1: number; x2: number; y2: number }) =>
+      !(a.x2 <= b.x1 || a.x1 >= b.x2 || a.y2 <= b.y1 || a.y1 >= b.y2)
+
+    for (const [vpW, vpH] of [
+      [752, 668], // stage width inside 1280x720 with sidebars open
+      [838, 716], // stage width inside 1366x768 with sidebars open
+      [1312, 1028], // stage width inside 1920x1080 with sidebars open
+    ] as const) {
+      const markerCandidates: CompositionMarkerCandidate[] = [
+        { stepId: 'p1', order: 1, title: '解析文本/表格记录', status: 'ok', anchorX: 286, anchorY: 286, depth: 0.2, isSelected: false, isHeld: false, isHighlighted: true },
+        { stepId: 'f1', order: 2, title: '记录条件过滤', status: 'review', anchorX: 287, anchorY: 313, depth: 0.2, isSelected: true, isHeld: false, isHighlighted: true },
+        { stepId: 'd1', order: 3, title: '记录去重', status: 'review', anchorX: 247, anchorY: 313, depth: 0.2, isSelected: false, isHeld: false, isHighlighted: true },
+        { stepId: 'e1', order: 4, title: '生成 Excel 表格', status: 'ok', anchorX: 368, anchorY: 313, depth: 0.2, isSelected: false, isHeld: false, isHighlighted: true },
+      ]
+      const placedMarkers = placeCompositionStepMarkers(markerCandidates, {
+        width: vpW,
+        height: vpH,
+        padding: 14,
+        safeTop: 14,
+        safeBottom: 118,
+      })
+      expect(placedMarkers).toHaveLength(4)
+      for (let i = 0; i < placedMarkers.length; i += 1) {
+        const m = placedMarkers[i]
+        expect(m.box.x1).toBeGreaterThanOrEqual(14)
+        expect(m.box.x2).toBeLessThanOrEqual(vpW - 14)
+        expect(m.box.y1).toBeGreaterThanOrEqual(14)
+        expect(m.box.y2).toBeLessThanOrEqual(vpH - 118)
+        for (let j = i + 1; j < placedMarkers.length; j += 1) {
+          expect(overlap(m.box, placedMarkers[j].box), `markers overlapped at ${vpW}x${vpH}`).toBe(false)
+        }
+      }
+
+      // Ordinary label 货不对板筛查 placed directly on step 1 anchor must avoid all reserved marker boxes!
+      const labels: LabelCandidate[] = [
+        { nodeId: 'workflow:mismatchCheck', text: '货不对板筛查', x: 286, y: 286, depth: 0.2, priority: 420, kind: 'workflow' },
+        { nodeId: 'workflow:publicationIntake', text: '收文公布', x: 287, y: 313, depth: 0.3, priority: 420, kind: 'workflow' },
+      ]
+      const labelRes = placeScreenLabels(labels, {
+        width: vpW,
+        height: vpH,
+        padding: 12,
+        safeTop: 12,
+        safeBottom: 118,
+        reservedBoxes: placedMarkers.map(m => m.box),
+      })
+      expect(labelRes.overlapCount).toBe(0)
+      for (const lbl of labelRes.visibleLabels) {
+        for (const m of placedMarkers) {
+          expect(overlap(lbl.box, m.box), `label ${lbl.text} overlapped marker ${m.order} at ${vpW}x${vpH}`).toBe(false)
+        }
+      }
+    }
   })
 })

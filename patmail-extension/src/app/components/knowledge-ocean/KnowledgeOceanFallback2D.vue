@@ -4,7 +4,18 @@ import type { CompositionVisualOverlay } from '../../../knowledge-ocean/composit
 import { projectWorldToScreen } from '../../../knowledge-ocean/ocean-camera-math.mjs'
 import type { OceanDomainView, OceanHighlightState } from '../../../knowledge-ocean/ocean-domain-view.mjs'
 import type { OceanCameraState } from '../../../knowledge-ocean/ocean-interaction-controller.mjs'
-import { placeScreenLabels, type LabelCandidate, type LabelPlacementResult } from './rendering/label-placer'
+import {
+  placeCompositionStepMarkers,
+  placeScreenLabels,
+  type CompositionMarkerCandidate,
+  type LabelCandidate,
+  type LabelPlacementResult,
+} from './rendering/label-placer'
+import type {
+  CompositionScreenBrokenLink,
+  CompositionScreenLink,
+  CompositionScreenProjection,
+} from './rendering/explorer-engine'
 
 const props = defineProps<{
   domainView: OceanDomainView
@@ -32,6 +43,7 @@ const emit = defineEmits<{
   nodeHover: [nodeId: string | null]
   cameraDelta: [patch: Partial<OceanCameraState>]
   labelsUpdated: [result: LabelPlacementResult]
+  compositionProjectionUpdated: [proj: CompositionScreenProjection]
 }>()
 
 const stageRef = ref<HTMLElement | null>(null)
@@ -207,6 +219,10 @@ function draw(): void {
   const nextPoints: Array<{ nodeId: string; x: number; y: number; r: number }> = []
   const labelCandidates: LabelCandidate[] = []
   const entries = [...posById.entries()].sort((a, b) => b[1].depth - a[1].depth)
+  const compActive = Boolean(props.compositionOverlay?.active)
+  const compHighlightNodes = compActive
+    ? new Set(props.compositionOverlay!.steps.filter(s => s.isHighlighted).map(s => s.graphNodeId))
+    : null
 
   for (const [nodeId, sp] of entries) {
     const node = props.domainView.nodeById.get(nodeId)
@@ -216,10 +232,12 @@ function draw(): void {
     const isUnk = Boolean(unkNodes?.has(nodeId))
     const isRec = Boolean(!isFail && !isUnk && recNodes?.has(nodeId))
     const isObs = Boolean(obsNodes?.has(nodeId))
-    const isActive = !isFocused || activeNodes.has(nodeId) || searchSet.has(nodeId) || isObs
+    const isActive = compActive
+      ? Boolean(compHighlightNodes?.has(nodeId))
+      : !isFocused || activeNodes.has(nodeId) || searchSet.has(nodeId) || isObs
     const r = node.kind === 'workflow' ? (isFocus ? 13 : 9) : isFocus || isFail ? 9 : 5
     ctx.save()
-    ctx.globalAlpha = isActive ? 1 : 0.24
+    ctx.globalAlpha = isActive ? 1 : compActive ? 0.18 : 0.24
     ctx.fillStyle = isFail ? '#f87171' : isUnk ? '#fbbf24' : isFocus ? '#ffffff' : isObs ? '#34d399' : KIND_COLOR[node.kind] ?? '#7dd3fc'
     ctx.beginPath()
     ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2)
@@ -252,59 +270,114 @@ function draw(): void {
       })
     }
   }
-  // Composition preview overlay (derived strictly from draft bindings; zero mutation to v2 projection)
+  // Composition preview overlay (shared DOM marker layer avoids canvas/label overlap)
   const comp = props.compositionOverlay?.active ? props.compositionOverlay : null
+  const canvasTopOffset = 42
+  let reservedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = []
   if (comp) {
-    const drawCompLink = (
-      from: [number, number, number] | null,
-      to: [number, number, number] | null,
-      color: string,
-      dashed: boolean,
-      alpha: number,
-    ) => {
-      if (!from || !to) return
-      const a = projectWorldToScreen(from, w, h, cam)
-      const b = projectWorldToScreen(to, w, h, cam)
-      if (!a.inFrustum && !b.inFrustum) return
-      ctx.save()
-      ctx.globalAlpha = alpha
-      ctx.strokeStyle = color
-      ctx.lineWidth = 2.4
-      if (dashed) ctx.setLineDash([6, 4])
-      ctx.beginPath()
-      ctx.moveTo(a.x, a.y)
-      ctx.quadraticCurveTo((a.x + b.x) / 2, (a.y + b.y) / 2 - 22, b.x, b.y)
-      ctx.stroke()
-      ctx.restore()
-    }
-    for (const l of comp.links) {
-      const col = l.compatibility === 'mismatch' ? '#f87171' : l.review === 'needs_review' ? '#fbbf24' : '#34d399'
-      drawCompLink(l.fromPosition, l.toPosition, col, l.compatibility !== 'match' || l.review === 'needs_review', l.isHighlighted ? 0.95 : 0.22)
-    }
-    if (comp.previewLink) {
-      const pl = comp.previewLink
-      drawCompLink(pl.fromPosition, pl.toPosition, pl.compatibility === 'mismatch' ? '#f87171' : '#7dd3fc', true, 0.85)
-    }
+    const markerCandidates: CompositionMarkerCandidate[] = []
+    const screenByStepId = new Map<string, { x: number; y: number }>()
     for (const s of comp.steps) {
       if (!s.worldPosition) continue
       const sp = projectWorldToScreen(s.worldPosition, w, h, cam)
       if (!sp.inFrustum) continue
+      screenByStepId.set(s.stepId, { x: sp.x, y: sp.y })
+      // Draw subtle anchor ring on canvas; interactive numbered badge lives in shared DOM layer
       ctx.save()
-      ctx.globalAlpha = s.isHighlighted ? 1 : 0.28
+      ctx.globalAlpha = s.isHighlighted ? 0.92 : 0.26
       ctx.strokeStyle = s.status === 'error' || s.status === 'blocked' ? '#f87171' : s.status === 'review' ? '#fbbf24' : '#34d399'
       ctx.lineWidth = s.isHeld || s.isSelected ? 3 : 2
       ctx.beginPath()
-      ctx.arc(sp.x, sp.y, 12, 0, Math.PI * 2)
+      ctx.arc(sp.x, sp.y, 10, 0, Math.PI * 2)
       ctx.stroke()
-      ctx.fillStyle = '#0a1428'
-      ctx.fill()
-      ctx.fillStyle = '#f8fafc'
-      ctx.font = 'bold 11px sans-serif'
-      ctx.textAlign = 'center'
-      ctx.textBaseline = 'middle'
-      ctx.fillText(String(s.order), sp.x, sp.y)
       ctx.restore()
+      markerCandidates.push({
+        stepId: s.stepId,
+        order: s.order,
+        title: s.title,
+        status: s.status,
+        anchorX: sp.x,
+        anchorY: sp.y + canvasTopOffset,
+        depth: sp.depth,
+        isSelected: s.isSelected,
+        isHeld: s.isHeld,
+        isHighlighted: s.isHighlighted,
+      })
     }
+    const placedMarkers = placeCompositionStepMarkers(markerCandidates, {
+      width: w,
+      height: h + canvasTopOffset,
+      padding: 14,
+      safeTop: canvasTopOffset + 12,
+      safeBottom: 118,
+    })
+    reservedBoxes = placedMarkers.map(m => m.box)
+
+    const screenLinks: CompositionScreenLink[] = []
+    for (const l of comp.links) {
+      const a = screenByStepId.get(l.fromStepId)
+      const b = screenByStepId.get(l.toStepId)
+      if (!a || !b) continue
+      const col = l.compatibility === 'mismatch' ? '#f87171' : l.review === 'needs_review' ? '#fbbf24' : '#34d399'
+      screenLinks.push({
+        id: l.id,
+        fromStepId: l.fromStepId,
+        toStepId: l.toStepId,
+        x1: Math.round(a.x),
+        y1: Math.round(a.y + canvasTopOffset),
+        cx: Math.round((a.x + b.x) / 2),
+        cy: Math.round((a.y + b.y) / 2 - 26 + canvasTopOffset),
+        x2: Math.round(b.x),
+        y2: Math.round(b.y + canvasTopOffset),
+        color: col,
+        dashed: l.compatibility !== 'match' || l.review === 'needs_review',
+        isPreview: false,
+        isHighlighted: l.isHighlighted,
+        label: l.label,
+      })
+    }
+    if (comp.previewLink && comp.previewLink.fromPosition && comp.previewLink.toPosition) {
+      const pl = comp.previewLink
+      const a = projectWorldToScreen(pl.fromPosition!, w, h, cam)
+      const b = projectWorldToScreen(pl.toPosition!, w, h, cam)
+      if (a.inFrustum || b.inFrustum) {
+        screenLinks.push({
+          id: pl.id,
+          fromStepId: pl.fromStepId,
+          toStepId: pl.toStepId,
+          x1: Math.round(a.x),
+          y1: Math.round(a.y + canvasTopOffset),
+          cx: Math.round((a.x + b.x) / 2),
+          cy: Math.round((a.y + b.y) / 2 - 26 + canvasTopOffset),
+          x2: Math.round(b.x),
+          y2: Math.round(b.y + canvasTopOffset),
+          color: pl.compatibility === 'mismatch' ? '#f87171' : '#7dd3fc',
+          dashed: true,
+          isPreview: true,
+          isHighlighted: true,
+          label: pl.label,
+        })
+      }
+    }
+    const screenBroken: CompositionScreenBrokenLink[] = []
+    for (const bl of comp.brokenLinks ?? []) {
+      const pt = screenByStepId.get(bl.toStepId)
+      if (!pt) continue
+      screenBroken.push({
+        id: bl.id,
+        toStepId: bl.toStepId,
+        x: Math.round(pt.x),
+        y: Math.round(pt.y + canvasTopOffset),
+        label: bl.label,
+      })
+    }
+    emit('compositionProjectionUpdated', {
+      markers: placedMarkers,
+      links: screenLinks,
+      brokenLinks: screenBroken,
+    })
+  } else {
+    emit('compositionProjectionUpdated', { markers: [], links: [], brokenLinks: [] })
   }
 
   screenPoints = nextPoints
@@ -314,7 +387,15 @@ function draw(): void {
       width: w,
       height: h,
       padding: 12,
+      safeTop: canvasTopOffset + 6,
+      safeBottom: comp ? 118 : 12,
       maxLabels: w >= 1600 ? 44 : 28,
+      reservedBoxes: reservedBoxes.map(b => ({
+        x1: b.x1,
+        y1: b.y1 - canvasTopOffset,
+        x2: b.x2,
+        y2: b.y2 - canvasTopOffset,
+      })),
     }),
   )
 }

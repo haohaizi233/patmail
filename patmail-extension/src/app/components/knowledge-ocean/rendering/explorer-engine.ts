@@ -62,11 +62,50 @@ import type {
 } from '../../../../knowledge-ocean/ocean-domain-view.mjs'
 import type { OceanCameraState } from '../../../../knowledge-ocean/ocean-interaction-controller.mjs'
 import type { CompositionVisualOverlay } from '../../../../knowledge-ocean/composition/types'
-import { placeScreenLabels, type LabelCandidate, type LabelPlacementResult } from './label-placer'
+import {
+  placeCompositionStepMarkers,
+  placeScreenLabels,
+  type CompositionMarkerCandidate,
+  type LabelCandidate,
+  type LabelPlacementResult,
+  type PlacedCompositionMarker,
+} from './label-placer'
+
+export interface CompositionScreenLink {
+  id: string
+  fromStepId: string
+  toStepId: string
+  x1: number
+  y1: number
+  cx: number
+  cy: number
+  x2: number
+  y2: number
+  color: string
+  dashed: boolean
+  isPreview: boolean
+  isHighlighted: boolean
+  label: string
+}
+
+export interface CompositionScreenBrokenLink {
+  id: string
+  toStepId: string
+  x: number
+  y: number
+  label: string
+}
+
+export interface CompositionScreenProjection {
+  markers: PlacedCompositionMarker[]
+  links: CompositionScreenLink[]
+  brokenLinks: CompositionScreenBrokenLink[]
+}
 
 export interface ExplorerEngineCallbacks {
   onStateChange?(state: string, reason: string | null): void
   onLabelsUpdated?(result: LabelPlacementResult): void
+  onCompositionProjectionUpdated?(proj: CompositionScreenProjection): void
 }
 
 export interface PickResult {
@@ -361,7 +400,9 @@ export class KnowledgeOceanExplorerEngine {
   setCompositionOverlay(overlay: CompositionVisualOverlay | null): void {
     this.compositionOverlay = overlay && overlay.active ? overlay : null
     this.rebuildCompositionOverlay()
+    this.applyNodeEmphasis()
     this.scheduler?.invalidate('scene')
+    this.updateLabels(true)
   }
 
   private rebuildCompositionOverlay(): void {
@@ -865,6 +906,8 @@ export class KnowledgeOceanExplorerEngine {
     const isFocused = Boolean(this.highlight && this.highlight.mode !== 'idle')
     const focusId = this.highlight?.focusId ?? null
     const replay = this.runtimeOverlay
+    const comp = this.compositionOverlay
+    const compActiveNodes = comp ? new Set(comp.steps.filter(s => s.isHighlighted).map(s => s.graphNodeId)) : null
     const obsSet = replay ? new Set(replay.observedNodeIds) : null
     const failSet = replay ? new Set(replay.failedNodeIds) : null
     const unkSet = replay ? new Set(replay.unknownNodeIds) : null
@@ -874,6 +917,8 @@ export class KnowledgeOceanExplorerEngine {
       const baseScale = Math.max(0.55, (p?.radius ?? 0.52) * 1.15)
       if (replay?.currentNodeId === wfId || wfId === focusId) {
         group.scale.setScalar(baseScale * 1.32)
+      } else if (comp) {
+        group.scale.setScalar(baseScale * 0.72)
       } else if (obsSet?.has(wfId) || !isFocused || activeSet.has(wfId) || this.searchMatchIds.has(wfId)) {
         group.scale.setScalar(baseScale * 1.05)
       } else {
@@ -884,7 +929,7 @@ export class KnowledgeOceanExplorerEngine {
     const col = new Color()
     for (const entry of this.assetInstancedMeshes) {
       const baseHex = ASSET_KIND_COLOR[entry.kind] ?? 0x7dd3fc
-      const dimCol = new Color(baseHex).multiplyScalar(0.28)
+      const dimCol = new Color(baseHex).multiplyScalar(comp ? 0.24 : 0.28)
       const litCol = new Color(baseHex).offsetHSL(0, 0.08, 0.14)
       for (let i = 0; i < entry.nodeIds.length; i += 1) {
         const nid = entry.nodeIds[i]
@@ -896,6 +941,9 @@ export class KnowledgeOceanExplorerEngine {
           col.setHex(0xffffff)
         } else if (obsSet?.has(nid)) {
           col.setHex(0x34d399)
+        } else if (comp) {
+          if (compActiveNodes?.has(nid)) col.copy(litCol)
+          else col.copy(dimCol)
         } else if (!isFocused || activeSet.has(nid) || this.searchMatchIds.has(nid)) {
           col.copy(litCol)
         } else {
@@ -999,11 +1047,120 @@ export class KnowledgeOceanExplorerEngine {
       })
     }
 
+    // Project composition step markers FIRST so they reserve screen space against ordinary labels
+    const comp = this.compositionOverlay
+    let reservedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = []
+    if (comp?.active) {
+      const markerCandidates: CompositionMarkerCandidate[] = []
+      const screenByStepId = new Map<string, { x: number; y: number }>()
+      for (const s of comp.steps) {
+        if (!s.worldPosition) continue
+        projVec.set(s.worldPosition[0], s.worldPosition[1] + 0.18, s.worldPosition[2])
+        projVec.project(this.camera)
+        if (projVec.z < -1 || projVec.z > 1) continue
+        const x = (projVec.x * 0.5 + 0.5) * this.width
+        const y = (-projVec.y * 0.5 + 0.5) * this.height
+        screenByStepId.set(s.stepId, { x, y })
+        markerCandidates.push({
+          stepId: s.stepId,
+          order: s.order,
+          title: s.title,
+          status: s.status,
+          anchorX: x,
+          anchorY: y,
+          depth: projVec.z,
+          isSelected: s.isSelected,
+          isHeld: s.isHeld,
+          isHighlighted: s.isHighlighted,
+        })
+      }
+      const placedMarkers = placeCompositionStepMarkers(markerCandidates, {
+        width: this.width,
+        height: this.height,
+        padding: 14,
+        safeTop: 14,
+        safeBottom: 118,
+      })
+      reservedBoxes = placedMarkers.map(m => m.box)
+      const screenLinks: CompositionScreenLink[] = []
+      for (const l of comp.links) {
+        const a = screenByStepId.get(l.fromStepId)
+        const b = screenByStepId.get(l.toStepId)
+        if (!a || !b) continue
+        const color = l.compatibility === 'mismatch' ? '#f87171' : l.review === 'needs_review' ? '#fbbf24' : '#34d399'
+        screenLinks.push({
+          id: l.id,
+          fromStepId: l.fromStepId,
+          toStepId: l.toStepId,
+          x1: Math.round(a.x),
+          y1: Math.round(a.y),
+          cx: Math.round((a.x + b.x) / 2),
+          cy: Math.round((a.y + b.y) / 2 - Math.max(24, Math.min(68, Math.hypot(b.x - a.x, b.y - a.y) * 0.22))),
+          x2: Math.round(b.x),
+          y2: Math.round(b.y),
+          color,
+          dashed: l.compatibility !== 'match' || l.review === 'needs_review',
+          isPreview: false,
+          isHighlighted: l.isHighlighted,
+          label: l.label,
+        })
+      }
+      if (comp.previewLink && comp.previewLink.fromPosition && comp.previewLink.toPosition) {
+        const pl = comp.previewLink
+        projVec.set(pl.fromPosition![0], pl.fromPosition![1] + 0.18, pl.fromPosition![2])
+        projVec.project(this.camera)
+        const ax = (projVec.x * 0.5 + 0.5) * this.width
+        const ay = (-projVec.y * 0.5 + 0.5) * this.height
+        projVec.set(pl.toPosition![0], pl.toPosition![1] + 0.18, pl.toPosition![2])
+        projVec.project(this.camera)
+        const bx = (projVec.x * 0.5 + 0.5) * this.width
+        const by = (-projVec.y * 0.5 + 0.5) * this.height
+        screenLinks.push({
+          id: pl.id,
+          fromStepId: pl.fromStepId,
+          toStepId: pl.toStepId,
+          x1: Math.round(ax),
+          y1: Math.round(ay),
+          cx: Math.round((ax + bx) / 2),
+          cy: Math.round((ay + by) / 2 - 28),
+          x2: Math.round(bx),
+          y2: Math.round(by),
+          color: pl.compatibility === 'mismatch' ? '#f87171' : '#7dd3fc',
+          dashed: true,
+          isPreview: true,
+          isHighlighted: true,
+          label: pl.label,
+        })
+      }
+      const screenBroken: CompositionScreenBrokenLink[] = []
+      for (const bl of comp.brokenLinks ?? []) {
+        const pt = screenByStepId.get(bl.toStepId)
+        if (!pt) continue
+        screenBroken.push({
+          id: bl.id,
+          toStepId: bl.toStepId,
+          x: Math.round(pt.x),
+          y: Math.round(pt.y),
+          label: bl.label,
+        })
+      }
+      this.callbacks.onCompositionProjectionUpdated?.({
+        markers: placedMarkers,
+        links: screenLinks,
+        brokenLinks: screenBroken,
+      })
+    } else {
+      this.callbacks.onCompositionProjectionUpdated?.({ markers: [], links: [], brokenLinks: [] })
+    }
+
     const result = placeScreenLabels(candidates, {
       width: this.width,
       height: this.height,
       padding: 12,
+      safeTop: 12,
+      safeBottom: comp?.active ? 118 : 12,
       maxLabels: this.width >= 1600 ? 44 : 28,
+      reservedBoxes,
     })
     this.callbacks.onLabelsUpdated(result)
   }

@@ -7,16 +7,25 @@ const props = defineProps<{
   entries: readonly CapabilityCatalogEntry[]
   selectedCapabilityId: string | null
   searchQuery: string
+  filterMode?: CapabilityFilterMode
 }>()
 
 const emit = defineEmits<{
   'update:searchQuery': [value: string]
+  'update:filterMode': [value: CapabilityFilterMode]
   inspect: [capabilityId: string]
   add: [capabilityId: string]
   clearSearch: []
 }>()
 
-const filterMode = ref<CapabilityFilterMode>('all')
+const localFilterMode = ref<CapabilityFilterMode>(props.filterMode ?? 'all')
+const activeFilterMode = computed<CapabilityFilterMode>({
+  get: () => props.filterMode ?? localFilterMode.value,
+  set: val => {
+    localFilterMode.value = val
+    emit('update:filterMode', val)
+  },
+})
 
 const FILTER_OPTIONS: ReadonlyArray<{ id: CapabilityFilterMode; label: string }> = [
   { id: 'all', label: '全部' },
@@ -37,12 +46,12 @@ const OPERATION_LABELS: Record<string, string> = {
 const filteredEntries = computed(() =>
   searchCapabilityCatalog(props.entries, {
     query: props.searchQuery,
-    filter: filterMode.value,
+    filter: activeFilterMode.value,
   }),
 )
 
 function clearAll(): void {
-  filterMode.value = 'all'
+  activeFilterMode.value = 'all'
   emit('update:searchQuery', '')
   emit('clearSearch')
 }
@@ -69,9 +78,9 @@ function clearAll(): void {
         :key="opt.id"
         type="button"
         class="ko-chip"
-        :class="{ 'is-active': filterMode === opt.id }"
+        :class="{ 'is-active': activeFilterMode === opt.id }"
         :data-testid="`ko-composition-filter-${opt.id}`"
-        @click="filterMode = opt.id"
+        @click="activeFilterMode = opt.id"
       >{{ opt.label }}</button>
     </div>
 

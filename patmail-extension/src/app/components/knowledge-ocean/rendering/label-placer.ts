@@ -39,13 +39,63 @@ export interface LabelPlacementResult {
   overlapCount: number
 }
 
+export interface ReservedScreenBox {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+}
+
+export interface CompositionMarkerCandidate {
+  stepId: string
+  order: number
+  title: string
+  status: 'ok' | 'review' | 'error' | 'blocked'
+  anchorX: number
+  anchorY: number
+  depth: number
+  isSelected: boolean
+  isHeld: boolean
+  isHighlighted: boolean
+}
+
+export interface PlacedCompositionMarker {
+  stepId: string
+  order: number
+  title: string
+  status: 'ok' | 'review' | 'error' | 'blocked'
+  anchorX: number
+  anchorY: number
+  x: number
+  y: number
+  width: number
+  height: number
+  isSelected: boolean
+  isHeld: boolean
+  isHighlighted: boolean
+  box: ReservedScreenBox
+}
+
+export interface CompositionMarkerPlacementOptions {
+  width: number
+  height: number
+  padding?: number
+  safeTop?: number
+  safeBottom?: number
+  gapX?: number
+  gapY?: number
+}
+
 export interface LabelPlacementOptions {
   width: number
   height: number
   padding?: number
+  safeTop?: number
+  safeBottom?: number
   maxLabels?: number
   gapX?: number
   gapY?: number
+  reservedBoxes?: readonly ReservedScreenBox[]
 }
 
 function estimateLabelWidth(text: string, fontSize = 12): number {
@@ -71,21 +121,23 @@ function boxesOverlap(
   )
 }
 
-function clampBoxToViewport(
+function clampBoxToSafeViewport(
   cx: number,
   cy: number,
   w: number,
   h: number,
   vpW: number,
   vpH: number,
-  pad: number,
+  padX: number,
+  safeTop: number,
+  safeBottom: number,
 ): { x: number; y: number; box: { x1: number; y1: number; x2: number; y2: number } } {
   const halfW = w / 2
   const halfH = h / 2
-  const minX = pad + halfW
-  const maxX = Math.max(minX, vpW - pad - halfW)
-  const minY = pad + halfH
-  const maxY = Math.max(minY, vpH - pad - halfH)
+  const minX = padX + halfW
+  const maxX = Math.max(minX, vpW - padX - halfW)
+  const minY = safeTop + halfH
+  const maxY = Math.max(minY, vpH - safeBottom - halfH)
   const x = Math.min(maxX, Math.max(minX, cx))
   const y = Math.min(maxY, Math.max(minY, cy))
   return {
@@ -93,6 +145,102 @@ function clampBoxToViewport(
     y,
     box: { x1: x - halfW, y1: y - halfH, x2: x + halfW, y2: y + halfH },
   }
+}
+
+function estimateMarkerWidth(order: number, title: string): number {
+  const shortTitle = title.length > 8 ? `${title.slice(0, 7)}…` : title
+  let textW = 0
+  for (let i = 0; i < shortTitle.length; i += 1) {
+    textW += shortTitle.charCodeAt(i) > 0x7f ? 11 : 6.6
+  }
+  const numW = order >= 10 ? 22 : 18
+  return Math.min(148, Math.max(66, Math.ceil(numW + textW + 24)))
+}
+
+/**
+ * Places ordered composition preview step markers strictly inside safe viewport bounds
+ * with zero overlap between markers. Returns placed boxes to reserve against ordinary labels.
+ */
+export function placeCompositionStepMarkers(
+  candidates: readonly CompositionMarkerCandidate[],
+  options: CompositionMarkerPlacementOptions,
+): PlacedCompositionMarker[] {
+  const vpW = Math.max(180, options.width)
+  const vpH = Math.max(160, options.height)
+  const padX = options.padding ?? 14
+  const safeTop = options.safeTop ?? 14
+  const safeBottom = options.safeBottom ?? 118
+  const gapX = options.gapX ?? 8
+  const gapY = options.gapY ?? 8
+
+  const sorted = [...candidates]
+    .filter(c => Number.isFinite(c.anchorX) && Number.isFinite(c.anchorY))
+    .sort((a, b) => a.order - b.order)
+
+  const placed: PlacedCompositionMarker[] = []
+  const offsets: Array<[number, number]> = [[0, -28]]
+  // Deterministic ring of candidate offsets so even stacked duplicate anchors fan out cleanly
+  const radii = [36, 72, 108, 148, 192, 240]
+  for (const r of radii) {
+    const steps = r <= 72 ? 8 : 12
+    for (let i = 0; i < steps; i += 1) {
+      const angle = (i / steps) * Math.PI * 2 - Math.PI / 2
+      offsets.push([Math.round(Math.cos(angle) * r * 1.45), Math.round(Math.sin(angle) * r)])
+    }
+  }
+
+  for (const c of sorted) {
+    const shortTitle = c.title.length > 8 ? `${c.title.slice(0, 7)}…` : c.title
+    const w = estimateMarkerWidth(c.order, shortTitle)
+    const h = 26
+    let chosen: { x: number; y: number; box: ReservedScreenBox } | null = null
+
+    for (const [ox, oy] of offsets) {
+      const trial = clampBoxToSafeViewport(c.anchorX + ox, c.anchorY + oy, w, h, vpW, vpH, padX, safeTop, safeBottom)
+      if (!placed.some(existing => boxesOverlap(trial.box, existing.box, gapX, gapY))) {
+        chosen = trial
+        break
+      }
+    }
+
+    if (!chosen) {
+      // Deterministic grid fallback inside safe area
+      const cols = Math.max(1, Math.floor((vpW - padX * 2) / (w + gapX)))
+      const idx = placed.length
+      const row = Math.floor(idx / cols)
+      const col = idx % cols
+      chosen = clampBoxToSafeViewport(
+        padX + w / 2 + col * (w + gapX),
+        safeTop + h / 2 + row * (h + gapY),
+        w,
+        h,
+        vpW,
+        vpH,
+        padX,
+        safeTop,
+        safeBottom,
+      )
+    }
+
+    placed.push({
+      stepId: c.stepId,
+      order: c.order,
+      title: shortTitle,
+      status: c.status,
+      anchorX: Math.round(c.anchorX),
+      anchorY: Math.round(c.anchorY),
+      x: Math.round(chosen.x),
+      y: Math.round(chosen.y),
+      width: w,
+      height: h,
+      isSelected: c.isSelected,
+      isHeld: c.isHeld,
+      isHighlighted: c.isHighlighted,
+      box: chosen.box,
+    })
+  }
+
+  return placed
 }
 
 export function computePriorityScore(c: LabelCandidate): number {
@@ -112,9 +260,12 @@ export function placeScreenLabels(
   const vpW = Math.max(120, options.width)
   const vpH = Math.max(120, options.height)
   const pad = options.padding ?? 12
+  const safeTop = options.safeTop ?? pad
+  const safeBottom = options.safeBottom ?? pad
   const gapX = options.gapX ?? 6
   const gapY = options.gapY ?? 4
   const maxLabels = options.maxLabels ?? 42
+  const reserved = options.reservedBoxes ?? []
 
   const inBounds = candidates.filter(
     c =>
@@ -165,8 +316,9 @@ export function placeScreenLabels(
 
     let placed: { x: number; y: number; box: { x1: number; y1: number; x2: number; y2: number } } | null = null
     for (const [ox, oy] of NUDGE_OFFSETS) {
-      const trial = clampBoxToViewport(c.x + ox, c.y + oy, w, h, vpW, vpH, pad)
-      if (!visibleLabels.some(existing => boxesOverlap(trial.box, existing.box, gapX, gapY))) {
+      const trial = clampBoxToSafeViewport(c.x + ox, c.y + oy, w, h, vpW, vpH, pad, safeTop, safeBottom)
+      const hitsReserved = reserved.some(rb => boxesOverlap(trial.box, rb, gapX, gapY))
+      if (!hitsReserved && !visibleLabels.some(existing => boxesOverlap(trial.box, existing.box, gapX, gapY))) {
         placed = trial
         break
       }

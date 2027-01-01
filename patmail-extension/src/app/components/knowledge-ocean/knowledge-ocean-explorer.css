@@ -452,6 +452,143 @@
   inset: 0;
   pointer-events: none;
   overflow: hidden;
+  z-index: 3;
+}
+
+.ko-composition-marker-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 5;
+}
+
+.ko-composition-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.ko-composition-marker {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px 0 4px;
+  border-radius: 999px;
+  border: 1.5px solid #34d399;
+  background: rgba(10, 20, 42, 0.94);
+  color: #f8fafc;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.42);
+  transition: opacity 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+}
+
+.ko-composition-marker:hover,
+.ko-composition-marker:focus-visible {
+  outline: 2px solid #7dd3fc;
+  outline-offset: 1px;
+  z-index: 8;
+}
+
+.ko-composition-marker.is-selected {
+  border-color: #38bdf8;
+  background: rgba(14, 58, 108, 0.96);
+  z-index: 7;
+}
+
+.ko-composition-marker.is-held {
+  border-color: #f59e0b;
+  background: rgba(120, 68, 18, 0.92);
+  z-index: 9;
+}
+
+.ko-composition-marker.is-review {
+  border-color: #fbbf24;
+}
+
+.ko-composition-marker.is-error,
+.ko-composition-marker.is-blocked {
+  border-color: #f87171;
+}
+
+.ko-composition-marker.is-dimmed {
+  opacity: 0.28;
+}
+
+.ko-composition-marker-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.25);
+  border: 1px solid rgba(52, 211, 153, 0.85);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.ko-composition-marker.is-review .ko-composition-marker-num {
+  background: rgba(251, 191, 36, 0.25);
+  border-color: #fbbf24;
+}
+
+.ko-composition-marker.is-error .ko-composition-marker-num,
+.ko-composition-marker.is-blocked .ko-composition-marker-num {
+  background: rgba(248, 113, 113, 0.28);
+  border-color: #f87171;
+}
+
+.ko-composition-broken-tag {
+  position: absolute;
+  transform: translate(-50%, 16px);
+  pointer-events: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #fee2e2;
+  background: rgba(127, 29, 29, 0.92);
+  border: 1px solid rgba(248, 113, 113, 0.75);
+  white-space: nowrap;
+}
+
+.ko-composition-exit-modal {
+  position: absolute;
+  top: 60px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  min-width: 320px;
+  max-width: 460px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(28, 22, 14, 0.97);
+  border: 1px solid rgba(251, 191, 36, 0.72);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  color: #fef3c7;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ko-composition-marker {
+    transition: none;
+  }
 }
 
 .ko-label {

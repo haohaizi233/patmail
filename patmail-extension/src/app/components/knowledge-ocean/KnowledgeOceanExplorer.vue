@@ -35,9 +35,10 @@ import {
   unbindStepParameter,
   undoDraft,
 } from '../../../knowledge-ocean/composition/draft-store'
-import { deriveCompositionOverlay } from '../../../knowledge-ocean/composition/overlay'
+import { computeCompositionFocusCameraPatch, deriveCompositionOverlay } from '../../../knowledge-ocean/composition/overlay'
 import type {
   CandidateConnection,
+  CapabilityFilterMode,
   CompositionVisualOverlay,
   DraftInputDeclaration,
   DraftState,
@@ -79,7 +80,11 @@ import KnowledgeOceanCompositionInspector from './KnowledgeOceanCompositionInspe
 import KnowledgeOceanFallback2D from './KnowledgeOceanFallback2D.vue'
 import KnowledgeOceanImpactDrawer from './KnowledgeOceanImpactDrawer.vue'
 import KnowledgeOceanReplayBar from './KnowledgeOceanReplayBar.vue'
-import { KnowledgeOceanExplorerEngine, type ReplayVisualOverlay } from './rendering/explorer-engine'
+import {
+  KnowledgeOceanExplorerEngine,
+  type CompositionScreenProjection,
+  type ReplayVisualOverlay,
+} from './rendering/explorer-engine'
 import type { LabelPlacementResult, PlacedLabel } from './rendering/label-placer'
 import './knowledge-ocean-explorer.css'
 
@@ -127,8 +132,10 @@ const compositionEnabled = ref(isKnowledgeOceanCompositionEnabled())
 const sidebarTab = ref<'all' | 'assets' | 'changes' | 'capabilities'>('all')
 
 // Phase 14.5 read-only capability composition preview (strictly in-memory, OFF by default)
+const sidebarRef = ref<HTMLElement | null>(null)
 const compositionActive = ref(false)
 const compositionSearchQuery = ref('')
+const compositionCatalogFilter = ref<CapabilityFilterMode>('all')
 const compositionDraft = shallowRef<DraftState>(createEmptyDraft())
 const compositionSelectedCapId = ref<string | null>(null)
 const compositionSelectedStepId = ref<string | null>(null)
@@ -138,10 +145,28 @@ const compositionPreviewCandidate = shallowRef<CandidateConnection | null>(null)
 const compositionNotice = ref('')
 const compositionMoveError = ref('')
 const compositionPendingRemove = shallowRef<{ stepId: string; preview: RemoveStepPreview } | null>(null)
+const compositionExitConfirmTarget = ref<'composition' | 'workbench' | 'route' | null>(null)
+const compositionCameraFocused = ref(false)
+const compositionUserMovedCamera = ref(false)
+const compositionProjection = shallowRef<CompositionScreenProjection>({
+  markers: [],
+  links: [],
+  brokenLinks: [],
+})
+let compositionSavedCameraBeforeFocus: OceanCameraState | null = null
 let savedCompositionSnapshot: {
   sidebarTab: 'all' | 'assets' | 'changes' | 'capabilities'
   lockedNodeId: string | null
+  searchQuery: string
+  categoryFilter: string
+  assetKindFilter: string
+  assetSharedOnly: boolean
+  assetCredibilityFilter: 'all' | 'confirmed' | 'conditional'
+  assetChangedOnly: boolean
+  sidebarScrollTop: number
   camera: OceanCameraState
+  contentId: string
+  viewMode: OceanViewMode
 } | null = null
 const assetKindFilter = ref('')
 const assetSharedOnly = ref(false)
@@ -940,6 +965,8 @@ function onReplayJumpFailure(): void {
 
 function resetCompositionMemory(): void {
   compositionActive.value = false
+  compositionSearchQuery.value = ''
+  compositionCatalogFilter.value = 'all'
   compositionDraft.value = resetDraft()
   compositionSelectedCapId.value = null
   compositionSelectedStepId.value = null
@@ -949,39 +976,124 @@ function resetCompositionMemory(): void {
   compositionNotice.value = ''
   compositionMoveError.value = ''
   compositionPendingRemove.value = null
+  compositionExitConfirmTarget.value = null
+  compositionCameraFocused.value = false
+  compositionUserMovedCamera.value = false
+  compositionSavedCameraBeforeFocus = null
+  compositionProjection.value = { markers: [], links: [], brokenLinks: [] }
   savedCompositionSnapshot = null
   engine?.setCompositionOverlay(null)
+}
+
+function captureCompositionSnapshot(): void {
+  if (savedCompositionSnapshot) return
+  savedCompositionSnapshot = {
+    sidebarTab: sidebarTab.value === 'capabilities' ? 'all' : sidebarTab.value,
+    lockedNodeId: uiState.value?.lockedNodeId ?? null,
+    searchQuery: uiState.value?.searchQuery ?? '',
+    categoryFilter: uiState.value?.categoryFilter ?? '',
+    assetKindFilter: assetKindFilter.value,
+    assetSharedOnly: assetSharedOnly.value,
+    assetCredibilityFilter: assetCredibilityFilter.value,
+    assetChangedOnly: assetChangedOnly.value,
+    sidebarScrollTop: sidebarRef.value?.scrollTop ?? 0,
+    camera: uiState.value ? { ...uiState.value.camera } : { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0 },
+    contentId: domainView.value?.manifest.contentId ?? '',
+    viewMode: viewMode.value,
+  }
 }
 
 function enterCompositionIfNeeded(): void {
   if (!compositionEnabled.value) return
   if (replayActive.value) exitReplay()
   if (!compositionActive.value) {
-    if (uiState.value) {
-      savedCompositionSnapshot = {
-        sidebarTab: sidebarTab.value,
-        lockedNodeId: uiState.value.lockedNodeId,
-        camera: { ...uiState.value.camera },
-      }
-    }
+    captureCompositionSnapshot()
     compositionActive.value = true
   }
 }
 
 function exitComposition(): void {
   const snap = savedCompositionSnapshot
+  const curContentId = domainView.value?.manifest.contentId ?? ''
   resetCompositionMemory()
   if (snap && controller) {
     sidebarTab.value = snap.sidebarTab === 'capabilities' ? 'all' : snap.sidebarTab
-    if (snap.lockedNodeId && domainView.value?.nodeById.has(snap.lockedNodeId)) {
-      controller.pinNode(snap.lockedNodeId)
+    if (!curContentId || snap.contentId === curContentId) {
+      controller.setSearchQuery(snap.searchQuery)
+      controller.setCategoryFilter(snap.categoryFilter)
+      assetKindFilter.value = snap.assetKindFilter
+      assetSharedOnly.value = snap.assetSharedOnly
+      assetCredibilityFilter.value = snap.assetCredibilityFilter
+      assetChangedOnly.value = snap.assetChangedOnly
+      if (snap.lockedNodeId && domainView.value?.nodeById.has(snap.lockedNodeId)) {
+        controller.pinNode(snap.lockedNodeId)
+      } else {
+        controller.unpin()
+      }
+      controller.setCamera(snap.camera)
+      const scrollTop = snap.sidebarScrollTop
+      requestAnimationFrame(() => {
+        if (sidebarRef.value) sidebarRef.value.scrollTop = scrollTop
+      })
     } else {
       controller.unpin()
     }
-    controller.setCamera(snap.camera)
   } else {
     sidebarTab.value = 'all'
   }
+  syncDiagnostics()
+}
+
+function isCompositionDirty(): boolean {
+  return compositionActive.value && compositionDraft.value.dirty && compositionDraft.value.steps.length > 0
+}
+
+function requestExitComposition(target: 'composition' | 'workbench' | 'route'): void {
+  if (isCompositionDirty()) {
+    compositionExitConfirmTarget.value = target
+    syncDiagnostics()
+    return
+  }
+  if (target === 'workbench') {
+    if (compositionActive.value) exitComposition()
+    emit('back')
+    return
+  }
+  exitComposition()
+}
+
+function confirmDiscardComposition(): void {
+  const target = compositionExitConfirmTarget.value ?? 'composition'
+  compositionExitConfirmTarget.value = null
+  if (target === 'workbench') {
+    resetCompositionMemory()
+    syncDiagnostics()
+    emit('back')
+    return
+  }
+  exitComposition()
+}
+
+function cancelExitComposition(): void {
+  compositionExitConfirmTarget.value = null
+  syncDiagnostics()
+}
+
+function toggleCompositionFocusCamera(): void {
+  if (!controller || !domainView.value || !uiState.value) return
+  if (compositionCameraFocused.value && compositionSavedCameraBeforeFocus) {
+    controller.setCamera(compositionSavedCameraBeforeFocus)
+    compositionSavedCameraBeforeFocus = null
+    compositionCameraFocused.value = false
+    syncDiagnostics()
+    return
+  }
+  const patch = computeCompositionFocusCameraPatch(compositionVisualOverlay.value, domainView.value)
+  if (!patch) return
+  compositionSavedCameraBeforeFocus = { ...uiState.value.camera }
+  compositionCameraFocused.value = true
+  compositionUserMovedCamera.value = false
+  controller.setCamera(patch)
   syncDiagnostics()
 }
 
@@ -1237,11 +1349,18 @@ function onCompositionRedo(): void {
 }
 
 function handleAccountScopeInvalidation(reason: string): void {
-  if (compositionActive.value) {
+  if (
+    compositionActive.value ||
+    compositionSearchQuery.value ||
+    compositionDraft.value.steps.length > 0 ||
+    compositionDraft.value.inputs.length > 0 ||
+    savedCompositionSnapshot !== null
+  ) {
     resetCompositionMemory()
   }
   if (!replayActive.value) {
     runtimeReader.invalidateScope(reason)
+    syncDiagnostics()
     return
   }
   scopeInvalidatedDuringReplay = true
@@ -1310,7 +1429,16 @@ function syncDiagnostics(): void {
     compositionState: compositionAssessment.value.state,
     compositionStepCount: compositionDraft.value.steps.length,
     compositionLinkCount: compositionVisualOverlay.value?.links.length ?? 0,
+    compositionBrokenLinkCount: compositionVisualOverlay.value?.brokenLinks.length ?? 0,
     compositionHeldStepId: compositionHeldStepId.value,
+    compositionHighlightedLinkIds: (compositionVisualOverlay.value?.links ?? [])
+      .filter(l => l.isHighlighted)
+      .map(l => l.id),
+    compositionHighlightedStepIds: (compositionVisualOverlay.value?.steps ?? [])
+      .filter(s => s.isHighlighted)
+      .map(s => s.stepId),
+    compositionDraftRevision: compositionDraft.value.revision,
+    compositionCameraFocused: compositionCameraFocused.value,
     compositionDiagnosticCount: compositionAssessment.value.diagnostics.length,
     compositionErrorCodes: compositionAssessment.value.diagnostics.filter(d => d.level === 'error').map(d => d.code),
   }
@@ -1321,6 +1449,10 @@ function handleLabelsUpdated(result: LabelPlacementResult): void {
   hiddenLabelCount.value = result.hiddenCount
   overlapLabelCount.value = result.overlapCount
   syncDiagnostics()
+}
+
+function handleCompositionProjectionUpdated(proj: CompositionScreenProjection): void {
+  compositionProjection.value = proj
 }
 
 function disposeEngine(): void {
@@ -1344,6 +1476,7 @@ function initEngineIfReady(): void {
       syncDiagnostics()
     },
     onLabelsUpdated: handleLabelsUpdated,
+    onCompositionProjectionUpdated: handleCompositionProjectionUpdated,
   })
   const ok = next.init(domainView.value, q)
   if (!ok) {
@@ -1458,6 +1591,9 @@ async function loadChangeSummaryForCurrentView(): Promise<void> {
 }
 
 function setSidebarTab(next: 'all' | 'assets' | 'changes' | 'capabilities'): void {
+  if (next === 'capabilities' && compositionEnabled.value && sidebarTab.value !== 'capabilities') {
+    captureCompositionSnapshot()
+  }
   sidebarTab.value = next
   if (next === 'changes' && impactSummaryStatus.value === 'idle') {
     void loadChangeSummaryForCurrentView()
@@ -1633,6 +1769,10 @@ function onStagePointerMove(ev: PointerEvent): void {
     pointerMoved = Math.hypot(dx, dy)
     if (pointerMoved > 6) {
       clearHoldTimer()
+      if (compositionCameraFocused.value) {
+        compositionCameraFocused.value = false
+        compositionUserMovedCamera.value = true
+      }
       if (pointerDownInfo.isPan) {
         controller.setCamera({
           panX: pointerDownInfo.panX - dx * 0.025,
@@ -1706,6 +1846,10 @@ function onStagePointerCancel(): void {
 function onStageWheel(ev: WheelEvent): void {
   if (!controller) return
   ev.preventDefault()
+  if (compositionCameraFocused.value) {
+    compositionCameraFocused.value = false
+    compositionUserMovedCamera.value = true
+  }
   const factor = ev.deltaY < 0 ? 1.12 : 0.89
   controller.setCamera({ zoom: controller.getState().camera.zoom * factor })
 }
@@ -1737,6 +1881,14 @@ function onWindowKeyDown(ev: KeyboardEvent): void {
     }
     if (compositionPreviewCandidate.value) {
       compositionPreviewCandidate.value = null
+      return
+    }
+    if (compositionExitConfirmTarget.value) {
+      cancelExitComposition()
+      return
+    }
+    if (compositionActive.value && isCompositionDirty()) {
+      requestExitComposition('composition')
       return
     }
     if (uiState.value?.heldWorkflowId) {
@@ -1874,6 +2026,10 @@ function nodeShortLabel(nodeId: string): string {
 }
 
 function onFallbackCameraDelta(patch: Partial<OceanCameraState>): void {
+  if (compositionCameraFocused.value) {
+    compositionCameraFocused.value = false
+    compositionUserMovedCamera.value = true
+  }
   controller?.setCamera(patch)
 }
 
@@ -2059,7 +2215,7 @@ onBeforeUnmount(() => {
           type="button"
           class="ko-btn ko-btn-back"
           data-testid="ko-back-workbench"
-          @click="emit('back')"
+          @click="requestExitComposition('workbench')"
         >返回工作台</button>
         <strong class="ko-title">知识海洋探索</strong>
         <span class="ko-static-badge" data-testid="ko-static-badge">
@@ -2129,7 +2285,7 @@ onBeforeUnmount(() => {
     </header>
 
     <!-- Left Sidebar -->
-    <aside v-show="!leftCollapsed" class="ko-sidebar" data-testid="ko-sidebar">
+    <aside v-show="!leftCollapsed" ref="sidebarRef" class="ko-sidebar" data-testid="ko-sidebar">
       <div v-if="replayActive" class="ko-card" data-testid="ko-sidebar-replay-runs">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
           <div class="ko-section-label" style="margin:0;">授权运行记录（仅本机）</div>
@@ -2221,6 +2377,7 @@ onBeforeUnmount(() => {
       <KnowledgeOceanCapabilityCatalog
         v-if="compositionEnabled && sidebarTab === 'capabilities' && compositionCatalog"
         v-model:search-query="compositionSearchQuery"
+        v-model:filter-mode="compositionCatalogFilter"
         :entries="compositionCatalog.entries"
         :selected-capability-id="compositionSelectedCapId"
         @inspect="onCompositionInspect"
@@ -2469,6 +2626,7 @@ onBeforeUnmount(() => {
         @node-hover="id => controller?.hover(id)"
         @camera-delta="onFallbackCameraDelta"
         @labels-updated="handleLabelsUpdated"
+        @composition-projection-updated="handleCompositionProjectionUpdated"
       />
       <canvas
         v-else
@@ -2550,6 +2708,117 @@ onBeforeUnmount(() => {
         @exit="exitReplay"
       />
 
+      <!-- Shared 2D/3D Composition Preview Step Marker Layer (priority over ordinary labels) -->
+      <div
+        v-if="compositionEnabled && compositionActive && !replayActive && compositionVisualOverlay?.active"
+        class="ko-composition-marker-layer"
+        data-testid="ko-composition-marker-layer"
+      >
+        <svg class="ko-composition-svg" aria-hidden="true">
+          <defs>
+            <marker id="ko-comp-arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
+            </marker>
+            <marker id="ko-comp-arrow-review" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+            </marker>
+            <marker id="ko-comp-arrow-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+            </marker>
+            <marker id="ko-comp-arrow-preview" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#7dd3fc" />
+            </marker>
+          </defs>
+          <!-- Leader lines connecting offset markers to their real graph anchors -->
+          <line
+            v-for="m in compositionProjection.markers"
+            :key="`ldr-${m.stepId}`"
+            :x1="m.anchorX"
+            :y1="m.anchorY"
+            :x2="m.x"
+            :y2="m.y"
+            stroke="rgba(148, 163, 184, 0.55)"
+            stroke-width="1.2"
+            stroke-dasharray="3 3"
+          />
+          <!-- Directional arcs (solid confirmed, dashed preview/review) -->
+          <path
+            v-for="l in compositionProjection.links"
+            :key="`arc-${l.id}`"
+            :d="`M ${l.x1} ${l.y1} Q ${l.cx} ${l.cy} ${l.x2} ${l.y2}`"
+            fill="none"
+            :stroke="l.color"
+            :stroke-width="l.isHighlighted ? 2.4 : 1.4"
+            :stroke-dasharray="l.dashed ? '6 4' : undefined"
+            :stroke-opacity="l.isHighlighted ? 0.92 : 0.2"
+            :marker-end="l.color === '#f87171' ? 'url(#ko-comp-arrow-err)' : l.color === '#fbbf24' ? 'url(#ko-comp-arrow-review)' : l.color === '#7dd3fc' ? 'url(#ko-comp-arrow-preview)' : 'url(#ko-comp-arrow-ok)'"
+          />
+        </svg>
+        <button
+          v-for="m in compositionProjection.markers"
+          :key="m.stepId"
+          type="button"
+          class="ko-composition-marker"
+          :class="{
+            'is-selected': m.isSelected,
+            'is-held': m.isHeld,
+            'is-review': m.status === 'review',
+            'is-error': m.status === 'error',
+            'is-blocked': m.status === 'blocked',
+            'is-dimmed': !m.isHighlighted,
+          }"
+          :style="{ left: `${m.x}px`, top: `${m.y}px` }"
+          :data-testid="`ko-composition-marker-${m.stepId}`"
+          :data-step-order="m.order"
+          :data-highlighted="String(m.isHighlighted)"
+          @click="onCompositionSelectStep(m.stepId)"
+          @pointerdown="compositionHeldStepId = m.stepId; syncDiagnostics()"
+          @pointerup="compositionHeldStepId = null; syncDiagnostics()"
+          @pointercancel="compositionHeldStepId = null; syncDiagnostics()"
+          @lostpointercapture="compositionHeldStepId = null; syncDiagnostics()"
+          @blur="compositionHeldStepId = null; syncDiagnostics()"
+          @keydown.space.prevent="compositionHeldStepId = m.stepId; syncDiagnostics()"
+          @keyup.space.prevent="compositionHeldStepId = null; syncDiagnostics()"
+        >
+          <span class="ko-composition-marker-num">{{ m.order }}</span>
+          <span>{{ m.title }}</span>
+          <span v-if="m.status === 'error' || m.status === 'blocked'" style="color:#fca5a5;">×</span>
+          <span v-else-if="m.status === 'review'" style="color:#fde68a;">?</span>
+        </button>
+        <div
+          v-for="bl in compositionProjection.brokenLinks"
+          :key="`brk-${bl.id}`"
+          class="ko-composition-broken-tag"
+          :style="{ left: `${bl.x}px`, top: `${bl.y}px` }"
+          :data-testid="`ko-composition-broken-${bl.toStepId}`"
+        >× 失去来源</div>
+      </div>
+
+      <!-- Unified Dirty-Draft Exit Confirmation (topbar back, step bar exit, Esc, route leave) -->
+      <div
+        v-if="compositionExitConfirmTarget"
+        class="ko-composition-exit-modal"
+        data-testid="ko-composition-exit-confirm"
+        role="alertdialog"
+        aria-label="确认放弃未保存的预演草稿"
+      >
+        <div>当前有未保存的内存预演草稿（刷新后不会保留），确认放弃并{{ compositionExitConfirmTarget === 'workbench' ? '返回工作台' : '结束预演' }}？</div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button
+            type="button"
+            class="ko-btn ko-btn-sm"
+            data-testid="ko-composition-confirm-discard"
+            @click="confirmDiscardComposition"
+          >放弃预演</button>
+          <button
+            type="button"
+            class="ko-btn ko-btn-sm is-active"
+            data-testid="ko-composition-continue-edit"
+            @click="cancelExitComposition"
+          >继续编辑</button>
+        </div>
+      </div>
+
       <KnowledgeOceanCompositionBar
         v-if="compositionEnabled && compositionActive && !replayActive"
         :draft="compositionDraft"
@@ -2557,6 +2826,7 @@ onBeforeUnmount(() => {
         :overlay-steps="compositionVisualOverlay?.steps ?? []"
         :selected-step-id="compositionSelectedStepId"
         :held-step-id="compositionHeldStepId"
+        :camera-focused="compositionCameraFocused"
         :move-error="compositionMoveError"
         :pending-remove="compositionPendingRemove"
         @select-step="onCompositionSelectStep"
@@ -2568,9 +2838,10 @@ onBeforeUnmount(() => {
         @confirm-remove="onCompositionConfirmRemove"
         @cancel-remove="onCompositionCancelRemove"
         @clear-move-error="compositionMoveError = ''"
+        @toggle-focus="toggleCompositionFocusCamera"
         @undo="onCompositionUndo"
         @redo="onCompositionRedo"
-        @exit="exitComposition"
+        @exit="requestExitComposition('composition')"
       />
 
       <div v-show="!replayActive" class="ko-hud-bottom">
@@ -2610,6 +2881,7 @@ onBeforeUnmount(() => {
         :selected-capability="compositionSelectedCapability"
         :selected-step="compositionSelectedStep"
         :selected-output-key="compositionSelectedOutputKey"
+        :view-mode="viewMode"
         @select-output="k => { compositionSelectedOutputKey = k }"
         @preview-candidate="c => { compositionPreviewCandidate = c }"
         @add-input="onCompositionAddInput"
