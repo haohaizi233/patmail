@@ -2,7 +2,7 @@
 // Strictly ZERO writes to IndexedDB, localStorage, chrome.storage, telemetry, recovery, or catalog-store.
 // Enforces immutable TrialSessionFence ownership for every async continuation (R01, R02, R04).
 
-import { computed, onBeforeUnmount, ref, watch, type Ref } from 'vue'
+import { computed, markRaw, onBeforeUnmount, ref, shallowRef, watch, type Ref } from 'vue'
 import type { CapabilityCatalogIndex } from '../../knowledge-ocean/composition/types'
 import {
   isKnowledgeOceanTrialsEnabled,
@@ -47,6 +47,7 @@ import {
   type TrustedTrialEvidenceHandle,
 } from '../workflow-trials/evidence-registry'
 import { buildQualificationPlan } from '../../workflow/releases/candidate-plan'
+import { isValidAuthoritativeGraphContentId } from '../../workflow/releases/contracts'
 
 export interface UseDesignTrialsOptions {
   readonly trustedScope: Ref<TrustedDesignScope | null>
@@ -58,6 +59,7 @@ export interface UseDesignTrialsOptions {
   readonly getCatalog?: () => CapabilityCatalogIndex
   readonly getTrialPolicy?: () => TrialPolicySnapshot
   readonly currentGraphContentId?: Ref<string>
+  readonly refreshLiveGraphContentId?: () => Promise<string>
 }
 
 interface TrialSessionFence {
@@ -113,9 +115,11 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
   const snapshot = ref<TrialRunSnapshot | null>(null)
   const manualPrompt = ref<TrialManualPrompt | null>(null)
   const lastSummary = ref<TrialRunSummary | null>(null)
-  const activeEvidenceHandle = ref<TrustedTrialEvidenceHandle | null>(null)
+  const activeEvidenceHandle = shallowRef<TrustedTrialEvidenceHandle | null>(null)
 
   let generationCounter = 0
+  let routeGeneration = 0
+  let gateGeneration = 0
   let activeFence: TrialSessionFence | null = null
   const hasActiveFence = ref(false)
   let activeRunOwner: TrialRunOwner | null = null
@@ -216,8 +220,9 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
       activeEvidenceHandle.value = null
     }
 
-    // 3. Terminate any active handle (idempotent).
+    // 3. Terminate any active handle (idempotent) & dispose any unconsumed runner token.
     if (prevRunOwner?.handle) {
+      prevRunOwner.handle.disposeEvidenceToken()
       if (opts?.mode === 'cancel') {
         prevRunOwner.handle.cancel(reason || '试运行已取消并清理。')
       } else {
@@ -523,10 +528,19 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
         return
       }
       if (
-        options.currentGraphContentId?.value &&
-        freshVersionData.source.graphContentId !== options.currentGraphContentId.value
+        options.currentGraphContentId !== undefined &&
+        !isValidAuthoritativeGraphContentId(options.currentGraphContentId.value) &&
+        options.refreshLiveGraphContentId
       ) {
-        errorMessage.value = '当前知识海洋图谱快照已变化，请重新审阅后再试运行。'
+        await options.refreshLiveGraphContentId()
+        if (!isFenceCurrent(fence)) return
+      }
+      if (
+        options.currentGraphContentId !== undefined &&
+        (!isValidAuthoritativeGraphContentId(options.currentGraphContentId.value) ||
+          freshVersionData.source.graphContentId !== options.currentGraphContentId.value)
+      ) {
+        errorMessage.value = '当前知识海洋图谱快照不可用或已变化，请重新审阅后再试运行。'
         humanConfirmed.value = false
         invalidateReviewTicket()
         return
@@ -613,9 +627,38 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
       activeRunOwner = runOwner
       phase.value = 'running'
 
+      const frozenRouteGen = routeGeneration
+      const frozenGateGen = gateGeneration
+      const frozenGraphContentId =
+        options.currentGraphContentId !== undefined
+          ? options.currentGraphContentId.value
+          : freshPlan.source.graphContentId
+      let frozenQualPlanDigest = ''
+      if (isValidAuthoritativeGraphContentId(frozenGraphContentId)) {
+        const qp = buildQualificationPlan({
+          content: freshVersionData.content,
+          catalogSignature: cat.registrySignature,
+          rulesVersion: cat.rulesVersion,
+          graphContentId: frozenGraphContentId,
+        })
+        if (qp.ok && qp.plan) frozenQualPlanDigest = qp.plan.planDigest
+      }
+
       const handle = startControlledTrial({
         plan: freshPlan,
         runtimeInputs: frozenInputs,
+        evidenceOwner: {
+          scopeKey: fence.scope.scopeKey,
+          connectionVersion: fence.scope.connectionVersion,
+          accountEpoch: fence.scope.accountEpoch,
+          authEpoch: fence.scope.authEpoch,
+          telemetryScopeEpoch: fence.telemetryEpoch,
+          sessionEpoch: fence.scopeEpoch,
+          trialPlanDigest: freshPlan.planDigest,
+          runNonce,
+          routeGeneration: frozenRouteGen,
+          gateGeneration: frozenGateGen,
+        },
         isScopeStillValid: () => activeRunOwner === runOwner && isFenceCurrent(fence),
         createTransport: options.createTransport,
         callbacks: {
@@ -641,31 +684,28 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
 
       const summary = await handle.done
       if (activeRunOwner !== runOwner || !isFenceCurrent(fence)) {
+        handle.disposeEvidenceToken()
         return
       }
       activeRunOwner = null
       lastSummary.value = summary
       phase.value = 'result'
-      if (summary.status === 'succeeded') {
+      if (summary.status === 'succeeded' && frozenQualPlanDigest) {
         const runnerTok = handle.getVerifiedEvidenceToken()
-        let qualPlanDigest = plan.value?.planDigest ?? ''
-        if (activeVersion.value && plan.value) {
-          const qp = buildQualificationPlan({
-            content: activeVersion.value.content,
-            catalogSignature: plan.value.source.catalogSignature,
-            rulesVersion: plan.value.source.rulesVersion,
-            graphContentId: plan.value.source.graphContentId,
-          })
-          if (qp.ok && qp.plan) qualPlanDigest = qp.plan.planDigest
-        }
-        activeEvidenceHandle.value = runnerTok
+        const boundHandle = runnerTok
           ? bindHostTrialEvidenceHandle(runnerTok, {
               scope: fence.scope,
               sessionEpoch: fence.scopeEpoch,
-              planDigest: qualPlanDigest,
+              planDigest: frozenQualPlanDigest,
+              trialPlanDigest: freshPlan.planDigest,
+              runNonce,
+              routeGeneration: frozenRouteGen,
+              gateGeneration: frozenGateGen,
             })
           : null
+        activeEvidenceHandle.value = boundHandle ? markRaw(boundHandle) : null
       } else {
+        handle.disposeEvidenceToken()
         if (activeEvidenceHandle.value) {
           revokeTrialEvidenceHandle(activeEvidenceHandle.value)
           activeEvidenceHandle.value = null
@@ -788,8 +828,20 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
 
   if (options.activeRoute) {
     watch(options.activeRoute, route => {
+      routeGeneration += 1
       if (route !== '/workflow') {
         invalidateSession('已离开工作流页面，试运行已自动撤销并清理。', { mode: 'revoke', keepDrawerOpen: false })
+      }
+    })
+  }
+
+  if (options.currentGraphContentId) {
+    watch(options.currentGraphContentId, (next, prev) => {
+      if (prev && next !== prev && (drawerOpen.value || activeEvidenceHandle.value)) {
+        invalidateSession('当前知识海洋图谱版本已变更，旧试运行会话与证据已自动作废。', {
+          mode: 'revoke',
+          keepDrawerOpen: false,
+        })
       }
     })
   }
@@ -828,6 +880,7 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
   }
 
   gateUnsub = subscribeKnowledgeOceanGateChange(() => {
+    gateGeneration += 1
     const enabled = isKnowledgeOceanTrialsEnabled()
     trialsEnabled.value = enabled
     if (!enabled) {

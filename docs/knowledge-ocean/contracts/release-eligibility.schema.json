@@ -53,7 +53,7 @@
         "designContentDigest": { "type": "string" },
         "planDigest": { "type": "string" },
         "graphContentId": { "type": "string" },
-        "catalogSignature": { "type": "string" },
+        "catalogSignature": { "type": "string", "maxLength": 4096 },
         "rulesVersion": { "type": "string" },
         "policyVersion": { "type": "string" },
         "policyDigest": { "type": "string" }

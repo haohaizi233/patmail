@@ -40,9 +40,16 @@ const gateChangeListeners = new Set<() => void>()
 
 export function subscribeKnowledgeOceanGateChange(listener: () => void): () => void {
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === null || ev.key.startsWith('patmail.knowledgeOcean.')) {
+        listener()
+      }
+    }
     window.addEventListener(KNOWLEDGE_OCEAN_GATE_CHANGE_EVENT, listener)
+    window.addEventListener('storage', onStorage)
     return () => {
       window.removeEventListener(KNOWLEDGE_OCEAN_GATE_CHANGE_EVENT, listener)
+      window.removeEventListener('storage', onStorage)
     }
   }
   gateChangeListeners.add(listener)

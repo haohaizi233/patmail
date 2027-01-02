@@ -157,10 +157,18 @@ describe('Phase 14.9 independent regression probe', () => {
 
     // Quick sanity on evidence registry cleanup
     const tok = mintRunnerTrialEvidence({
+      owner: {
+        scopeKey: scope.scopeKey,
+        connectionVersion: scope.connectionVersion,
+        accountEpoch: scope.accountEpoch,
+        authEpoch: scope.authEpoch,
+        telemetryScopeEpoch: scope.telemetryScopeEpoch,
+        sessionEpoch: 1,
+      },
       runId: 'kt_probe',
       completedAt: '2027-01-02T12:01:00.000Z',
-      trialPolicyVersion: 'trial-policy-v1',
-      fixtureVersion: 'trial-fixtures-v1',
+      trialPolicyVersion: '2027-01-02.v1',
+      fixtureVersion: 'synthetic.v1',
       designId: 'kd_probe_01',
       designVersion: 1,
       designRevision: 1,

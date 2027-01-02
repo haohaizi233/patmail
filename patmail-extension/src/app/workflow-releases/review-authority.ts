@@ -1,6 +1,7 @@
-// Independent Phase 14.9 one-shot in-memory review authority for Release Candidates.
+// Independent Phase 14.9-R one-shot in-memory review authority for Release Candidates.
 // NEVER reuses TrialReviewTicket or DesignReviewAuthority.
-// Binds full scope/epoch/route/gate/design/graph/catalog/rules/policy/planDigest/evidence/opId/intent/nonce & TTL <= 60s.
+// Binds exact target releaseId, intent, expectedRevision, parentCandidateVersion, scope/epoch/route/gate,
+// design/graph/catalog/rules/policy/planDigest/evidence/opId/nonce, instance ID & monotonic TTL <= 60s.
 
 import type { DesignCompatibilityStatus, DesignLifecycle, DesignRecordHealth } from '../../workflow/designs/contracts'
 import { RELEASE_LIMITS } from '../../workflow/releases/contracts'
@@ -29,8 +30,11 @@ export interface ReleaseReviewTicketContext {
   readonly planDigest: string
   readonly evidenceHandleId: string
   readonly evidenceDigest: string
+  readonly releaseId: string
+  readonly expectedRevision: number
+  readonly parentCandidateVersion: number | null
   readonly operationId: string
-  readonly intent: 'create_rc' | 'revoke_rc'
+  readonly intent: 'create_rc' | 'append_rc' | 'revoke_rc'
   readonly nonce: string
 }
 
@@ -51,19 +55,37 @@ export interface ReleaseReviewAuthority {
   getActiveTicketId: () => string
 }
 
+let authorityInstanceSeq = 0
+
+function defaultMonotonicNow(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now()
+  }
+  return Date.now()
+}
+
 export function createReleaseReviewAuthority(options?: {
   readonly ttlMs?: number
   readonly now?: () => number
 }): ReleaseReviewAuthority {
-  const ttlMs = Math.min(options?.ttlMs ?? RELEASE_LIMITS.ticketTtlMs, RELEASE_LIMITS.ticketTtlMs)
-  const now = options?.now ?? (() => Date.now())
+  authorityInstanceSeq += 1
+  const instanceId = authorityInstanceSeq
+  const rawTtl = options?.ttlMs ?? RELEASE_LIMITS.ticketTtlMs
+  const ttlMs = Math.max(1, Math.min(rawTtl, RELEASE_LIMITS.ticketTtlMs))
+  const now = options?.now ?? defaultMonotonicNow
   let seq = 0
   let active: StoredReleaseTicket | null = null
+
+  const isExpiredOrRolledBack = (ticket: StoredReleaseTicket): boolean => {
+    const current = now()
+    const elapsed = current - ticket.issuedAtMs
+    return !Number.isFinite(elapsed) || elapsed < 0 || elapsed > ttlMs || current > ticket.expiresAtMs
+  }
 
   return {
     issueTicket(context) {
       seq += 1
-      const ticketId = `kr-ticket-${seq}`
+      const ticketId = `kr-ticket-${instanceId}-${seq}`
       const issuedAtMs = now()
       active = {
         ...context,
@@ -84,9 +106,9 @@ export function createReleaseReviewAuthority(options?: {
       if (active.consumed) {
         return { ok: false, reason: '本次候选确认已提交，请勿重复点击。' }
       }
-      if (now() > active.expiresAtMs) {
+      if (isExpiredOrRolledBack(active)) {
         active.consumed = true
-        return { ok: false, reason: '审阅确认凭据已超过有效期（60 秒），请重新审阅确认。' }
+        return { ok: false, reason: '审阅确认凭据已超过有效期（60 秒）或时钟异常，请重新审阅确认。' }
       }
       if (
         active.scopeKey !== live.scopeKey ||
@@ -125,6 +147,9 @@ export function createReleaseReviewAuthority(options?: {
         return { ok: false, reason: '图谱、目录、规则或策略基线已变更，请重新审阅。' }
       }
       if (
+        active.releaseId !== live.releaseId ||
+        active.expectedRevision !== live.expectedRevision ||
+        active.parentCandidateVersion !== live.parentCandidateVersion ||
         active.evidenceHandleId !== live.evidenceHandleId ||
         active.evidenceDigest !== live.evidenceDigest ||
         active.operationId !== live.operationId ||
@@ -132,7 +157,7 @@ export function createReleaseReviewAuthority(options?: {
         active.nonce !== live.nonce
       ) {
         active.consumed = true
-        return { ok: false, reason: '试运行证据或操作意图不一致，已拒绝提交。' }
+        return { ok: false, reason: '目标候选、修订号、试运行证据或操作意图不一致，已拒绝提交。' }
       }
       // Synchronous atomic consume before returning
       active.consumed = true
@@ -144,7 +169,7 @@ export function createReleaseReviewAuthority(options?: {
       active = null
     },
     getActiveTicketId() {
-      if (!active || active.consumed || now() > active.expiresAtMs) return ''
+      if (!active || active.consumed || isExpiredOrRolledBack(active)) return ''
       return active.ticketId
     },
   }

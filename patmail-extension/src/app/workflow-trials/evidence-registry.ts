@@ -1,18 +1,36 @@
-// In-memory unforgeable trial evidence registry for Phase 14.9.
-// Uses a private Symbol brand + module-private Map so UI JSON payloads can NEVER forge trial evidence.
-// Strictly ZERO persistence: cleared immediately on close, cancel, revoke, scope/epoch/gate/route change.
+// In-memory unforgeable trial evidence registry for Phase 14.9-R (R06).
+// Uses private Symbol brands + module-private WeakMaps for EXACT reference identity
+// (copied/spread objects & Vue Proxies are rejected), strict owner binding, deep-frozen
+// internal snapshots returning mutable defensive deep clones, bounded registries, and cleanup.
 
 import {
   RELEASE_MATRIX_VERSION,
+  isValidAuthoritativeGraphContentId,
   type ReleaseStepCapabilityEvidence,
 } from '../../workflow/releases/contracts'
 import type { VerifiedTrialEvidenceSnapshot } from '../../workflow/releases/evidence'
-import type { TrustedDesignScope } from '../../workflow/designs/scope'
+import { isValidDesignScopeKey, type TrustedDesignScope } from '../../workflow/designs/scope'
 
 const RUNNER_TOKEN_BRAND = Symbol('patmail.trialRunnerEvidenceToken')
 const HOST_HANDLE_BRAND = Symbol('patmail.hostTrialEvidenceHandle')
+const MAX_ACTIVE_RUNNER_TOKENS = 64
+const MAX_ACTIVE_HOST_HANDLES = 64
+
+export interface RunnerTrialEvidenceOwner {
+  readonly scopeKey: string
+  readonly connectionVersion: number
+  readonly accountEpoch: number
+  readonly authEpoch: number
+  readonly telemetryScopeEpoch: string
+  readonly sessionEpoch: number
+  readonly trialPlanDigest?: string
+  readonly runNonce?: string
+  readonly routeGeneration?: number
+  readonly gateGeneration?: number
+}
 
 export interface RunnerTrialEvidenceMintInput {
+  readonly owner: RunnerTrialEvidenceOwner
   readonly runId: string
   readonly completedAt: string
   readonly trialPolicyVersion: string
@@ -21,6 +39,7 @@ export interface RunnerTrialEvidenceMintInput {
   readonly designVersion: number
   readonly designRevision: number
   readonly designContentDigest: string
+  readonly trialPlanDigest?: string
   readonly graphContentId: string
   readonly catalogSignature: string
   readonly rulesVersion: string
@@ -45,6 +64,7 @@ export interface TrustedTrialEvidenceHandle {
 }
 
 interface StoredRunnerRecord {
+  readonly owner: RunnerTrialEvidenceOwner
   readonly input: RunnerTrialEvidenceMintInput
   consumed: boolean
 }
@@ -60,8 +80,10 @@ interface StoredHostRecord {
   revoked: boolean
 }
 
-const runnerTokens = new Map<string, StoredRunnerRecord>()
-const hostHandles = new Map<string, StoredHostRecord>()
+const runnerTokenMap = new WeakMap<object, StoredRunnerRecord>()
+const hostHandleMap = new WeakMap<object, StoredHostRecord>()
+const activeRunnerTokenOrder: RunnerTrialEvidenceToken[] = []
+const activeHostHandleOrder: TrustedTrialEvidenceHandle[] = []
 let seq = 0
 
 function nextId(prefix: string): string {
@@ -70,21 +92,115 @@ function nextId(prefix: string): string {
   return `${prefix}-${seq}-${rand}`
 }
 
-/** Called strictly by trial runner finalize('succeeded') after final sync auth & deadline checks. */
+function deepFreeze<T>(value: T): T {
+  if (!value || typeof value !== 'object') return value
+  Object.freeze(value)
+  for (const key of Object.keys(value)) {
+    const child = (value as Record<string, unknown>)[key]
+    if (child && typeof child === 'object' && !Object.isFrozen(child)) {
+      deepFreeze(child)
+    }
+  }
+  return value
+}
+
+function removeFromOrder<T extends object>(list: T[], item: T): void {
+  const idx = list.indexOf(item)
+  if (idx >= 0) list.splice(idx, 1)
+}
+
+function isValidOwner(owner: unknown): owner is RunnerTrialEvidenceOwner {
+  if (!owner || typeof owner !== 'object') return false
+  const o = owner as Partial<RunnerTrialEvidenceOwner>
+  if (!isValidDesignScopeKey(o.scopeKey)) return false
+  if (!Number.isSafeInteger(o.connectionVersion) || (o.connectionVersion as number) < 0) return false
+  if (!Number.isSafeInteger(o.accountEpoch) || (o.accountEpoch as number) < 0) return false
+  if (!Number.isSafeInteger(o.authEpoch) || (o.authEpoch as number) < 0) return false
+  if (!Number.isSafeInteger(o.sessionEpoch) || (o.sessionEpoch as number) < 0) return false
+  if (typeof o.telemetryScopeEpoch !== 'string' || !o.telemetryScopeEpoch.trim()) return false
+  return true
+}
+
+function cloneSnapshot(src: VerifiedTrialEvidenceSnapshot): VerifiedTrialEvidenceSnapshot {
+  return {
+    scopeKey: src.scopeKey,
+    runId: src.runId,
+    completedAt: src.completedAt,
+    trialPolicyVersion: src.trialPolicyVersion,
+    fixtureVersion: src.fixtureVersion,
+    matrixVersion: src.matrixVersion,
+    designId: src.designId,
+    designVersion: src.designVersion,
+    designRevision: src.designRevision,
+    designContentDigest: src.designContentDigest,
+    planDigest: src.planDigest,
+    ...(src.trialPlanDigest ? { trialPlanDigest: src.trialPlanDigest } : {}),
+    graphContentId: src.graphContentId,
+    catalogSignature: src.catalogSignature,
+    rulesVersion: src.rulesVersion,
+    terminalStatus: 'succeeded',
+    manualConfirmedStepIds: [...src.manualConfirmedStepIds],
+    stepCapabilities: src.stepCapabilities.map(s => ({
+      stepId: s.stepId,
+      capabilityId: s.capabilityId,
+      capabilityVersion: s.capabilityVersion,
+      mode: s.mode,
+      status: s.status,
+    })),
+  }
+}
+
+export function getTrialEvidenceRegistryCounters(): {
+  readonly activeRunnerTokens: number
+  readonly activeHostHandles: number
+} {
+  return {
+    activeRunnerTokens: activeRunnerTokenOrder.length,
+    activeHostHandles: activeHostHandleOrder.length,
+  }
+}
+
+/** Called strictly by trial runner finalize('succeeded') with authoritative runner owner. */
 export function mintRunnerTrialEvidence(
   input: RunnerTrialEvidenceMintInput,
 ): RunnerTrialEvidenceToken | null {
+  if (!isValidOwner(input?.owner)) return null
   if (input.terminalStatus !== 'succeeded') return null
-  if (!input.stepCapabilities.length || input.stepCapabilities.some(s => s.status !== 'succeeded')) {
+  if (!isValidAuthoritativeGraphContentId(input.graphContentId)) return null
+  if (
+    !Array.isArray(input.stepCapabilities) ||
+    !input.stepCapabilities.length ||
+    input.stepCapabilities.some(s => s.status !== 'succeeded' || s.mode === 'disabled')
+  ) {
     return null
   }
+
+  // Enforce bounded runner token registry (evict oldest unconsumed token).
+  while (activeRunnerTokenOrder.length >= MAX_ACTIVE_RUNNER_TOKENS) {
+    const oldest = activeRunnerTokenOrder.shift()
+    if (oldest) {
+      const oldRec = runnerTokenMap.get(oldest)
+      if (oldRec) oldRec.consumed = true
+      runnerTokenMap.delete(oldest)
+    }
+  }
+
   const tokenId = nextId('kt-rtok')
-  runnerTokens.set(tokenId, { input: { ...input, stepCapabilities: input.stepCapabilities.map(s => ({ ...s })), manualConfirmedStepIds: [...input.manualConfirmedStepIds] }, consumed: false })
-  return Object.freeze({
+  const frozenOwner = deepFreeze({ ...input.owner })
+  const frozenInput = deepFreeze({
+    ...input,
+    owner: frozenOwner,
+    manualConfirmedStepIds: [...input.manualConfirmedStepIds],
+    stepCapabilities: input.stepCapabilities.map(s => ({ ...s })),
+  })
+  const token: RunnerTrialEvidenceToken = Object.freeze({
     [RUNNER_TOKEN_BRAND]: true as const,
     tokenId,
     runId: input.runId,
   })
+  runnerTokenMap.set(token, { owner: frozenOwner, input: frozenInput, consumed: false })
+  activeRunnerTokenOrder.push(token)
+  return token
 }
 
 /** Bind a genuine runner token into a session-scoped host handle usable for Release Review. */
@@ -94,18 +210,56 @@ export function bindHostTrialEvidenceHandle(
     readonly scope: TrustedDesignScope
     readonly sessionEpoch: number
     readonly planDigest: string
+    readonly trialPlanDigest?: string
+    readonly runNonce?: string
+    readonly routeGeneration?: number
+    readonly gateGeneration?: number
   },
 ): TrustedTrialEvidenceHandle | null {
   if (!token || typeof token !== 'object') return null
-  const candidate = token as Partial<RunnerTrialEvidenceToken>
-  if (candidate[RUNNER_TOKEN_BRAND] !== true || typeof candidate.tokenId !== 'string') return null
-  const stored = runnerTokens.get(candidate.tokenId)
+  const stored = runnerTokenMap.get(token)
   if (!stored || stored.consumed) return null
+  // Consume & remove atomically on first bind attempt (even if owner mismatches).
   stored.consumed = true
-  runnerTokens.delete(candidate.tokenId)
+  runnerTokenMap.delete(token)
+  removeFromOrder(activeRunnerTokenOrder, token as RunnerTrialEvidenceToken)
+
+  const o = stored.owner
+  if (
+    o.scopeKey !== ctx.scope.scopeKey ||
+    o.connectionVersion !== ctx.scope.connectionVersion ||
+    o.accountEpoch !== ctx.scope.accountEpoch ||
+    o.authEpoch !== ctx.scope.authEpoch ||
+    o.telemetryScopeEpoch !== ctx.scope.telemetryScopeEpoch ||
+    o.sessionEpoch !== ctx.sessionEpoch
+  ) {
+    return null
+  }
+  if (o.trialPlanDigest !== undefined && ctx.trialPlanDigest !== o.trialPlanDigest) {
+    return null
+  }
+  if (o.runNonce !== undefined && ctx.runNonce !== o.runNonce) {
+    return null
+  }
+  if (o.routeGeneration !== undefined && ctx.routeGeneration !== o.routeGeneration) {
+    return null
+  }
+  if (o.gateGeneration !== undefined && ctx.gateGeneration !== o.gateGeneration) {
+    return null
+  }
+
+  // Enforce bounded host handle registry (evict oldest handle).
+  while (activeHostHandleOrder.length >= MAX_ACTIVE_HOST_HANDLES) {
+    const oldest = activeHostHandleOrder.shift()
+    if (oldest) {
+      const oldRec = hostHandleMap.get(oldest)
+      if (oldRec) oldRec.revoked = true
+      hostHandleMap.delete(oldest)
+    }
+  }
 
   const handleId = nextId('kt-ev')
-  const snapshot: VerifiedTrialEvidenceSnapshot = {
+  const frozenSnapshot: VerifiedTrialEvidenceSnapshot = deepFreeze({
     scopeKey: ctx.scope.scopeKey,
     runId: stored.input.runId,
     completedAt: stored.input.completedAt,
@@ -117,24 +271,15 @@ export function bindHostTrialEvidenceHandle(
     designRevision: stored.input.designRevision,
     designContentDigest: stored.input.designContentDigest,
     planDigest: ctx.planDigest,
+    ...(stored.input.trialPlanDigest ? { trialPlanDigest: stored.input.trialPlanDigest } : {}),
     graphContentId: stored.input.graphContentId,
     catalogSignature: stored.input.catalogSignature,
     rulesVersion: stored.input.rulesVersion,
-    terminalStatus: 'succeeded',
+    terminalStatus: 'succeeded' as const,
     manualConfirmedStepIds: [...stored.input.manualConfirmedStepIds],
     stepCapabilities: stored.input.stepCapabilities.map(s => ({ ...s })),
-  }
-  hostHandles.set(handleId, {
-    scopeKey: ctx.scope.scopeKey,
-    connectionVersion: ctx.scope.connectionVersion,
-    accountEpoch: ctx.scope.accountEpoch,
-    authEpoch: ctx.scope.authEpoch,
-    telemetryScopeEpoch: ctx.scope.telemetryScopeEpoch,
-    sessionEpoch: ctx.sessionEpoch,
-    snapshot,
-    revoked: false,
   })
-  return Object.freeze({
+  const handle: TrustedTrialEvidenceHandle = Object.freeze({
     [HOST_HANDLE_BRAND]: true as const,
     handleId,
     runId: stored.input.runId,
@@ -142,17 +287,30 @@ export function bindHostTrialEvidenceHandle(
     designVersion: stored.input.designVersion,
     designRevision: stored.input.designRevision,
   })
+  hostHandleMap.set(handle, {
+    scopeKey: ctx.scope.scopeKey,
+    connectionVersion: ctx.scope.connectionVersion,
+    accountEpoch: ctx.scope.accountEpoch,
+    authEpoch: ctx.scope.authEpoch,
+    telemetryScopeEpoch: ctx.scope.telemetryScopeEpoch,
+    sessionEpoch: ctx.sessionEpoch,
+    snapshot: frozenSnapshot,
+    revoked: false,
+  })
+  activeHostHandleOrder.push(handle)
+  return handle
 }
 
-/** Verify a host evidence handle against live scope & epochs. Returns null for forged/revoked/mismatched handles. */
+/**
+ * Verify a host evidence handle against live scope & epochs.
+ * Returns a fresh defensive deep clone of the deep-frozen internal snapshot.
+ */
 export function resolveTrustedTrialEvidenceHandle(
   handle: unknown,
   live: { readonly scope: TrustedDesignScope; readonly sessionEpoch: number },
 ): VerifiedTrialEvidenceSnapshot | null {
   if (!handle || typeof handle !== 'object') return null
-  const candidate = handle as Partial<TrustedTrialEvidenceHandle>
-  if (candidate[HOST_HANDLE_BRAND] !== true || typeof candidate.handleId !== 'string') return null
-  const rec = hostHandles.get(candidate.handleId)
+  const rec = hostHandleMap.get(handle)
   if (!rec || rec.revoked) return null
   if (
     rec.scopeKey !== live.scope.scopeKey ||
@@ -164,30 +322,59 @@ export function resolveTrustedTrialEvidenceHandle(
   ) {
     return null
   }
-  return rec.snapshot
+  return cloneSnapshot(rec.snapshot)
+}
+
+export function revokeRunnerTrialEvidenceToken(token: unknown): void {
+  if (!token || typeof token !== 'object') return
+  const rec = runnerTokenMap.get(token)
+  if (rec) {
+    rec.consumed = true
+    runnerTokenMap.delete(token)
+    removeFromOrder(activeRunnerTokenOrder, token as RunnerTrialEvidenceToken)
+  }
 }
 
 export function revokeTrialEvidenceHandle(handle: unknown): void {
   if (!handle || typeof handle !== 'object') return
-  const candidate = handle as Partial<TrustedTrialEvidenceHandle>
-  if (candidate[HOST_HANDLE_BRAND] !== true || typeof candidate.handleId !== 'string') return
-  const rec = hostHandles.get(candidate.handleId)
+  const rec = hostHandleMap.get(handle)
   if (rec) {
     rec.revoked = true
-    hostHandles.delete(candidate.handleId)
+    hostHandleMap.delete(handle)
+    removeFromOrder(activeHostHandleOrder, handle as TrustedTrialEvidenceHandle)
   }
 }
 
 export function revokeAllTrialEvidenceForScope(scopeKey?: string): void {
   if (!scopeKey) {
-    runnerTokens.clear()
-    hostHandles.clear()
+    for (const tok of activeRunnerTokenOrder.splice(0)) {
+      const rec = runnerTokenMap.get(tok)
+      if (rec) rec.consumed = true
+      runnerTokenMap.delete(tok)
+    }
+    for (const h of activeHostHandleOrder.splice(0)) {
+      const rec = hostHandleMap.get(h)
+      if (rec) rec.revoked = true
+      hostHandleMap.delete(h)
+    }
     return
   }
-  for (const [id, rec] of hostHandles.entries()) {
-    if (rec.scopeKey === scopeKey) {
+  for (let i = activeRunnerTokenOrder.length - 1; i >= 0; i -= 1) {
+    const tok = activeRunnerTokenOrder[i]
+    const rec = runnerTokenMap.get(tok)
+    if (rec && rec.owner.scopeKey === scopeKey) {
+      rec.consumed = true
+      runnerTokenMap.delete(tok)
+      activeRunnerTokenOrder.splice(i, 1)
+    }
+  }
+  for (let i = activeHostHandleOrder.length - 1; i >= 0; i -= 1) {
+    const h = activeHostHandleOrder[i]
+    const rec = hostHandleMap.get(h)
+    if (rec && rec.scopeKey === scopeKey) {
       rec.revoked = true
-      hostHandles.delete(id)
+      hostHandleMap.delete(h)
+      activeHostHandleOrder.splice(i, 1)
     }
   }
 }

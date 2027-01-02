@@ -17,6 +17,17 @@ import {
   isKnowledgeOceanHandoffEnabled,
   subscribeKnowledgeOceanGateChange,
 } from '../../knowledge-ocean/explorer-gate'
+import { createAuthoritativeGraphPointerProvider } from '../../knowledge-ocean/ocean-graph-pointer-provider'
+import { getTrialEvidenceRegistryCounters } from '../workflow-trials/evidence-registry'
+import { createIndexedDbReleaseRepository } from '../../workflow/releases/indexed-db'
+import { buildQualificationPlan } from '../../workflow/releases/candidate-plan'
+import { assessReleaseEligibility } from '../../workflow/releases/eligibility'
+import { buildPersistedTrialEvidenceSummary } from '../../workflow/releases/evidence'
+import { computeReleaseRequestDigest } from '../../workflow/releases/codec'
+import { issueTrustedReleaseCommitPermit } from '../../workflow/releases/commit-permit'
+import { computeDesignContentDigest } from '../../workflow/designs/codec'
+import { TRIAL_FIXTURE_VERSION, TRIAL_POLICY_VERSION } from '../../workflow/trials/contracts'
+import { RELEASE_MATRIX_VERSION } from '../../workflow/releases/contracts'
 import { usePersonalDesigns } from '../composables/usePersonalDesigns'
 import { useDesignTrials } from '../composables/useDesignTrials'
 import { useDesignReleases } from '../composables/useDesignReleases'
@@ -684,6 +695,11 @@ const workspace = useWorkspace()
 const workspaceCustomers = computed(() => workspace.customers?.value ?? [])
 const workspaceOperatorId = computed(() => workspace.connection.value.operatorId ?? '')
 const workspaceReady = computed(() => workspace.connection.value.sessionStatus === 'authenticated')
+const graphPointer = createAuthoritativeGraphPointerProvider({
+  allowE2eOverride: RELEASE_E2E_HOOKS_ENABLED,
+})
+void graphPointer.refresh()
+
 const personalDesigns = usePersonalDesigns({
   connection: workspace.connection,
   accountEpoch: workspace.accountEpoch,
@@ -695,6 +711,8 @@ const designTrials = useDesignTrials({
   telemetryEpoch: personalDesigns.telemetryEpoch,
   activeRoute,
   repo: personalDesigns.repository,
+  currentGraphContentId: graphPointer.graphContentId,
+  refreshLiveGraphContentId: graphPointer.refresh,
 })
 let e2ePolicyVersionOverride: string | null = null
 const designReleases = useDesignReleases({
@@ -703,6 +721,8 @@ const designReleases = useDesignReleases({
   telemetryEpoch: personalDesigns.telemetryEpoch,
   activeRoute,
   designRepo: personalDesigns.repository,
+  currentGraphContentId: graphPointer.graphContentId,
+  refreshLiveGraphContentId: graphPointer.refresh,
   getPolicy: () =>
     e2ePolicyVersionOverride
       ? getReleaseEligibilityPolicy({ policyVersion: e2ePolicyVersionOverride })
@@ -715,75 +735,313 @@ if (RELEASE_E2E_HOOKS_ENABLED && typeof window !== 'undefined') {
       const ids = personalDesigns.listItems.value.map(i => i.designId)
       if (ids.length > 0) void designReleases.refreshSummaries(ids)
     },
+    setGraphContentIdOverride(contentId: string | null) {
+      graphPointer.setOverrideForE2e?.(contentId)
+    },
+    getEvidenceRegistryCounters() {
+      return getTrialEvidenceRegistryCounters()
+    },
+    async runBrowser500HeadBench() {
+      const scope = personalDesigns.trustedScope.value
+      if (!scope) throw new Error('trustedScope missing for 500-head benchmark')
+      const tempDbName = `patmail-ocean-releases-e2e-bench-${Date.now()}`
+      const repo = createIndexedDbReleaseRepository({
+        dbName: tempDbName,
+        limits: { maxCandidatesPerScope: 500, maxVersionsPerCandidate: 200 },
+      })
+      try {
+        const cat = getAuthoritativeDesignCatalog()
+        const policy = getReleaseEligibilityPolicy()
+        const graphId = graphPointer.graphContentId.value || 'ko-graph-bench-v1'
+        const content = {
+          title: 'Chromium 500 基准',
+          inputs: [{ inputId: 'inp_csv', name: 'csv', label: 'CSV', type: 'string' as const, required: true }],
+          steps: [
+            {
+              stepId: 's1',
+              title: '解析',
+              capabilityId: 'file.parse-table',
+              capabilityVersion: 1,
+              bindings: { rawText: { source: 'input' as const, inputId: 'inp_csv', name: 'csv' } },
+            },
+          ],
+        }
+        const digest = computeDesignContentDigest(content)
+        const planRes = buildQualificationPlan({
+          content,
+          catalogSignature: cat.registrySignature,
+          rulesVersion: cat.rulesVersion,
+          graphContentId: graphId,
+          policy,
+        })
+        if (!planRes.ok || !planRes.plan) throw new Error('bench plan build failed')
+        const designId = 'kd_e2e_bench_01'
+        const designHead = {
+          schemaVersion: 1 as const,
+          kind: 'ocean-design' as const,
+          scopeKey: scope.scopeKey,
+          designId,
+          title: content.title,
+          description: '',
+          lifecycle: 'active' as const,
+          headVersion: 1,
+          revision: 1,
+          contentDigest: digest,
+          stepCount: 1,
+          inputCount: 1,
+          capabilityIds: ['file.parse-table'],
+          compatibilityStatus: 'compatible' as const,
+          createdAt: '2027-01-02T12:00:00.000Z',
+          updatedAt: '2027-01-02T12:00:00.000Z',
+        }
+        const designVersion = {
+          schemaVersion: 1 as const,
+          scopeKey: scope.scopeKey,
+          designId,
+          version: 1,
+          parentVersion: null,
+          intent: 'create' as const,
+          createdAt: designHead.createdAt,
+          contentDigest: digest,
+          content,
+          source: { graphContentId: graphId, catalogSignature: cat.registrySignature, rulesVersion: cat.rulesVersion },
+        }
+        const ev = {
+          scopeKey: scope.scopeKey,
+          runId: 'kt_e2e_bench',
+          completedAt: '2027-01-02T12:01:00.000Z',
+          trialPolicyVersion: TRIAL_POLICY_VERSION,
+          fixtureVersion: TRIAL_FIXTURE_VERSION,
+          matrixVersion: RELEASE_MATRIX_VERSION,
+          designId,
+          designVersion: 1,
+          designRevision: 1,
+          designContentDigest: digest,
+          planDigest: planRes.plan.planDigest,
+          graphContentId: graphId,
+          catalogSignature: cat.registrySignature,
+          rulesVersion: cat.rulesVersion,
+          terminalStatus: 'succeeded' as const,
+          manualConfirmedStepIds: [] as string[],
+          stepCapabilities: [
+            { stepId: 's1', capabilityId: 'file.parse-table', capabilityVersion: 1, mode: 'pure-local' as const, status: 'succeeded' as const },
+          ],
+        }
+        const evSummary = buildPersistedTrialEvidenceSummary(ev)
+        const assessment = assessReleaseEligibility({
+          head: designHead,
+          version: designVersion,
+          catalogSignature: cat.registrySignature,
+          rulesVersion: cat.rulesVersion,
+          graphContentId: graphId,
+          policy,
+          verifiedEvidence: ev,
+        })
+        for (let i = 1; i <= 500; i += 1) {
+          const id = String(i).padStart(3, '0')
+          const releaseId = `kr_cb_${id}`
+          const operationId = `krop_cb_${id}`
+          const title = `浏览器基准 ${id}`
+          const targetDid = `kd_cb_${String((i % 20) + 1).padStart(2, '0')}`
+          const dHead = { ...designHead, designId: targetDid, title }
+          const dVer = { ...designVersion, designId: targetDid }
+          const dEv = { ...ev, designId: targetDid }
+          const dEvSummary = buildPersistedTrialEvidenceSummary(dEv)
+          const dAssess = assessReleaseEligibility({
+            head: dHead,
+            version: dVer,
+            catalogSignature: cat.registrySignature,
+            rulesVersion: cat.rulesVersion,
+            graphContentId: graphId,
+            policy,
+            verifiedEvidence: dEv,
+          })
+          const requestDigest = computeReleaseRequestDigest({
+            intent: 'create_rc',
+            expectedRevision: 0,
+            releaseId,
+            title,
+            designId: targetDid,
+            designVersion: 1,
+            designRevision: 1,
+            designContentDigest: digest,
+            frozenPlanDigest: planRes.plan.planDigest,
+            policyVersion: policy.policyVersion,
+            policyDigest: policy.policyDigest,
+            catalogSignature: cat.registrySignature,
+            rulesVersion: cat.rulesVersion,
+            graphContentId: graphId,
+            evidenceDigest: dEvSummary.evidenceDigest,
+          })
+          const commitPermit = issueTrustedReleaseCommitPermit({
+            scopeKey: scope.scopeKey,
+            releaseId,
+            operationId,
+            intent: 'create_rc',
+            expectedRevision: 0,
+            requestDigest,
+          })
+          const r = await repo.create({
+            scope,
+            releaseId,
+            operationId,
+            intent: 'create_rc',
+            expectedRevision: 0,
+            commitPermit,
+            title,
+            designId: targetDid,
+            designVersion: 1,
+            designRevision: 1,
+            designContentDigest: digest,
+            frozenPlanDigest: planRes.plan.planDigest,
+            policyVersion: policy.policyVersion,
+            policyDigest: policy.policyDigest,
+            catalogSignature: cat.registrySignature,
+            rulesVersion: cat.rulesVersion,
+            graphContentId: graphId,
+            evidenceSummary: dEvSummary,
+            assessment: dAssess,
+          })
+          if (!r.ok) throw new Error(`bench create ${i} failed: ${r.code} ${r.message}`)
+          void evSummary
+          void assessment
+        }
+
+        const pageSamples: number[] = []
+        for (let i = 0; i < 20; i += 1) {
+          const t0 = performance.now()
+          const page = await repo.list(scope, { page: 1, pageSize: 20 })
+          pageSamples.push(performance.now() - t0)
+          if (!page.ok || page.data.total !== 500 || page.data.items.length !== 20) {
+            throw new Error('bench pagination assertion failed')
+          }
+        }
+        const summaryIds = Array.from({ length: 20 }, (_, i) => `kd_cb_${String(i + 1).padStart(2, '0')}`)
+        const summarySamples: number[] = []
+        for (let i = 0; i < 20; i += 1) {
+          const t0 = performance.now()
+          const res = await repo.listLatestByDesignIds?.(scope, summaryIds)
+          summarySamples.push(performance.now() - t0)
+          if (!res || !res.ok || !res.data['kd_cb_01']?.head) {
+            throw new Error('bench listLatestByDesignIds assertion failed')
+          }
+        }
+        return {
+          totalHeads: 500,
+          pageSamplesMs: pageSamples.map(n => Number(n.toFixed(3))),
+          summarySamplesMs: summarySamples.map(n => Number(n.toFixed(3))),
+        }
+      } finally {
+        repo.close()
+        await new Promise<void>(resolve => {
+          const del = indexedDB.deleteDatabase(tempDbName)
+          del.onsuccess = () => resolve()
+          del.onerror = () => resolve()
+          del.onblocked = () => resolve()
+        })
+      }
+    },
     async testBoundaryDefenses() {
+      const nonEmptySteps = [
+        {
+          id: 'extra-step-1',
+          title: '解析',
+          detail: '解析',
+          capabilityId: 'file.parse-table',
+          capabilityVersion: 1,
+          bindings: { rawText: { source: 'input', name: 'csv' } },
+          params: [],
+        },
+      ]
       const rcLike = {
         id: 'kr_e2e_attack_01',
         releaseId: 'kr_e2e_attack_01',
         kind: 'ocean-release-candidate',
         label: '伪装候选',
         executionAllowed: false,
-        steps: [],
+        inputs: [{ name: 'csv', label: 'CSV', type: 'string', required: true }],
+        steps: nonEmptySteps,
       }
       const planLike = {
         id: 'kr_e2e_plan_01',
         kind: 'ocean-release-qualification-plan',
         executionAllowed: false,
-        steps: [],
+        inputs: [{ name: 'csv', label: 'CSV', type: 'string', required: true }],
+        steps: nonEmptySteps,
       }
       const kdLike = {
         id: 'kd_e2e_attack_01',
         kind: 'ocean-design',
         label: '伪装设计',
-        steps: [],
+        inputs: [{ name: 'csv', label: 'CSV', type: 'string', required: true }],
+        steps: nonEmptySteps,
       }
       const tempLike = {
         id: 'ko-temp-e2e-01',
         label: '临时交接',
-        steps: [],
+        inputs: [{ name: 'csv', label: 'CSV', type: 'string', required: true }],
+        steps: nonEmptySteps,
       }
       const trialLike = {
         id: 'kt_e2e_01',
         kind: 'ocean-trial-plan',
         trialOnly: true,
         executionAllowed: false,
-        steps: [],
+        inputs: [{ name: 'csv', label: 'CSV', type: 'string', required: true }],
+        steps: nonEmptySteps,
       }
-      let executorCalls = 0
+      let blockedExecutorCalls = 0
+      let positiveExecutorCalls = 0
+      let inPositive = false
+      const spy = () => {
+        if (inPositive) positiveExecutorCalls += 1
+        else blockedExecutorCalls += 1
+        return { records: [{ a: '1' }], rowCount: 1, columns: ['a'] }
+      }
       const fakeExecutors = {
-        'file.parse-table': () => {
-          executorCalls += 1
-          return { records: [] }
-        },
+        'exec.file-parse-table': spy,
+        'exec.easy-query': spy,
+        'exec.excel-export': spy,
+        'exec.data-filter': spy,
+        'exec.data-dedupe': spy,
+        'exec.manual-confirm': spy,
       }
       const compiledRc = compileWorkflowDefinition(rcLike as never)
       const compiledPlan = compileWorkflowDefinition(planLike as never)
-      const runRc = await runCompiledWorkflowPlan(planLike as never, { executors: fakeExecutors as never })
-      const runTrial = await runCompiledWorkflowPlan(trialLike as never, { executors: fakeExecutors as never })
-      const norm = normalizeWorkflowCatalog({ workflows: [rcLike, planLike, kdLike, tempLike, trialLike] })
-      const tpl = parseTemplateImportJson(JSON.stringify(rcLike), registry.value)
-      const adapter = createDenyingProductionExecutionAdapter()
-      const adapterRes = await adapter.execute(rcLike)
       const positiveCompiled = compileWorkflowDefinition({
         id: 'flow-e2e-positive-control',
         label: 'E2E正对照工作流',
         summary: '纯本地正对照',
         system: false,
         inputs: [{ name: 'csv', label: 'CSV', type: 'string', required: true }],
-        steps: [
-          {
-            id: 'extra-step-1',
-            title: '解析',
-            detail: '解析',
-            capabilityId: 'file.parse-table',
-            capabilityVersion: 1,
-            bindings: { rawText: { source: 'input', name: 'csv' } },
-            params: [],
-          },
-        ],
+        steps: nonEmptySteps,
       } as never)
+      const forgedCompiledRc = positiveCompiled.runnable
+        ? { ...positiveCompiled, workflowId: 'kr_forged_compiled', kind: 'ocean-release-qualification-plan', executionAllowed: false }
+        : planLike
+      const forgedCompiledTrial = positiveCompiled.runnable
+        ? { ...positiveCompiled, workflowId: 'kt_forged_compiled', kind: 'ocean-trial-plan', trialOnly: true }
+        : trialLike
+      const runRc = await runCompiledWorkflowPlan(forgedCompiledRc as never, {
+        runtimeInputs: { csv: 'a\n1' },
+        executors: fakeExecutors as never,
+      })
+      const runTrial = await runCompiledWorkflowPlan(forgedCompiledTrial as never, {
+        runtimeInputs: { csv: 'a\n1' },
+        executors: fakeExecutors as never,
+      })
+      const norm = normalizeWorkflowCatalog({ workflows: [rcLike, planLike, kdLike, tempLike, trialLike] })
+      const tpl = parseTemplateImportJson(JSON.stringify(rcLike), registry.value)
+      const adapter = createDenyingProductionExecutionAdapter()
+      const adapterRes = await adapter.execute(rcLike)
+      inPositive = true
       const positiveRun = positiveCompiled.runnable
-        ? await runCompiledWorkflowPlan(positiveCompiled, { runtimeInputs: { csv: 'a,b\n1,2' } })
+        ? await runCompiledWorkflowPlan(positiveCompiled, {
+            runtimeInputs: { csv: 'a,b\n1,2' },
+            executors: fakeExecutors as never,
+          })
         : null
+      inPositive = false
       return {
         compiledRcBlocked: !compiledRc.runnable,
         compiledPlanBlocked: !compiledPlan.runnable,
@@ -792,8 +1050,10 @@ if (RELEASE_E2E_HOOKS_ENABLED && typeof window !== 'undefined') {
         catalogClean: !norm.workflows.some(w => w.id.startsWith('kr_') || w.id.startsWith('kd_') || w.id.startsWith('ko-temp-') || w.id.startsWith('migrated-')),
         templateRejected: !tpl.ok,
         adapterDenied: !adapterRes.ok && adapterRes.code === 'RELEASE_EXECUTION_NOT_AUTHORIZED' && adapterRes.executorInvocations === 0,
-        executorCalls,
-        positiveControlSucceeded: positiveRun?.ok === true,
+        blockedExecutorCalls,
+        positiveExecutorCalls,
+        executorCalls: blockedExecutorCalls,
+        positiveControlSucceeded: positiveRun?.ok === true && positiveExecutorCalls === 1,
       }
     },
   }
@@ -844,6 +1104,11 @@ function onGoTrialFromRelease(): void {
 
 const unsubscribeReleaseInvalidationForLocate = subscribeReleaseInvalidation(() => {
   clearReleaseLocateTarget()
+})
+
+watch(graphPointer.graphContentId, () => {
+  clearReleaseLocateTarget()
+  clearTrialLocateTarget()
 })
 
 watch(
@@ -1722,6 +1987,7 @@ watch(activeRoute, route => {
 onBeforeUnmount(() => {
   unsubscribeDesignInvalidationForLocate()
   unsubscribeReleaseInvalidationForLocate()
+  graphPointer.dispose()
   clearReleaseLocateTarget()
   if (RELEASE_E2E_HOOKS_ENABLED && typeof window !== 'undefined') {
     delete (window as unknown as Record<string, unknown>).__patmailReleaseBoundaryProbe

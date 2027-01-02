@@ -84,8 +84,9 @@
         "designRevision": { "type": "integer", "minimum": 1 },
         "designContentDigest": { "type": "string", "minLength": 16, "maxLength": 128 },
         "planDigest": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "trialPlanDigest": { "type": "string", "minLength": 1, "maxLength": 256 },
         "graphContentId": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "catalogSignature": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "catalogSignature": { "type": "string", "minLength": 1, "maxLength": 4096 },
         "rulesVersion": { "type": "string", "minLength": 1, "maxLength": 64 },
         "stepCount": { "type": "integer", "minimum": 1, "maximum": 32 },
         "succeededStepCount": { "type": "integer", "minimum": 1, "maximum": 32 },
@@ -106,7 +107,7 @@
               "stepId": { "type": "string", "minLength": 1, "maxLength": 80 },
               "capabilityId": { "type": "string", "minLength": 1, "maxLength": 80 },
               "capabilityVersion": { "type": "integer", "minimum": 1 },
-              "mode": { "enum": ["pure-local", "manual-pause", "fixture", "artifact-preview", "disabled"] },
+              "mode": { "enum": ["pure-local", "manual-pause", "fixture", "artifact-preview"] },
               "status": { "const": "succeeded" }
             }
           }

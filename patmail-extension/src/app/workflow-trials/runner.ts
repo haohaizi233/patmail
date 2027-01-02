@@ -34,6 +34,8 @@ import {
 } from './sandbox-host'
 import {
   mintRunnerTrialEvidence,
+  revokeRunnerTrialEvidenceToken,
+  type RunnerTrialEvidenceOwner,
   type RunnerTrialEvidenceToken,
 } from './evidence-registry'
 
@@ -97,6 +99,7 @@ export interface RunTrialOptions {
   readonly sessionTimeoutMs?: number
   readonly maxTotalRetainedBytes?: number
   readonly now?: () => number
+  readonly evidenceOwner?: RunnerTrialEvidenceOwner
 }
 
 export interface ActiveTrialHandle {
@@ -112,6 +115,7 @@ export interface ActiveTrialHandle {
     note?: string
   }) => boolean
   readonly getVerifiedEvidenceToken: () => RunnerTrialEvidenceToken | null
+  readonly disposeEvidenceToken: () => void
 }
 
 function collectDownstreamRequiredRecordFields(
@@ -361,29 +365,39 @@ export function startControlledTrial(options: RunTrialOptions): ActiveTrialHandl
       terminationReason: reason,
       peakRetainedBytes,
     })
-    if (nextStatus === 'succeeded') {
+    if (
+      nextStatus === 'succeeded' &&
+      options.evidenceOwner &&
+      traces.length === plan.steps.length &&
+      traces.every(t => t.status === 'succeeded')
+    ) {
       verifiedEvidenceToken = mintRunnerTrialEvidence({
+        owner: options.evidenceOwner,
         runId,
         completedAt: finishedAt,
         trialPolicyVersion: plan.policyVersion,
-        fixtureVersion: 'trial-fixtures-v1',
+        fixtureVersion: plan.fixtureVersion,
         designId: plan.designId,
         designVersion: plan.designVersion,
         designRevision: plan.designRevision,
         designContentDigest: plan.contentDigest,
+        trialPlanDigest: plan.planDigest,
         graphContentId: plan.source.graphContentId,
         catalogSignature: plan.source.catalogSignature,
         rulesVersion: plan.source.rulesVersion,
         terminalStatus: 'succeeded',
         manualConfirmedStepIds: [...manualConfirmedStepIds],
-        stepCapabilities: plan.steps.map((s, idx) => ({
+        stepCapabilities: plan.steps.map(s => ({
           stepId: s.stepId,
           capabilityId: s.capabilityId,
           capabilityVersion: s.capabilityVersion,
           mode: s.mode,
-          status: traces[idx]?.status === 'succeeded' ? 'succeeded' : 'succeeded',
+          status: 'succeeded' as const,
         })),
       })
+    } else if (verifiedEvidenceToken) {
+      revokeRunnerTrialEvidenceToken(verifiedEvidenceToken)
+      verifiedEvidenceToken = null
     } else {
       verifiedEvidenceToken = null
     }
@@ -965,5 +979,11 @@ export function startControlledTrial(options: RunTrialOptions): ActiveTrialHandl
     revoke,
     resolveManualConfirm,
     getVerifiedEvidenceToken: () => (status === 'succeeded' ? verifiedEvidenceToken : null),
+    disposeEvidenceToken: () => {
+      if (verifiedEvidenceToken) {
+        revokeRunnerTrialEvidenceToken(verifiedEvidenceToken)
+        verifiedEvidenceToken = null
+      }
+    },
   }
 }

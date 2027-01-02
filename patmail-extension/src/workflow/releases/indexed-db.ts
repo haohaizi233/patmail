@@ -160,13 +160,6 @@ function compareHeadsDesc(
   return b.releaseId.localeCompare(a.releaseId)
 }
 
-function idbReqToPromise<T>(req: IDBRequest<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error instanceof Error ? req.error : new Error('idb request error'))
-  })
-}
-
 export function createIndexedDbReleaseRepository(
   options: CreateIndexedDbReleaseRepositoryOptions = {},
 ): ReleaseRepository {
@@ -379,75 +372,61 @@ export function createIndexedDbReleaseRepository(
 
       try {
         const db = await getDb()
-        const tx = db.transaction([STORE_RELEASE_HEADS], 'readonly')
-        const store = tx.objectStore(STORE_RELEASE_HEADS)
-        const idxAll = store.index(INDEX_RELEASE_HEADS_BY_SCOPE_UPDATED)
-        const idxDesign = store.index(INDEX_RELEASE_HEADS_BY_SCOPE_DESIGN)
-        const scopeRange = IDBKeyRange.bound([scope.scopeKey, ''], [scope.scopeKey, '\uffff'])
-        const scopeIdxRange = IDBKeyRange.bound(
-          [scope.scopeKey, '', ''],
-          [scope.scopeKey, '\uffff', '\uffff'],
-        )
-
-        const [storeCount, indexCount] = await Promise.all([
-          idbReqToPromise(store.count(scopeRange)),
-          idbReqToPromise(idxAll.count(scopeIdxRange)),
-        ])
-
-        if (storeCount === indexCount) {
-          await Promise.all(
-            uniqueIds.map(
-              did =>
-                new Promise<void>((resolve, reject) => {
-                  const range = IDBKeyRange.bound(
-                    [scope.scopeKey, did, '', ''],
-                    [scope.scopeKey, did, '\uffff', '\uffff'],
-                  )
-                  const req = idxDesign.openCursor(range, 'prev')
-                  req.onsuccess = () => {
-                    const cursor = req.result
-                    if (!cursor) {
-                      resolve()
-                      return
-                    }
-                    const decoded = decodeReleaseHead(cursor.value)
-                    if (decoded.ok) {
-                      result[did] = {
-                        releaseId: decoded.value.releaseId,
-                        head: decoded.value,
-                        health: decoded.health,
-                      }
-                    } else {
-                      const rawRec = cursor.value as { releaseId?: unknown }
-                      const rid = typeof rawRec?.releaseId === 'string' ? rawRec.releaseId : 'unknown'
-                      result[did] = { releaseId: rid, head: null, health: decoded.health }
-                    }
-                    resolve()
-                  }
-                  req.onerror = () => reject(req.error instanceof Error ? req.error : new Error('design cursor error'))
-                }),
-            ),
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction([STORE_RELEASE_HEADS], 'readonly')
+          const store = tx.objectStore(STORE_RELEASE_HEADS)
+          const idxAll = store.index(INDEX_RELEASE_HEADS_BY_SCOPE_UPDATED)
+          const idxDesign = store.index(INDEX_RELEASE_HEADS_BY_SCOPE_DESIGN)
+          const scopeRange = IDBKeyRange.bound([scope.scopeKey, ''], [scope.scopeKey, '\uffff'])
+          const scopeIdxRange = IDBKeyRange.bound(
+            [scope.scopeKey, '', ''],
+            [scope.scopeKey, '\uffff', '\uffff'],
           )
-        } else {
-          // Corrupted/unindexed fallback: scan primary store for scope and preserve corrupted rows.
-          const wanted = new Set(uniqueIds)
-          await new Promise<void>((resolve, reject) => {
+
+          let storeCount = -1
+          let indexCount = -1
+          const startLookup = () => {
+            if (storeCount < 0 || indexCount < 0) return
+            if (storeCount === indexCount) {
+              for (const did of uniqueIds) {
+                const range = IDBKeyRange.bound(
+                  [scope.scopeKey, did, '', ''],
+                  [scope.scopeKey, did, '\uffff', '\uffff'],
+                )
+                const req = idxDesign.openCursor(range, 'prev')
+                req.onsuccess = () => {
+                  const cursor = req.result
+                  if (!cursor) return
+                  const decoded = decodeReleaseHead(cursor.value)
+                  if (decoded.ok) {
+                    result[did] = {
+                      releaseId: decoded.value.releaseId,
+                      head: decoded.value,
+                      health: decoded.health,
+                    }
+                  } else {
+                    const rawRec = cursor.value as { releaseId?: unknown }
+                    const rid = typeof rawRec?.releaseId === 'string' ? rawRec.releaseId : 'unknown'
+                    result[did] = { releaseId: rid, head: null, health: decoded.health }
+                  }
+                }
+                req.onerror = () => reject(req.error instanceof Error ? req.error : new Error('design cursor error'))
+              }
+              return
+            }
+
+            // Corrupted/unindexed fallback: scan primary store and never overwrite a corrupted row.
+            const wanted = new Set(uniqueIds)
             const req = store.openCursor(scopeRange)
             req.onsuccess = () => {
               const cursor = req.result
-              if (!cursor) {
-                resolve()
-                return
-              }
+              if (!cursor) return
               const decoded = decodeReleaseHead(cursor.value)
               if (decoded.ok) {
                 const h = decoded.value
                 if (wanted.has(h.designId)) {
                   const existing = result[h.designId]
-                  if (
-                    !existing ||
-                    (existing.head && compareHeadsDesc(h, existing.head) < 0)
-                  ) {
+                  if (!existing || (existing.head !== null && compareHeadsDesc(h, existing.head) < 0)) {
                     result[h.designId] = { releaseId: h.releaseId, head: h, health: decoded.health }
                   }
                 }
@@ -461,8 +440,26 @@ export function createIndexedDbReleaseRepository(
               cursor.continue()
             }
             req.onerror = () => reject(req.error instanceof Error ? req.error : new Error('fallback cursor error'))
-          })
-        }
+          }
+
+          const c1 = store.count(scopeRange)
+          c1.onsuccess = () => {
+            storeCount = c1.result
+            startLookup()
+          }
+          c1.onerror = () => reject(c1.error instanceof Error ? c1.error : new Error('store count error'))
+
+          const c2 = idxAll.count(scopeIdxRange)
+          c2.onsuccess = () => {
+            indexCount = c2.result
+            startLookup()
+          }
+          c2.onerror = () => reject(c2.error instanceof Error ? c2.error : new Error('index count error'))
+
+          tx.oncomplete = () => resolve()
+          tx.onerror = () => reject(tx.error instanceof Error ? tx.error : new Error('tx error'))
+          tx.onabort = () => reject(tx.error instanceof Error ? tx.error : new Error('AbortError'))
+        })
 
         return { ok: true, data: result }
       } catch (err) {

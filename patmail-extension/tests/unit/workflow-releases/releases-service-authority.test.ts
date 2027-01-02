@@ -106,6 +106,9 @@ describe('Phase 14.9 gate, review authority, trusted evidence & host service', (
       planDigest: 'pl1',
       evidenceHandleId: 'kt-ev-1',
       evidenceDigest: 'ev1',
+      releaseId: 'kr_01',
+      expectedRevision: 0,
+      parentCandidateVersion: null,
       operationId: 'krop_01',
       intent: 'create_rc' as const,
       nonce: 'n1',
@@ -190,10 +193,18 @@ describe('Phase 14.9 gate, review authority, trusted evidence & host service', (
     const loaded = await designRepo.load(scope, 'kd_srv_01')
     expect(loaded.ok && loaded.data.version).toBeTruthy()
     const runnerTok = mintRunnerTrialEvidence({
+      owner: {
+        scopeKey: scope.scopeKey,
+        connectionVersion: scope.connectionVersion,
+        accountEpoch: scope.accountEpoch,
+        authEpoch: scope.authEpoch,
+        telemetryScopeEpoch: scope.telemetryScopeEpoch,
+        sessionEpoch: 1,
+      },
       runId: 'kt_run_srv_01',
       completedAt: '2027-01-02T12:02:00.000Z',
-      trialPolicyVersion: 'trial-policy-v1',
-      fixtureVersion: 'trial-fixtures-v1',
+      trialPolicyVersion: '2027-01-02.v1',
+      fixtureVersion: 'synthetic.v1',
       designId: 'kd_srv_01',
       designVersion: 1,
       designRevision: 1,
@@ -323,10 +334,18 @@ describe('Phase 14.9 gate, review authority, trusted evidence & host service', (
     expect(listBefore.ok && listBefore.data.total).toBe(0)
 
     const runnerTok = mintRunnerTrialEvidence({
+      owner: {
+        scopeKey: scope.scopeKey,
+        connectionVersion: scope.connectionVersion,
+        accountEpoch: scope.accountEpoch,
+        authEpoch: scope.authEpoch,
+        telemetryScopeEpoch: scope.telemetryScopeEpoch,
+        sessionEpoch: 1,
+      },
       runId: 'kt_run_toctou_01',
       completedAt: '2027-01-02T12:02:00.000Z',
-      trialPolicyVersion: 'trial-policy-v1',
-      fixtureVersion: 'trial-fixtures-v1',
+      trialPolicyVersion: '2027-01-02.v1',
+      fixtureVersion: 'synthetic.v1',
       designId: 'kd_toctou_01',
       designVersion: 1,
       designRevision: 1,

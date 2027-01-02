@@ -97,3 +97,8 @@ revoked → 不可恢复为 qualified（重新审核仅产生新版本）
 - `parseTemplateImportJson`
 - `recovery/executions`（`mirrorLocalExecutions` / `restoreLocalExecutions`）
 - `createDenyingProductionExecutionAdapter`（测试/契约拒绝型适配器，`executorInvocations === 0`）
+
+## 8. ADR-003：应用层提交凭据边界与权威图谱指针契约（Phase 14.9-R）
+
+- **应用层 `commitPermit` 边界（R08）**：`src/workflow/releases/commit-permit.ts` 提供基于模块私有 `WeakMap` 的一次性 `ReleaseCommitPermit`，仅由 `release-service.ts` 在完成权威设计读取、资格重算与一次性审阅票据消费后签发；`createIndexedDbReleaseRepository()` 默认开启 `requireCommitPermit: true`，拒绝缺少或复用凭据的直写调用。需诚实说明：该机制是**应用层完整性边界**，防止业务代码或误用路径绕过审阅服务直写仓储，**不能替代**对拥有设备本地 JS 执行权限攻击者的防护。
+- **权威图谱指针契约（R03）**：`src/knowledge-ocean/ocean-graph-pointer-provider.ts` 为轻量只读提供者（零 Three.js、零全量图谱扫描），仅以 `cache: 'no-store'` 读取 `assets/knowledge-ocean/business/current.json` 并复用 `validateGenerationPointer` 校验。任何加载中、网络失败、字段非法或占位值（如 `'graph-current'`、`'unknown'`、`'default'`、`''`）一律 fail-closed 视为不可用（资格审核阻断 `RELEASE_GRAPH_UNAVAILABLE`；实时有效态降级为 `stale` + `graph_unavailable`，展示「当前图谱无法核验」），严禁回退至历史 `version.source.graphContentId` 或 `head.graphContentId`。
