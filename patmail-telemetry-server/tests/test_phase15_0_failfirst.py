@@ -64,7 +64,12 @@ def test_invalid_golden_vectors_rejected() -> None:
 
 def test_enterprise_rbac_namespace_isolated_and_sod_enforced() -> None:
     for role, perms in OCEAN_ROLE_PERMISSIONS.items():
-        assert all(p.startswith(("ocean_release:", "ocean_artifact:", "ocean_policy:", "ocean_authorization:", "ocean_audit:", "ocean_control:")) for p in perms), role
+        assert all(
+            p.startswith(
+                ("ocean_release:", "ocean_artifact:", "ocean_policy:", "ocean_authorization:", "ocean_audit:", "ocean_control:")
+            )
+            for p in perms
+        ), role
         assert "releases:read" not in perms
         assert "enrollment:write" not in perms
 

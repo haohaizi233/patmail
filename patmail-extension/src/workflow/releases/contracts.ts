@@ -469,6 +469,26 @@ export function canTransitionReleaseState(from: ReleaseReviewPhase, to: ReleaseR
  * Detect any Phase 14.9 Release Candidate or Qualification Plan reference
  * (plus design/trial markers) for defense-in-depth at legacy compile/run/catalog/template/recovery boundaries.
  */
+const ENTERPRISE_CONTROL_BLOCKED_PREFIXES = ['ers_', 'eap_', 'eau_', 'ear_', 'art_'] as const
+const ENTERPRISE_CONTROL_BLOCKED_KINDS: ReadonlySet<string> = new Set([
+  'ocean-approval-artifact',
+  'ocean-enterprise-submission',
+  'ocean-enterprise-approval',
+  'ocean-execution-authorization',
+  'ocean-authorization-receipt',
+])
+
+function isEnterpriseControlMarker(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  return (
+    ENTERPRISE_CONTROL_BLOCKED_PREFIXES.some(prefix => trimmed.startsWith(prefix)) ||
+    ENTERPRISE_CONTROL_BLOCKED_KINDS.has(trimmed) ||
+    trimmed === 'ocean.authorization.synthetic-redemption.v1' ||
+    trimmed === 'ocean.authorization.production-execution.v1'
+  )
+}
+
 export function isReleaseCandidateRef(candidate: unknown): boolean {
   if (typeof candidate === 'string') {
     const trimmed = candidate.trim()
@@ -476,18 +496,29 @@ export function isReleaseCandidateRef(candidate: unknown): boolean {
       trimmed.startsWith(RELEASE_ID_PREFIX) ||
       trimmed.startsWith(RELEASE_OP_ID_PREFIX) ||
       trimmed === RELEASE_KIND ||
-      trimmed === QUALIFICATION_PLAN_KIND
+      trimmed === QUALIFICATION_PLAN_KIND ||
+      isEnterpriseControlMarker(trimmed)
     )
   }
   if (!candidate || typeof candidate !== 'object') return false
   const rec = candidate as Record<string, unknown>
-  if (rec.kind === RELEASE_KIND || rec.kind === QUALIFICATION_PLAN_KIND) return true
+  if (
+    rec.kind === RELEASE_KIND ||
+    rec.kind === QUALIFICATION_PLAN_KIND ||
+    (typeof rec.kind === 'string' && ENTERPRISE_CONTROL_BLOCKED_KINDS.has(rec.kind))
+  ) {
+    return true
+  }
   if (rec.executionAllowed === false) return true
+  if (isEnterpriseControlMarker(rec.purpose)) return true
   if (typeof rec.id === 'string' && isReleaseCandidateRef(rec.id)) return true
   if (typeof rec.releaseId === 'string' && rec.releaseId.trim().length > 0) return true
   if (typeof rec.workflowId === 'string' && isReleaseCandidateRef(rec.workflowId)) return true
   if (typeof rec.operationId === 'string' && rec.operationId.startsWith(RELEASE_OP_ID_PREFIX)) return true
   if (typeof rec.frozenPlanDigest === 'string' && rec.frozenPlanDigest.length > 0) return true
   if (rec.qualificationPlan !== undefined) return true
+  for (const key of ['submissionId', 'approvalId', 'grantId', 'receiptId', 'artifactId']) {
+    if (isEnterpriseControlMarker(rec[key])) return true
+  }
   return false
 }

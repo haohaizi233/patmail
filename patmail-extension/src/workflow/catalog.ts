@@ -508,10 +508,20 @@ function isNonExecutableCatalogItem(raw: Record<string, unknown>): boolean {
     kind === 'ocean-sandbox-trial' ||
     kind === 'ocean-release-candidate' ||
     kind === 'ocean-release-qualification-plan' ||
+    kind === 'ocean-approval-artifact' ||
+    kind === 'ocean-enterprise-submission' ||
+    kind === 'ocean-enterprise-approval' ||
+    kind === 'ocean-execution-authorization' ||
+    kind === 'ocean-authorization-receipt' ||
     id.startsWith('kd_') ||
     id.startsWith('ko-temp-') ||
     id.startsWith('kr_') ||
     id.startsWith('krop_') ||
+    id.startsWith('ers_') ||
+    id.startsWith('eap_') ||
+    id.startsWith('eau_') ||
+    id.startsWith('ear_') ||
+    id.startsWith('art_') ||
     (typeof raw.releaseId === 'string' && raw.releaseId.trim().length > 0)
   )
 }

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.security.auth import ROLE_PERMISSIONS
 
 Severity = Literal["debug", "info", "warning", "error", "critical"]
 Source = Literal["extension", "background", "desktop"]
@@ -251,6 +253,14 @@ class AdminUserCreate(BaseModel):
     password: str = Field(min_length=8, max_length=128)
     departmentIds: list[str] = Field(default_factory=list)
     roles: list[str] = Field(min_length=1)
+
+    @field_validator("roles")
+    @classmethod
+    def validate_roles_allowlist(cls, value: list[str]) -> list[str]:
+        disallowed = [role for role in value if role not in ROLE_PERMISSIONS]
+        if disallowed:
+            raise ValueError(f"disallowed_role:{','.join(sorted(set(disallowed)))}")
+        return value
 
 
 class BaselineUpsert(BaseModel):

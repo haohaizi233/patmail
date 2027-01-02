@@ -152,10 +152,20 @@ export function parseTemplateImportJson(
     parsedKind === 'ocean-sandbox-trial' ||
     parsedKind === 'ocean-release-candidate' ||
     parsedKind === 'ocean-release-qualification-plan' ||
+    parsedKind === 'ocean-approval-artifact' ||
+    parsedKind === 'ocean-enterprise-submission' ||
+    parsedKind === 'ocean-enterprise-approval' ||
+    parsedKind === 'ocean-execution-authorization' ||
+    parsedKind === 'ocean-authorization-receipt' ||
     parsedId.startsWith('kd_') ||
     parsedId.startsWith('ko-temp-') ||
     parsedId.startsWith('kr_') ||
-    parsedId.startsWith('krop_')
+    parsedId.startsWith('krop_') ||
+    parsedId.startsWith('ers_') ||
+    parsedId.startsWith('eap_') ||
+    parsedId.startsWith('eau_') ||
+    parsedId.startsWith('ear_') ||
+    parsedId.startsWith('art_')
   ) {
     return {
       ok: false,

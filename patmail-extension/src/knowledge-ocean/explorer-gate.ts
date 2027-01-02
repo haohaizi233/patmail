@@ -328,3 +328,87 @@ export function setKnowledgeOceanReleasesEnabled(enabled: boolean): void {
   }
   notifyKnowledgeOceanGateChange()
 }
+
+// Phase 15.0 independent Enterprise Approval, Synthetic Authorization & Production Execution gates.
+// All strictly OFF by default; PRODUCTION_EXECUTION is hard-locked false in Phase 15.0.
+export const KNOWLEDGE_OCEAN_ENTERPRISE_APPROVAL_ENABLED = false
+export const KNOWLEDGE_OCEAN_ENTERPRISE_APPROVAL_ENABLE_STORAGE_KEY = 'patmail.knowledgeOcean.enterpriseApproval.enabled'
+export const KNOWLEDGE_OCEAN_ENTERPRISE_APPROVAL_DISABLE_STORAGE_KEY = 'patmail.knowledgeOcean.enterpriseApproval.disabled'
+
+export const KNOWLEDGE_OCEAN_SYNTHETIC_AUTH_ENABLED = false
+export const KNOWLEDGE_OCEAN_SYNTHETIC_AUTH_ENABLE_STORAGE_KEY = 'patmail.knowledgeOcean.syntheticAuth.enabled'
+export const KNOWLEDGE_OCEAN_SYNTHETIC_AUTH_DISABLE_STORAGE_KEY = 'patmail.knowledgeOcean.syntheticAuth.disabled'
+
+export const KNOWLEDGE_OCEAN_PRODUCTION_EXECUTION_ENABLED = false as const
+
+export function isKnowledgeOceanEnterpriseApprovalEnabled(): boolean {
+  if (!isKnowledgeOceanReleasesEnabled()) {
+    return false
+  }
+  try {
+    if (typeof globalThis.localStorage !== 'undefined') {
+      if (globalThis.localStorage.getItem(KNOWLEDGE_OCEAN_ENTERPRISE_APPROVAL_DISABLE_STORAGE_KEY) === '1') {
+        return false
+      }
+      if (globalThis.localStorage.getItem(KNOWLEDGE_OCEAN_ENTERPRISE_APPROVAL_ENABLE_STORAGE_KEY) === '1') {
+        return true
+      }
+    }
+  } catch {
+    return false
+  }
+  return KNOWLEDGE_OCEAN_ENTERPRISE_APPROVAL_ENABLED
+}
+
+export function setKnowledgeOceanEnterpriseApprovalEnabled(enabled: boolean): void {
+  try {
+    if (typeof globalThis.localStorage === 'undefined') return
+    if (enabled) {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_ENTERPRISE_APPROVAL_DISABLE_STORAGE_KEY)
+      globalThis.localStorage.setItem(KNOWLEDGE_OCEAN_ENTERPRISE_APPROVAL_ENABLE_STORAGE_KEY, '1')
+    } else {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_ENTERPRISE_APPROVAL_ENABLE_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+  notifyKnowledgeOceanGateChange()
+}
+
+export function isKnowledgeOceanSyntheticAuthEnabled(): boolean {
+  if (!isKnowledgeOceanEnterpriseApprovalEnabled()) {
+    return false
+  }
+  try {
+    if (typeof globalThis.localStorage !== 'undefined') {
+      if (globalThis.localStorage.getItem(KNOWLEDGE_OCEAN_SYNTHETIC_AUTH_DISABLE_STORAGE_KEY) === '1') {
+        return false
+      }
+      if (globalThis.localStorage.getItem(KNOWLEDGE_OCEAN_SYNTHETIC_AUTH_ENABLE_STORAGE_KEY) === '1') {
+        return true
+      }
+    }
+  } catch {
+    return false
+  }
+  return KNOWLEDGE_OCEAN_SYNTHETIC_AUTH_ENABLED
+}
+
+export function setKnowledgeOceanSyntheticAuthEnabled(enabled: boolean): void {
+  try {
+    if (typeof globalThis.localStorage === 'undefined') return
+    if (enabled) {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_SYNTHETIC_AUTH_DISABLE_STORAGE_KEY)
+      globalThis.localStorage.setItem(KNOWLEDGE_OCEAN_SYNTHETIC_AUTH_ENABLE_STORAGE_KEY, '1')
+    } else {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_SYNTHETIC_AUTH_ENABLE_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+  notifyKnowledgeOceanGateChange()
+}
+
+export function isKnowledgeOceanProductionExecutionEnabled(): false {
+  return false
+}
