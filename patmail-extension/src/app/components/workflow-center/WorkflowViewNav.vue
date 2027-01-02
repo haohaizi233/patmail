@@ -1,6 +1,6 @@
 <script setup lang="ts">
 export interface WorkflowNavItem {
-  id: 'workspace' | 'classic' | 'all' | 'favorites'
+  id: 'workspace' | 'classic' | 'all' | 'favorites' | 'designs'
   label: string
 }
 

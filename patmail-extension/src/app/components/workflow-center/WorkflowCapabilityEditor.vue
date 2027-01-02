@@ -29,6 +29,7 @@ const props = defineProps<{
   handoffAssessmentState?: PreviewAssessmentState
   handoffInputEvidence?: readonly HandoffInputSpec[]
   handoffBrokenBindings?: Readonly<Record<string, HandoffBrokenBindingRef>>
+  handoffStepOutputFields?: Readonly<Record<string, readonly string[]>>
 }>()
 
 const emit = defineEmits<{
@@ -43,6 +44,7 @@ const emit = defineEmits<{
   updateInputType: [name: string, type: ParameterType]
   updateInputRequired: [name: string, required: boolean]
   updateInputFields: [name: string, fields: string[], completeness?: FieldCompleteness]
+  updateStepOutputFields: [stepId: string, outputKey: string, fields: string[]]
   locateDiagnostic: [payload: { stepId: string; parameterKey?: string }]
 }>()
 
@@ -157,6 +159,19 @@ function onInputFieldsInput(name: string, raw: string): void {
 }
 function onInputCompletenessChange(entry: HandoffInputSpec, mode: FieldCompleteness): void {
   emit('updateInputFields', entry.name, [...(entry.itemFields ?? [])], mode)
+}
+const selectedArrayOutputs = computed<Array<{ key: string; type: string }>>(() => {
+  const cap = selectedCap.value
+  if (!cap?.outputSchema) return []
+  return Object.entries(cap.outputSchema)
+    .filter(([, type]) => type === 'array')
+    .map(([key, type]) => ({ key, type }))
+})
+function stepOutputFieldsText(outputKey: string): string {
+  return props.handoffStepOutputFields?.[outputKey]?.join(', ') ?? ''
+}
+function onStepOutputFieldsChange(stepId: string, outputKey: string, raw: string): void {
+  emit('updateStepOutputFields', stepId, outputKey, parseInputFieldsRaw(raw))
 }
 function brokenBindingFor(paramKey: string): HandoffBrokenBindingRef | null {
   if (!props.handoffMode) return null
@@ -731,6 +746,32 @@ function downloadArtifact(index: number): void {
             >
               [{{ pd.severity === 'blocking' ? '阻断' : '待核对' }}] {{ pd.message }}
             </p>
+          </div>
+        </div>
+
+        <div
+          v-if="handoffMode && selectedArrayOutputs.length > 0"
+          class="wfc-cap-output-decls"
+          style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle, rgba(15,23,42,0.12));display:flex;flex-direction:column;gap:6px;"
+        >
+          <strong style="font-size:12px;">输出字段声明（消除下游字段未知提示）</strong>
+          <div
+            v-for="out in selectedArrayOutputs"
+            :key="out.key"
+            class="wfc-cap-input-row"
+            style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"
+          >
+            <span style="font-size:12px;min-width:96px;">{{ out.key }}</span>
+            <input
+              type="text"
+              placeholder="逗号分隔字段（如 status, caseVolume）"
+              :value="stepOutputFieldsText(out.key)"
+              :disabled="locked"
+              :data-testid="`wfc-handoff-output-fields-${selectedStep.id}-${out.key}`"
+              :aria-label="`${out.key} 输出字段声明`"
+              style="flex:1;min-width:180px;"
+              @change="e => onStepOutputFieldsChange(selectedStep!.id, out.key, (e.target as HTMLInputElement).value)"
+            >
           </div>
         </div>
       </div>

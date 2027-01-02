@@ -663,6 +663,92 @@ export function updateHandoffStepBindings(
   return { ok: true, session: nextSession, changed: true, selectedStepId: stepId }
 }
 
+export function updateHandoffStepOutputFields(
+  session: HandoffMappedSession,
+  stepId: string,
+  outputKey: string,
+  fields: readonly string[],
+  catalogOverride?: CapabilityCatalogIndex,
+): HandoffCommandResult {
+  if (FORBIDDEN_KEYS.has(outputKey)) {
+    return {
+      ok: false,
+      errorCode: 'HANDOFF_FORBIDDEN_KEY',
+      message: `输出端口名包含禁止名称：${outputKey}`,
+      session,
+    }
+  }
+  const step = session.workflow.steps.find(s => s.id === stepId)
+  if (!step) {
+    return { ok: false, errorCode: 'STEP_NOT_FOUND', message: `未找到步骤：${stepId}`, session }
+  }
+  const catalogIndex = getAuthoritativeCatalog(catalogOverride)
+  const capEntry = catalogIndex.byCapabilityId.get(bareCapabilityId(step.capabilityId ?? ''))
+  if (!capEntry || !capEntry.outputs.some(o => o.key === outputKey)) {
+    return {
+      ok: false,
+      errorCode: 'UNKNOWN_OUTPUT_KEY',
+      message: `步骤「${step.title}」不存在输出端口：${outputKey}`,
+      session,
+    }
+  }
+  const cleaned: string[] = []
+  const seen = new Set<string>()
+  for (const raw of fields) {
+    const f = raw.trim()
+    if (!f) continue
+    if (f.length > HANDOFF_LIMITS.maxFieldNameLength || FORBIDDEN_KEYS.has(f)) {
+      return {
+        ok: false,
+        errorCode: 'HANDOFF_INVALID_OUTPUT_DECLARATION',
+        message: `输出「${outputKey}」包含无效字段名：${f}`,
+        session,
+      }
+    }
+    if (!seen.has(f)) {
+      seen.add(f)
+      cleaned.push(f)
+    }
+  }
+  if (cleaned.length > HANDOFF_LIMITS.maxItemFields) {
+    return {
+      ok: false,
+      errorCode: 'HANDOFF_INVALID_OUTPUT_DECLARATION',
+      message: `输出「${outputKey}」字段数量超过上限（${HANDOFF_LIMITS.maxItemFields}）。`,
+      session,
+    }
+  }
+  const prev = session.declaredOutputItemFieldsByStepId[stepId]?.[outputKey] ?? []
+  if (prev.length === cleaned.length && prev.every((f, i) => f === cleaned[i])) {
+    return { ok: true, session, changed: false, selectedStepId: stepId }
+  }
+  const nextDeclared = cloneDeclaredOutputFieldsByStepId(session.declaredOutputItemFieldsByStepId)
+  const stepMap: Record<string, readonly string[]> = { ...(nextDeclared[stepId] ?? {}) }
+  if (cleaned.length > 0) {
+    stepMap[outputKey] = cleaned
+  } else {
+    delete stepMap[outputKey]
+  }
+  if (Object.keys(stepMap).length > 0) {
+    nextDeclared[stepId] = stepMap
+  } else {
+    delete nextDeclared[stepId]
+  }
+  return {
+    ok: true,
+    changed: true,
+    selectedStepId: stepId,
+    session: reassessHandoffSession(
+      {
+        ...session,
+        sessionRevision: session.sessionRevision + 1,
+        declaredOutputItemFieldsByStepId: nextDeclared,
+      },
+      catalogIndex,
+    ),
+  }
+}
+
 export function updateHandoffDraftTitle(
   session: HandoffMappedSession,
   nextLabel: string,

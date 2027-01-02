@@ -36,9 +36,11 @@ import {
   redoDraft,
   removeDraftStep,
   resetDraft,
+  setStepDeclaredOutputFields,
   unbindStepParameter,
   undoDraft,
 } from '../../../knowledge-ocean/composition/draft-store'
+import { getCapability } from '../../../workflow/capabilities/registry'
 import { computeCompositionFocusCameraPatch, deriveCompositionOverlay } from '../../../knowledge-ocean/composition/overlay'
 import type {
   CandidateConnection,
@@ -91,16 +93,19 @@ import {
   type ReplayVisualOverlay,
 } from './rendering/explorer-engine'
 import type { LabelPlacementResult, PlacedLabel } from './rendering/label-placer'
+import type { DesignGraphLocateTarget } from '../../workflow-designs/session-adapter'
 import './knowledge-ocean-explorer.css'
 
 const props = defineProps<{
   active: boolean
   handoffBusy?: boolean
   handoffSubmitError?: string
+  designLocateTarget?: DesignGraphLocateTarget | null
 }>()
 
 const emit = defineEmits<{
   back: []
+  'clear-design-locate': []
   'request-handoff': [
     payload: {
       proposal: HandoffProposal
@@ -186,6 +191,74 @@ const compositionProjection = shallowRef<CompositionScreenProjection>({
   brokenLinks: [],
 })
 let compositionSavedCameraBeforeFocus: OceanCameraState | null = null
+let designLocateSavedCamera: OceanCameraState | null = null
+let designLocateSavedLockedNodeId: string | null = null
+
+const designLocateResolution = computed(() => {
+  const target = props.designLocateTarget
+  const view = domainView.value
+  if (!target) return null
+  const nodes = view?.projection.visibleNodes ?? []
+  const matched: Array<{ stepId: string; title: string; capabilityId: string; nodeId: string }> = []
+  const missing: Array<{ stepId: string; title: string; capabilityId: string; reason: string }> = []
+  for (const capRef of target.capabilities) {
+    const regCap = getCapability(capRef.capabilityId)
+    if (!regCap) {
+      missing.push({
+        stepId: capRef.stepId,
+        title: capRef.title,
+        capabilityId: capRef.capabilityId,
+        reason: '当前能力注册表中已不存在该能力',
+      })
+      continue
+    }
+    if (regCap.version !== capRef.capabilityVersion) {
+      missing.push({
+        stepId: capRef.stepId,
+        title: capRef.title,
+        capabilityId: capRef.capabilityId,
+        reason: `能力版本已变化（设计为 v${capRef.capabilityVersion}，当前为 v${regCap.version}）`,
+      })
+      continue
+    }
+    const expectedIds = new Set([`capability:${capRef.capabilityId}`, capRef.capabilityId])
+    const found = nodes.find(
+      n =>
+        (n.id === capRef.sourceNodeId && capRef.sourceNodeId !== undefined) ||
+        (n.kind === 'capability' && expectedIds.has(n.id)),
+    )
+    if (found) {
+      matched.push({ stepId: capRef.stepId, title: capRef.title, capabilityId: capRef.capabilityId, nodeId: found.id })
+    } else {
+      missing.push({
+        stepId: capRef.stepId,
+        title: capRef.title,
+        capabilityId: capRef.capabilityId,
+        reason: capRef.origin === 'local' ? '编辑器内新增步骤，无原图节点出处' : '当前图谱中未找到对应能力节点',
+      })
+    }
+  }
+  return { target, matched, missing }
+})
+
+function restoreDesignLocateView(): void {
+  if (controller) {
+    if (designLocateSavedCamera) {
+      controller.setCamera(designLocateSavedCamera)
+    }
+    if (designLocateSavedLockedNodeId) {
+      controller.clickNode(designLocateSavedLockedNodeId)
+    }
+  }
+  designLocateSavedCamera = null
+  designLocateSavedLockedNodeId = null
+}
+
+function exitDesignLocate(): void {
+  restoreDesignLocateView()
+  emit('clear-design-locate')
+}
+
 let savedCompositionSnapshot: {
   sidebarTab: 'all' | 'assets' | 'changes' | 'capabilities'
   lockedNodeId: string | null
@@ -284,6 +357,25 @@ let storageChangeListener: ((changes: Record<string, unknown>, area: string) => 
 let unsubscribeGateChange: (() => void) | null = null
 
 let controller: ReturnType<typeof createOceanInteractionController> | null = null
+
+watch(
+  () => [props.designLocateTarget, domainView.value] as const,
+  ([target]) => {
+    if (!target) {
+      restoreDesignLocateView()
+      return
+    }
+    if (!designLocateSavedCamera && uiState.value) {
+      designLocateSavedCamera = { ...uiState.value.camera }
+      designLocateSavedLockedNodeId = uiState.value.lockedNodeId ?? null
+    }
+    const firstMatched = designLocateResolution.value?.matched[0]
+    if (firstMatched && controller) {
+      controller.clickNode(firstMatched.nodeId)
+    }
+  },
+  { immediate: true },
+)
 let unsubscribeController: (() => void) | null = null
 let engine: KnowledgeOceanExplorerEngine | null = null
 let resizeObserver: ResizeObserver | null = null
@@ -1233,6 +1325,12 @@ function onCompositionBindParam(stepId: string, parameterKey: string, binding: P
 
 function onCompositionUnbindParam(stepId: string, parameterKey: string): void {
   const res = unbindStepParameter(compositionDraft.value, stepId, parameterKey)
+  if (res.ok) compositionDraft.value = res.state
+  syncDiagnostics()
+}
+
+function onCompositionSetOutputFields(stepId: string, outputKey: string, fields: string[]): void {
+  const res = setStepDeclaredOutputFields(compositionDraft.value, stepId, outputKey, fields)
   if (res.ok) compositionDraft.value = res.state
   syncDiagnostics()
 }
@@ -2555,6 +2653,30 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <div v-if="designLocateResolution" class="ko-card" data-testid="ko-design-locate-banner" role="status" style="border-color:#2563eb;margin-bottom:6px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <strong>设计路径 · {{ designLocateResolution.target.title }} (v{{ designLocateResolution.target.version }})</strong>
+          <button type="button" class="ko-btn ko-btn-sm" data-testid="ko-design-locate-exit" @click="exitDesignLocate">退出定位</button>
+        </div>
+        <div style="font-size:11px;margin-top:4px;">
+          已定位 {{ designLocateResolution.matched.length }} 项能力（仅表示设计依赖，非运行链路）
+        </div>
+        <ul v-if="designLocateResolution.matched.length" style="margin:4px 0 0 14px;padding:0;font-size:11px;">
+          <li v-for="m in designLocateResolution.matched" :key="m.stepId">
+            <button type="button" class="ko-btn ko-btn-sm" @click="controller?.clickNode(m.nodeId)">{{ m.title }}</button>
+            <span style="opacity:0.75;margin-left:4px;">{{ m.capabilityId }}</span>
+          </li>
+        </ul>
+        <div v-if="designLocateResolution.missing.length" data-testid="ko-design-locate-missing" style="font-size:11px;color:#b45309;margin-top:4px;">
+          以下能力未在当前图谱中定位：
+          <ul style="margin:2px 0 0 14px;padding:0;">
+            <li v-for="ms in designLocateResolution.missing" :key="ms.stepId">
+              {{ ms.title }}（{{ ms.capabilityId }}）：{{ ms.reason }}
+            </li>
+          </ul>
+        </div>
+      </div>
+
       <div v-if="impactAnalysisEnabled" class="ko-chip-row" role="tablist" aria-label="侧栏浏览模式" style="margin-bottom:4px;">
         <button
           type="button"
@@ -3122,6 +3244,7 @@ onBeforeUnmount(() => {
         @add-input="onCompositionAddInput"
         @bind-param="onCompositionBindParam"
         @unbind-param="onCompositionUnbindParam"
+        @set-output-fields="onCompositionSetOutputFields"
         @connect-candidate="onCompositionConnectCandidate"
         @add-capability="onCompositionAddCapability"
         @select-step="onCompositionSelectStep"

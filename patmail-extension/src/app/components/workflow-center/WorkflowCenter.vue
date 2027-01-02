@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, provide, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import ThemeSelect from '../../../shell/components/ThemeSelect.vue'
 import { confirmDialog } from '../../dialog'
 import type { useWorkflowPreferences } from '../../composables/useWorkflowPreferences'
@@ -15,7 +15,11 @@ import { buildWorkflowSearch, normalizeWorkflowSearch } from '../../../workflow/
 import type { WorkflowOperationType, WorkflowRecord, WorkflowRegistry, WorkflowSearchFilters, WorkflowSource } from '../../../workflow/registry/types'
 import WorkflowOceanIcon from '../workflow-ocean/WorkflowOceanIcon.vue'
 import WorkflowOceanScene from '../workflow-ocean/WorkflowOceanScene.vue'
-import { isKnowledgeOceanExplorerEnabled } from '../../../knowledge-ocean/explorer-gate'
+import {
+  isKnowledgeOceanDesignsEnabled,
+  isKnowledgeOceanExplorerEnabled,
+  subscribeKnowledgeOceanGateChange,
+} from '../../../knowledge-ocean/explorer-gate'
 import WorkflowOrderControl from './WorkflowOrderControl.vue'
 import WorkflowRoleTemplate from './WorkflowRoleTemplate.vue'
 import WorkflowToolGrid from './WorkflowToolGrid.vue'
@@ -36,21 +40,54 @@ const emit = defineEmits<{
   explore: []
   open: [workflow: WorkflowRecord, intent: 'open' | 'use' | 'guide' | 'copy' | 'remove']
   refreshProfile: []
+  'designs-tab-open': []
+  'view-change': [view: Landing]
 }>()
 
 const exploreEnabled = isKnowledgeOceanExplorerEnabled()
+const designsEnabled = ref(isKnowledgeOceanDesignsEnabled())
+let unsubscribeDesignsGate: (() => void) | null = null
+function onDesignsGateStorage(ev: StorageEvent): void {
+  if (ev.key && !ev.key.includes('knowledgeOcean')) return
+  const next = isKnowledgeOceanDesignsEnabled()
+  designsEnabled.value = next
+  if (!next && view.value === 'designs') {
+    view.value = 'workspace'
+  }
+}
+onMounted(() => {
+  unsubscribeDesignsGate = subscribeKnowledgeOceanGateChange(() => {
+    const next = isKnowledgeOceanDesignsEnabled()
+    designsEnabled.value = next
+    if (!next && view.value === 'designs') {
+      view.value = 'workspace'
+    }
+  })
+  window.addEventListener('storage', onDesignsGateStorage)
+})
+onBeforeUnmount(() => {
+  unsubscribeDesignsGate?.()
+  unsubscribeDesignsGate = null
+  window.removeEventListener('storage', onDesignsGateStorage)
+})
 
-type Landing = 'workspace' | 'classic' | 'all' | 'favorites'
+type Landing = 'workspace' | 'classic' | 'all' | 'favorites' | 'designs'
 type PreferenceUpdate = (latest: UserWorkspacePreferences) => PreferencePatch
 type ToggleField = 'favoriteWorkflowIds' | 'pinnedWorkflowIds' | 'hiddenWorkflowIds' | 'hiddenCategoryIds'
 type SortGroup = 'pinned' | 'favorites' | 'classic' | `category:${string}`
 
-const views: { id: Landing; label: string }[] = [
-  { id: 'workspace', label: '我的工作台' },
-  { id: 'classic', label: '平铺所有' },
-  { id: 'all', label: '全部工具' },
-  { id: 'favorites', label: '我的收藏' },
-]
+const views = computed<{ id: Landing; label: string }[]>(() => {
+  const base: { id: Landing; label: string }[] = [
+    { id: 'workspace', label: '我的工作台' },
+    { id: 'classic', label: '平铺所有' },
+    { id: 'all', label: '全部工具' },
+    { id: 'favorites', label: '我的收藏' },
+  ]
+  if (designsEnabled.value) {
+    base.push({ id: 'designs', label: '我的设计' })
+  }
+  return base
+})
 const operationOptions = { readonly: '只读', write: '写入', hybrid: '读写', unknown: '未标注' }
 const sortOptions = [
   { value: 'personal', label: '个人顺序' },
@@ -368,8 +405,11 @@ async function navigate(next: Landing, nextCategory = '', remember = true): Prom
   filters.value = saved?.filters ?? {}
   hiddenOnly.value = saved?.hiddenOnly ?? false
   sort.value = saved?.sort ?? 'personal'
-  if (!nextCategory) scopeLandingCache.set(scope.value, next)
-  if (remember && !editing.value && ready.value && !nextCategory && preferences.value.preferredLandingView !== next) {
+  if (!nextCategory && next !== 'designs') scopeLandingCache.set(scope.value, next)
+  if (next === 'designs') {
+    emit('designs-tab-open')
+  }
+  if (remember && !editing.value && ready.value && !nextCategory && next !== 'designs' && preferences.value.preferredLandingView !== next) {
     void persist(() => ({ preferredLandingView: next }))
   }
   await nextTick()
@@ -470,6 +510,17 @@ watch(scope, nextScope => {
   sort.value = 'personal'
   nextTick(() => document.querySelector<HTMLElement>('.workspace')?.scrollTo(0, 0))
 }, { flush: 'sync' })
+watch(view, next => {
+  emit('view-change', next)
+}, { immediate: true })
+
+defineExpose({
+  openDesignsView: async () => {
+    if (!designsEnabled.value) return
+    await navigate('designs', '', false)
+  },
+})
+
 watch(ready, value => {
   if (!value || userNavigated) return
   const landing = preferences.value.preferredLandingView
@@ -655,7 +706,7 @@ watch(ready, value => {
         @refresh-profile="emit('refreshProfile')"
       />
 
-      <div v-if="searching || category || view !== 'workspace'" class="workflow-filters workflow-panel workflow-panel-compact">
+      <div v-if="(searching || category || view !== 'workspace') && view !== 'designs'" class="workflow-filters workflow-panel workflow-panel-compact">
         <label v-if="searching || !category" class="workflow-inline-select">
           <span>分类</span>
           <ThemeSelect v-model="filterCategoryId" :options="categoryFilterOptions" aria-label="分类" />
@@ -883,6 +934,10 @@ watch(ready, value => {
           />
         </section>
       </template>
+
+      <section v-else-if="view === 'designs'" class="workflow-group" aria-label="我的设计">
+        <slot name="designs" />
+      </section>
 
       <section v-else-if="view === 'classic'" class="workflow-group" aria-label="平铺所有工作流">
         <div class="workflow-section-heading">

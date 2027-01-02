@@ -37,6 +37,7 @@ const emit = defineEmits<{
   'add-input': [input: DraftInputDeclaration]
   'bind-param': [stepId: string, parameterKey: string, binding: ParameterBinding]
   'unbind-param': [stepId: string, parameterKey: string]
+  'set-output-fields': [stepId: string, outputKey: string, fields: string[]]
   'connect-candidate': [candidate: CandidateConnection]
   'add-capability': [capabilityId: string]
   'select-step': [stepId: string]
@@ -147,6 +148,19 @@ function submitInputDecl(): void {
 
 function bindingSummary(b: ParameterBinding | undefined): string {
   return describeBindingZh(b)
+}
+
+function outputFieldsText(outputKey: string): string {
+  return props.selectedStep?.declaredOutputItemFields?.[outputKey]?.join(', ') ?? ''
+}
+
+function onOutputFieldsChange(outputKey: string, raw: string): void {
+  if (!props.selectedStep) return
+  const fields = raw
+    .split(/[,，\s]+/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  emit('set-output-fields', props.selectedStep.stepId, outputKey, fields)
 }
 
 function makePreviewCandidateFromDecision(
@@ -576,6 +590,28 @@ function cancelTrial(): void {
           :data-testid="`ko-composition-output-${out.key}`"
           @click="emit('select-output', selectedOutputKey === out.key ? null : out.key)"
         >{{ out.key }} : {{ typeLabelZh(out.type) }}</button>
+      </div>
+      <div
+        v-if="selectedStep && activeEntry.outputs.some(o => o.type === 'array')"
+        style="display:flex;flex-direction:column;gap:4px;margin-top:6px;"
+      >
+        <div
+          v-for="out in activeEntry.outputs.filter(o => o.type === 'array')"
+          :key="`out-fields-${out.key}`"
+          style="display:flex;align-items:center;gap:6px;font-size:10px;flex-wrap:wrap;"
+        >
+          <span class="ko-mono">{{ out.key }} 输出字段声明：</span>
+          <input
+            type="text"
+            class="ko-search"
+            style="flex:1;min-width:120px;height:24px;font-size:10px;"
+            placeholder="逗号分隔（如 status, caseVolume）"
+            :value="outputFieldsText(out.key)"
+            :data-testid="`ko-composition-output-fields-${selectedStep.stepId}-${out.key}`"
+            :aria-label="`${out.key} 输出字段声明`"
+            @change="e => onOutputFieldsChange(out.key, (e.target as HTMLInputElement).value)"
+          />
+        </div>
       </div>
 
       <div v-if="selectedStep && selectedOutputKey" style="margin-top:6px;">

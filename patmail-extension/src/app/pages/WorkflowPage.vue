@@ -17,6 +17,17 @@ import {
   isKnowledgeOceanHandoffEnabled,
   subscribeKnowledgeOceanGateChange,
 } from '../../knowledge-ocean/explorer-gate'
+import { usePersonalDesigns } from '../composables/usePersonalDesigns'
+import DesignSaveReviewModal from '../components/workflow-designs/DesignSaveReviewModal.vue'
+import PersonalDesignsPanel from '../components/workflow-designs/PersonalDesignsPanel.vue'
+import DesignVersionHistoryDrawer from '../components/workflow-designs/DesignVersionHistoryDrawer.vue'
+import DesignConflictBanner from '../components/workflow-designs/DesignConflictBanner.vue'
+import { buildDesignCandidateFromEditorSession } from '../workflow-designs/session-adapter'
+import type { DesignHead, DesignValidationIssue } from '../../workflow/designs/contracts'
+import type { DesignDiffLocateTarget } from '../../workflow/designs/diff'
+import {
+  reassessHandoffSession,
+} from '../workflow-handoff/validate-and-map-handoff'
 import type { HandoffProposal } from '../../knowledge-ocean/composition/handoff-proposal'
 import { TELEMETRY_SCOPE_EPOCH_STORAGE_KEY } from '../../telemetry/contracts/storage-keys'
 import {
@@ -39,6 +50,7 @@ import {
   updateHandoffInputRequired,
   updateHandoffInputType,
   updateHandoffStepBindings,
+  updateHandoffStepOutputFields,
   updateHandoffStepTitle,
   type HandoffCommandResult,
   type HandoffRemoveStepPreview,
@@ -384,6 +396,12 @@ function onHandoffBindParam(stepId: string, parameterKey: string, binding: Param
   applyHandoffCommandResult(bindHandoffStepParameter(s, stepId, parameterKey, binding))
 }
 
+function onHandoffUpdateStepOutputFields(stepId: string, outputKey: string, fields: string[]): void {
+  const s = handoffSession.value
+  if (!s) return
+  applyHandoffCommandResult(updateHandoffStepOutputFields(s, stepId, outputKey, fields))
+}
+
 function onHandoffUpdateInputs(inputs: WorkflowInputSpec[]): void {
   const s = handoffSession.value
   if (!s) return
@@ -473,16 +491,29 @@ function onHandoffLocateDiagnostic(payload: { stepId: string; parameterKey?: str
 }
 
 function onWindowKeyDownForHandoff(ev: KeyboardEvent): void {
-  if (!handoffSession.value) return
   if (ev.key === 'Escape') {
-    if (handoffPendingRemove.value) {
-      ev.preventDefault()
-      handoffPendingRemove.value = null
-      return
+    if (handoffSession.value) {
+      if (handoffPendingRemove.value) {
+        ev.preventDefault()
+        handoffPendingRemove.value = null
+        return
+      }
+      if (handoffExitConfirmOpen.value) {
+        ev.preventDefault()
+        handoffExitConfirmOpen.value = false
+        return
+      }
     }
-    if (handoffExitConfirmOpen.value) {
-      ev.preventDefault()
-      handoffExitConfirmOpen.value = false
+    if (personalDesigns.designSession.value) {
+      if (designPendingRemove.value) {
+        ev.preventDefault()
+        designPendingRemove.value = null
+        return
+      }
+      if (personalDesigns.designExitConfirmOpen.value) {
+        ev.preventDefault()
+        personalDesigns.designExitConfirmOpen.value = false
+      }
     }
   }
 }
@@ -625,6 +656,326 @@ const workspace = useWorkspace()
 const workspaceCustomers = computed(() => workspace.customers?.value ?? [])
 const workspaceOperatorId = computed(() => workspace.connection.value.operatorId ?? '')
 const workspaceReady = computed(() => workspace.connection.value.sessionStatus === 'authenticated')
+const personalDesigns = usePersonalDesigns({
+  connection: workspace.connection,
+  accountEpoch: workspace.accountEpoch,
+  activeRoute,
+})
+const workflowCenterRef = ref<InstanceType<typeof WorkflowCenter> | null>(null)
+const designKeepEditingBtn = ref<HTMLButtonElement | null>(null)
+const designSelectedStepId = ref('')
+const designPendingRemove = ref<{ stepId: string; preview: HandoffRemoveStepPreview } | null>(null)
+const handoffSelectedStepOutputFields = computed(() => {
+  const s = handoffSession.value
+  if (!s || !handoffSelectedStepId.value) return {}
+  return s.declaredOutputItemFieldsByStepId[handoffSelectedStepId.value] ?? {}
+})
+const designSelectedStepOutputFields = computed(() => {
+  const ds = personalDesigns.designSession.value
+  if (!ds || !designSelectedStepId.value) return {}
+  return ds.editor.declaredOutputItemFieldsByStepId[designSelectedStepId.value] ?? {}
+})
+const designSelectedStep = computed(() =>
+  personalDesigns.designSession.value?.editor.workflow.steps.find(s => s.id === designSelectedStepId.value) ?? null,
+)
+const designSelectedBrokenBindings = computed(() => {
+  const ds = personalDesigns.designSession.value
+  if (!ds || !designSelectedStepId.value) return {}
+  return ds.editor.brokenBindingsByStepId[designSelectedStepId.value] ?? {}
+})
+const designAllDiagnostics = computed(() => {
+  const ds = personalDesigns.designSession.value
+  if (!ds) return []
+  return [...ds.editor.blockingItems, ...ds.editor.reviewItems]
+})
+const designsSaveDisabledReason = computed(() => {
+  if (!personalDesigns.designsEnabled.value) return ''
+  if (!personalDesigns.trustedScope.value) return '请先登录有效的知易通账号后再保存设计。'
+  if (!handoffSession.value) return ''
+  if (handoffSession.value.workflow.steps.length === 0) return '当前临时草稿没有步骤，无法保存。'
+  return ''
+})
+
+function applyDesignEditorCommand(res: HandoffCommandResult): boolean {
+  const ds = personalDesigns.designSession.value
+  if (!ds) return false
+  if (!res.ok) {
+    personalDesigns.designNotice.value = res.message
+    return false
+  }
+  if (!res.changed) {
+    personalDesigns.designNotice.value = res.notice ?? ''
+    return false
+  }
+  personalDesigns.setDesignSession({
+    ...ds,
+    editor: res.session,
+  })
+  if (res.selectedStepId !== undefined) {
+    designSelectedStepId.value = res.selectedStepId
+  }
+  personalDesigns.designDirty.value = true
+  personalDesigns.designNotice.value = res.notice ?? ''
+  return true
+}
+
+const designReadOnly = computed(() => {
+  const ds = personalDesigns.designSession.value
+  if (!ds) return true
+  return ds.design.lifecycle === 'archived' || !ds.design.compatibility.canEdit
+})
+
+function onDesignRenameInput(oldName: string, newName: string): void {
+  const ds = personalDesigns.designSession.value
+  if (!ds || designReadOnly.value) return
+  const res = renameHandoffInputCommand(ds.editor, oldName, newName)
+  if (!applyDesignEditorCommand(res)) return
+  const updated = personalDesigns.designSession.value
+  if (!updated) return
+  const nextInputIdMap = { ...updated.design.inputIdMap }
+  if (oldName !== newName && Object.prototype.hasOwnProperty.call(nextInputIdMap, oldName)) {
+    nextInputIdMap[newName] = nextInputIdMap[oldName]
+    delete nextInputIdMap[oldName]
+  }
+  personalDesigns.setDesignSession({
+    ...updated,
+    design: { ...updated.design, inputIdMap: nextInputIdMap },
+  })
+}
+
+function onDesignSyncInputs(inputs: WorkflowInputSpec[]): void {
+  const ds = personalDesigns.designSession.value
+  if (!ds || designReadOnly.value) return
+  const res = syncHandoffInputs(ds.editor, inputs)
+  if (!applyDesignEditorCommand(res)) return
+  const updated = personalDesigns.designSession.value
+  if (!updated) return
+  const liveNames = new Set(updated.editor.inputs.map(i => i.name))
+  const prunedInputIdMap: Record<string, string> = {}
+  for (const [k, id] of Object.entries(updated.design.inputIdMap)) {
+    if (liveNames.has(k)) prunedInputIdMap[k] = id
+  }
+  personalDesigns.setDesignSession({
+    ...updated,
+    design: { ...updated.design, inputIdMap: prunedInputIdMap },
+  })
+}
+
+function onOpenSaveDesignFromHandoff(): void {
+  if (!handoffSession.value) return
+  personalDesigns.openSaveReviewFromHandoff(handoffSession.value, undefined, () => {
+    const live = handoffSession.value
+    if (!live) return null
+    const sr = personalDesigns.saveReview.value
+    return buildDesignCandidateFromEditorSession(live, {
+      title: live.workflow.label,
+      existingStepIdMap: sr.stepIdMap,
+      existingInputIdMap: sr.inputIdMap,
+      existingStepProvenance: sr.stepProvenanceByStableId,
+    }).content
+  })
+}
+
+function onOpenSaveDesignFromEditor(mode: 'append' | 'save_as_new' = 'append'): void {
+  void personalDesigns.openSaveReviewFromDesign(mode, () => {
+    const ds = personalDesigns.designSession.value
+    if (!ds) return null
+    const sr = personalDesigns.saveReview.value
+    return buildDesignCandidateFromEditorSession(ds.editor, {
+      title: ds.editor.workflow.label,
+      description: ds.design.description,
+      existingStepIdMap: sr.stepIdMap,
+      existingInputIdMap: sr.inputIdMap,
+      existingStepProvenance: sr.stepProvenanceByStableId,
+      retiredStepIds: ds.design.retiredStepIds,
+    }).content
+  })
+}
+
+async function onOpenSavedDesign(designId: string, version?: number): Promise<void> {
+  personalDesigns.closeSaveReview()
+  const ok = await personalDesigns.openDesignForEditing(designId, version)
+  if (!ok) return
+  handoffSession.value = null
+  handoffDirty.value = false
+  handoffSelectedStepId.value = ''
+  designSelectedStepId.value =
+    personalDesigns.designSession.value?.editor.initialSelectedEditorStepId ||
+    personalDesigns.designSession.value?.editor.workflow.steps[0]?.id ||
+    ''
+  screen.value = 'explore'
+}
+
+function returnToPersonalDesignsTab(): void {
+  screen.value = 'sea'
+  void nextTick(() => {
+    void workflowCenterRef.value?.openDesignsView()
+  })
+}
+
+function requestCloseDesignEditor(): void {
+  if (!personalDesigns.designSession.value) return
+  if (personalDesigns.designDirty.value) {
+    personalDesigns.designExitConfirmOpen.value = true
+    void nextTick(() => {
+      designKeepEditingBtn.value?.focus()
+    })
+    return
+  }
+  personalDesigns.setDesignSession(null)
+  designSelectedStepId.value = ''
+  designPendingRemove.value = null
+  personalDesigns.designNotice.value = ''
+  returnToPersonalDesignsTab()
+}
+
+function confirmDiscardDesignEditor(): void {
+  personalDesigns.designExitConfirmOpen.value = false
+  personalDesigns.designDirty.value = false
+  personalDesigns.setDesignSession(null)
+  designSelectedStepId.value = ''
+  designPendingRemove.value = null
+  personalDesigns.designNotice.value = ''
+  returnToPersonalDesignsTab()
+}
+
+function onDesignLocateIssue(issue: DesignValidationIssue): void {
+  const stepIdMap = personalDesigns.saveReview.value.stepIdMap
+  const mappedFromReview = issue.stepId
+    ? Object.entries(stepIdMap).find(([, stableId]) => stableId === issue.stepId)?.[0]
+    : undefined
+  personalDesigns.closeSaveReview()
+  if (!issue.stepId) return
+  if (personalDesigns.designSession.value) {
+    const mappedFromDesign = Object.entries(personalDesigns.designSession.value.design.stepIdMap).find(
+      ([, stableId]) => stableId === issue.stepId,
+    )?.[0]
+    designSelectedStepId.value = mappedFromDesign ?? mappedFromReview ?? issue.stepId
+  } else if (handoffSession.value) {
+    handoffSelectedStepId.value = mappedFromReview ?? issue.stepId
+  }
+}
+
+async function onDesignDiffLocate(target: DesignDiffLocateTarget): Promise<void> {
+  const historyDesignId = personalDesigns.historyHead.value?.designId
+  const historyTargetVersion = personalDesigns.compareToVersion.value ?? personalDesigns.historyHead.value?.headVersion
+  personalDesigns.closeHistory()
+  if (!target.stepId) return
+  if (!personalDesigns.designSession.value && historyDesignId) {
+    await onOpenSavedDesign(historyDesignId, historyTargetVersion ?? undefined)
+  }
+  if (!personalDesigns.designSession.value) return
+  const mappedStepId =
+    Object.entries(personalDesigns.designSession.value.design.stepIdMap).find(
+      ([, stableId]) => stableId === target.stepId,
+    )?.[0] ?? target.stepId
+  designSelectedStepId.value = mappedStepId
+  await nextTick()
+  if (target.parameterKey) {
+    const el = document.querySelector(`[data-handoff-param-key="${mappedStepId}:${target.parameterKey}"]`) as HTMLElement | null
+    el?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+  }
+}
+
+async function onLocateDesignInGraph(head: DesignHead): Promise<void> {
+  const target = await personalDesigns.buildLocateTargetForDesign(head.designId, head.headVersion)
+  if (!target) return
+  handoffSession.value = null
+  personalDesigns.setDesignSession(null)
+  screen.value = 'explore'
+}
+
+async function onLocateCurrentDesignInGraph(): Promise<void> {
+  const ds = personalDesigns.designSession.value
+  if (!ds) return
+  const target = await personalDesigns.buildLocateTargetForDesign(ds.design.designId, ds.design.baseVersion)
+  if (!target) return
+  personalDesigns.setDesignSession(null)
+  screen.value = 'explore'
+}
+
+function onDesignRemoveStep(stepId: string): void {
+  const ds = personalDesigns.designSession.value
+  if (!ds || designReadOnly.value) return
+  const preview = previewRemoveHandoffStep(ds.editor, stepId)
+  if (!preview) return
+  if (preview.affectedConsumers.length > 0) {
+    designPendingRemove.value = { stepId, preview }
+    return
+  }
+  const stableId = ds.design.stepIdMap[stepId]
+  const nextRetired = [...new Set([...ds.design.retiredStepIds, stepId, ...(stableId ? [stableId] : [])])]
+  const nextStepIdMap = { ...ds.design.stepIdMap }
+  delete nextStepIdMap[stepId]
+  if (applyDesignEditorCommand(removeHandoffStep(ds.editor, stepId)) && personalDesigns.designSession.value) {
+    personalDesigns.setDesignSession({
+      ...personalDesigns.designSession.value,
+      design: {
+        ...personalDesigns.designSession.value.design,
+        retiredStepIds: nextRetired,
+        stepIdMap: nextStepIdMap,
+      },
+    })
+  }
+}
+
+function confirmDesignRemoveStep(stepId: string): void {
+  const ds = personalDesigns.designSession.value
+  designPendingRemove.value = null
+  if (!ds || designReadOnly.value) return
+  const stableId = ds.design.stepIdMap[stepId]
+  const nextRetired = [...new Set([...ds.design.retiredStepIds, stepId, ...(stableId ? [stableId] : [])])]
+  const nextStepIdMap = { ...ds.design.stepIdMap }
+  delete nextStepIdMap[stepId]
+  if (applyDesignEditorCommand(removeHandoffStep(ds.editor, stepId)) && personalDesigns.designSession.value) {
+    personalDesigns.setDesignSession({
+      ...personalDesigns.designSession.value,
+      design: {
+        ...personalDesigns.designSession.value.design,
+        retiredStepIds: nextRetired,
+        stepIdMap: nextStepIdMap,
+      },
+    })
+  }
+}
+
+function onDesignMoveStep(stepId: string, delta: -1 | 1): void {
+  const ds = personalDesigns.designSession.value
+  if (!ds) return
+  const idx = ds.editor.workflow.steps.findIndex(s => s.id === stepId)
+  if (idx < 0) return
+  applyDesignEditorCommand(moveHandoffStepCommand(ds.editor, stepId, idx + delta))
+}
+
+function onDesignLoadLatestFromConflict(): void {
+  const c = personalDesigns.conflict.value
+  if (!c) return
+  void onOpenSavedDesign(c.designId, c.currentHead.headVersion)
+}
+
+function onDesignSaveAsNewFromConflict(): void {
+  personalDesigns.clearConflict()
+  onOpenSaveDesignFromEditor('save_as_new')
+}
+
+function onDesignReassessCurrent(): void {
+  const ds = personalDesigns.designSession.value
+  if (!ds) return
+  personalDesigns.setDesignSession({
+    ...ds,
+    editor: reassessHandoffSession(ds.editor),
+  })
+}
+
+watch(
+  () => personalDesigns.designsEnabled.value,
+  enabled => {
+    if (!enabled) {
+      designPendingRemove.value = null
+      designSelectedStepId.value = ''
+    }
+  },
+)
 const workspacePreferences = useWorkflowPreferences({
   easyOrigin: () => workspaceReady.value ? workspace.connection.value.easyOrigin : '',
   operatorId: () => workspaceReady.value ? workspaceOperatorId.value : ''
@@ -1438,12 +1789,38 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
     :aria-hidden="mainScreenHidden ? 'true' : undefined"
   >
     <WorkflowCenter
+      ref="workflowCenterRef"
       v-show="oceanVisible" :active="oceanVisible" :building="screen === 'ocean'"
       :registry="registry" :state="workspacePreferences"
       :profile="userOrgProfile" :auto-route-notice="autoRouteNotice"
       @open="handleWorkflowOpen" @create="openOcean" @explore="screen = 'explore'"
       @refresh-profile="workspace.call({ action: 'refreshSession' })"
+      @designs-tab-open="personalDesigns.refreshList()"
+      @view-change="v => personalDesigns.setDesignsTabActive(v === 'designs')"
     >
+      <template #designs>
+        <PersonalDesignsPanel
+          :authenticated="Boolean(personalDesigns.trustedScope.value)"
+          :items="personalDesigns.listItems.value"
+          :total="personalDesigns.listTotal.value"
+          :page="personalDesigns.listPage.value"
+          :has-more="personalDesigns.listHasMore.value"
+          :lifecycle="personalDesigns.listLifecycle.value"
+          :search="personalDesigns.listSearch.value"
+          :loading="personalDesigns.listLoading.value"
+          :error="personalDesigns.listError.value"
+          @update:lifecycle="val => { personalDesigns.listLifecycle.value = val; void personalDesigns.refreshList(true) }"
+          @update:search="val => { personalDesigns.listSearch.value = val; void personalDesigns.refreshList(true) }"
+          @change-page="p => { personalDesigns.listPage.value = p; void personalDesigns.refreshList() }"
+          @refresh="personalDesigns.refreshList()"
+          @edit="head => onOpenSavedDesign(head.designId)"
+          @history="head => personalDesigns.openVersionHistory(head.designId)"
+          @locate="head => onLocateDesignInGraph(head)"
+          @archive="head => personalDesigns.toggleArchive(head, true)"
+          @unarchive="head => personalDesigns.toggleArchive(head, false)"
+          @explore="screen = 'explore'"
+        />
+      </template>
       <template #builder>
         <PageHead
           title="工作流"
@@ -1961,14 +2338,16 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
   </div>
   <div
     v-if="screen === 'explore'"
-    v-show="!handoffSession"
+    v-show="!handoffSession && !personalDesigns.designSession.value"
     class="workflow-knowledge-ocean-explorer"
   >
     <KnowledgeOceanExplorer
-      :active="screen === 'explore' && !handoffSession"
+      :active="screen === 'explore' && !handoffSession && !personalDesigns.designSession.value"
       :handoff-busy="handoffBusy"
       :handoff-submit-error="handoffSubmitError"
+      :design-locate-target="personalDesigns.locateTarget.value"
       @back="screen = 'sea'"
+      @clear-design-locate="personalDesigns.clearLocateTarget()"
       @request-handoff="handleHandoffRequest"
       @review-context-change="onHandoffReviewContextChange"
       @clear-handoff-error="handoffSubmitError = ''"
@@ -1997,14 +2376,25 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       <section class="card" data-testid="workflow-handoff-banner" role="status" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;border-color:#d97706;">
         <div>
           <strong>来自知识海洋 · 仅本次会话 · 未保存 · 未执行</strong>
-          <div style="font-size:12px;opacity:0.85;">临时编辑不会写入工作流目录、本地存储或恢复快照；不支持保存、复制、套用模板、JSON 高级模式或执行。</div>
+          <div style="font-size:12px;opacity:0.85;">临时编辑不会写入工作流目录、本地存储或恢复快照；不支持复制、套用模板、JSON 高级模式或执行。</div>
+          <div v-if="designsSaveDisabledReason" class="hint" data-testid="workflow-handoff-save-disabled-reason">{{ designsSaveDisabledReason }}</div>
         </div>
-        <button
-          type="button"
-          class="ghost"
-          data-testid="workflow-handoff-back"
-          @click="requestCloseHandoffEditor"
-        >返回知识海洋预演</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button
+            v-if="personalDesigns.designsEnabled.value"
+            type="button"
+            class="workflow-button workflow-button-primary"
+            :disabled="Boolean(designsSaveDisabledReason)"
+            data-testid="workflow-handoff-save-design"
+            @click="onOpenSaveDesignFromHandoff"
+          >保存为设计</button>
+          <button
+            type="button"
+            class="ghost"
+            data-testid="workflow-handoff-back"
+            @click="requestCloseHandoffEditor"
+          >返回知识海洋预演</button>
+        </div>
       </section>
 
       <p v-if="handoffNotice" class="workflow-alarm" data-testid="workflow-handoff-notice" role="alert">{{ handoffNotice }}</p>
@@ -2127,6 +2517,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
             :handoff-assessment-state="handoffSession.assessmentState"
             :handoff-input-evidence="handoffSession.inputs"
             :handoff-broken-bindings="handoffSelectedBrokenBindings"
+            :handoff-step-output-fields="handoffSelectedStepOutputFields"
             mode="edit"
             @add-step="onHandoffAddStep"
             @update-bindings="onHandoffUpdateBindings"
@@ -2138,6 +2529,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
             @update-input-type="onHandoffUpdateInputType"
             @update-input-required="onHandoffUpdateInputRequired"
             @update-input-fields="onHandoffUpdateInputFields"
+            @update-step-output-fields="onHandoffUpdateStepOutputFields"
             @locate-diagnostic="onHandoffLocateDiagnostic"
           />
         </section>
@@ -2145,6 +2537,211 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       </template>
     </WorkflowWorkspace>
   </div>
+  <div
+    v-if="screen === 'explore' && personalDesigns.designSession.value"
+    class="workflow-handoff-editor-pane"
+    data-testid="workflow-design-editor"
+  >
+    <WorkflowWorkspace
+      workflow-id=""
+      :active="true"
+      :show-steps="true"
+      :show-guide="false"
+      :show-use="false"
+      view="steps"
+      :title="personalDesigns.designSession.value.editor.workflow.label"
+      :description="personalDesigns.designSession.value.design.description || '仅设计 · 暂不可运行'"
+      :art="bg('让重复工作变简单.png')"
+      @back="requestCloseDesignEditor"
+    >
+      <template #steps>
+        <section class="card" data-testid="workflow-design-banner" role="status" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;border-color:#2563eb;">
+          <div>
+            <strong>仅设计 · v{{ personalDesigns.designSession.value.design.baseVersion }} · 不可运行</strong>
+            <div style="font-size:12px;opacity:0.85;">
+              {{
+                personalDesigns.designSession.value.design.lifecycle === 'archived'
+                  ? '已归档（只读）'
+                  : !personalDesigns.designSession.value.design.compatibility.canEdit
+                    ? `仅查看（不可续编）：${personalDesigns.designSession.value.design.compatibility.reasons.join('；')}`
+                    : personalDesigns.designDirty.value
+                      ? '有未保存修改'
+                      : '与当前版本一致'
+              }}
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button
+              v-if="!designReadOnly"
+              type="button"
+              class="workflow-button workflow-button-primary"
+              data-testid="workflow-design-save-version"
+              @click="onOpenSaveDesignFromEditor('append')"
+            >保存为 v{{ personalDesigns.designSession.value.design.baseVersion + 1 }}</button>
+            <button
+              type="button"
+              class="ghost"
+              data-testid="workflow-design-history-btn"
+              @click="personalDesigns.openVersionHistory(personalDesigns.designSession.value.design.designId)"
+            >版本历史</button>
+            <button
+              type="button"
+              class="ghost"
+              data-testid="workflow-design-locate-graph"
+              @click="onLocateCurrentDesignInGraph"
+            >回到图谱</button>
+            <button
+              type="button"
+              class="ghost"
+              data-testid="workflow-design-back"
+              @click="requestCloseDesignEditor"
+            >返回我的设计</button>
+          </div>
+        </section>
+
+        <DesignConflictBanner
+          v-if="personalDesigns.conflict.value"
+          :conflict="personalDesigns.conflict.value"
+          @load-latest="onDesignLoadLatestFromConflict"
+          @save-as-new="onDesignSaveAsNewFromConflict"
+          @dismiss="personalDesigns.clearConflict()"
+        />
+
+        <div v-if="personalDesigns.unknownCommit.value" class="card" role="alert" style="border-color:#d97706;margin-bottom:12px;padding:10px;">
+          <span>{{ personalDesigns.unknownCommit.value.message }}</span>
+          <button type="button" class="workflow-button" style="margin-left:8px;" @click="personalDesigns.resolveUnknownCommit()">核对回执</button>
+        </div>
+
+        <p v-if="personalDesigns.designNotice.value" class="workflow-alarm" role="alert">{{ personalDesigns.designNotice.value }}</p>
+
+        <div v-if="personalDesigns.designExitConfirmOpen.value" class="card" role="alertdialog" aria-label="放弃设计修改确认" style="margin-bottom:12px;border-color:#dc2626;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+          <span>放弃未保存的设计修改并返回「我的设计」？</span>
+          <span style="display:flex;gap:8px;">
+            <button ref="designKeepEditingBtn" type="button" class="workflow-button workflow-button-primary" @click="personalDesigns.designExitConfirmOpen.value = false">继续编辑</button>
+            <button type="button" class="ghost" @click="confirmDiscardDesignEditor">放弃并返回</button>
+          </span>
+        </div>
+
+        <div class="flow-board">
+          <div class="flow-steps">
+            <button
+              v-for="(step, index) in personalDesigns.designSession.value.editor.workflow.steps"
+              :key="step.id"
+              type="button"
+              class="flow-node"
+              :class="{ on: step.id === designSelectedStepId }"
+              @click="designSelectedStepId = step.id"
+            >
+              <span>{{ index + 1 }}</span>
+              <b>{{ step.title }}</b>
+              <small>{{ step.capabilityId }}</small>
+            </button>
+          </div>
+          <section class="card flow-editor">
+            <div class="flow-actions" style="margin-bottom:8px;flex-wrap:wrap;">
+              <label style="display:flex;flex-direction:column;gap:2px;font-size:12px;flex:1;min-width:180px;">
+                设计名称
+                <input
+                  type="text"
+                  maxlength="80"
+                  data-testid="workflow-design-title-input"
+                  :disabled="designReadOnly"
+                  :value="personalDesigns.designSession.value.editor.workflow.label"
+                  @input="applyDesignEditorCommand(updateHandoffDraftTitle(personalDesigns.designSession.value!.editor, ($event.target as HTMLInputElement).value))"
+                />
+              </label>
+              <label v-if="designSelectedStep" style="display:flex;flex-direction:column;gap:2px;font-size:12px;flex:1;min-width:180px;">
+                当前步骤名称
+                <input
+                  type="text"
+                  maxlength="60"
+                  data-testid="workflow-design-step-title-input"
+                  :disabled="designReadOnly"
+                  :value="designSelectedStep.title"
+                  @input="applyDesignEditorCommand(updateHandoffStepTitle(personalDesigns.designSession.value!.editor, designSelectedStep!.id, ($event.target as HTMLInputElement).value))"
+                />
+              </label>
+            </div>
+            <div v-if="designSelectedStep && !designReadOnly" class="flow-actions" style="margin-bottom:8px;">
+              <button type="button" class="ghost" :disabled="personalDesigns.designSession.value.editor.workflow.steps[0]?.id === designSelectedStep.id" @click="onDesignMoveStep(designSelectedStep.id, -1)">上移</button>
+              <button type="button" class="ghost" :disabled="personalDesigns.designSession.value.editor.workflow.steps[personalDesigns.designSession.value.editor.workflow.steps.length - 1]?.id === designSelectedStep.id" @click="onDesignMoveStep(designSelectedStep.id, 1)">下移</button>
+              <button type="button" class="ghost" @click="onDesignRemoveStep(designSelectedStep.id)">移除步骤</button>
+              <button type="button" class="ghost" @click="onDesignReassessCurrent">重新评估</button>
+            </div>
+            <div v-if="designPendingRemove" class="card" role="alertdialog" aria-label="移除步骤影响确认" style="margin-bottom:10px;border-color:#dc2626;padding:10px;">
+              <p style="font-size:12px;margin:0 0 8px;">{{ designPendingRemove.preview.summary }}</p>
+              <div style="display:flex;gap:8px;">
+                <button type="button" class="ghost" @click="designPendingRemove = null">取消</button>
+                <button type="button" class="workflow-button workflow-button-primary" @click="confirmDesignRemoveStep(designPendingRemove.stepId)">确认移除</button>
+              </div>
+            </div>
+            <WorkflowCapabilityEditor
+              :workflow="personalDesigns.designSession.value.editor.workflow"
+              :selected-step="designSelectedStep"
+              :locked="designReadOnly"
+              :handoff-mode="true"
+              :handoff-diagnostics="designAllDiagnostics"
+              :handoff-assessment-state="personalDesigns.designSession.value.editor.assessmentState"
+              :handoff-input-evidence="personalDesigns.designSession.value.editor.inputs"
+              :handoff-broken-bindings="designSelectedBrokenBindings"
+              :handoff-step-output-fields="designSelectedStepOutputFields"
+              mode="edit"
+              @add-step="capId => applyDesignEditorCommand(addHandoffStep(personalDesigns.designSession.value!.editor, capId))"
+              @update-bindings="(stepId, bindings) => applyDesignEditorCommand(updateHandoffStepBindings(personalDesigns.designSession.value!.editor, stepId, bindings))"
+              @bind-param="(stepId, paramKey, binding) => applyDesignEditorCommand(bindHandoffStepParameter(personalDesigns.designSession.value!.editor, stepId, paramKey, binding))"
+              @update-inputs="onDesignSyncInputs"
+              @add-input="applyDesignEditorCommand(addHandoffInput(personalDesigns.designSession.value!.editor))"
+              @rename-input="onDesignRenameInput"
+              @update-input-label="(n, l) => applyDesignEditorCommand(updateHandoffInputLabel(personalDesigns.designSession.value!.editor, n, l))"
+              @update-input-type="(n, t) => applyDesignEditorCommand(updateHandoffInputType(personalDesigns.designSession.value!.editor, n, t))"
+              @update-input-required="(n, r) => applyDesignEditorCommand(updateHandoffInputRequired(personalDesigns.designSession.value!.editor, n, r))"
+              @update-input-fields="(n, f, c) => applyDesignEditorCommand(updateHandoffInputFields(personalDesigns.designSession.value!.editor, n, f, c))"
+              @update-step-output-fields="(sid, ok, f) => applyDesignEditorCommand(updateHandoffStepOutputFields(personalDesigns.designSession.value!.editor, sid, ok, f))"
+              @locate-diagnostic="payload => { designSelectedStepId = payload.stepId }"
+            />
+          </section>
+        </div>
+      </template>
+    </WorkflowWorkspace>
+  </div>
+
+  <DesignSaveReviewModal
+    :state="personalDesigns.saveReview.value"
+    @close="personalDesigns.closeSaveReview()"
+    @confirm="personalDesigns.confirmSaveReview()"
+    @update:human-confirmed="v => { personalDesigns.saveReview.value.humanConfirmed = v }"
+    @update:title="v => personalDesigns.updateSaveReviewMeta({ title: v })"
+    @update:description="v => personalDesigns.updateSaveReviewMeta({ description: v })"
+    @locate-issue="onDesignLocateIssue"
+    @open-design="id => onOpenSavedDesign(id)"
+    @back-to-ocean="() => { personalDesigns.closeSaveReview(); handoffSession = null; personalDesigns.setDesignSession(null); screen = 'explore' }"
+  />
+
+  <DesignVersionHistoryDrawer
+    :open="personalDesigns.historyOpen.value"
+    :head="personalDesigns.historyHead.value"
+    :versions="personalDesigns.historyVersions.value"
+    :total="personalDesigns.historyTotal.value"
+    :page="personalDesigns.historyPage.value"
+    :has-more="personalDesigns.historyHasMore.value"
+    :loading="personalDesigns.historyLoading.value"
+    :error="personalDesigns.historyError.value"
+    :compare-from="personalDesigns.compareFromVersion.value"
+    :compare-to="personalDesigns.compareToVersion.value"
+    :diff="personalDesigns.compareDiff.value"
+    :compare-loading="personalDesigns.compareLoading.value"
+    :compare-error="personalDesigns.compareError.value"
+    :restore-preview="personalDesigns.restorePreview.value"
+    @close="personalDesigns.closeHistory()"
+    @compare="(f, t) => { if (personalDesigns.historyHead.value) void personalDesigns.runVersionCompare(personalDesigns.historyHead.value.designId, f, t) }"
+    @change-page="p => { if (personalDesigns.historyHead.value) void personalDesigns.loadVersionHistoryPage(personalDesigns.historyHead.value.designId, p) }"
+    @prepare-restore="v => { if (personalDesigns.historyHead.value) void personalDesigns.prepareRestoreVersion(personalDesigns.historyHead.value.designId, v) }"
+    @confirm-restore="personalDesigns.confirmRestoreVersion()"
+    @cancel-restore="personalDesigns.closeRestorePreview()"
+    @update:restore-confirmed="v => { personalDesigns.restorePreview.value.humanConfirmed = v }"
+    @locate="onDesignDiffLocate"
+  />
+
   <div
     v-if="mideaOaFeedbackMounted"
     class="workflow-midea-oa-feedback"
