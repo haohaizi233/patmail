@@ -79,8 +79,10 @@ function fail<T>(
 }
 
 function classifyIdbError(error: unknown): { code: ReleaseErrorCode; message: string } {
-  const errName = error && typeof error === 'object' && 'name' in error ? String((error as { name?: unknown }).name ?? '') : ''
-  const errMsg = error && typeof error === 'object' && 'message' in error ? String((error as { message?: unknown }).message ?? '') : ''
+  const rawName = error && typeof error === 'object' && 'name' in error ? (error as { name?: unknown }).name : undefined
+  const rawMsg = error && typeof error === 'object' && 'message' in error ? (error as { message?: unknown }).message : undefined
+  const errName = typeof rawName === 'string' ? rawName : ''
+  const errMsg = typeof rawMsg === 'string' ? rawMsg : ''
   if (errName === 'QuotaExceededError' || /quota/i.test(errMsg)) {
     return {
       code: 'RELEASE_STORAGE_QUOTA',

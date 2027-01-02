@@ -69,6 +69,11 @@ const SUITES = {
     needs: [],
     needsTestHooks: true,
   },
+  'knowledge-ocean-releases': {
+    file: 'tests/e2e/knowledge-ocean-releases.e2e.mjs',
+    needs: [],
+    needsTestHooks: true,
+  },
   'knowledge-ocean-runtime-replay': {
     file: 'tests/e2e/knowledge-ocean-runtime-replay.e2e.mjs',
     needs: [],
@@ -110,6 +115,7 @@ const GROUPS = {
     'knowledge-ocean-handoff',
     'knowledge-ocean-designs',
     'knowledge-ocean-trials',
+    'knowledge-ocean-releases',
     'knowledge-ocean-runtime-replay',
   ],
   full: [
@@ -136,6 +142,7 @@ const GROUPS = {
     'knowledge-ocean-handoff',
     'knowledge-ocean-designs',
     'knowledge-ocean-trials',
+    'knowledge-ocean-releases',
     'knowledge-ocean-runtime-replay',
     'workflow-center-v3',
     'workflow-drag-realtime',

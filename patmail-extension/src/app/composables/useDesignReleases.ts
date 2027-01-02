@@ -407,14 +407,14 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
     }
     const stepStatuses: Record<string, 'eligible' | 'blocked'> = {}
     const steps = assessment.value.stepAssessments.map(s => {
-      const st = s.eligible ? 'eligible' : 'blocked'
+      const st: 'eligible' | 'blocked' = s.eligible ? 'eligible' : 'blocked'
       stepStatuses[s.stepId] = st
       return {
         stepId: s.stepId,
         title: s.title,
         capabilityId: s.capabilityId,
         capabilityVersion: s.capabilityVersion,
-        status: st as 'eligible' | 'blocked',
+        status: st,
       }
     })
     return {

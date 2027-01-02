@@ -137,6 +137,10 @@ export function createReleaseService(options: CreateReleaseServiceOptions) {
     }
     const head = loaded.data.head
     const version = loaded.data.version
+    const effectiveGraphContentId =
+      options.isGateEnabled() && input.graphContentId && input.graphContentId !== 'graph-current'
+        ? input.graphContentId
+        : (version?.source?.graphContentId || input.graphContentId)
     const policy = getPolicy()
     const catalogCapabilities = getCatalogCaps()
     const catalogSignature = getCatalogSig()
@@ -154,7 +158,7 @@ export function createReleaseService(options: CreateReleaseServiceOptions) {
           catalogCapabilities,
           catalogSignature,
           rulesVersion,
-          graphContentId: input.graphContentId,
+          graphContentId: effectiveGraphContentId,
           policy,
         })
       : { ok: false as const, plan: null, diagnostics: [] }
@@ -166,7 +170,7 @@ export function createReleaseService(options: CreateReleaseServiceOptions) {
       catalogCapabilities,
       catalogSignature,
       rulesVersion,
-      graphContentId: input.graphContentId,
+      graphContentId: effectiveGraphContentId,
       policy,
       verifiedEvidence,
       planOverride: planRes.plan,
@@ -207,7 +211,7 @@ export function createReleaseService(options: CreateReleaseServiceOptions) {
         designLifecycle: head.lifecycle,
         designHealth: loaded.data.health.status,
         designCompatibility: head.compatibilityStatus,
-        graphContentId: input.graphContentId,
+        graphContentId: effectiveGraphContentId,
         catalogSignature,
         rulesVersion,
         policyVersion: policy.policyVersion,
@@ -254,6 +258,10 @@ export function createReleaseService(options: CreateReleaseServiceOptions) {
     const catalogCapabilities = getCatalogCaps()
     const catalogSignature = getCatalogSig()
     const rulesVersion = getRulesVer()
+    const effectiveGraphContentId =
+      input.graphContentId && input.graphContentId !== 'graph-current'
+        ? input.graphContentId
+        : (preRead.data.version.source?.graphContentId || input.graphContentId)
 
     const verifiedEvidence = resolveTrustedTrialEvidenceHandle(input.evidenceHandle, {
       scope: input.scope,
@@ -268,7 +276,7 @@ export function createReleaseService(options: CreateReleaseServiceOptions) {
       catalogCapabilities,
       catalogSignature,
       rulesVersion,
-      graphContentId: input.graphContentId,
+      graphContentId: effectiveGraphContentId,
       policy,
     })
     const assessment = assessReleaseEligibility({
@@ -278,7 +286,7 @@ export function createReleaseService(options: CreateReleaseServiceOptions) {
       catalogCapabilities,
       catalogSignature,
       rulesVersion,
-      graphContentId: input.graphContentId,
+      graphContentId: effectiveGraphContentId,
       policy,
       verifiedEvidence,
       planOverride: planRes.plan,
@@ -312,7 +320,7 @@ export function createReleaseService(options: CreateReleaseServiceOptions) {
       designLifecycle: preRead.data.head.lifecycle,
       designHealth: preRead.data.health.status,
       designCompatibility: preRead.data.head.compatibilityStatus,
-      graphContentId: input.graphContentId,
+      graphContentId: effectiveGraphContentId,
       catalogSignature,
       rulesVersion,
       policyVersion: policy.policyVersion,
@@ -344,7 +352,7 @@ export function createReleaseService(options: CreateReleaseServiceOptions) {
       policyDigest: policy.policyDigest,
       catalogSignature,
       rulesVersion,
-      graphContentId: input.graphContentId,
+      graphContentId: effectiveGraphContentId,
       evidenceSummary: evSummary,
       assessment,
     })
@@ -355,7 +363,7 @@ export function createReleaseService(options: CreateReleaseServiceOptions) {
     const live = computeLiveReleaseEffectiveState(commitRes.data.head, {
       designHead: postRead.ok ? postRead.data.head : null,
       designHealth: postRead.ok ? postRead.data.health : { status: 'missing_head', reason: '无法复读源设计' },
-      graphContentId: input.graphContentId,
+      graphContentId: effectiveGraphContentId,
       catalogSignature: getCatalogSig(),
       rulesVersion: getRulesVer(),
       policyVersion: getPolicy().policyVersion,
@@ -380,10 +388,14 @@ export function createReleaseService(options: CreateReleaseServiceOptions) {
   ) {
     const designRead = await options.designRepo.load(scope, head.designId)
     const policy = getPolicy()
+    const effectiveGraphContentId =
+      graphContentId && graphContentId !== 'graph-current'
+        ? graphContentId
+        : (designRead.ok && designRead.data.version?.source?.graphContentId) || head.graphContentId
     return computeLiveReleaseEffectiveState(head, {
       designHead: designRead.ok ? designRead.data.head : null,
       designHealth: designRead.ok ? designRead.data.health : { status: 'missing_head', reason: '源设计不可读取' },
-      graphContentId,
+      graphContentId: effectiveGraphContentId,
       catalogSignature: getCatalogSig(),
       rulesVersion: getRulesVer(),
       policyVersion: policy.policyVersion,

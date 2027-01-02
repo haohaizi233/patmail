@@ -4,7 +4,7 @@
 
 import type { CapabilityDefinition } from '../capabilities/types'
 import { CAPABILITY_DEFINITIONS } from '../capabilities/registry'
-import type { DesignBindingV1, DesignContentV1 } from '../designs/contracts'
+import type { DesignBindingV1, DesignContentV1, DesignInputV1, DesignStepV1 } from '../designs/contracts'
 import {
   canonicalizeReleaseJson,
   computeQualificationPlanDigest,
@@ -114,7 +114,8 @@ export function buildQualificationPlan(
   }
 
   const inputNames = new Set<string>()
-  const inputs = Array.isArray(content.inputs) ? content.inputs : []
+  const inputs: readonly DesignInputV1[] = Array.isArray(content.inputs) ? content.inputs : []
+  const steps: readonly DesignStepV1[] = Array.isArray(content.steps) ? content.steps : []
   if (inputs.length > RELEASE_LIMITS.maxInputs) {
     diagnostics.push({
       code: 'RELEASE_MAX_INPUTS_EXCEEDED',
@@ -146,8 +147,8 @@ export function buildQualificationPlan(
   }
 
   const stepIndexById = new Map<string, number>()
-  for (let i = 0; i < content.steps.length; i += 1) {
-    const s = content.steps[i]
+  for (let i = 0; i < steps.length; i += 1) {
+    const s: DesignStepV1 = steps[i]
     if (!s.stepId || FORBIDDEN_KEYS.has(s.stepId)) {
       diagnostics.push({
         code: 'RELEASE_INVALID_STEP_ID',
@@ -174,15 +175,15 @@ export function buildQualificationPlan(
   const allEffects = new Set<QualificationPlan['effectSet'][number]>()
   const allPermissions = new Set<string>()
 
-  for (let i = 0; i < content.steps.length; i += 1) {
-    const s = content.steps[i]
+  for (let i = 0; i < steps.length; i += 1) {
+    const s: DesignStepV1 = steps[i]
     const cap = capMap.get(s.capabilityId)
     const policyEntry = policy.entries.find(
       e => e.capabilityId === s.capabilityId && e.capabilityVersion === s.capabilityVersion,
     )
     const allowedParams = new Map(cap ? cap.parameterSchema.map(p => [p.key, p]) : [])
     const deps = new Set<string>()
-    const bindings = (s.bindings ?? {}) as Readonly<Record<string, DesignBindingV1>>
+    const bindings: Readonly<Record<string, DesignBindingV1>> = s.bindings ?? {}
 
     for (const [paramKey, binding] of Object.entries(bindings)) {
       totalBindings += 1

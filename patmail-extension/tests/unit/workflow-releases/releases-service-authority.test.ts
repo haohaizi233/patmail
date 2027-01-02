@@ -179,7 +179,7 @@ describe('Phase 14.9 gate, review authority, trusted evidence & host service', (
       gateGeneration: 1,
       designId: 'kd_srv_01',
       graphContentId: 'graph-v1',
-      evidenceHandle: { succeeded: true, zeroBusinessWrites: true } as never,
+      evidenceHandle: { succeeded: true, zeroBusinessWrites: true },
     })
     expect(forgedReview.ok).toBe(true)
     if (forgedReview.ok) {

@@ -43,7 +43,7 @@ describe('Phase 14.9 production execution boundary defenses (A18)', () => {
         return { records: [] }
       },
     }
-    const runRes = await runCompiledWorkflowPlan(qualPlanLike as never, { executors: fakeExecutors as never })
+    const runRes = await runCompiledWorkflowPlan(qualPlanLike as never, { executors: fakeExecutors })
     expect(runRes.ok).toBe(false)
     expect(executorCalls).toBe(0)
 
