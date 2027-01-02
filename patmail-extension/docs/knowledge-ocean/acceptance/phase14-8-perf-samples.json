@@ -1,0 +1,43 @@
+{
+  "default": {
+    "recordedAt": "2027-01-02T12:26:59.321Z",
+    "buildTarget": "default",
+    "sandboxReadyMs": {
+      "n": 21,
+      "p50": 56.2,
+      "p95": 63.8,
+      "max": 72.3
+    },
+    "threeStep1000RowsMs": {
+      "n": 20,
+      "p50": 8.9,
+      "p95": 9.7,
+      "max": 11.3
+    },
+    "cancelToCloseMs": {
+      "n": 21,
+      "p50": 0.1,
+      "p95": 0.2,
+      "max": 0.2
+    },
+    "loopTerminatedMs": 83.4,
+    "residualIframes": 0,
+    "escapeReport": {
+      "opaqueOrigin": true,
+      "chromeBlocked": true,
+      "localStorageBlocked": true,
+      "indexedDbBlocked": true,
+      "fetchBlocked": true,
+      "xhrBlocked": true,
+      "wsBlocked": true
+    },
+    "zeroDownloads": true,
+    "zeroExternalRequests": true,
+    "cspBlockedProbes": [
+      {
+        "url": "https://blocked.example.test/xhr",
+        "errorText": "csp"
+      }
+    ]
+  }
+}

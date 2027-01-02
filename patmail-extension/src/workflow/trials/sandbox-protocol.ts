@@ -78,15 +78,27 @@ export type SandboxToHostMessage =
   | SandboxFatalMessage
 
 export function sanitizeTrialErrorMessage(raw: unknown, maxLength = 240): string {
-  const text = typeof raw === 'string' ? raw : raw instanceof Error ? raw.message : String(raw ?? '')
+  const text =
+    typeof raw === 'string'
+      ? raw
+      : raw instanceof Error
+        ? raw.message
+        : typeof raw === 'number' || typeof raw === 'boolean'
+          ? String(raw)
+          : ''
   // Strip stack traces, URLs, query strings, and potential token-like fragments.
   const firstLine = text.split(/\r?\n/)[0] ?? ''
   const scrubbed = firstLine
     .replace(/https?:\/\/[^\s"'<>]+/gi, '[redacted-url]')
     .replace(/Bearer\s+[^\s"']+/gi, 'Bearer [redacted]')
     .replace(/cookie[=:]\s*[^\s;"']+/gi, 'cookie=[redacted]')
-    .replace(/[\u0000-\u001f\u007f]/g, '')
     .trim()
+    .split('')
+    .filter(ch => {
+      const code = ch.charCodeAt(0)
+      return code >= 0x20 && code !== 0x7f
+    })
+    .join('')
   const safe = scrubbed || '试运行步骤执行失败。'
   return safe.length > maxLength ? `${safe.slice(0, maxLength)}…` : safe
 }

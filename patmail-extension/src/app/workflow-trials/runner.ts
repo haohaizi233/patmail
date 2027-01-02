@@ -122,7 +122,7 @@ export function startControlledTrial(options: RunTrialOptions): ActiveTrialHandl
   let scopeMonitorTimer: ReturnType<typeof setInterval> | null = null
   let transport: TrialSandboxTransport | null = null
   let finalSummary: TrialRunSummary | null = null
-  let usedPromptTokens = new Set<string>()
+  const usedPromptTokens = new Set<string>()
   const stepOutputs = new Map<string, unknown>()
   const completedStepIds = new Set<string>()
 

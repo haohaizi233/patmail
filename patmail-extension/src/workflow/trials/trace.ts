@@ -47,7 +47,9 @@ export function buildOutputPreview(output: unknown): {
         summary += `（筛选命中 ${obj.matchedCount} 条）`
       }
     } else if (obj.kind === 'xlsx-preview') {
-      summary = `Excel 预览：${String(obj.rowCount ?? 0)} 行 × ${String(obj.columnCount ?? 0)} 列（0 字节落盘）`
+      const r = typeof obj.rowCount === 'number' ? obj.rowCount : 0
+      const c = typeof obj.columnCount === 'number' ? obj.columnCount : 0
+      summary = `Excel 预览：${r} 行 × ${c} 列（0 字节落盘）`
     } else if (typeof obj.confirmed === 'boolean') {
       summary = obj.confirmed ? '人工核对已通过' : '人工核对已拒绝'
     }

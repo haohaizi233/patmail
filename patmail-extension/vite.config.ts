@@ -2,6 +2,7 @@ import { resolve } from 'node:path'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { copyManifestPlugin, resolveBuildProfile } from './vite.manifest.ts'
+import { buildTrialSandboxPlugin } from './vite.trial-sandbox.ts'
 
 const root = import.meta.dirname
 
@@ -11,7 +12,7 @@ export default defineConfig(({ mode }) => {
     base: './',
     server: { fs: { allow: [resolve(root, '..')] } },
     publicDir: resolve(root, '../public'),
-    plugins: [vue(), copyManifestPlugin(profile)],
+    plugins: [vue(), copyManifestPlugin(profile), buildTrialSandboxPlugin(profile)],
     define: {
       __PATMAIL_ENABLE_E2E_TEST_HOOKS__: JSON.stringify(profile.enableE2eTestHooks),
     },
@@ -36,8 +37,7 @@ export default defineConfig(({ mode }) => {
         input: {
           popup: resolve(root, 'src/popup/index.html'),
           background: resolve(root, 'src/background/index.ts'),
-          app: resolve(root, 'app.html'),
-          'trial-sandbox': resolve(root, 'trial-sandbox.html')
+          app: resolve(root, 'app.html')
         },
         output: {
           entryFileNames: '[name].js',

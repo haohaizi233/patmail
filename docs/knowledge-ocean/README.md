@@ -8,6 +8,8 @@
 - Phase 14.5 工作流能力发现与只读组合预演：[phase14-5-composition.md](contracts/phase14-5-composition.md) · [phase14-5-report.md](acceptance/phase14-5-report.md) · [phase14-5-r-report.md](acceptance/phase14-5-r-report.md)
 - Phase 14.6 可复核临时交接（知识海洋 → 原工作流编辑器）：[phase14-6-handoff.md](contracts/phase14-6-handoff.md) · [phase14-6-report.md](acceptance/phase14-6-report.md) · [phase14-6-r2-report.md](acceptance/phase14-6-r2-report.md)
 - Phase 14.7 个人工作流设计保存、版本比较与恢复（仅设计 · 不可运行）：[phase14-7-designs.md](contracts/phase14-7-designs.md) · [phase14-7-report.md](acceptance/phase14-7-report.md)
+- Phase 14.7-R 前置修复验收报告：[phase14-7-r-report.md](acceptance/phase14-7-r-report.md)
+- Phase 14.8 受控试运行与沙箱验证（默认关闭 · 零业务写入）：[phase14-8-trial.md](contracts/phase14-8-trial.md) · [phase14-8-report.md](acceptance/phase14-8-report.md) · [性能样本](acceptance/phase14-8-perf-samples.json)
 - Phase 14.4 契约与迁移：[MIGRATION-14.4.md](contracts/MIGRATION-14.4.md)、[impact-report.schema.json](contracts/impact-report.schema.json)、[impact-summary.schema.json](contracts/impact-summary.schema.json)
 - Phase 14.2 契约迁移：[MIGRATION-14.2.md](contracts/MIGRATION-14.2.md)、[current-pointer.schema.json](contracts/current-pointer.schema.json)
 - 离线构建集成：`pnpm --dir patmail-extension build:ci` 与 `pnpm --dir patmail-extension build:chrome108` 自动编译并缓存验证 `assets/knowledge-ocean/{business,engineering}/`（不含 E2E 测试钩子）。专用 E2E 构建命令为 `pnpm --dir patmail-extension build:e2e` 与 `pnpm --dir patmail-extension build:e2e:chrome108`。

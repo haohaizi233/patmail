@@ -1,6 +1,7 @@
 // Entry script for the MV3 sandboxed iframe (trial-sandbox.html).
-// Runs in an opaque origin with ZERO extension APIs, ZERO storage, ZERO network.
-// Spawns an inline Blob Worker so CPU loops/timeouts can be forcibly terminated via worker.terminate().
+// Runs as a self-contained classic IIFE in an opaque origin ("null") with ZERO extension APIs,
+// ZERO storage, and ZERO network.
+// Spawns a classic Blob Worker so CPU loops/timeouts can be forcibly terminated via worker.terminate().
 
 import { TRIAL_PROTOCOL_VERSION } from '../../workflow/trials/contracts'
 import { TRIAL_LIMITS } from '../../workflow/trials/limits'
@@ -9,7 +10,8 @@ import {
   validateHostToSandboxMessage,
   type HostInitMessage,
 } from '../../workflow/trials/sandbox-protocol'
-import TrialWorker from './trial-worker.ts?worker&inline'
+
+declare const __PATMAIL_TRIAL_WORKER_CODE__: string
 
 let port: MessagePort | null = null
 let worker: Worker | null = null
@@ -61,9 +63,19 @@ function shutdown(): void {
   }
 }
 
+function createClassicBlobWorker(): Worker {
+  const blob = new Blob([__PATMAIL_TRIAL_WORKER_CODE__], { type: 'text/javascript;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  try {
+    return new Worker(url)
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
+
 function startWorker(): void {
   teardownWorker()
-  const w = new TrialWorker()
+  const w = createClassicBlobWorker()
   worker = w
   w.onmessage = (ev: MessageEvent<unknown>) => {
     const data = ev.data as Record<string, unknown> | null

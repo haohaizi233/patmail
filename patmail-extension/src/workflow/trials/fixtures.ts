@@ -5,7 +5,7 @@ import { TRIAL_FIXTURE_VERSION } from './contracts'
 import { utf8ByteLength } from './limits'
 
 const TRIAL_PRIVACY_PATTERNS: readonly RegExp[] = [
-  /bearer\s+[a-z0-9._\-]{8,}/i,
+  /bearer\s+[a-z0-9._-]{8,}/i,
   /(?:cookie|set-cookie|authorization)\s*[:=]/i,
   /[a-z]:\\(?:users|windows|program files)\\/i,
   /\/(?:users|home|etc|var)\/[^\s]+/i,

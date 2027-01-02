@@ -1163,12 +1163,15 @@ export function usePersonalDesigns(options: UsePersonalDesignsOptions) {
     }
     if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
       try {
-        const res = chrome.storage.local.get(TELEMETRY_SCOPE_EPOCH_STORAGE_KEY)
-        if (res && typeof (res as Promise<unknown>).then === 'function') {
+        const res: unknown = chrome.storage.local.get(TELEMETRY_SCOPE_EPOCH_STORAGE_KEY)
+        if (res && typeof (res as { then?: unknown }).then === 'function') {
           void (res as Promise<Record<string, unknown>>)
             .then(data => {
               const raw = data?.[TELEMETRY_SCOPE_EPOCH_STORAGE_KEY]
-              const nextEpoch = raw === undefined || raw === null ? '' : String(raw)
+              const nextEpoch =
+                typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean'
+                  ? String(raw)
+                  : ''
               if (nextEpoch !== telemetryEpoch.value) {
                 telemetryEpoch.value = nextEpoch
                 clearAllState('')
@@ -1184,7 +1187,9 @@ export function usePersonalDesigns(options: UsePersonalDesignsOptions) {
       csListener = (changes, area) => {
         if (area === 'local' && TELEMETRY_SCOPE_EPOCH_STORAGE_KEY in changes) {
           const ch = changes[TELEMETRY_SCOPE_EPOCH_STORAGE_KEY] as { newValue?: unknown } | undefined
-          telemetryEpoch.value = ch?.newValue === undefined || ch?.newValue === null ? '' : String(ch.newValue)
+          const nv = ch?.newValue
+          telemetryEpoch.value =
+            typeof nv === 'string' || typeof nv === 'number' || typeof nv === 'boolean' ? String(nv) : ''
           clearAllState('')
         }
       }

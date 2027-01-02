@@ -1,5 +1,5 @@
 // Terminable isolated Worker for Phase 14.8 controlled sandbox trials.
-// Imports ONLY pure trial engine & pure ops. ZERO chrome APIs, ZERO network, ZERO storage.
+// Imports ONLY pure trial engine & pure ops. ZERO extension APIs, ZERO network, ZERO storage.
 
 import { TRIAL_PROTOCOL_VERSION } from '../../workflow/trials/contracts'
 import { executeTrialStepPure } from '../../workflow/trials/sandbox-engine'
@@ -12,6 +12,7 @@ import {
 declare const __PATMAIL_ENABLE_E2E_TEST_HOOKS__: boolean
 
 const ctx = self as unknown as {
+  origin?: string
   onmessage: ((ev: MessageEvent<unknown>) => void) | null
   postMessage: (msg: unknown) => void
 }
@@ -25,8 +26,9 @@ function nextSeq(): number {
   return seq
 }
 
-function runEscapeProbe(): Record<string, boolean> {
+async function runEscapeProbe(): Promise<Record<string, boolean>> {
   const report: Record<string, boolean> = {
+    opaqueOrigin: ctx.origin === 'null' || !ctx.origin,
     chromeBlocked: typeof (globalThis as { chrome?: unknown }).chrome === 'undefined',
     localStorageBlocked: false,
     indexedDbBlocked: false,
@@ -58,9 +60,8 @@ function runEscapeProbe(): Record<string, boolean> {
     if (typeof fetch !== 'function') {
       report.fetchBlocked = true
     } else {
-      // Do not wait on network — CSP connect-src 'none' rejects immediately.
-      void fetch('https://blocked.example.test/ping').catch(() => undefined)
-      report.fetchBlocked = true
+      await fetch('https://blocked.example.test/ping')
+      report.fetchBlocked = false
     }
   } catch {
     report.fetchBlocked = true
@@ -69,10 +70,18 @@ function runEscapeProbe(): Record<string, boolean> {
     if (typeof XMLHttpRequest !== 'function') {
       report.xhrBlocked = true
     } else {
-      const xhr = new XMLHttpRequest()
-      xhr.open('GET', 'https://blocked.example.test/xhr')
-      xhr.send()
-      report.xhrBlocked = true
+      report.xhrBlocked = await new Promise<boolean>(resolve => {
+        try {
+          const xhr = new XMLHttpRequest()
+          xhr.open('GET', 'https://blocked.example.test/xhr')
+          xhr.onerror = () => resolve(true)
+          xhr.onload = () => resolve(false)
+          xhr.onabort = () => resolve(true)
+          xhr.send()
+        } catch {
+          resolve(true)
+        }
+      })
     }
   } catch {
     report.xhrBlocked = true
@@ -81,9 +90,26 @@ function runEscapeProbe(): Record<string, boolean> {
     if (typeof WebSocket !== 'function') {
       report.wsBlocked = true
     } else {
-      const ws = new WebSocket('wss://blocked.example.test/ws')
-      ws.close()
-      report.wsBlocked = true
+      report.wsBlocked = await new Promise<boolean>(resolve => {
+        try {
+          const ws = new WebSocket('wss://blocked.example.test/ws')
+          const timer = setTimeout(() => {
+            try { ws.close() } catch { /* ignore */ }
+            resolve(true)
+          }, 500)
+          ws.onopen = () => {
+            clearTimeout(timer)
+            try { ws.close() } catch { /* ignore */ }
+            resolve(false)
+          }
+          ws.onerror = () => {
+            clearTimeout(timer)
+            resolve(true)
+          }
+        } catch {
+          resolve(true)
+        }
+      })
     }
   } catch {
     report.wsBlocked = true
@@ -143,20 +169,21 @@ ctx.onmessage = (ev: MessageEvent<unknown>) => {
       }
     }
     if (msg.testHookMode === 'escape-probe') {
-      const probeReport = runEscapeProbe()
-      const resMsg: SandboxStepResultMessage = {
-        protocolVersion: TRIAL_PROTOCOL_VERSION,
-        type: 'sandbox:step-result',
-        channelNonce: activeChannelNonce,
-        runId: activeRunId,
-        seq: nextSeq(),
-        stepId: msg.stepId,
-        status: 'succeeded',
-        durationMs: Math.round(performance.now() - started),
-        output: { records: [], total: 0 },
-        probeReport,
-      }
-      ctx.postMessage(resMsg)
+      void runEscapeProbe().then(probeReport => {
+        const resMsg: SandboxStepResultMessage = {
+          protocolVersion: TRIAL_PROTOCOL_VERSION,
+          type: 'sandbox:step-result',
+          channelNonce: activeChannelNonce,
+          runId: activeRunId,
+          seq: nextSeq(),
+          stepId: msg.stepId,
+          status: 'succeeded',
+          durationMs: Math.round(performance.now() - started),
+          output: { records: [], total: 0 },
+          probeReport,
+        }
+        ctx.postMessage(resMsg)
+      })
       return
     }
   }
