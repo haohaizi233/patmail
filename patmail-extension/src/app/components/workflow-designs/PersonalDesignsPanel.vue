@@ -7,6 +7,7 @@ const props = defineProps<{
   authenticated: boolean
   items: readonly DesignHeadListItem[]
   total: number
+  trialsEnabled?: boolean
   page: number
   hasMore: boolean
   lifecycle: DesignLifecycle
@@ -19,6 +20,7 @@ const emit = defineEmits<{
   'update:lifecycle': [value: DesignLifecycle]
   'update:search': [value: string]
   'change-page': [page: number]
+  trial: [head: DesignHead]
   refresh: []
   edit: [head: DesignHead]
   history: [head: DesignHead]
@@ -132,6 +134,15 @@ const emptyText = computed(() => {
                 data-testid="design-card-edit"
                 @click="emit('edit', item.head)"
               >{{ item.head.lifecycle === 'archived' ? '查看设计' : '继续编辑' }}</button>
+              <button
+                v-if="props.trialsEnabled"
+                type="button"
+                class="workflow-button"
+                data-testid="design-card-trial-btn"
+                :disabled="!props.authenticated || !item.head || item.head.lifecycle === 'archived' || item.head.compatibilityStatus !== 'compatible'"
+                :title="!props.authenticated ? '请先登录知易通账号' : !item.head ? '当前设计记录异常' : item.head.lifecycle === 'archived' ? '已归档设计不可试运行' : item.head.compatibilityStatus !== 'compatible' ? '当前版本与能力目录不兼容' : '在本地隔离沙箱中使用合成数据试运行'"
+                @click="item.head && emit('trial', item.head)"
+              >试运行</button>
               <button
                 type="button"
                 class="workflow-button"

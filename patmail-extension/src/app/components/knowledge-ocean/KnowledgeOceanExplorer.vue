@@ -94,6 +94,7 @@ import {
 } from './rendering/explorer-engine'
 import type { LabelPlacementResult, PlacedLabel } from './rendering/label-placer'
 import type { DesignGraphLocateTarget } from '../../workflow-designs/session-adapter'
+import type { TrialGraphLocateTarget } from '../../../workflow/trials/contracts'
 import './knowledge-ocean-explorer.css'
 
 const props = defineProps<{
@@ -101,11 +102,13 @@ const props = defineProps<{
   handoffBusy?: boolean
   handoffSubmitError?: string
   designLocateTarget?: DesignGraphLocateTarget | null
+  trialLocateTarget?: TrialGraphLocateTarget | null
 }>()
 
 const emit = defineEmits<{
   back: []
   'clear-design-locate': []
+  'clear-trial-locate': []
   'request-handoff': [
     payload: {
       proposal: HandoffProposal
@@ -356,7 +359,54 @@ let savedStaticSnapshot: {
 let storageChangeListener: ((changes: Record<string, unknown>, area: string) => void) | null = null
 let unsubscribeGateChange: (() => void) | null = null
 
+const trialLocateResolution = computed(() => {
+  const target = props.trialLocateTarget
+  const view = domainView.value
+  if (!target) return null
+  const nodes = view?.projection.visibleNodes ?? []
+  const matched: Array<{ ref: string; capabilityId: string; version: number; nodeId: string }> = []
+  const missing: Array<{ ref: string; reason: string }> = []
+  for (const refKey of target.capabilityIds) {
+    const [capId, verText] = refKey.split('@v')
+    const ver = Number(verText)
+    const regCap = getCapability(capId)
+    if (!regCap || regCap.version !== ver) {
+      missing.push({ ref: refKey, reason: '当前目录找不到该能力版本' })
+      continue
+    }
+    const expectedIds = new Set([`capability:${capId}`, capId])
+    const found = nodes.find(n => n.kind === 'capability' && expectedIds.has(n.id))
+    if (found) {
+      matched.push({ ref: refKey, capabilityId: capId, version: ver, nodeId: found.id })
+    } else {
+      missing.push({ ref: refKey, reason: '当前目录找不到该能力版本' })
+    }
+  }
+  return { target, matched, missing }
+})
+
+function exitTrialLocate(): void {
+  restoreDesignLocateView()
+  emit('clear-trial-locate')
+}
+
 let controller: ReturnType<typeof createOceanInteractionController> | null = null
+
+watch(
+  () => [props.trialLocateTarget, domainView.value] as const,
+  ([target]) => {
+    if (!target) return
+    if (controller && !designLocateSavedCamera) {
+      designLocateSavedCamera = { ...controller.getState().camera }
+      designLocateSavedLockedNodeId = controller.getState().lockedNodeId
+    }
+    const firstMatched = trialLocateResolution.value?.matched[0]
+    if (firstMatched && controller) {
+      controller.clickNode(firstMatched.nodeId)
+    }
+  },
+  { immediate: true },
+)
 
 watch(
   () => [props.designLocateTarget, domainView.value] as const,
@@ -2650,6 +2700,24 @@ onBeforeUnmount(() => {
         </div>
         <div v-else style="font-size:11px;color:#94a3b8;">
           {{ replayAccessState !== 'authorized' ? replayAccessReason : replayPagingError || (replayLoading ? '正在扫描…' : '暂无记录') }}
+        </div>
+      </div>
+
+      <div v-if="trialLocateResolution" class="ko-card" data-testid="ocean-trial-path-banner" role="status" style="border-color:#7c3aed;margin-bottom:6px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <strong>试运行路径 · {{ trialLocateResolution.target.label }}</strong>
+          <button type="button" class="ko-btn ko-btn-sm" data-testid="ocean-trial-path-exit" @click="exitTrialLocate">退出试运行高亮</button>
+        </div>
+        <div style="font-size:11px;margin-top:4px;">
+          已高亮 {{ trialLocateResolution.matched.length }} 项沙箱能力节点（独立于生产运行回放）
+        </div>
+        <ul v-if="trialLocateResolution.matched.length" style="margin:4px 0 0 14px;padding:0;font-size:11px;">
+          <li v-for="m in trialLocateResolution.matched" :key="m.ref">
+            <button type="button" class="ko-btn ko-btn-sm" @click="controller?.clickNode(m.nodeId)">{{ m.capabilityId }}@v{{ m.version }}</button>
+          </li>
+        </ul>
+        <div v-if="trialLocateResolution.missing.length" data-testid="ocean-trial-path-missing" style="font-size:11px;color:#b45309;margin-top:4px;">
+          当前目录找不到该能力版本：{{ trialLocateResolution.missing.map(ms => ms.ref).join('、') }}
         </div>
       </div>
 

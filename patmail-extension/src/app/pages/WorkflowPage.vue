@@ -18,10 +18,13 @@ import {
   subscribeKnowledgeOceanGateChange,
 } from '../../knowledge-ocean/explorer-gate'
 import { usePersonalDesigns } from '../composables/usePersonalDesigns'
+import { useDesignTrials } from '../composables/useDesignTrials'
 import DesignSaveReviewModal from '../components/workflow-designs/DesignSaveReviewModal.vue'
 import PersonalDesignsPanel from '../components/workflow-designs/PersonalDesignsPanel.vue'
 import DesignVersionHistoryDrawer from '../components/workflow-designs/DesignVersionHistoryDrawer.vue'
 import DesignConflictBanner from '../components/workflow-designs/DesignConflictBanner.vue'
+import DesignTrialDrawer from '../components/workflow-designs/DesignTrialDrawer.vue'
+import type { TrialGraphLocateTarget } from '../../workflow/trials/contracts'
 import { buildDesignCandidateFromEditorSession } from '../workflow-designs/session-adapter'
 import type { DesignHead, DesignValidationIssue } from '../../workflow/designs/contracts'
 import type { DesignDiffLocateTarget } from '../../workflow/designs/diff'
@@ -666,6 +669,38 @@ const personalDesigns = usePersonalDesigns({
   accountEpoch: workspace.accountEpoch,
   activeRoute,
 })
+const designTrials = useDesignTrials({
+  trustedScope: personalDesigns.trustedScope,
+  scopeEpoch: personalDesigns.scopeEpoch,
+  telemetryEpoch: personalDesigns.telemetryEpoch,
+  repo: personalDesigns.repository,
+})
+const trialLocateTarget = ref<TrialGraphLocateTarget | null>(null)
+
+function onLocateTrialInGraph(): void {
+  const target = designTrials.buildGraphLocateTarget()
+  if (!target) return
+  trialLocateTarget.value = target
+  designTrials.closeDrawer()
+  screen.value = 'explore'
+}
+
+function onLocateTrialStepInEditor(stepId: string): void {
+  designTrials.closeDrawer()
+  designSelectedStepId.value = stepId
+  void nextTick(() => {
+    screen.value = 'explore'
+  })
+}
+
+watch(
+  () => [personalDesigns.trustedScope.value?.scopeKey ?? '', designTrials.trialsEnabled.value] as const,
+  ([scopeKey, enabled]) => {
+    if (!scopeKey || !enabled) {
+      trialLocateTarget.value = null
+    }
+  },
+)
 const workflowCenterRef = ref<InstanceType<typeof WorkflowCenter> | null>(null)
 const designKeepEditingBtn = ref<HTMLButtonElement | null>(null)
 const designSelectedStepId = ref('')
@@ -1926,11 +1961,13 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
           :search="personalDesigns.listSearch.value"
           :loading="personalDesigns.listLoading.value"
           :error="personalDesigns.listError.value"
+          :trials-enabled="designTrials.trialsEnabled.value"
           @update:lifecycle="val => { personalDesigns.listLifecycle.value = val; void personalDesigns.refreshList(true) }"
           @update:search="val => { personalDesigns.listSearch.value = val; void personalDesigns.refreshList(true) }"
           @change-page="p => { personalDesigns.listPage.value = p; void personalDesigns.refreshList() }"
           @refresh="personalDesigns.refreshList()"
           @edit="head => onOpenSavedDesign(head.designId)"
+          @trial="head => designTrials.openTrialForDesign(head.designId)"
           @history="head => personalDesigns.openVersionHistory(head.designId)"
           @locate="head => onLocateDesignInGraph(head)"
           @archive="head => personalDesigns.toggleArchive(head, true)"
@@ -2455,16 +2492,18 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
   </div>
   <div
     v-if="screen === 'explore'"
-    v-show="!handoffSession && (!personalDesigns.designSession.value || designInspectingGraphWithDirtyDraft)"
+    v-show="!handoffSession && (!personalDesigns.designSession.value || designInspectingGraphWithDirtyDraft || Boolean(trialLocateTarget))"
     class="workflow-knowledge-ocean-explorer"
   >
     <KnowledgeOceanExplorer
-      :active="screen === 'explore' && !handoffSession && (!personalDesigns.designSession.value || designInspectingGraphWithDirtyDraft)"
+      :active="screen === 'explore' && !handoffSession && (!personalDesigns.designSession.value || designInspectingGraphWithDirtyDraft || Boolean(trialLocateTarget))"
       :handoff-busy="handoffBusy"
       :handoff-submit-error="handoffSubmitError"
       :design-locate-target="personalDesigns.locateTarget.value"
+      :trial-locate-target="trialLocateTarget"
       @back="onExplorerBack"
       @clear-design-locate="onExplorerClearDesignLocate"
+      @clear-trial-locate="trialLocateTarget = null"
       @request-handoff="handleHandoffRequest"
       @review-context-change="onHandoffReviewContextChange"
       @clear-handoff-error="handoffSubmitError = ''"
@@ -2696,6 +2735,15 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
               @click="onOpenSaveDesignFromEditor('append')"
             >保存为 v{{ personalDesigns.designSession.value.design.baseVersion + 1 }}</button>
             <button
+              v-if="designTrials.trialsEnabled.value"
+              type="button"
+              class="workflow-button"
+              data-testid="workflow-design-trial-btn"
+              :disabled="personalDesigns.designDirty.value || personalDesigns.designSession.value.design.lifecycle === 'archived'"
+              :title="personalDesigns.designDirty.value ? '请先保存当前修改后再试运行' : personalDesigns.designSession.value.design.lifecycle === 'archived' ? '已归档设计不可试运行' : '在本地隔离沙箱中使用合成数据试运行'"
+              @click="designTrials.openTrialForDesign(personalDesigns.designSession.value.design.designId)"
+            >试运行</button>
+            <button
               type="button"
               class="ghost"
               data-testid="workflow-design-history-btn"
@@ -2857,6 +2905,34 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
     @locate-issue="onDesignLocateIssue"
     @open-design="id => onOpenSavedDesign(id)"
     @back-to-ocean="() => { personalDesigns.closeSaveReview(); handoffSession = null; personalDesigns.setDesignSession(null); screen = 'explore' }"
+  />
+
+  <DesignTrialDrawer
+    :open="designTrials.drawerOpen.value"
+    :loading-plan="designTrials.loadingPlan.value"
+    :phase="designTrials.phase.value"
+    :plan="designTrials.plan.value"
+    :raw-inputs="designTrials.rawInputs.value"
+    :selected-fixture-id="designTrials.selectedFixtureId.value"
+    :field-errors="designTrials.parsedRuntimeInputs.value.fieldErrors"
+    :privacy-warnings="designTrials.privacyWarnings.value"
+    :human-confirmed="designTrials.humanConfirmed.value"
+    :error-message="designTrials.errorMessage.value"
+    :submitting="designTrials.submitting.value"
+    :can-start="designTrials.canStart.value"
+    :is-running="designTrials.isRunning.value"
+    :snapshot="designTrials.snapshot.value"
+    :manual-prompt="designTrials.manualPrompt.value"
+    @close="designTrials.closeDrawer()"
+    @cancel="designTrials.cancelTrial()"
+    @start="designTrials.startTrial()"
+    @retry="designTrials.retryReview()"
+    @apply-fixture="id => designTrials.applyFixture(id)"
+    @update-input="p => designTrials.updateRawInput(p.name, p.value)"
+    @update:human-confirmed="v => designTrials.setHumanConfirmed(v)"
+    @manual-decision="d => designTrials.resolveManualConfirm(d.approved, d.note)"
+    @locate-graph="onLocateTrialInGraph"
+    @locate-step="onLocateTrialStepInEditor"
   />
 
   <DesignVersionHistoryDrawer
