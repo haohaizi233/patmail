@@ -1,4 +1,4 @@
-// Strict Phase 14.6 Handoff validator, mapper, semantic equivalence checker,
+// Strict Phase 14.6-R2 Handoff validator, mapper, semantic equivalence checker,
 // and in-memory temporary draft helpers.
 // Ignores ALL upstream self-claims (readiness/summary/executionAllowed/saved/etc.)
 // and re-resolves capabilities from the authoritative CAPABILITY_DEFINITIONS registry.
@@ -9,6 +9,7 @@ import {
   HANDOFF_SCHEMA_VERSION,
   buildHandoffReview,
   isSafeHandoffConstValue,
+  measureSerializedJsonUtf8Bytes,
   type HandoffFieldEvidenceEntry,
   type HandoffInputSpec,
   type HandoffProposal,
@@ -16,6 +17,7 @@ import {
   type HandoffReviewSummary,
 } from '../../knowledge-ocean/composition/handoff-proposal'
 import type {
+  BrokenBindingRef,
   CapabilityCatalogIndex,
   DraftInputDeclaration,
   DraftSnapshot,
@@ -33,8 +35,10 @@ import type {
 import { RESERVED_TOOL_IDS, isSystemWorkflow, type WorkflowDefinition, type WorkflowStep } from '../../workflow/catalog'
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const INPUT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/
+const MAX_RAW_PROPOSAL_DEPTH = 12
 
-const VALID_PARAMETER_TYPES = new Set<string>([
+export const VALID_PARAMETER_TYPES: ReadonlySet<string> = new Set<string>([
   'string',
   'number',
   'integer',
@@ -52,6 +56,25 @@ const VALID_PARAMETER_TYPES = new Set<string>([
   'expressionRef',
 ])
 
+export type HandoffStepOrigin = 'source' | 'local'
+
+export interface HandoffBrokenBindingRef {
+  previousStepId: string
+  previousStepTitle: string
+  previousPath: string
+  previousSourceStepId: string | null
+  wasRequired: boolean
+  reason: 'upstream_removed'
+}
+
+export interface HandoffRemovedStepTombstone {
+  editorStepId: string
+  sourceStepId: string | null
+  capabilityId: string
+  title: string
+  removedAtRevision: number
+}
+
 export interface HandoffSemanticEquivalenceResult {
   ok: boolean
   mismatches: string[]
@@ -60,9 +83,18 @@ export interface HandoffSemanticEquivalenceResult {
 export interface HandoffMappedSession {
   tempWorkflowId: string
   proposalId: string
+  contentDigest: string
   graphContentId: string
   scopeToken: string
   sourceRevision: number
+  sessionRevision: number
+  nextStepSeq: number
+  issuedStepIds: readonly string[]
+  localStepIds: readonly string[]
+  stepOriginById: Readonly<Record<string, HandoffStepOrigin>>
+  removedStepTombstones: Readonly<Record<string, HandoffRemovedStepTombstone>>
+  brokenBindingsByStepId: Readonly<Record<string, Readonly<Record<string, HandoffBrokenBindingRef>>>>
+  declaredOutputItemFieldsByStepId: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>>
   catalogSignature: string
   rulesVersion: string
   initialSelectedEditorStepId: string
@@ -111,21 +143,121 @@ function nextTempWorkflowId(seed?: number, existingWorkflowIds?: ReadonlySet<str
   return candidate
 }
 
-function hasForbiddenKeysDeep(value: unknown, depth = 0): boolean {
-  if (depth > 8 || value === null || typeof value !== 'object') return false
-  if (Array.isArray(value)) {
-    return value.some(item => hasForbiddenKeysDeep(item, depth + 1))
-  }
-  const obj = value as Record<string, unknown>
-  for (const key of Object.getOwnPropertyNames(obj)) {
-    if (FORBIDDEN_KEYS.has(key)) return true
-    if (hasForbiddenKeysDeep(obj[key], depth + 1)) return true
-  }
-  return false
-}
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function inspectRawProposalSafety(
+  value: unknown,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet(),
+): { ok: true } | { ok: false; code: 'HANDOFF_FORBIDDEN_KEY' | 'HANDOFF_MAX_DEPTH_EXCEEDED' | 'HANDOFF_UNSERIALIZABLE'; message: string } {
+  if (value === null || typeof value !== 'object') return { ok: true }
+  if (depth > MAX_RAW_PROPOSAL_DEPTH) {
+    return {
+      ok: false,
+      code: 'HANDOFF_MAX_DEPTH_EXCEEDED',
+      message: `交接提案嵌套深度超过上限（${MAX_RAW_PROPOSAL_DEPTH}）。`,
+    }
+  }
+  const objRef = value
+  if (seen.has(objRef)) {
+    return {
+      ok: false,
+      code: 'HANDOFF_UNSERIALIZABLE',
+      message: '交接提案包含循环引用，无法安全校验。',
+    }
+  }
+  seen.add(objRef)
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        const res = inspectRawProposalSafety(value[i], depth + 1, seen)
+        if (!res.ok) return res
+      }
+      return { ok: true }
+    }
+    const obj = value as Record<string, unknown>
+    for (const key of Object.getOwnPropertyNames(obj)) {
+      if (FORBIDDEN_KEYS.has(key)) {
+        return {
+          ok: false,
+          code: 'HANDOFF_FORBIDDEN_KEY',
+          message: '交接提案包含禁止的原型链键（__proto__/constructor/prototype）。',
+        }
+      }
+      const res = inspectRawProposalSafety(obj[key], depth + 1, seen)
+      if (!res.ok) return res
+    }
+    return { ok: true }
+  } finally {
+    seen.delete(objRef)
+  }
+}
+
+export function cloneDeclaredOutputFieldsMap(
+  map: Readonly<Record<string, readonly string[]>> | undefined,
+): Record<string, readonly string[]> | undefined {
+  if (!map) return undefined
+  const entries = Object.entries(map)
+  if (entries.length === 0) return undefined
+  const out: Record<string, readonly string[]> = {}
+  for (const [k, arr] of entries) {
+    out[k] = [...arr]
+  }
+  return out
+}
+
+function canonicalizeDeclaredOutputFields(
+  map: Readonly<Record<string, readonly string[]>> | undefined,
+): string {
+  if (!map) return ''
+  const entries = Object.entries(map)
+    .map(([k, arr]) => `${k}=[${[...arr].sort().join(',')}]`)
+    .sort()
+  return entries.join(';')
+}
+
+export function cloneDeclaredOutputFieldsByStepId(
+  source: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>>,
+): Record<string, Record<string, readonly string[]>> {
+  const out: Record<string, Record<string, readonly string[]>> = {}
+  for (const [stepId, fieldsByOut] of Object.entries(source)) {
+    const cloned = cloneDeclaredOutputFieldsMap(fieldsByOut)
+    if (cloned) out[stepId] = cloned
+  }
+  return out
+}
+
+export function cloneBrokenBindingsByStepId(
+  source: Readonly<Record<string, Readonly<Record<string, HandoffBrokenBindingRef>>>>,
+): Record<string, Record<string, HandoffBrokenBindingRef>> {
+  const out: Record<string, Record<string, HandoffBrokenBindingRef>> = {}
+  for (const [stepId, map] of Object.entries(source)) {
+    const entries = Object.entries(map)
+    if (entries.length === 0) continue
+    out[stepId] = Object.fromEntries(entries.map(([k, v]) => [k, { ...v }]))
+  }
+  return out
+}
+
+export function projectWorkflowInputsFromEvidence(inputs: readonly HandoffInputSpec[]): WorkflowInputSpec[] {
+  return inputs.map(inp => ({
+    name: inp.name,
+    label: inp.label,
+    type: inp.type,
+    required: Boolean(inp.required),
+  }))
+}
+
+export function isValidHandoffInputName(name: string): { ok: true; name: string } | { ok: false; message: string } {
+  const trimmed = name.trim()
+  if (!trimmed) return { ok: false, message: '输入符号名不能为空。' }
+  if (FORBIDDEN_KEYS.has(trimmed)) return { ok: false, message: `禁止使用输入符号名：${trimmed}` }
+  if (!INPUT_NAME_PATTERN.test(trimmed)) {
+    return { ok: false, message: `输入符号名「${trimmed}」格式不合法，仅允许字母、数字、下划线、点或短横线。` }
+  }
+  return { ok: true, name: trimmed }
 }
 
 function canonicalBinding(
@@ -147,6 +279,7 @@ export function verifyHandoffSemanticEquivalence(
   sourceToEditorStepId: Readonly<Record<string, string>>,
   editorToSourceStepId: Readonly<Record<string, string>>,
   sessionInputs?: readonly HandoffInputSpec[],
+  declaredOutputItemFieldsByStepId?: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>>,
 ): HandoffSemanticEquivalenceResult {
   const mismatches: string[] = []
 
@@ -192,7 +325,7 @@ export function verifyHandoffSemanticEquivalence(
     }
   }
 
-  // 3. Steps order, capabilityId, version, and exact binding mapping
+  // 3. Steps order, capabilityId, version, bindings, and declared output fields mapping
   if (workflow.steps.length !== proposal.steps.length) {
     mismatches.push(`steps_count_mismatch: proposal=${proposal.steps.length} workflow=${workflow.steps.length}`)
     return { ok: false, mismatches }
@@ -210,6 +343,14 @@ export function verifyHandoffSemanticEquivalence(
     }
     if (ws.capabilityVersion !== ps.capabilityVersion) {
       mismatches.push(`capability_version_mismatch_at_${i}: ${ps.capabilityVersion} vs ${ws.capabilityVersion}`)
+    }
+
+    if (declaredOutputItemFieldsByStepId) {
+      const pOut = canonicalizeDeclaredOutputFields(ps.declaredOutputItemFields)
+      const sOut = canonicalizeDeclaredOutputFields(declaredOutputItemFieldsByStepId[ws.id])
+      if (pOut !== sOut) {
+        mismatches.push(`declared_output_fields_mismatch_at_${i}: expected=${pOut} actual=${sOut}`)
+      }
     }
 
     const pBindings = ps.bindings ?? {}
@@ -232,7 +373,7 @@ export function verifyHandoffSemanticEquivalence(
   return { ok: mismatches.length === 0, mismatches }
 }
 
-function getAuthoritativeCatalog(catalogOverride?: CapabilityCatalogIndex): CapabilityCatalogIndex {
+export function getAuthoritativeCatalog(catalogOverride?: CapabilityCatalogIndex): CapabilityCatalogIndex {
   return (
     catalogOverride ??
     buildCapabilityCatalog({
@@ -244,8 +385,8 @@ function getAuthoritativeCatalog(catalogOverride?: CapabilityCatalogIndex): Capa
 function toDraftSnapshotFromWorkflow(
   workflow: WorkflowDefinition,
   inputSpecs: readonly HandoffInputSpec[],
-  editorToSourceStepId: Readonly<Record<string, string>>,
-  sourceStepDeclaredOutputFields?: ReadonlyMap<string, Record<string, readonly string[]>>,
+  declaredOutputItemFieldsByStepId?: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>>,
+  brokenBindingsByStepId?: Readonly<Record<string, Readonly<Record<string, HandoffBrokenBindingRef>>>>,
 ): DraftSnapshot {
   const inputs: DraftInputDeclaration[] = inputSpecs.map(inp => ({
     name: inp.name,
@@ -257,8 +398,22 @@ function toDraftSnapshotFromWorkflow(
   }))
 
   const steps: DraftStep[] = workflow.steps.map(ws => {
-    const srcId = editorToSourceStepId[ws.id] ?? ws.id
-    const declaredOutputItemFields = sourceStepDeclaredOutputFields?.get(srcId)
+    const declaredOutputItemFields = cloneDeclaredOutputFieldsMap(declaredOutputItemFieldsByStepId?.[ws.id])
+    const rawBroken = brokenBindingsByStepId?.[ws.id]
+    const brokenBindings: Record<string, BrokenBindingRef> | undefined =
+      rawBroken && Object.keys(rawBroken).length > 0
+        ? Object.fromEntries(
+            Object.entries(rawBroken).map(([k, ref]) => [
+              k,
+              {
+                previousStepId: ref.previousStepId,
+                previousStepTitle: ref.previousStepTitle,
+                previousPath: ref.previousPath,
+                reason: ref.reason,
+              },
+            ]),
+          )
+        : undefined
     return {
       stepId: ws.id,
       capabilityId: bareCapabilityId(ws.capabilityId ?? ''),
@@ -271,6 +426,7 @@ function toDraftSnapshotFromWorkflow(
         ]),
       ),
       ...(declaredOutputItemFields ? { declaredOutputItemFields } : {}),
+      ...(brokenBindings ? { brokenBindings } : {}),
     }
   })
 
@@ -287,6 +443,9 @@ export function validateAndMapHandoff(
     expectedScopeToken: string
     expectedGraphContentId?: string
     expectedSourceRevision?: number
+    expectedCatalogSignature?: string
+    expectedRulesVersion?: string
+    expectedContentDigest?: string
     existingWorkflowIds?: ReadonlySet<string>
     catalogIndex?: CapabilityCatalogIndex
     requireHumanConfirmed?: boolean
@@ -318,61 +477,100 @@ export function validateAndMapHandoff(
     return reject('HANDOFF_INVALID_ENVELOPE', '交接提案不是有效的对象。')
   }
 
-  // Raw prototype-pollution key check BEFORE reading properties
-  if (hasForbiddenKeysDeep(rawProposal)) {
-    return reject('HANDOFF_FORBIDDEN_KEY', '交接提案包含禁止的原型链键（__proto__/constructor/prototype）。')
+  // Raw UTF-8 byte size check FIRST on the unstripped payload (never leaks payload text)
+  const sizeCheck = measureSerializedJsonUtf8Bytes(rawProposal)
+  if (!sizeCheck.ok) {
+    return reject('HANDOFF_UNSERIALIZABLE', sizeCheck.reason)
   }
-
-  let serializedBytes = 0
-  try {
-    serializedBytes = JSON.stringify(rawProposal).length
-  } catch {
-    return reject('HANDOFF_UNSERIALIZABLE', '交接提案无法安全序列化。')
-  }
-  if (serializedBytes > HANDOFF_LIMITS.maxBytes) {
+  if (sizeCheck.bytes > HANDOFF_LIMITS.maxBytes) {
     return reject(
       'HANDOFF_SIZE_LIMIT_EXCEEDED',
-      `交接提案体积（${serializedBytes} bytes）超过上限（${HANDOFF_LIMITS.maxBytes} bytes）。`,
+      `交接提案体积（${sizeCheck.bytes} bytes）超过上限（${HANDOFF_LIMITS.maxBytes} bytes）。`,
     )
   }
 
-  if (rawProposal.schemaVersion !== HANDOFF_SCHEMA_VERSION) {
+  // Raw prototype-pollution key & explicit max-depth check BEFORE reading nested fields
+  const safety = inspectRawProposalSafety(rawProposal)
+  if (!safety.ok) {
+    return reject(safety.code, safety.message)
+  }
+
+  if (typeof rawProposal.schemaVersion !== 'string' || rawProposal.schemaVersion !== HANDOFF_SCHEMA_VERSION) {
     return reject(
       'HANDOFF_UNSUPPORTED_VERSION',
-      `不支持的交接提案版本：${String(rawProposal.schemaVersion)}（仅支持 ${HANDOFF_SCHEMA_VERSION}）。`,
+      `不支持的交接提案版本：${typeof rawProposal.schemaVersion === 'string' ? rawProposal.schemaVersion : '无效'}（仅支持 ${HANDOFF_SCHEMA_VERSION}）。`,
     )
   }
 
-  const scopeToken = typeof rawProposal.scopeToken === 'string' ? rawProposal.scopeToken : ''
+  const scopeToken = typeof rawProposal.scopeToken === 'string' ? rawProposal.scopeToken.trim() : ''
   if (!scopeToken || scopeToken !== options.expectedScopeToken) {
     return reject('HANDOFF_STALE_SCOPE', '交接提案所属会话或账号已失效，请重新发起检查。')
   }
 
   const catalogIndex = getAuthoritativeCatalog(options.catalogIndex)
+
+  // Strict rulesVersion presence + type + exact match
+  if (typeof rawProposal.rulesVersion !== 'string' || !rawProposal.rulesVersion.trim()) {
+    return reject('HANDOFF_MISSING_RULES_VERSION', '交接提案缺少有效的规则版本（rulesVersion），请重新检查。')
+  }
+  const expectedRulesVersion = options.expectedRulesVersion ?? catalogIndex.rulesVersion
+  if (rawProposal.rulesVersion !== catalogIndex.rulesVersion || rawProposal.rulesVersion !== expectedRulesVersion) {
+    return reject('HANDOFF_RULES_VERSION_MISMATCH', '交接规则版本已变更或不匹配，请重新检查后再打开。')
+  }
+
+  // Strict catalogSignature presence + type + exact match
+  if (typeof rawProposal.catalogSignature !== 'string' || !rawProposal.catalogSignature.trim()) {
+    return reject('HANDOFF_MISSING_CATALOG_SIGNATURE', '交接提案缺少有效的能力目录签名（catalogSignature），请重新检查。')
+  }
+  const expectedCatalogSignature = options.expectedCatalogSignature ?? catalogIndex.registrySignature
   if (
-    typeof rawProposal.catalogSignature === 'string' &&
-    rawProposal.catalogSignature !== catalogIndex.registrySignature
+    rawProposal.catalogSignature !== catalogIndex.registrySignature ||
+    rawProposal.catalogSignature !== expectedCatalogSignature
   ) {
     return reject('HANDOFF_CATALOG_MISMATCH', '能力目录版本已变更，请重新打开检查抽屉核对。')
   }
 
+  // Strict graphContentId handling (cannot omit when host expects a value)
+  if (rawProposal.graphContentId !== undefined && typeof rawProposal.graphContentId !== 'string') {
+    return reject('HANDOFF_INVALID_GRAPH_CONTENT_ID', '交接提案图谱标识（graphContentId）格式无效。')
+  }
   const graphContentId = typeof rawProposal.graphContentId === 'string' ? rawProposal.graphContentId : ''
-  if (
-    options.expectedGraphContentId !== undefined &&
-    graphContentId !== options.expectedGraphContentId
-  ) {
-    return reject('HANDOFF_GRAPH_CHANGED', '图谱快照已变更，请重新打开检查抽屉核对。')
+  if (options.expectedGraphContentId !== undefined) {
+    if (typeof rawProposal.graphContentId !== 'string' || rawProposal.graphContentId !== options.expectedGraphContentId) {
+      return reject('HANDOFF_GRAPH_CHANGED', '图谱快照已变更，请重新打开检查抽屉核对。')
+    }
   }
 
-  const rawRevision =
-    typeof rawProposal.sourceRevision === 'number' && Number.isInteger(rawProposal.sourceRevision)
-      ? rawProposal.sourceRevision
-      : 0
+  // Strict non-negative safe integer sourceRevision (NEVER fallback invalid values to 0)
   if (
-    options.expectedSourceRevision !== undefined &&
-    rawRevision !== options.expectedSourceRevision
+    typeof rawProposal.sourceRevision !== 'number' ||
+    !Number.isSafeInteger(rawProposal.sourceRevision) ||
+    rawProposal.sourceRevision < 0
   ) {
-    return reject('HANDOFF_STALE_REVISION', '预演草稿已更新，旧的确认已失效，请重新检查后再打开。')
+    return reject('HANDOFF_INVALID_SOURCE_REVISION', '交接提案修订号（sourceRevision）必须是非负安全整数。')
+  }
+  const sourceRevision = rawProposal.sourceRevision
+  if (options.expectedSourceRevision !== undefined) {
+    if (!Number.isSafeInteger(options.expectedSourceRevision) || options.expectedSourceRevision < 0) {
+      return reject('HANDOFF_INVALID_SOURCE_REVISION', '宿主修订号无效，已拒绝交接。')
+    }
+    if (sourceRevision !== options.expectedSourceRevision) {
+      return reject('HANDOFF_STALE_REVISION', '预演草稿已更新，旧的确认已失效，请重新检查后再打开。')
+    }
+  }
+
+  if (
+    rawProposal.selectedSourceStepId !== undefined &&
+    rawProposal.selectedSourceStepId !== null &&
+    typeof rawProposal.selectedSourceStepId !== 'string'
+  ) {
+    return reject('HANDOFF_INVALID_ENVELOPE', '交接提案 selectedSourceStepId 类型无效。')
+  }
+  if (
+    rawProposal.proposalId !== undefined &&
+    (typeof rawProposal.proposalId !== 'string' || !rawProposal.proposalId.trim())
+  ) {
+    return reject('HANDOFF_INVALID_ENVELOPE', '交接提案 proposalId 格式无效。')
   }
 
   if (!Array.isArray(rawProposal.inputs) || !Array.isArray(rawProposal.steps)) {
@@ -394,30 +592,66 @@ export function validateAndMapHandoff(
     )
   }
 
-  // Strictly rebuild inputs ignoring any extra/self-claimed fields
+  // Strictly rebuild inputs rejecting invalid types (no silent coercion/filtering)
   const cleanInputs: HandoffInputSpec[] = []
   for (const rawInp of rawProposal.inputs) {
     if (!isPlainObject(rawInp)) {
       return reject('HANDOFF_INVALID_INPUT_DECLARATION', '输入声明结构无效。')
     }
-    const name = typeof rawInp.name === 'string' ? rawInp.name.trim() : ''
-    const label = typeof rawInp.label === 'string' ? rawInp.label : name
-    const type = typeof rawInp.type === 'string' ? rawInp.type : ''
-    if (!name || !VALID_PARAMETER_TYPES.has(type)) {
-      return reject('HANDOFF_INVALID_INPUT_DECLARATION', `输入声明「${name || '(空)'}」类型无效：${type}`)
+    if (typeof rawInp.name !== 'string') {
+      return reject('HANDOFF_INVALID_INPUT_DECLARATION', '输入声明 name 必须是字符串。')
     }
-    const itemFields = Array.isArray(rawInp.itemFields)
-      ? rawInp.itemFields.filter((f): f is string => typeof f === 'string')
-      : undefined
+    const nameCheck = isValidHandoffInputName(rawInp.name)
+    if (!nameCheck.ok) {
+      return reject('HANDOFF_INVALID_INPUT_DECLARATION', nameCheck.message)
+    }
+    if (typeof rawInp.label !== 'string') {
+      return reject('HANDOFF_INVALID_INPUT_DECLARATION', `输入声明「${nameCheck.name}」的 label 必须是字符串。`)
+    }
+    if (typeof rawInp.type !== 'string' || !VALID_PARAMETER_TYPES.has(rawInp.type)) {
+      return reject(
+        'HANDOFF_INVALID_INPUT_DECLARATION',
+        `输入声明「${nameCheck.name}」类型无效：${typeof rawInp.type === 'string' ? rawInp.type : '非字符串'}`,
+      )
+    }
+    if (typeof rawInp.required !== 'boolean') {
+      return reject('HANDOFF_INVALID_INPUT_DECLARATION', `输入声明「${nameCheck.name}」的 required 必须是布尔值。`)
+    }
+
+    let itemFields: string[] | undefined
+    if (rawInp.itemFields !== undefined) {
+      if (!Array.isArray(rawInp.itemFields)) {
+        return reject('HANDOFF_INVALID_INPUT_DECLARATION', `输入声明「${nameCheck.name}」的 itemFields 必须是数组。`)
+      }
+      if (rawInp.itemFields.length > HANDOFF_LIMITS.maxItemFields) {
+        return reject(
+          'HANDOFF_INVALID_INPUT_DECLARATION',
+          `输入声明「${nameCheck.name}」字段数量超过上限（${HANDOFF_LIMITS.maxItemFields}）。`,
+        )
+      }
+      itemFields = []
+      for (const f of rawInp.itemFields) {
+        if (typeof f !== 'string' || !f.trim() || f.length > HANDOFF_LIMITS.maxFieldNameLength || FORBIDDEN_KEYS.has(f)) {
+          return reject('HANDOFF_INVALID_INPUT_DECLARATION', `输入声明「${nameCheck.name}」包含无效字段名。`)
+        }
+        itemFields.push(f)
+      }
+    }
+
+    if (rawInp.itemFieldsComplete !== undefined && typeof rawInp.itemFieldsComplete !== 'boolean') {
+      return reject(
+        'HANDOFF_INVALID_INPUT_DECLARATION',
+        `输入声明「${nameCheck.name}」的 itemFieldsComplete 必须是布尔值。`,
+      )
+    }
+
     cleanInputs.push({
-      name,
-      label,
-      type: type as ParameterType,
-      required: Boolean(rawInp.required),
+      name: nameCheck.name,
+      label: rawInp.label,
+      type: rawInp.type as ParameterType,
+      required: rawInp.required,
       ...(itemFields ? { itemFields } : {}),
-      ...(typeof rawInp.itemFieldsComplete === 'boolean'
-        ? { itemFieldsComplete: rawInp.itemFieldsComplete }
-        : {}),
+      ...(rawInp.itemFieldsComplete !== undefined ? { itemFieldsComplete: rawInp.itemFieldsComplete } : {}),
     })
   }
 
@@ -441,9 +675,11 @@ export function validateAndMapHandoff(
     }
     seenSourceStepIds.add(sourceStepId)
 
-    const rawBindings = isPlainObject(rawStep.bindings) ? rawStep.bindings : {}
+    if (!isPlainObject(rawStep.bindings)) {
+      return reject('HANDOFF_INVALID_BINDING', `步骤「${sourceStepId}」的 bindings 必须是对象。`)
+    }
     const cleanBindings: Record<string, ParameterBinding> = {}
-    for (const [paramKey, rb] of Object.entries(rawBindings)) {
+    for (const [paramKey, rb] of Object.entries(rawStep.bindings)) {
       if (FORBIDDEN_KEYS.has(paramKey)) {
         return reject('HANDOFF_FORBIDDEN_KEY', `参数键包含禁止名称：${paramKey}`)
       }
@@ -476,14 +712,53 @@ export function validateAndMapHandoff(
       }
     }
 
-    const declaredOutputItemFields = isPlainObject(rawStep.declaredOutputItemFields)
-      ? Object.fromEntries(
-          Object.entries(rawStep.declaredOutputItemFields).map(([k, arr]) => [
-            k,
-            Array.isArray(arr) ? arr.filter((f): f is string => typeof f === 'string') : [],
-          ]),
+    let declaredOutputItemFields: Record<string, readonly string[]> | undefined
+    if (rawStep.declaredOutputItemFields !== undefined) {
+      if (!isPlainObject(rawStep.declaredOutputItemFields)) {
+        return reject(
+          'HANDOFF_INVALID_OUTPUT_FIELD_DECLARATION',
+          `步骤「${sourceStepId}」的 declaredOutputItemFields 必须是对象。`,
         )
-      : undefined
+      }
+      const capEntry = catalogIndex.byCapabilityId.get(capabilityId)
+      const parsedOut: Record<string, readonly string[]> = {}
+      for (const [outKey, rawArr] of Object.entries(rawStep.declaredOutputItemFields)) {
+        if (FORBIDDEN_KEYS.has(outKey)) {
+          return reject('HANDOFF_FORBIDDEN_KEY', `输出字段声明键包含禁止名称：${outKey}`)
+        }
+        const outType = capEntry?.outputTypeByKey.get(outKey)
+        if (capEntry && outType !== 'array') {
+          return reject(
+            'HANDOFF_INVALID_OUTPUT_FIELD_DECLARATION',
+            `步骤「${sourceStepId}」的输出「${outKey}」不是已声明的数组输出。`,
+          )
+        }
+        if (!Array.isArray(rawArr)) {
+          return reject(
+            'HANDOFF_INVALID_OUTPUT_FIELD_DECLARATION',
+            `步骤「${sourceStepId}」输出「${outKey}」的字段声明必须是数组。`,
+          )
+        }
+        if (rawArr.length > HANDOFF_LIMITS.maxItemFields) {
+          return reject(
+            'HANDOFF_INVALID_OUTPUT_FIELD_DECLARATION',
+            `步骤「${sourceStepId}」输出「${outKey}」的字段数量超过上限（${HANDOFF_LIMITS.maxItemFields}）。`,
+          )
+        }
+        const cleanFields: string[] = []
+        for (const f of rawArr) {
+          if (typeof f !== 'string' || !f.trim() || f.length > HANDOFF_LIMITS.maxFieldNameLength || FORBIDDEN_KEYS.has(f)) {
+            return reject(
+              'HANDOFF_INVALID_OUTPUT_FIELD_DECLARATION',
+              `步骤「${sourceStepId}」输出「${outKey}」包含无效字段名。`,
+            )
+          }
+          cleanFields.push(f)
+        }
+        parsedOut[outKey] = cleanFields
+      }
+      if (Object.keys(parsedOut).length > 0) declaredOutputItemFields = parsedOut
+    }
 
     cleanSteps.push({
       stepId: sourceStepId,
@@ -501,7 +776,6 @@ export function validateAndMapHandoff(
     steps: cleanSteps,
   }
 
-  const sourceRevision = rawRevision
   const selectedSourceStepId =
     typeof rawProposal.selectedSourceStepId === 'string' ? rawProposal.selectedSourceStepId : null
 
@@ -522,21 +796,36 @@ export function validateAndMapHandoff(
     )
   }
 
-  // Deterministic bijection: sourceStepId <-> editorStepId
+  if (
+    options.expectedContentDigest !== undefined &&
+    review.proposal.contentDigest !== options.expectedContentDigest
+  ) {
+    return reject(
+      'HANDOFF_CONTENT_MISMATCH',
+      '待交接内容已变更，旧确认已失效，请重新检查后再打开。',
+    )
+  }
+
+  // Deterministic bijection for initial source-graph steps: sourceStepId <-> editorStepId
   const sourceToEditorStepId: Record<string, string> = {}
   const editorToSourceStepId: Record<string, string> = {}
+  const stepOriginById: Record<string, HandoffStepOrigin> = {}
+  const issuedStepIds: string[] = []
+  const declaredOutputItemFieldsByStepId: Record<string, Record<string, readonly string[]>> = {}
+
   cleanSteps.forEach((step, idx) => {
     const edId = `step-${idx + 1}`
     sourceToEditorStepId[step.stepId] = edId
     editorToSourceStepId[edId] = step.stepId
+    stepOriginById[edId] = 'source'
+    issuedStepIds.push(edId)
+    const clonedOut = cloneDeclaredOutputFieldsMap(step.declaredOutputItemFields)
+    if (clonedOut) {
+      declaredOutputItemFieldsByStepId[edId] = clonedOut
+    }
   })
 
-  const workflowInputs: WorkflowInputSpec[] = cleanInputs.map(inp => ({
-    name: inp.name,
-    label: inp.label,
-    type: inp.type,
-    required: inp.required,
-  }))
+  const workflowInputs: WorkflowInputSpec[] = projectWorkflowInputsFromEvidence(cleanInputs)
 
   const workflowSteps: WorkflowStep[] = cleanSteps.map(step => {
     const edId = sourceToEditorStepId[step.stepId]
@@ -580,13 +869,14 @@ export function validateAndMapHandoff(
     system: false,
   }
 
-  // Verify semantic equivalence (catches A/B swaps, dropped bindings, order flips, broken bijection, field completeness)
+  // Verify semantic equivalence (including declaredOutputItemFields mapping!)
   const equivalence = verifyHandoffSemanticEquivalence(
     review.proposal,
     workflow,
     sourceToEditorStepId,
     editorToSourceStepId,
     cleanInputs,
+    declaredOutputItemFieldsByStepId,
   )
   if (!equivalence.ok) {
     return reject(
@@ -606,14 +896,26 @@ export function validateAndMapHandoff(
     session: {
       tempWorkflowId,
       proposalId: review.proposal.proposalId,
+      contentDigest: review.proposal.contentDigest,
       graphContentId,
       scopeToken,
       sourceRevision,
+      sessionRevision: 0,
+      nextStepSeq: cleanSteps.length + 1,
+      issuedStepIds,
+      localStepIds: [],
+      stepOriginById,
+      removedStepTombstones: {},
+      brokenBindingsByStepId: {},
+      declaredOutputItemFieldsByStepId,
       catalogSignature: catalogIndex.registrySignature,
       rulesVersion: catalogIndex.rulesVersion,
       initialSelectedEditorStepId,
       workflow,
-      inputs: cleanInputs,
+      inputs: cleanInputs.map(inp => ({
+        ...inp,
+        ...(inp.itemFields ? { itemFields: [...inp.itemFields] } : {}),
+      })),
       sourceToEditorStepId,
       editorToSourceStepId,
       assessmentState: review.assessmentState,
@@ -635,21 +937,35 @@ export function reassessHandoffSession(
   catalogOverride?: CapabilityCatalogIndex,
 ): HandoffMappedSession {
   const catalogIndex = getAuthoritativeCatalog(catalogOverride)
+  const declaredOutputs = cloneDeclaredOutputFieldsByStepId(session.declaredOutputItemFieldsByStepId)
+  const brokenBindings = cloneBrokenBindingsByStepId(session.brokenBindingsByStepId)
+  const projectedInputs = projectWorkflowInputsFromEvidence(session.inputs)
+  const nextWorkflow: WorkflowDefinition = {
+    ...session.workflow,
+    inputs: projectedInputs,
+  }
   const draft = toDraftSnapshotFromWorkflow(
-    session.workflow,
+    nextWorkflow,
     session.inputs,
-    session.editorToSourceStepId,
+    declaredOutputs,
+    brokenBindings,
   )
   const review = buildHandoffReview(draft, catalogIndex, {
     scopeToken: session.scopeToken,
     sourceRevision: session.sourceRevision,
+    graphContentId: session.graphContentId,
   })
-  const compilerPlan = compileWorkflowDefinition(session.workflow, {
+  const compilerPlan = compileWorkflowDefinition(nextWorkflow, {
     allowWrite: false,
     availableContext: new Set(),
   })
   return {
     ...session,
+    proposalId: review.proposal.proposalId,
+    contentDigest: review.proposal.contentDigest,
+    workflow: nextWorkflow,
+    declaredOutputItemFieldsByStepId: declaredOutputs,
+    brokenBindingsByStepId: brokenBindings,
     assessmentState: review.assessmentState,
     review,
     blockingItems: [...review.blockingItems],
@@ -667,19 +983,20 @@ export function renameHandoffInput(
   oldName: string,
   newName: string,
 ): { ok: true; session: HandoffMappedSession } | { ok: false; message: string } {
-  const trimmed = newName.trim()
-  if (!trimmed) return { ok: false, message: '输入符号名不能为空。' }
-  if (FORBIDDEN_KEYS.has(trimmed)) return { ok: false, message: `禁止使用输入符号名：${trimmed}` }
+  const valid = isValidHandoffInputName(newName)
+  if (!valid.ok) return { ok: false, message: valid.message }
+  const trimmed = valid.name
   if (oldName === trimmed) return { ok: true, session }
+  if (!session.inputs.some(i => i.name === oldName)) {
+    return { ok: false, message: `未找到输入符号「${oldName}」。` }
+  }
   if (session.inputs.some(i => i.name === trimmed)) {
     return { ok: false, message: `输入符号名「${trimmed}」已存在。` }
   }
   const nextInputs = session.inputs.map(i => (i.name === oldName ? { ...i, name: trimmed } : i))
   const nextWorkflow: WorkflowDefinition = {
     ...session.workflow,
-    inputs: (session.workflow.inputs ?? []).map(i =>
-      i.name === oldName ? { ...i, name: trimmed } : i,
-    ),
+    inputs: projectWorkflowInputsFromEvidence(nextInputs),
     steps: session.workflow.steps.map(step => {
       const nextBindings: Record<string, ParameterBinding> = {}
       for (const [k, b] of Object.entries(step.bindings ?? {})) {
@@ -696,6 +1013,7 @@ export function renameHandoffInput(
     ok: true,
     session: reassessHandoffSession({
       ...session,
+      sessionRevision: session.sessionRevision + 1,
       inputs: nextInputs,
       workflow: nextWorkflow,
     }),
@@ -759,6 +1077,7 @@ export function moveHandoffStep(
     ok: true,
     session: reassessHandoffSession({
       ...session,
+      sessionRevision: session.sessionRevision + 1,
       workflow: {
         ...session.workflow,
         steps: nextSteps,

@@ -74,9 +74,93 @@ export interface HandoffFieldEvidenceEntry {
   note: string
 }
 
+export function measureUtf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).byteLength
+  }
+  let bytes = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code <= 0x7f) {
+      bytes += 1
+    } else if (code <= 0x7ff) {
+      bytes += 2
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        i += 1
+      } else {
+        bytes += 3
+      }
+    } else {
+      bytes += 3
+    }
+  }
+  return bytes
+}
+
+export function measureSerializedJsonUtf8Bytes(
+  value: unknown,
+): { ok: true; bytes: number } | { ok: false; reason: string } {
+  let serialized: string | undefined
+  try {
+    serialized = JSON.stringify(value)
+  } catch {
+    return { ok: false, reason: '交接提案无法安全序列化。' }
+  }
+  if (typeof serialized !== 'string') {
+    return { ok: false, reason: '交接提案无法安全序列化。' }
+  }
+  return { ok: true, bytes: measureUtf8ByteLength(serialized) }
+}
+
+function fnv1aHex(input: string, seed: number): string {
+  let hash = seed >>> 0
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(16).padStart(8, '0')
+}
+
+function canonicalizeForDigest(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map(item => canonicalizeForDigest(item))
+  const record = value as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  for (const key of Object.keys(record).sort()) {
+    if (FORBIDDEN_KEYS.has(key)) continue
+    out[key] = canonicalizeForDigest(record[key])
+  }
+  return out
+}
+
+export function computeHandoffContentDigest(input: {
+  schemaVersion: string
+  rulesVersion: string
+  catalogSignature: string
+  graphContentId: string
+  inputs: readonly HandoffInputSpec[]
+  steps: readonly HandoffStepSpec[]
+}): string {
+  const payload = JSON.stringify(
+    canonicalizeForDigest({
+      schemaVersion: input.schemaVersion,
+      rulesVersion: input.rulesVersion,
+      catalogSignature: input.catalogSignature,
+      graphContentId: input.graphContentId,
+      inputs: input.inputs,
+      steps: input.steps,
+    }),
+  )
+  return `${fnv1aHex(payload, 0x811c9dc5)}${fnv1aHex(payload, 0x9e3779b9)}`
+}
+
 export interface HandoffProposal {
   schemaVersion: typeof HANDOFF_SCHEMA_VERSION
   proposalId: string
+  contentDigest: string
   scopeToken: string
   sourceRevision: number
   graphContentId: string
@@ -326,11 +410,20 @@ export function buildHandoffProposal(
     options.selectedSourceStepId !== undefined
       ? options.selectedSourceStepId
       : (draft.selectedStepId ?? null)
-  const proposalId = `hop-${options.scopeToken}-${options.sourceRevision}-${graphContentId.slice(0, 12) || 'nogph'}-s${steps.length}i${inputs.length}`
+  const contentDigest = computeHandoffContentDigest({
+    schemaVersion: HANDOFF_SCHEMA_VERSION,
+    rulesVersion: options.rulesVersion,
+    catalogSignature: options.catalogSignature,
+    graphContentId,
+    inputs,
+    steps,
+  })
+  const proposalId = `hop-${options.scopeToken}-${options.sourceRevision}-${contentDigest}`
 
   return {
     schemaVersion: HANDOFF_SCHEMA_VERSION,
     proposalId,
+    contentDigest,
     scopeToken: options.scopeToken,
     sourceRevision: options.sourceRevision,
     graphContentId,
@@ -523,6 +616,22 @@ export function buildHandoffReview(
       }
     }
 
+    // Surface actively detached broken bindings even when the old step ID is no longer in bindings
+    if (step.brokenBindings) {
+      for (const [paramKey, ref] of Object.entries(step.brokenBindings)) {
+        const schema = entry?.parameterByKey.get(paramKey)
+        const paramLabel = schema?.label ?? paramKey
+        extraDiagnostics.push({
+          code: 'MISSING_UPSTREAM_STEP',
+          level: 'error',
+          stepId: step.stepId,
+          parameterKey: paramKey,
+          message: `步骤「${step.title}」的参数「${paramLabel}」原来源「${ref.previousStepTitle}.${ref.previousPath}」已删除，需重新选择`,
+          remedy: '请明确选择新的上游步骤或输入来源后再确认。',
+        })
+      }
+    }
+
     const bindings = step.bindings ?? {}
     for (const [paramKey, rawBinding] of Object.entries(bindings)) {
       totalBindings += 1
@@ -666,14 +775,22 @@ export function buildHandoffReview(
   const dedupedReview = dedupe(reviewItems)
   const dedupedInfo = dedupe(infoItems)
 
-  // Ensure proposal size stays within maxBytes
-  const serializedLength = JSON.stringify(proposal).length
-  if (serializedLength > HANDOFF_LIMITS.maxBytes) {
+  // Ensure proposal size stays within maxBytes (exact UTF-8 byte count)
+  const sizeCheck = measureSerializedJsonUtf8Bytes(proposal)
+  if (!sizeCheck.ok) {
+    dedupedBlocking.push({
+      id: `HANDOFF_UNSERIALIZABLE:global:none:size`,
+      code: 'HANDOFF_UNSERIALIZABLE',
+      severity: 'blocking',
+      message: sizeCheck.reason,
+      remedy: '请移除不可序列化的常量值后再交接。',
+    })
+  } else if (sizeCheck.bytes > HANDOFF_LIMITS.maxBytes) {
     dedupedBlocking.push({
       id: `HANDOFF_SIZE_LIMIT_EXCEEDED:global:none:size`,
       code: 'HANDOFF_SIZE_LIMIT_EXCEEDED',
       severity: 'blocking',
-      message: `交接提案体积（${serializedLength} bytes）超过上限（${HANDOFF_LIMITS.maxBytes} bytes）。`,
+      message: `交接提案体积（${sizeCheck.bytes} bytes）超过上限（${HANDOFF_LIMITS.maxBytes} bytes）。`,
       remedy: '请精简步骤或常量后再交接。',
     })
   }

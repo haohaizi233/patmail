@@ -24,6 +24,41 @@ export const KNOWLEDGE_OCEAN_HANDOFF_ENABLED = false
 export const KNOWLEDGE_OCEAN_HANDOFF_ENABLE_STORAGE_KEY = 'patmail.knowledgeOcean.handoff.enabled'
 export const KNOWLEDGE_OCEAN_HANDOFF_DISABLE_STORAGE_KEY = 'patmail.knowledgeOcean.handoff.disabled'
 
+export const KNOWLEDGE_OCEAN_GATE_CHANGE_EVENT = 'patmail:knowledge-ocean-gate-change'
+
+const gateChangeListeners = new Set<() => void>()
+
+export function subscribeKnowledgeOceanGateChange(listener: () => void): () => void {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener(KNOWLEDGE_OCEAN_GATE_CHANGE_EVENT, listener)
+    return () => {
+      window.removeEventListener(KNOWLEDGE_OCEAN_GATE_CHANGE_EVENT, listener)
+    }
+  }
+  gateChangeListeners.add(listener)
+  return () => {
+    gateChangeListeners.delete(listener)
+  }
+}
+
+export function notifyKnowledgeOceanGateChange(): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    try {
+      window.dispatchEvent(new CustomEvent(KNOWLEDGE_OCEAN_GATE_CHANGE_EVENT))
+    } catch {
+      // Ignore dispatch errors in restricted contexts
+    }
+    return
+  }
+  for (const listener of [...gateChangeListeners]) {
+    try {
+      listener()
+    } catch {
+      // Isolate individual listener errors
+    }
+  }
+}
+
 export function isKnowledgeOceanHandoffEnabled(): boolean {
   if (!isKnowledgeOceanExplorerEnabled() || !isKnowledgeOceanCompositionEnabled()) return false
   try {
@@ -53,6 +88,7 @@ export function setKnowledgeOceanHandoffEnabled(enabled: boolean): void {
   } catch {
     // Ignore storage access errors in restricted contexts
   }
+  notifyKnowledgeOceanGateChange()
 }
 
 export function isKnowledgeOceanCompositionEnabled(): boolean {
@@ -84,6 +120,7 @@ export function setKnowledgeOceanCompositionEnabled(enabled: boolean): void {
   } catch {
     // Ignore storage access errors in restricted contexts
   }
+  notifyKnowledgeOceanGateChange()
 }
 
 export function isKnowledgeOceanImpactAnalysisEnabled(): boolean {
@@ -108,6 +145,20 @@ export function isKnowledgeOceanChangeSummaryEnabled(): boolean {
     // Ignore storage access errors in restricted contexts
   }
   return true
+}
+
+export function setKnowledgeOceanExplorerEnabled(enabled: boolean): void {
+  try {
+    if (typeof globalThis.localStorage === 'undefined') return
+    if (enabled) {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_DISABLE_STORAGE_KEY)
+    } else {
+      globalThis.localStorage.setItem(KNOWLEDGE_OCEAN_DISABLE_STORAGE_KEY, '1')
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+  notifyKnowledgeOceanGateChange()
 }
 
 export function isKnowledgeOceanExplorerEnabled(): boolean {
@@ -151,4 +202,5 @@ export function setKnowledgeOceanRuntimeReplayEnabled(enabled: boolean): void {
   } catch {
     // Ignore storage access errors in restricted contexts
   }
+  notifyKnowledgeOceanGateChange()
 }
