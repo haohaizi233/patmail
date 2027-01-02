@@ -1,10 +1,12 @@
 .ko-explorer-root {
+  --ko-left-width: 272px;
+  --ko-right-width: 336px;
   position: fixed;
   inset: 0;
   z-index: 60;
   display: grid;
   grid-template-rows: 52px minmax(0, 1fr);
-  grid-template-columns: 272px minmax(0, 1fr) 336px;
+  grid-template-columns: var(--ko-left-width) minmax(0, 1fr) var(--ko-right-width);
   background: #0a1428;
   color: #e6efff;
   font-family: "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
@@ -12,25 +14,23 @@
   box-sizing: border-box;
 }
 
-.ko-explorer-root.is-left-collapsed {
-  grid-template-columns: 0 minmax(0, 1fr) 336px;
-}
-
-.ko-explorer-root.is-right-collapsed {
-  grid-template-columns: 272px minmax(0, 1fr) 0;
-}
-
-.ko-explorer-root.is-left-collapsed.is-right-collapsed {
-  grid-template-columns: 0 minmax(0, 1fr) 0;
-}
-
 @media (max-width: 1440px) {
   .ko-explorer-root {
-    grid-template-columns: 236px minmax(0, 1fr) 292px;
+    --ko-left-width: 236px;
+    --ko-right-width: 292px;
   }
 }
 
+.ko-explorer-root.is-left-collapsed {
+  --ko-left-width: 0px;
+}
+
+.ko-explorer-root.is-right-collapsed {
+  --ko-right-width: 0px;
+}
+
 .ko-topbar {
+  grid-row: 1;
   grid-column: 1 / -1;
   display: flex;
   align-items: center;
@@ -150,10 +150,14 @@
 }
 
 .ko-sidebar {
+  grid-row: 2;
+  grid-column: 1;
   border-right: 1px solid rgba(96, 134, 210, 0.22);
 }
 
 .ko-inspector {
+  grid-row: 2;
+  grid-column: 3;
   border-left: 1px solid rgba(96, 134, 210, 0.22);
   font-size: 12px;
 }
@@ -428,6 +432,8 @@
 }
 
 .ko-stage {
+  grid-row: 2;
+  grid-column: 2;
   position: relative;
   min-width: 0;
   min-height: 0;

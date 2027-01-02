@@ -509,7 +509,11 @@ export class KnowledgeOceanExplorerEngine {
       this.camera.aspect = this.width / Math.max(1, this.height)
       this.camera.updateProjectionMatrix()
     }
-    this.scheduler?.invalidate('resize')
+    if (this.stateMachine.state === 'ready' && !this.paused && this.scheduler) {
+      this.scheduler.renderSingleFrame()
+    } else {
+      this.scheduler?.invalidate('resize')
+    }
     this.updateLabels(true)
   }
 

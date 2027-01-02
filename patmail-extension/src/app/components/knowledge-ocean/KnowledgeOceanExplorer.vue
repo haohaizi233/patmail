@@ -2533,7 +2533,10 @@ onMounted(() => {
   if (stageRef.value && typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => {
       if (!stageRef.value || !engine) return
-      engine.resize(stageRef.value.clientWidth || 960, stageRef.value.clientHeight || 600)
+      const w = stageRef.value.clientWidth
+      const h = stageRef.value.clientHeight
+      if (w <= 0 || h <= 0) return
+      engine.resize(w, h)
     })
     resizeObserver.observe(stageRef.value)
   }
@@ -2731,10 +2734,22 @@ onBeforeUnmount(() => {
           data-testid="ko-reset-camera"
           @click="controller?.resetCamera()"
         >重置视角</button>
-        <button type="button" class="ko-btn ko-btn-sm" @click="leftCollapsed = !leftCollapsed">
+        <button
+          type="button"
+          class="ko-btn ko-btn-sm"
+          data-testid="ko-toggle-left"
+          :aria-expanded="!leftCollapsed"
+          @click="leftCollapsed = !leftCollapsed"
+        >
           {{ leftCollapsed ? '展开左栏' : '收起左栏' }}
         </button>
-        <button type="button" class="ko-btn ko-btn-sm" @click="rightCollapsed = !rightCollapsed">
+        <button
+          type="button"
+          class="ko-btn ko-btn-sm"
+          data-testid="ko-toggle-right"
+          :aria-expanded="!rightCollapsed"
+          @click="rightCollapsed = !rightCollapsed"
+        >
           {{ rightCollapsed ? '展开证据' : '收起证据' }}
         </button>
       </div>

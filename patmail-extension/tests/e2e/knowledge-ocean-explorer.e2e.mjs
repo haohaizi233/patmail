@@ -101,6 +101,40 @@ async function main() {
     const testApiType = await page.evaluate(() => typeof window.__PATMAIL_KNOWLEDGE_OCEAN_TEST_API__)
     assert.equal(testApiType, 'undefined', 'Production dist must NOT expose __PATMAIL_KNOWLEDGE_OCEAN_TEST_API__')
 
+    // Regression: collapsing left/right sidebars must preserve Grid column pinning & full stage geometry
+    const vpWidth = page.viewportSize().width
+    const stageLoc = page.locator('[data-testid="ko-stage"]')
+    const canvasLoc = page.locator('[data-testid="ko-explorer-canvas"]')
+    const inspLoc = page.locator('[data-testid="ko-inspector"]')
+    const boxDefault = await stageLoc.boundingBox()
+    assert.ok(boxDefault && boxDefault.width > 500, `Default stage width too small: ${JSON.stringify(boxDefault)}`)
+
+    // Collapse left only
+    await page.click('[data-testid="ko-toggle-left"]')
+    await page.waitForTimeout(120)
+    const boxLeftCollapsed = await stageLoc.boundingBox()
+    const canvasLeftCollapsed = await canvasLoc.boundingBox()
+    const inspLeftCollapsed = await inspLoc.boundingBox()
+    assert.ok(boxLeftCollapsed && boxLeftCollapsed.width > boxDefault.width + 180, `Stage must expand when left collapses: ${JSON.stringify(boxLeftCollapsed)} vs ${JSON.stringify(boxDefault)}`)
+    assert.ok(canvasLeftCollapsed && Math.abs(canvasLeftCollapsed.width - boxLeftCollapsed.width) <= 2, 'Canvas width must match stage width on left collapse')
+    assert.ok(inspLeftCollapsed && inspLeftCollapsed.x >= boxLeftCollapsed.x + boxLeftCollapsed.width - 2 && inspLeftCollapsed.width <= 340, `Inspector must stay pinned right: ${JSON.stringify(inspLeftCollapsed)}`)
+
+    // Collapse both left & right
+    await page.click('[data-testid="ko-toggle-right"]')
+    await page.waitForTimeout(120)
+    const boxBothCollapsed = await stageLoc.boundingBox()
+    assert.ok(boxBothCollapsed && boxBothCollapsed.width >= vpWidth - 2, `Stage must fill viewport when both collapse: ${JSON.stringify(boxBothCollapsed)}`)
+
+    // Restore left only (right stays collapsed)
+    await page.click('[data-testid="ko-toggle-left"]')
+    await page.waitForTimeout(120)
+    const boxRightCollapsed = await stageLoc.boundingBox()
+    assert.ok(boxRightCollapsed && boxRightCollapsed.width > boxDefault.width + 180, `Stage must expand when right collapses: ${JSON.stringify(boxRightCollapsed)}`)
+
+    // Restore right sidebar to default state
+    await page.click('[data-testid="ko-toggle-right"]')
+    await page.waitForTimeout(120)
+
     // Verify built-in category chips show Chinese names (zero raw English IDs)
     const catChipTexts = await page.locator('[data-testid^="ko-cat-"]').allInnerTexts()
     assert.ok(catChipTexts.includes('官文同步'), `Expected Chinese chip 官文同步, got ${catChipTexts.join(', ')}`)
