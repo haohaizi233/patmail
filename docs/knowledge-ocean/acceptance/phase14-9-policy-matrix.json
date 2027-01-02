@@ -1,0 +1,136 @@
+{
+  "policyVersion": "release-eligibility-policy-v1",
+  "policyDigest": "kr-policy:107d91456774f0d391fff824fa07b523412f235e66667f052d001b07990f44f4",
+  "matrixVersion": "release-matrix-v1",
+  "totalCatalogCapabilities": 8,
+  "eligibleCount": 4,
+  "blockedCount": 4,
+  "unauditedCount": 0,
+  "entries": [
+    {
+      "capabilityId": "easy.query-records",
+      "capabilityVersion": 1,
+      "capabilityName": "案件与记录查询（只读）",
+      "operationType": "readonly",
+      "auditStatus": "blocked",
+      "mode": "fixture",
+      "effectSet": [
+        "fixture-read",
+        "business-read",
+        "network",
+        "credential-access"
+      ],
+      "verificationLevel": "declared_only",
+      "requiresExtraAudit": true,
+      "reason": "合成夹具仅能证明结构，无真实知易通接口行为证据；需额外业务审计，本期阻断。",
+      "evidenceRef": "tests/unit/workflow-releases/releases-policy-eligibility.test.ts#A07"
+    },
+    {
+      "capabilityId": "data.filter-records",
+      "capabilityVersion": 1,
+      "capabilityName": "记录条件过滤",
+      "operationType": "pure",
+      "auditStatus": "eligible",
+      "mode": "pure-local",
+      "effectSet": [
+        "pure-computation"
+      ],
+      "verificationLevel": "verified_by_code_and_test",
+      "requiresExtraAudit": false,
+      "reason": "纯本地记录过滤，区分缺失与 0/false/空串，无外部副作用。",
+      "evidenceRef": "tests/unit/workflow-releases/releases-policy-eligibility.test.ts#A03"
+    },
+    {
+      "capabilityId": "data.deduplicate-records",
+      "capabilityVersion": 1,
+      "capabilityName": "记录去重",
+      "operationType": "pure",
+      "auditStatus": "eligible",
+      "mode": "pure-local",
+      "effectSet": [
+        "pure-computation"
+      ],
+      "verificationLevel": "verified_by_code_and_test",
+      "requiresExtraAudit": false,
+      "reason": "纯本地记录去重，稳定保序，受资源预算约束。",
+      "evidenceRef": "tests/unit/workflow-releases/releases-policy-eligibility.test.ts#A03"
+    },
+    {
+      "capabilityId": "excel.export-sheet",
+      "capabilityVersion": 1,
+      "capabilityName": "生成 Excel 表格（XLSX）",
+      "operationType": "pure",
+      "auditStatus": "blocked",
+      "mode": "artifact-preview",
+      "effectSet": [
+        "artifact-preview",
+        "artifact-bytes",
+        "download"
+      ],
+      "verificationLevel": "verified_by_code_and_test",
+      "requiresExtraAudit": true,
+      "reason": "虽声明为 pure，实际运行生成 XLSX 字节；预览不等价真实产物与下载，本期阻断。",
+      "evidenceRef": "tests/unit/workflow-releases/releases-policy-eligibility.test.ts#A07"
+    },
+    {
+      "capabilityId": "file.parse-table",
+      "capabilityVersion": 1,
+      "capabilityName": "解析文本/表格记录",
+      "operationType": "pure",
+      "auditStatus": "eligible",
+      "mode": "pure-local",
+      "effectSet": [
+        "pure-computation"
+      ],
+      "verificationLevel": "verified_by_code_and_test",
+      "requiresExtraAudit": false,
+      "reason": "纯本地表格/CSV 解析，已验证输入边界、危险表头拒绝与输出结构。",
+      "evidenceRef": "tests/unit/workflow-releases/releases-policy-eligibility.test.ts#A03"
+    },
+    {
+      "capabilityId": "file.extract-wenhao",
+      "capabilityVersion": 1,
+      "capabilityName": "文件名文号提取与货不对板筛查",
+      "operationType": "pure",
+      "auditStatus": "blocked",
+      "mode": "disabled",
+      "effectSet": [
+        "unknown"
+      ],
+      "verificationLevel": "unverified",
+      "requiresExtraAudit": true,
+      "reason": "尚未纳入受控试运行与资格审核覆盖，默认阻断。",
+      "evidenceRef": "docs/knowledge-ocean/contracts/phase14-9-releases.md#4"
+    },
+    {
+      "capabilityId": "proposal.parse-geely",
+      "capabilityVersion": 1,
+      "capabilityName": "委托邮件解析建案核对清单",
+      "operationType": "pure",
+      "auditStatus": "blocked",
+      "mode": "disabled",
+      "effectSet": [
+        "unknown"
+      ],
+      "verificationLevel": "unverified",
+      "requiresExtraAudit": true,
+      "reason": "尚未纳入受控试运行与资格审核覆盖，默认阻断。",
+      "evidenceRef": "docs/knowledge-ocean/contracts/phase14-9-releases.md#4"
+    },
+    {
+      "capabilityId": "manual.confirm",
+      "capabilityVersion": 1,
+      "capabilityName": "人工核对确认节点",
+      "operationType": "manual",
+      "auditStatus": "eligible_with_manual_semantics",
+      "mode": "manual-pause",
+      "effectSet": [
+        "manual-confirmation"
+      ],
+      "verificationLevel": "verified_by_code_and_test",
+      "requiresExtraAudit": false,
+      "reason": "需呈现真实人工确认语义；严禁采纳注册表默认 confirmed=true 充当生产确认。",
+      "evidenceRef": "tests/unit/workflow-releases/releases-policy-eligibility.test.ts#A08"
+    }
+  ]
+}

@@ -1,0 +1,444 @@
+{
+  "targets": {
+    "default": {
+      "generatedAt": "2027-01-02T15:01:03.844Z",
+      "buildTarget": "default",
+      "commitSha": "226b69520a1d22469a8319de89c73f118f2c1dbd",
+      "minimumChromeVersion": "114",
+      "browserVersion": "159.0.8154.6",
+      "stepCount": 11,
+      "steps": [
+        {
+          "step": "gate-default-off",
+          "status": "PASS",
+          "durationMs": 517
+        },
+        {
+          "step": "enable-gates-and-connect",
+          "status": "PASS",
+          "durationMs": 202
+        },
+        {
+          "step": "compose-handoff-save-pure-design",
+          "status": "PASS",
+          "durationMs": 1126
+        },
+        {
+          "step": "release-review-without-trial-blocked",
+          "status": "PASS",
+          "durationMs": 457
+        },
+        {
+          "step": "trial-to-release-review-and-freeze-once",
+          "status": "PASS",
+          "durationMs": 3403
+        },
+        {
+          "step": "execution-boundary-defenses",
+          "status": "PASS",
+          "durationMs": 158
+        },
+        {
+          "step": "policy-upgrade-marks-stale",
+          "status": "PASS",
+          "durationMs": 592
+        },
+        {
+          "step": "release-step-graph-locate-and-exit",
+          "status": "PASS",
+          "durationMs": 714
+        },
+        {
+          "step": "revoke-cross-tab-and-account-isolation",
+          "status": "PASS",
+          "durationMs": 1563
+        },
+        {
+          "step": "rollback-gate-disable",
+          "status": "PASS",
+          "durationMs": 240
+        },
+        {
+          "step": "viewports-cleanup-and-sentinel-audit",
+          "status": "PASS",
+          "durationMs": 3418
+        }
+      ],
+      "drawerCloseCleanupLatency": {
+        "n": 20,
+        "p50Ms": 2,
+        "p95Ms": 3,
+        "maxMs": 3
+      },
+      "boundaryProbeResult": {
+        "compiledRcBlocked": true,
+        "compiledPlanBlocked": true,
+        "runRcBlocked": true,
+        "runTrialBlocked": true,
+        "catalogClean": true,
+        "templateRejected": true,
+        "adapterDenied": true,
+        "executorCalls": 0,
+        "positiveControlSucceeded": true
+      },
+      "downloadsCount": 0,
+      "externalRequestsCount": 0,
+      "rcCountsAfterFreeze": {
+        "heads": {
+          "count": 1,
+          "sentinelHits": []
+        },
+        "receipts": {
+          "count": 1,
+          "sentinelHits": []
+        },
+        "transitions": {
+          "count": 1,
+          "sentinelHits": []
+        },
+        "versions": {
+          "count": 1,
+          "sentinelHits": []
+        }
+      },
+      "sentinelZeroVerified": true,
+      "negativeControlDetected": true,
+      "finalIdbSummary": {
+        "patmail-automation-tasks": {
+          "bundles": {
+            "count": 0,
+            "sentinelHits": []
+          }
+        },
+        "patmail-execution-ledger": {
+          "state": {
+            "count": 0,
+            "sentinelHits": []
+          }
+        },
+        "patmail-ocean-designs": {
+          "heads": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "receipts": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "version_summaries": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "versions": {
+            "count": 1,
+            "sentinelHits": []
+          }
+        },
+        "patmail-ocean-releases": {
+          "heads": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "receipts": {
+            "count": 2,
+            "sentinelHits": []
+          },
+          "transitions": {
+            "count": 2,
+            "sentinelHits": []
+          },
+          "versions": {
+            "count": 1,
+            "sentinelHits": []
+          }
+        },
+        "patmail-rag": {
+          "sqlite": {
+            "count": 1,
+            "sentinelHits": []
+          }
+        },
+        "patmail-recovery": {
+          "checkpoint": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "wal": {
+            "count": 0,
+            "sentinelHits": []
+          }
+        },
+        "patmail-telemetry": {
+          "dead_letter_events": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "department_observations": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "events": {
+            "count": 20,
+            "sentinelHits": []
+          },
+          "identity_bindings": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "identity_outbox": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "installations": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "remote_command_cohorts": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "remote_command_state": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "storage_health": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "sync_batches": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "sync_state": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "workflow_run_state": {
+            "count": 1,
+            "sentinelHits": []
+          }
+        }
+      }
+    },
+    "chrome108": {
+      "generatedAt": "2027-01-02T15:01:23.249Z",
+      "buildTarget": "chrome108",
+      "commitSha": "226b69520a1d22469a8319de89c73f118f2c1dbd",
+      "minimumChromeVersion": "108",
+      "browserVersion": "159.0.8154.6",
+      "stepCount": 11,
+      "steps": [
+        {
+          "step": "gate-default-off",
+          "status": "PASS",
+          "durationMs": 440
+        },
+        {
+          "step": "enable-gates-and-connect",
+          "status": "PASS",
+          "durationMs": 178
+        },
+        {
+          "step": "compose-handoff-save-pure-design",
+          "status": "PASS",
+          "durationMs": 1095
+        },
+        {
+          "step": "release-review-without-trial-blocked",
+          "status": "PASS",
+          "durationMs": 492
+        },
+        {
+          "step": "trial-to-release-review-and-freeze-once",
+          "status": "PASS",
+          "durationMs": 5061
+        },
+        {
+          "step": "execution-boundary-defenses",
+          "status": "PASS",
+          "durationMs": 29
+        },
+        {
+          "step": "policy-upgrade-marks-stale",
+          "status": "PASS",
+          "durationMs": 88
+        },
+        {
+          "step": "release-step-graph-locate-and-exit",
+          "status": "PASS",
+          "durationMs": 581
+        },
+        {
+          "step": "revoke-cross-tab-and-account-isolation",
+          "status": "PASS",
+          "durationMs": 1690
+        },
+        {
+          "step": "rollback-gate-disable",
+          "status": "PASS",
+          "durationMs": 286
+        },
+        {
+          "step": "viewports-cleanup-and-sentinel-audit",
+          "status": "PASS",
+          "durationMs": 5075
+        }
+      ],
+      "drawerCloseCleanupLatency": {
+        "n": 20,
+        "p50Ms": 2,
+        "p95Ms": 3,
+        "maxMs": 3
+      },
+      "boundaryProbeResult": {
+        "compiledRcBlocked": true,
+        "compiledPlanBlocked": true,
+        "runRcBlocked": true,
+        "runTrialBlocked": true,
+        "catalogClean": true,
+        "templateRejected": true,
+        "adapterDenied": true,
+        "executorCalls": 0,
+        "positiveControlSucceeded": true
+      },
+      "downloadsCount": 0,
+      "externalRequestsCount": 0,
+      "rcCountsAfterFreeze": {
+        "heads": {
+          "count": 1,
+          "sentinelHits": []
+        },
+        "receipts": {
+          "count": 1,
+          "sentinelHits": []
+        },
+        "transitions": {
+          "count": 1,
+          "sentinelHits": []
+        },
+        "versions": {
+          "count": 1,
+          "sentinelHits": []
+        }
+      },
+      "sentinelZeroVerified": true,
+      "negativeControlDetected": true,
+      "finalIdbSummary": {
+        "patmail-automation-tasks": {
+          "bundles": {
+            "count": 0,
+            "sentinelHits": []
+          }
+        },
+        "patmail-execution-ledger": {
+          "state": {
+            "count": 0,
+            "sentinelHits": []
+          }
+        },
+        "patmail-ocean-designs": {
+          "heads": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "receipts": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "version_summaries": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "versions": {
+            "count": 1,
+            "sentinelHits": []
+          }
+        },
+        "patmail-ocean-releases": {
+          "heads": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "receipts": {
+            "count": 2,
+            "sentinelHits": []
+          },
+          "transitions": {
+            "count": 2,
+            "sentinelHits": []
+          },
+          "versions": {
+            "count": 1,
+            "sentinelHits": []
+          }
+        },
+        "patmail-rag": {
+          "sqlite": {
+            "count": 1,
+            "sentinelHits": []
+          }
+        },
+        "patmail-recovery": {
+          "checkpoint": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "wal": {
+            "count": 0,
+            "sentinelHits": []
+          }
+        },
+        "patmail-telemetry": {
+          "dead_letter_events": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "department_observations": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "events": {
+            "count": 25,
+            "sentinelHits": []
+          },
+          "identity_bindings": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "identity_outbox": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "installations": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "remote_command_cohorts": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "remote_command_state": {
+            "count": 1,
+            "sentinelHits": []
+          },
+          "storage_health": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "sync_batches": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "sync_state": {
+            "count": 0,
+            "sentinelHits": []
+          },
+          "workflow_run_state": {
+            "count": 1,
+            "sentinelHits": []
+          }
+        }
+      }
+    }
+  }
+}

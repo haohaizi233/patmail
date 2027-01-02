@@ -1,6 +1,6 @@
-# PatMail 知识海洋（Knowledge Ocean）Phase 14.0 / 14.1 / 14.2 / 14.3 / 14.4
+# PatMail 知识海洋（Knowledge Ocean）Phase 14.0 – 14.9
 
-离线资产普查、静态依赖取证、图谱契约 v1、双向查询、只读运行覆盖层工具链（Phase 14.0），浏览器安全的业务投影、确定性三维分层布局、增量稳定更新、性能基准与离线交互预览（Phase 14.1），正式按需加载 Three.js 三维探索模式、v2 所有者级证明契约与原子代次化发布（Phase 14.2），默认关闭、严格只读隔离的本地运行回放与时间轴（Phase 14.3），以及资产变更影响分析、依赖证据抽屉、复用检索与稀疏回放修复（Phase 14.4）。
+离线资产普查、静态依赖取证、图谱契约 v1、双向查询、只读运行覆盖层工具链（Phase 14.0），浏览器安全的业务投影、确定性三维分层布局、增量稳定更新、性能基准与离线交互预览（Phase 14.1），正式按需加载 Three.js 三维探索模式、v2 所有者级证明契约与原子代次化发布（Phase 14.2），默认关闭、严格只读隔离的本地运行回放与时间轴（Phase 14.3），资产变更影响分析、依赖证据抽屉、复用检索与稀疏回放修复（Phase 14.4），能力发现与只读组合预演（Phase 14.5），可复核临时交接（Phase 14.6），个人设计保存与版本化（Phase 14.7 / 14.7-R），受控沙箱试运行（Phase 14.8 / 14.8-R），以及发布候选（RC）冻结与生产执行资格审核（Phase 14.9）。
 
 - Phase 14.2 验收报告：[phase14-2-report.md](acceptance/phase14-2-report.md)
 - Phase 14.3 运行回放验收报告：[phase14-3-report.md](acceptance/phase14-3-report.md) · [事件能力矩阵](acceptance/phase14-3-event-matrix.md) · [脱敏样例](acceptance/phase14-3-sanitized-sample.json) · [20 轮性能样本](acceptance/phase14-3-perf-samples.json)
@@ -9,7 +9,9 @@
 - Phase 14.6 可复核临时交接（知识海洋 → 原工作流编辑器）：[phase14-6-handoff.md](contracts/phase14-6-handoff.md) · [phase14-6-report.md](acceptance/phase14-6-report.md) · [phase14-6-r2-report.md](acceptance/phase14-6-r2-report.md)
 - Phase 14.7 个人工作流设计保存、版本比较与恢复（仅设计 · 不可运行）：[phase14-7-designs.md](contracts/phase14-7-designs.md) · [phase14-7-report.md](acceptance/phase14-7-report.md)
 - Phase 14.7-R 前置修复验收报告：[phase14-7-r-report.md](acceptance/phase14-7-r-report.md)
-- Phase 14.8 受控试运行与沙箱验证（默认关闭 · 零业务写入）：[phase14-8-trial.md](contracts/phase14-8-trial.md) · [phase14-8-report.md](acceptance/phase14-8-report.md) · [性能样本](acceptance/phase14-8-perf-samples.json)
+- Phase 14.8 受控试运行与沙箱验证（默认关闭 · 零业务写入）：[phase14-8-trial.md](contracts/phase14-8-trial.md) · [phase14-8-report.md](acceptance/phase14-8-report.md) · [phase14-8-r-report.md](acceptance/phase14-8-r-report.md) · [性能样本](acceptance/phase14-8-perf-samples.json)
+- Phase 14.9 发布候选（RC）与生产执行资格审核（默认关闭 · 未授权正式执行）：[phase14-9-releases.md](contracts/phase14-9-releases.md) · [release-candidate.schema.json](contracts/release-candidate.schema.json) · [release-eligibility.schema.json](contracts/release-eligibility.schema.json) · [phase14-9-report.md](acceptance/phase14-9-report.md) · [策略对账矩阵](acceptance/phase14-9-policy-matrix.json) · [性能样本](acceptance/phase14-9-perf-samples.json) · [脱敏验收证据](acceptance/phase14-9-sanitized-evidence.json)
+  - 样例：[valid-release-candidate-minimal.json](contracts/examples/valid-release-candidate-minimal.json)、[invalid-release-candidate-executable.json](contracts/examples/invalid-release-candidate-executable.json)、[valid-release-eligibility-minimal.json](contracts/examples/valid-release-eligibility-minimal.json)、[invalid-release-eligibility-forged.json](contracts/examples/invalid-release-eligibility-forged.json)
 - Phase 14.4 契约与迁移：[MIGRATION-14.4.md](contracts/MIGRATION-14.4.md)、[impact-report.schema.json](contracts/impact-report.schema.json)、[impact-summary.schema.json](contracts/impact-summary.schema.json)
 - Phase 14.2 契约迁移：[MIGRATION-14.2.md](contracts/MIGRATION-14.2.md)、[current-pointer.schema.json](contracts/current-pointer.schema.json)
 - 离线构建集成：`pnpm --dir patmail-extension build:ci` 与 `pnpm --dir patmail-extension build:chrome108` 自动编译并缓存验证 `assets/knowledge-ocean/{business,engineering}/`（不含 E2E 测试钩子）。专用 E2E 构建命令为 `pnpm --dir patmail-extension build:e2e` 与 `pnpm --dir patmail-extension build:e2e:chrome108`。
