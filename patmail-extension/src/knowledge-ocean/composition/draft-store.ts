@@ -790,6 +790,58 @@ export function unbindStepParameter(
   }
 }
 
+export function setStepDeclaredOutputFields(
+  state: DraftState,
+  stepId: string,
+  outputKey: string,
+  fields: readonly string[],
+  options: { prevSelectedStepId?: string | null } = {},
+): DraftTransitionResult {
+  const idx = state.steps.findIndex(s => s.stepId === stepId)
+  if (idx < 0) return { ok: false, state, errorCode: 'STEP_NOT_FOUND', message: `未找到步骤：${stepId}` }
+  const cleanKey = outputKey.trim()
+  if (!cleanKey) return { ok: false, state, errorCode: 'EMPTY_OUTPUT_KEY', message: '输出端口名不能为空。' }
+  const seen = new Set<string>()
+  const normalized: string[] = []
+  for (const raw of fields) {
+    const f = raw.trim()
+    if (!f || f === '__proto__' || f === 'constructor' || f === 'prototype') continue
+    if (!seen.has(f)) {
+      seen.add(f)
+      normalized.push(f)
+    }
+  }
+  const prev = state.steps[idx].declaredOutputItemFields?.[cleanKey] ?? []
+  if (prev.length === normalized.length && prev.every((f, i) => f === normalized[i])) {
+    return { ok: true, state, noop: true, selectedStepId: state.selectedStepId ?? stepId }
+  }
+  const nextSteps = state.steps.map((s, i) => {
+    if (i !== idx) return s
+    const nextMap: Record<string, readonly string[]> = { ...(s.declaredOutputItemFields ?? {}) }
+    if (normalized.length > 0) {
+      nextMap[cleanKey] = normalized
+    } else {
+      delete nextMap[cleanKey]
+    }
+    const updated: DraftStep = { ...s }
+    if (Object.keys(nextMap).length > 0) {
+      updated.declaredOutputItemFields = nextMap
+    } else {
+      delete updated.declaredOutputItemFields
+    }
+    return updated
+  })
+  return {
+    ok: true,
+    selectedStepId: state.selectedStepId ?? stepId,
+    state: pushHistory(
+      state,
+      { ...state, steps: nextSteps, selectedStepId: state.selectedStepId ?? stepId },
+      { prevSelectedStepId: options.prevSelectedStepId },
+    ),
+  }
+}
+
 export function undoDraft(state: DraftState): DraftTransitionResult {
   if (state.past.length === 0) return { ok: false, state, errorCode: 'NOTHING_TO_UNDO', message: '没有可撤销的操作。' }
   const previous = state.past[state.past.length - 1]

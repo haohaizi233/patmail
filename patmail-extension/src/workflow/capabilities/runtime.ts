@@ -1,6 +1,7 @@
 import type { PatentFile } from '../../api/file-search-types'
 import { xlsxBookBytes, type XlsxSheetSpec } from '../../customer/xlsx-table'
 import { isRecord } from '../../shared/guards'
+import { isDesignOnlyWorkflowRef } from '../designs/contracts'
 import { evaluateMismatchRow, summarizeMismatchRows } from '../mismatch-check'
 import { parseGeelyMailBatch } from '../geely-proposal'
 import { resolveStepParameters } from './resolver'
@@ -192,6 +193,21 @@ export async function runCompiledWorkflowPlan(
   plan: CompiledWorkflowPlan,
   options: RunPlanOptions = {}
 ): Promise<WorkflowRunResult> {
+  if (
+    isDesignOnlyWorkflowRef({ id: plan.workflowId }) ||
+    (plan as { executionAllowed?: unknown }).executionAllowed === false
+  ) {
+    return {
+      runId: 'design-blocked',
+      workflowId: plan.workflowId,
+      ok: false,
+      cancelled: false,
+      error: '个人设计或临时草稿仅支持设计态管理，禁止进入业务执行器。',
+      stepSnapshots: [],
+      artifacts: [],
+      finalOutput: null,
+    }
+  }
   return executeWorkflowAction<WorkflowRunResult>({
     workflowId: plan.workflowId,
     completionMode: 'explicit',

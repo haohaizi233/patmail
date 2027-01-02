@@ -1,4 +1,5 @@
 import { isRunnableWorkflow, type WorkflowDefinition } from '../catalog'
+import { isDesignOnlyWorkflowRef } from '../designs/contracts'
 import { getCapability } from './registry'
 import { validateParameterValue } from './resolver'
 import type {
@@ -26,6 +27,22 @@ export function compileWorkflowDefinition(
   definition: WorkflowDefinition,
   options: CompileOptions = {}
 ): CompiledWorkflowPlan {
+  if (isDesignOnlyWorkflowRef(definition)) {
+    return {
+      workflowId: definition.id,
+      runnable: false,
+      status: 'restricted',
+      diagnostics: [
+        {
+          status: 'restricted',
+          message: '个人设计或临时草稿当前仅支持查看、编辑与版本管理，暂不支持编译或执行。',
+        },
+      ],
+      steps: [],
+      hasWriteSteps: false,
+    }
+  }
+
   const diagnostics: CompileDiagnostic[] = []
   const compiledSteps: CompiledStepPlan[] = []
   const capabilitySteps = definition.steps.filter(step => Boolean(step.capabilityId))
