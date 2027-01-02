@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "status": "eligible_for_confirmation",
+  "canConfirm": true,
+  "executionAllowed": false,
+  "evidenceLevel": "synthetic_sandbox_only",
+  "succeeded": true,
+  "zeroBusinessWrites": true,
+  "zeroRealRequests": true,
+  "comment": "INVALID: UI self-declared succeeded/zero-* fields are forbidden and cannot authorize a release candidate"
+}

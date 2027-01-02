@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://patmail.local/schemas/release-eligibility.schema.json",
+  "title": "PatMail Knowledge Ocean Release Eligibility Assessment V1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "status",
+    "canConfirm",
+    "executionAllowed",
+    "evidenceLevel",
+    "blockingItems",
+    "reviewItems",
+    "verifiedItems",
+    "uncoveredCapabilities",
+    "baseline",
+    "assessmentDigest"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "status": { "enum": ["eligible_for_confirmation", "blocked"] },
+    "canConfirm": { "type": "boolean" },
+    "executionAllowed": { "const": false },
+    "evidenceLevel": { "enum": ["none", "synthetic_sandbox_only"] },
+    "blockingItems": { "$ref": "#/$defs/diagnosticList" },
+    "reviewItems": { "$ref": "#/$defs/diagnosticList" },
+    "verifiedItems": { "$ref": "#/$defs/diagnosticList" },
+    "uncoveredCapabilities": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 120 },
+      "maxItems": 64
+    },
+    "baseline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "designId",
+        "designVersion",
+        "designRevision",
+        "designContentDigest",
+        "planDigest",
+        "graphContentId",
+        "catalogSignature",
+        "rulesVersion",
+        "policyVersion",
+        "policyDigest"
+      ],
+      "properties": {
+        "designId": { "type": "string" },
+        "designVersion": { "type": "integer", "minimum": 0 },
+        "designRevision": { "type": "integer", "minimum": 0 },
+        "designContentDigest": { "type": "string" },
+        "planDigest": { "type": "string" },
+        "graphContentId": { "type": "string" },
+        "catalogSignature": { "type": "string" },
+        "rulesVersion": { "type": "string" },
+        "policyVersion": { "type": "string" },
+        "policyDigest": { "type": "string" }
+      }
+    },
+    "assessmentDigest": { "type": "string", "minLength": 16, "maxLength": 128 }
+  },
+  "$defs": {
+    "diagnosticList": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "severity", "category", "message"],
+        "properties": {
+          "code": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "severity": { "enum": ["error", "warning", "info"] },
+          "category": { "enum": ["gate", "scope", "design", "structure", "policy", "effect", "manual", "evidence", "stale"] },
+          "stepId": { "type": "string", "maxLength": 80 },
+          "path": { "type": "string", "maxLength": 160 },
+          "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+          "nextAction": { "type": "string", "maxLength": 240 }
+        }
+      }
+    }
+  }
+}

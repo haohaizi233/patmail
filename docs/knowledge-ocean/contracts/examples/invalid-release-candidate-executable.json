@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "kind": "ocean-release-candidate",
+  "releaseId": "kr_invalid_exec_0001",
+  "candidateVersion": 1,
+  "designId": "kd_example_0001",
+  "designVersion": 1,
+  "designRevision": 1,
+  "executionAllowed": true,
+  "allowWrite": true,
+  "state": "qualified",
+  "comment": "INVALID: executionAllowed must always be false and allowWrite is forbidden"
+}

@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "status": "eligible_for_confirmation",
+  "canConfirm": true,
+  "executionAllowed": false,
+  "evidenceLevel": "synthetic_sandbox_only",
+  "blockingItems": [],
+  "reviewItems": [],
+  "verifiedItems": [
+    {
+      "code": "RELEASE_TRIAL_EVIDENCE_VERIFIED",
+      "severity": "info",
+      "category": "evidence",
+      "message": "受控合成试运行通过，未执行真实业务接口，不能替代生产集成测试"
+    }
+  ],
+  "uncoveredCapabilities": [],
+  "baseline": {
+    "designId": "kd_example_0001",
+    "designVersion": 1,
+    "designRevision": 1,
+    "designContentDigest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "planDigest": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "graphContentId": "graph-content-v1-sample",
+    "catalogSignature": "catalog-v1-sample",
+    "rulesVersion": "ocean-rules-v1",
+    "policyVersion": "release-eligibility-policy-v1",
+    "policyDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "assessmentDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+}
