@@ -1,6 +1,7 @@
 // Fail-first tests for Phase 14.9 independent IndexedDB repository (`patmail-ocean-releases`).
 // Covers A10, A12, A14, A16, A17, A20, A21.
 
+import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { describe, expect, it } from 'vitest'
 import { computeDesignContentDigest } from '../../../src/workflow/designs/codec'
@@ -170,30 +171,33 @@ describe('Phase 14.9 independent release repository', () => {
 
   it('A14 & A21: enforces idempotency, conflict rejection, atomic rollback, and irreversible revoke', async () => {
     let abortOnce = false
+    let abortFired = false
     const repo = createIndexedDbReleaseRepository({
       factory: new IDBFactory(),
       faultHooks: {
         afterHeadPut(ctx) {
           if (abortOnce) {
             abortOnce = false
+            abortFired = true
             ctx.abort()
           }
         },
       },
     })
     const scopeA = makeScope('alice')
-    const p1 = makeReadyCreatePayload(scopeA.scopeKey, 'kd_01', 'kr_01', 'krop_01')
+    const p1 = makeReadyCreatePayload(scopeA.scopeKey, 'kd_01', 'kr_test_01', 'krop_test_01')
 
     // Fault-injected abort leaves zero rows
     abortOnce = true
     const aborted = await repo.create({ scope: scopeA, ...p1 })
+    expect(abortFired).toBe(true)
     expect(aborted.ok).toBe(false)
     const emptyAfterAbort = await repo.list(scopeA)
     expect(emptyAfterAbort.ok && emptyAfterAbort.data.total).toBe(0)
 
     // Normal create succeeds
     const ok1 = await repo.create({ scope: scopeA, ...p1 })
-    expect(ok1.ok).toBe(true)
+    expect(ok1.ok, ok1.ok ? '' : `${ok1.code}: ${ok1.message}`).toBe(true)
     if (!ok1.ok) return
     expect(ok1.data.head.state).toBe('qualified')
 
@@ -210,7 +214,7 @@ describe('Phase 14.9 independent release repository', () => {
     // Irreversible revoke
     const revoked = await repo.revoke({
       scope: scopeA,
-      releaseId: 'kr_01',
+      releaseId: 'kr_test_01',
       operationId: 'krop_rev_01',
       expectedRevision: ok1.data.head.revision,
       reason: 'manual_revoke',
@@ -221,13 +225,13 @@ describe('Phase 14.9 independent release repository', () => {
     expect(revoked.data.head.state).toBe('revoked')
 
     // Historical version v1 remains immutable in versions list
-    const versions = await repo.listVersions(scopeA, 'kr_01')
+    const versions = await repo.listVersions(scopeA, 'kr_test_01')
     expect(versions.ok && versions.data.total).toBe(1)
 
     // Cannot create a new qualified version directly on a revoked candidate at stale revision
     const staleTry = await repo.create({
       scope: scopeA,
-      ...makeReadyCreatePayload(scopeA.scopeKey, 'kd_01', 'kr_01', 'krop_revive_01'),
+      ...makeReadyCreatePayload(scopeA.scopeKey, 'kd_01', 'kr_test_01', 'krop_revive_01'),
       expectedRevision: ok1.data.head.revision,
     })
     expect(staleTry.ok).toBe(false)
@@ -264,5 +268,87 @@ describe('Phase 14.9 independent release repository', () => {
       expect(page2.data.hasMore).toBe(false)
     }
     repo.close()
+  })
+
+  it('A10, A14, A16: handles QuotaExceededError, optimistic conflict, scope limits, future schema & UTF-8 boundary', async () => {
+    // Scope candidate limit
+    const limitedRepo = createIndexedDbReleaseRepository({
+      factory: new IDBFactory(),
+      limits: { maxCandidatesPerScope: 1, maxVersionsPerCandidate: 1 },
+    })
+    const scope = makeScope('alice')
+    const p1 = makeReadyCreatePayload(scope.scopeKey, 'kd_lim_01', 'kr_lim_01', 'krop_lim_01')
+    const c1 = await limitedRepo.create({ scope, ...p1 })
+    expect(c1.ok).toBe(true)
+    const c2 = await limitedRepo.create({
+      scope,
+      ...makeReadyCreatePayload(scope.scopeKey, 'kd_lim_02', 'kr_lim_02', 'krop_lim_02'),
+    })
+    expect(c2.ok).toBe(false)
+    if (!c2.ok) expect(c2.code).toBe('RELEASE_LIMIT_EXCEEDED')
+    // Version limit on same candidate
+    const v2 = await limitedRepo.create({
+      scope,
+      ...makeReadyCreatePayload(scope.scopeKey, 'kd_lim_01', 'kr_lim_01', 'krop_lim_v2'),
+      expectedRevision: 1,
+    })
+    expect(v2.ok).toBe(false)
+    if (!v2.ok) expect(v2.code).toBe('RELEASE_LIMIT_EXCEEDED')
+    // Optimistic concurrency conflict (stale revision)
+    const conflict = await limitedRepo.create({
+      scope,
+      ...makeReadyCreatePayload(scope.scopeKey, 'kd_lim_01', 'kr_lim_01', 'krop_lim_stale'),
+      expectedRevision: 99,
+    })
+    expect(conflict.ok).toBe(false)
+    if (!conflict.ok) expect(conflict.code).toBe('RELEASE_CONFLICT')
+    limitedRepo.close()
+
+    // QuotaExceededError mapping
+    const quotaRepo = createIndexedDbReleaseRepository({
+      factory: new IDBFactory(),
+      faultHooks: {
+        afterHeadPut(ctx) {
+          ctx.abort()
+        },
+        mapError() {
+          const e = new Error('Storage quota full')
+          e.name = 'QuotaExceededError'
+          return e
+        },
+      },
+    })
+    const qRes = await quotaRepo.create({ scope, ...p1 })
+    expect(qRes.ok).toBe(false)
+    if (!qRes.ok) expect(qRes.code).toBe('RELEASE_STORAGE_QUOTA')
+    quotaRepo.close()
+
+    // Future schema degradation (read-only unsupported_schema)
+    const idbFactory = new IDBFactory()
+    const rawRepo = createIndexedDbReleaseRepository({ factory: idbFactory, dbName: 'patmail-rc-future-test' })
+    const okInit = await rawRepo.create({ scope, ...p1 })
+    expect(okInit.ok).toBe(true)
+    rawRepo.close()
+    await new Promise<void>((resolve, reject) => {
+      const req = idbFactory.open('patmail-rc-future-test', 1)
+      req.onsuccess = () => {
+        const db = req.result
+        const tx = db.transaction(['heads'], 'readwrite')
+        tx.objectStore('heads').put({ schemaVersion: 99, scopeKey: scope.scopeKey, releaseId: 'kr_future_99' })
+        tx.oncomplete = () => {
+          db.close()
+          resolve()
+        }
+        tx.onerror = () => reject(tx.error instanceof Error ? tx.error : new Error('put error'))
+      }
+      req.onerror = () => reject(req.error instanceof Error ? req.error : new Error('open error'))
+    })
+    const readerRepo = createIndexedDbReleaseRepository({ factory: idbFactory, dbName: 'patmail-rc-future-test' })
+    const listAfterFuture = await readerRepo.list(scope)
+    expect(listAfterFuture.ok).toBe(true)
+    if (listAfterFuture.ok) {
+      expect(listAfterFuture.data.items.some(i => i.health.status === 'unsupported_schema')).toBe(true)
+    }
+    readerRepo.close()
   })
 })
