@@ -20,6 +20,7 @@ const props = defineProps<{
   rawInputs: Record<string, string>
   selectedFixtureId: string
   fieldErrors: Record<string, string>
+  inputGlobalError?: string
   privacyWarnings: TrialPrivacyWarning[]
   humanConfirmed: boolean
   errorMessage: string
@@ -177,11 +178,11 @@ onBeforeUnmount(() => {
         <div class="trial-header-main">
           <div class="trial-badges">
             <span class="trial-badge trial-badge--sandbox">仅沙箱</span>
-            <span v-if="plan" class="trial-badge">设计 v{{ plan.designVersion }}</span>
+            <span v-if="!loadingPlan && plan" class="trial-badge">设计 v{{ plan.designVersion }}</span>
             <span class="trial-badge">使用合成数据</span>
             <span class="trial-badge trial-badge--safe">不产生业务写入</span>
           </div>
-          <h3 class="trial-title">{{ plan?.title || '受控试运行' }}</h3>
+          <h3 class="trial-title">{{ loadingPlan ? '受控试运行' : plan?.title || '受控试运行' }}</h3>
         </div>
         <div class="trial-header-actions">
           <button
@@ -288,6 +289,7 @@ onBeforeUnmount(() => {
               />
               <p v-if="fieldErrors[inp.name]" class="trial-field-error">{{ fieldErrors[inp.name] }}</p>
             </div>
+            <p v-if="inputGlobalError" class="trial-field-error" role="alert" data-testid="trial-input-global-error">{{ inputGlobalError }}</p>
             <div v-if="privacyWarnings.length" class="trial-warning-box" role="status">
               <div v-for="(w, i) in privacyWarnings" :key="i">⚠ {{ w.message }}</div>
             </div>
@@ -413,7 +415,13 @@ onBeforeUnmount(() => {
 
         <footer v-if="phase === 'result'" class="trial-result-footer">
           <button type="button" class="ghost" data-testid="trial-back-design-btn" @click="emit('close')">返回设计</button>
-          <button type="button" class="ghost" data-testid="trial-locate-graph-btn" @click="emit('locate-graph')">
+          <button
+            type="button"
+            class="ghost"
+            data-testid="trial-locate-graph-btn"
+            :disabled="snapshot.status !== 'succeeded' && snapshot.status !== 'failed'"
+            @click="emit('locate-graph')"
+          >
             在知识海洋定位
           </button>
           <button type="button" class="workflow-button" data-testid="trial-retry-btn" @click="emit('retry')">

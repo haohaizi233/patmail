@@ -196,6 +196,7 @@ const compositionProjection = shallowRef<CompositionScreenProjection>({
 let compositionSavedCameraBeforeFocus: OceanCameraState | null = null
 let designLocateSavedCamera: OceanCameraState | null = null
 let designLocateSavedLockedNodeId: string | null = null
+let hasSavedDesignLocateSnapshot = false
 
 const designLocateResolution = computed(() => {
   const target = props.designLocateTarget
@@ -245,16 +246,20 @@ const designLocateResolution = computed(() => {
 })
 
 function restoreDesignLocateView(): void {
+  if (!hasSavedDesignLocateSnapshot) return
   if (controller) {
     if (designLocateSavedCamera) {
       controller.setCamera(designLocateSavedCamera)
     }
     if (designLocateSavedLockedNodeId) {
-      controller.clickNode(designLocateSavedLockedNodeId)
+      controller.pinNode(designLocateSavedLockedNodeId)
+    } else {
+      controller.unpin()
     }
   }
   designLocateSavedCamera = null
   designLocateSavedLockedNodeId = null
+  hasSavedDesignLocateSnapshot = false
 }
 
 function exitDesignLocate(): void {
@@ -364,22 +369,55 @@ const trialLocateResolution = computed(() => {
   const view = domainView.value
   if (!target) return null
   const nodes = view?.projection.visibleNodes ?? []
-  const matched: Array<{ ref: string; capabilityId: string; version: number; nodeId: string }> = []
-  const missing: Array<{ ref: string; reason: string }> = []
-  for (const refKey of target.capabilityIds) {
-    const [capId, verText] = refKey.split('@v')
-    const ver = Number(verText)
-    const regCap = getCapability(capId)
-    if (!regCap || regCap.version !== ver) {
-      missing.push({ ref: refKey, reason: '当前目录找不到该能力版本' })
+  const matched: Array<{ ref: string; capabilityId: string; version: number; nodeId: string; stepTitle?: string; status?: string }> = []
+  const missing: Array<{ ref: string; reason: string; stepTitle?: string; status?: string }> = []
+  const items = target.steps?.length
+    ? target.steps.map(st => ({
+        ref: `${st.stepId}:${st.capabilityId}@v${st.capabilityVersion}`,
+        capabilityId: st.capabilityId,
+        version: st.capabilityVersion,
+        stepTitle: st.title,
+        status: st.status,
+      }))
+    : target.capabilityIds.map(refKey => {
+        const [capId, verText] = refKey.split('@v')
+        return {
+          ref: refKey,
+          capabilityId: capId,
+          version: Number(verText),
+          stepTitle: undefined as string | undefined,
+          status: undefined as string | undefined,
+        }
+      })
+  for (const item of items) {
+    const regCap = getCapability(item.capabilityId)
+    if (!regCap || regCap.version !== item.version) {
+      missing.push({
+        ref: `${item.capabilityId}@v${item.version}`,
+        reason: '当前版本无对应资产',
+        stepTitle: item.stepTitle,
+        status: item.status,
+      })
       continue
     }
-    const expectedIds = new Set([`capability:${capId}`, capId])
+    const expectedIds = new Set([`capability:${item.capabilityId}`, item.capabilityId])
     const found = nodes.find(n => n.kind === 'capability' && expectedIds.has(n.id))
     if (found) {
-      matched.push({ ref: refKey, capabilityId: capId, version: ver, nodeId: found.id })
+      matched.push({
+        ref: item.ref,
+        capabilityId: item.capabilityId,
+        version: item.version,
+        nodeId: found.id,
+        stepTitle: item.stepTitle,
+        status: item.status,
+      })
     } else {
-      missing.push({ ref: refKey, reason: '当前目录找不到该能力版本' })
+      missing.push({
+        ref: `${item.capabilityId}@v${item.version}`,
+        reason: '当前版本无对应资产',
+        stepTitle: item.stepTitle,
+        status: item.status,
+      })
     }
   }
   return { target, matched, missing }
@@ -395,14 +433,21 @@ let controller: ReturnType<typeof createOceanInteractionController> | null = nul
 watch(
   () => [props.trialLocateTarget, domainView.value] as const,
   ([target]) => {
-    if (!target) return
-    if (controller && !designLocateSavedCamera) {
+    if (!target) {
+      restoreDesignLocateView()
+      return
+    }
+    if (controller && !hasSavedDesignLocateSnapshot) {
       designLocateSavedCamera = { ...controller.getState().camera }
       designLocateSavedLockedNodeId = controller.getState().lockedNodeId
+      hasSavedDesignLocateSnapshot = true
     }
-    const firstMatched = trialLocateResolution.value?.matched[0]
-    if (firstMatched && controller) {
-      controller.clickNode(firstMatched.nodeId)
+    const failedMatch = target.failedStepId
+      ? trialLocateResolution.value?.matched.find(m => m.ref.startsWith(`${target.failedStepId}:`))
+      : undefined
+    const focusTarget = failedMatch ?? trialLocateResolution.value?.matched[0]
+    if (focusTarget && controller) {
+      controller.clickNode(focusTarget.nodeId)
     }
   },
   { immediate: true },
@@ -415,9 +460,10 @@ watch(
       restoreDesignLocateView()
       return
     }
-    if (!designLocateSavedCamera && uiState.value) {
+    if (!hasSavedDesignLocateSnapshot && uiState.value) {
       designLocateSavedCamera = { ...uiState.value.camera }
       designLocateSavedLockedNodeId = uiState.value.lockedNodeId ?? null
+      hasSavedDesignLocateSnapshot = true
     }
     const firstMatched = designLocateResolution.value?.matched[0]
     if (firstMatched && controller) {
@@ -2713,11 +2759,14 @@ onBeforeUnmount(() => {
         </div>
         <ul v-if="trialLocateResolution.matched.length" style="margin:4px 0 0 14px;padding:0;font-size:11px;">
           <li v-for="m in trialLocateResolution.matched" :key="m.ref">
-            <button type="button" class="ko-btn ko-btn-sm" @click="controller?.clickNode(m.nodeId)">{{ m.capabilityId }}@v{{ m.version }}</button>
+            <button type="button" class="ko-btn ko-btn-sm" @click="controller?.clickNode(m.nodeId)">
+              {{ m.stepTitle ? `${m.stepTitle} · ` : '' }}{{ m.capabilityId }}@v{{ m.version }}
+            </button>
+            <span v-if="m.status" style="margin-left:4px;opacity:0.85;">[{{ m.status }}]</span>
           </li>
         </ul>
         <div v-if="trialLocateResolution.missing.length" data-testid="ocean-trial-path-missing" style="font-size:11px;color:#b45309;margin-top:4px;">
-          当前目录找不到该能力版本：{{ trialLocateResolution.missing.map(ms => ms.ref).join('、') }}
+          当前版本无对应资产：{{ trialLocateResolution.missing.map(ms => ms.stepTitle ? `${ms.stepTitle}(${ms.ref})` : ms.ref).join('、') }}
         </div>
       </div>
 

@@ -25,6 +25,8 @@ import DesignVersionHistoryDrawer from '../components/workflow-designs/DesignVer
 import DesignConflictBanner from '../components/workflow-designs/DesignConflictBanner.vue'
 import DesignTrialDrawer from '../components/workflow-designs/DesignTrialDrawer.vue'
 import type { TrialGraphLocateTarget } from '../../workflow/trials/contracts'
+import { isSessionScopeValid, type TrustedDesignScope } from '../../workflow/designs/scope'
+import { getAuthoritativeDesignCatalog } from '../../workflow/designs/validation'
 import { buildDesignCandidateFromEditorSession } from '../workflow-designs/session-adapter'
 import type { DesignHead, DesignValidationIssue } from '../../workflow/designs/contracts'
 import type { DesignDiffLocateTarget } from '../../workflow/designs/diff'
@@ -676,29 +678,100 @@ const designTrials = useDesignTrials({
   activeRoute,
   repo: personalDesigns.repository,
 })
-const trialLocateTarget = ref<TrialGraphLocateTarget | null>(null)
+interface TrialLocateOwnerContext {
+  readonly target: TrialGraphLocateTarget
+  readonly scope: TrustedDesignScope
+  readonly scopeEpoch: number
+  readonly telemetryEpoch: string
+  readonly catalogSignature: string
+  readonly rulesVersion: string
+}
+const trialLocateContext = ref<TrialLocateOwnerContext | null>(null)
+const trialLocateTarget = computed<TrialGraphLocateTarget | null>(() => trialLocateContext.value?.target ?? null)
+
+function clearTrialLocateTarget(): void {
+  trialLocateContext.value = null
+}
 
 function onLocateTrialInGraph(): void {
+  const scope = personalDesigns.trustedScope.value
   const target = designTrials.buildGraphLocateTarget()
-  if (!target) return
-  trialLocateTarget.value = target
+  if (!scope || !target) return
+  const authCatalog = getAuthoritativeDesignCatalog()
+  trialLocateContext.value = {
+    target,
+    scope: { ...scope },
+    scopeEpoch: personalDesigns.scopeEpoch.value,
+    telemetryEpoch: personalDesigns.telemetryEpoch.value,
+    catalogSignature: authCatalog.registrySignature,
+    rulesVersion: authCatalog.rulesVersion,
+  }
   designTrials.closeDrawer()
   screen.value = 'explore'
 }
 
-function onLocateTrialStepInEditor(stepId: string): void {
+async function onLocateTrialStepInEditor(stepId: string): Promise<void> {
+  const designId = designTrials.plan.value?.designId ?? ''
+  const scopeAtClick = personalDesigns.trustedScope.value
+  const epochAtClick = personalDesigns.scopeEpoch.value
+  const routeAtClick = activeRoute.value
+  clearTrialLocateTarget()
   designTrials.closeDrawer()
-  designSelectedStepId.value = stepId
-  void nextTick(() => {
+  if (!scopeAtClick || !designId) return
+  if (personalDesigns.designSession.value?.design.designId === designId) {
+    const mappedStepId =
+      Object.entries(personalDesigns.designSession.value.design.stepIdMap).find(
+        ([, stableId]) => stableId === stepId,
+      )?.[0] ?? stepId
+    designSelectedStepId.value = mappedStepId
+    designInspectingGraphWithDirtyDraft.value = false
     screen.value = 'explore'
-  })
+    return
+  }
+  await onOpenSavedDesign(designId)
+  if (
+    !isSessionScopeValid(scopeAtClick, personalDesigns.trustedScope.value) ||
+    personalDesigns.scopeEpoch.value !== epochAtClick ||
+    activeRoute.value !== routeAtClick ||
+    personalDesigns.designSession.value?.design.designId !== designId
+  ) {
+    return
+  }
+  const mappedStepId =
+    Object.entries(personalDesigns.designSession.value.design.stepIdMap).find(
+      ([, stableId]) => stableId === stepId,
+    )?.[0] ?? stepId
+  designSelectedStepId.value = mappedStepId
 }
 
 watch(
-  () => [personalDesigns.trustedScope.value?.scopeKey ?? '', designTrials.trialsEnabled.value] as const,
-  ([scopeKey, enabled]) => {
-    if (!scopeKey || !enabled) {
-      trialLocateTarget.value = null
+  () => [
+    personalDesigns.trustedScope.value?.scopeKey ?? '',
+    personalDesigns.trustedScope.value?.origin ?? '',
+    personalDesigns.trustedScope.value?.tenantId ?? '',
+    personalDesigns.trustedScope.value?.operatorId ?? '',
+    personalDesigns.trustedScope.value?.connectionVersion ?? 0,
+    personalDesigns.trustedScope.value?.accountEpoch ?? 0,
+    personalDesigns.trustedScope.value?.authEpoch ?? 0,
+    personalDesigns.trustedScope.value?.telemetryScopeEpoch ?? '',
+    personalDesigns.scopeEpoch.value,
+    personalDesigns.telemetryEpoch.value,
+    designTrials.trialsEnabled.value,
+    activeRoute.value,
+    screen.value,
+  ] as const,
+  () => {
+    const ctx = trialLocateContext.value
+    if (!ctx) return
+    const valid =
+      designTrials.trialsEnabled.value &&
+      activeRoute.value === '/workflow' &&
+      screen.value === 'explore' &&
+      isSessionScopeValid(ctx.scope, personalDesigns.trustedScope.value) &&
+      personalDesigns.scopeEpoch.value === ctx.scopeEpoch &&
+      personalDesigns.telemetryEpoch.value === ctx.telemetryEpoch
+    if (!valid) {
+      clearTrialLocateTarget()
     }
   },
 )
@@ -1021,6 +1094,12 @@ async function onLocateCurrentDesignInGraph(): Promise<void> {
 }
 
 function onExplorerBack(): void {
+  if (trialLocateContext.value) {
+    clearTrialLocateTarget()
+    if (personalDesigns.designSession.value && !designInspectingGraphWithDirtyDraft.value) {
+      return
+    }
+  }
   if (designInspectingGraphWithDirtyDraft.value && personalDesigns.designSession.value) {
     personalDesigns.clearLocateTarget()
     designInspectingGraphWithDirtyDraft.value = false
@@ -2504,7 +2583,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
       :trial-locate-target="trialLocateTarget"
       @back="onExplorerBack"
       @clear-design-locate="onExplorerClearDesignLocate"
-      @clear-trial-locate="trialLocateTarget = null"
+      @clear-trial-locate="clearTrialLocateTarget"
       @request-handoff="handleHandoffRequest"
       @review-context-change="onHandoffReviewContextChange"
       @clear-handoff-error="handoffSubmitError = ''"
@@ -2695,7 +2774,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
     </WorkflowWorkspace>
   </div>
   <div
-    v-if="screen === 'explore' && personalDesigns.designSession.value && !designInspectingGraphWithDirtyDraft"
+    v-if="screen === 'explore' && personalDesigns.designSession.value && !designInspectingGraphWithDirtyDraft && !trialLocateTarget"
     class="workflow-handoff-editor-pane"
     data-testid="workflow-design-editor"
   >
@@ -2740,8 +2819,8 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
               type="button"
               class="workflow-button"
               data-testid="workflow-design-trial-btn"
-              :disabled="personalDesigns.designDirty.value || personalDesigns.designSession.value.design.lifecycle === 'archived'"
-              :title="personalDesigns.designDirty.value ? '请先保存当前修改后再试运行' : personalDesigns.designSession.value.design.lifecycle === 'archived' ? '已归档设计不可试运行' : '在本地隔离沙箱中使用合成数据试运行'"
+              :disabled="!personalDesigns.trustedScope.value || personalDesigns.designDirty.value || personalDesigns.designSession.value.design.lifecycle === 'archived' || personalDesigns.designSession.value.design.compatibility.status !== 'compatible' || designTrials.loadingPlan.value"
+              :title="!personalDesigns.trustedScope.value ? '请先登录知易通账号' : personalDesigns.designDirty.value ? '请先保存当前修改后再试运行' : personalDesigns.designSession.value.design.lifecycle === 'archived' ? '已归档设计不可试运行' : personalDesigns.designSession.value.design.compatibility.status !== 'compatible' ? '当前版本与能力目录不兼容' : '在本地隔离沙箱中使用合成数据试运行'"
               @click="designTrials.openTrialForDesign(personalDesigns.designSession.value.design.designId)"
             >试运行</button>
             <button
@@ -2916,6 +2995,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
     :raw-inputs="designTrials.rawInputs.value"
     :selected-fixture-id="designTrials.selectedFixtureId.value"
     :field-errors="designTrials.parsedRuntimeInputs.value.fieldErrors"
+    :input-global-error="designTrials.parsedRuntimeInputs.value.globalError"
     :privacy-warnings="designTrials.privacyWarnings.value"
     :human-confirmed="designTrials.humanConfirmed.value"
     :error-message="designTrials.errorMessage.value"
