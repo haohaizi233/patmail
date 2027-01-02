@@ -18,6 +18,8 @@ import {
   RELEASE_DB_NAME,
   createIndexedDbReleaseRepository,
 } from '../../../src/workflow/releases/indexed-db'
+import { computeReleaseRequestDigest } from '../../../src/workflow/releases/codec'
+import { issueTrustedReleaseCommitPermit } from '../../../src/workflow/releases/commit-permit'
 import {
   publishReleaseInvalidation,
   subscribeReleaseInvalidation,
@@ -101,8 +103,8 @@ function makeReadyCreatePayload(scopeKey: string, designId = 'kd_repo_01', relea
     scopeKey,
     runId: 'kt_run_repo_01',
     completedAt: '2027-01-02T12:01:00.000Z',
-    trialPolicyVersion: 'trial-policy-v1',
-    fixtureVersion: 'trial-fixtures-v1',
+    trialPolicyVersion: '2027-01-02.v1',
+    fixtureVersion: 'synthetic.v1',
     matrixVersion: 'release-matrix-v1',
     designId,
     designVersion: 1,
@@ -129,7 +131,7 @@ function makeReadyCreatePayload(scopeKey: string, designId = 'kd_repo_01', relea
     policy,
     verifiedEvidence: verified,
   })
-  return {
+  const createPayload = {
     releaseId,
     operationId,
     title: content.title,
@@ -146,6 +148,72 @@ function makeReadyCreatePayload(scopeKey: string, designId = 'kd_repo_01', relea
     evidenceSummary,
     assessment,
   }
+  return createPayload
+}
+
+function withCreatePermit(
+  scope: { scopeKey: string },
+  payload: ReturnType<typeof makeReadyCreatePayload> & { expectedRevision?: number; intent?: 'create_rc' | 'append_rc' },
+) {
+  const expectedRevision = payload.expectedRevision ?? 0
+  const intent: 'create_rc' | 'append_rc' = payload.intent ?? (expectedRevision === 0 ? 'create_rc' : 'append_rc')
+  const requestDigest = computeReleaseRequestDigest({
+    intent,
+    expectedRevision,
+    releaseId: payload.releaseId,
+    title: payload.title,
+    designId: payload.designId,
+    designVersion: payload.designVersion,
+    designRevision: payload.designRevision,
+    designContentDigest: payload.designContentDigest,
+    frozenPlanDigest: payload.frozenPlanDigest,
+    policyVersion: payload.policyVersion,
+    policyDigest: payload.policyDigest,
+    catalogSignature: payload.catalogSignature,
+    rulesVersion: payload.rulesVersion,
+    graphContentId: payload.graphContentId,
+    evidenceDigest: payload.evidenceSummary.evidenceDigest,
+  })
+  return {
+    scope: scope as ReturnType<typeof makeScope>,
+    ...payload,
+    intent,
+    expectedRevision,
+    commitPermit: issueTrustedReleaseCommitPermit({
+      scopeKey: scope.scopeKey,
+      releaseId: payload.releaseId,
+      operationId: payload.operationId,
+      intent,
+      expectedRevision,
+      requestDigest,
+    }),
+  }
+}
+
+function withRevokePermit(
+  scope: ReturnType<typeof makeScope>,
+  payload: { releaseId: string; operationId: string; expectedRevision: number; reason: 'manual_revoke' | 'design_changed' | 'policy_changed' | 'security_concern' | 'superseded'; note?: string },
+) {
+  const note = (payload.note ?? '').trim()
+  const requestDigest = computeReleaseRequestDigest({
+    intent: 'revoke_rc',
+    releaseId: payload.releaseId,
+    expectedRevision: payload.expectedRevision,
+    reason: payload.reason,
+    note,
+  })
+  return {
+    scope,
+    ...payload,
+    commitPermit: issueTrustedReleaseCommitPermit({
+      scopeKey: scope.scopeKey,
+      releaseId: payload.releaseId,
+      operationId: payload.operationId,
+      intent: 'revoke_rc',
+      expectedRevision: payload.expectedRevision,
+      requestDigest,
+    }),
+  }
 }
 
 describe('Phase 14.9 independent release repository', () => {
@@ -157,7 +225,7 @@ describe('Phase 14.9 independent release repository', () => {
     const scopeOrigin = makeScope('alice', 'https://easy-b.test', 't1')
 
     const payloadA = makeReadyCreatePayload(scopeA.scopeKey)
-    const created = await repo.create({ scope: scopeA, ...payloadA })
+    const created = await repo.create(withCreatePermit(scopeA, payloadA))
     expect(created.ok).toBe(true)
 
     for (const other of [scopeB, scopeTenant, scopeOrigin]) {
@@ -191,37 +259,36 @@ describe('Phase 14.9 independent release repository', () => {
 
     // Fault-injected abort leaves zero rows
     abortOnce = true
-    const aborted = await repo.create({ scope: scopeA, ...p1 })
+    const aborted = await repo.create(withCreatePermit(scopeA, p1))
     expect(abortFired).toBe(true)
     expect(aborted.ok).toBe(false)
     const emptyAfterAbort = await repo.list(scopeA)
     expect(emptyAfterAbort.ok && emptyAfterAbort.data.total).toBe(0)
 
     // Normal create succeeds
-    const ok1 = await repo.create({ scope: scopeA, ...p1 })
+    const ok1 = await repo.create(withCreatePermit(scopeA, p1))
     expect(ok1.ok, ok1.ok ? '' : `${ok1.code}: ${ok1.message}`).toBe(true)
     if (!ok1.ok) return
     expect(ok1.data.head.state).toBe('qualified')
 
     // Same operationId + same payload replays idempotently
-    const replay = await repo.create({ scope: scopeA, ...p1 })
+    const replay = await repo.create(withCreatePermit(scopeA, p1))
     expect(replay.ok).toBe(true)
     if (replay.ok) expect(replay.data.idempotentReplay).toBe(true)
 
     // Same operationId + different payload fails with RELEASE_IDEMPOTENCY_CONFLICT
-    const conflictOp = await repo.create({ scope: scopeA, ...p1, title: '篡改标题' })
+    const conflictOp = await repo.create(withCreatePermit(scopeA, { ...p1, title: '篡改标题' }))
     expect(conflictOp.ok).toBe(false)
     if (!conflictOp.ok) expect(conflictOp.code).toBe('RELEASE_IDEMPOTENCY_CONFLICT')
 
     // Irreversible revoke
-    const revoked = await repo.revoke({
-      scope: scopeA,
+    const revoked = await repo.revoke(withRevokePermit(scopeA, {
       releaseId: 'kr_test_01',
       operationId: 'krop_rev_01',
       expectedRevision: ok1.data.head.revision,
       reason: 'manual_revoke',
       note: '测试撤销',
-    })
+    }))
     expect(revoked.ok).toBe(true)
     if (!revoked.ok) return
     expect(revoked.data.head.state).toBe('revoked')
@@ -231,11 +298,10 @@ describe('Phase 14.9 independent release repository', () => {
     expect(versions.ok && versions.data.total).toBe(1)
 
     // Cannot create a new qualified version directly on a revoked candidate at stale revision
-    const staleTry = await repo.create({
-      scope: scopeA,
+    const staleTry = await repo.create(withCreatePermit(scopeA, {
       ...makeReadyCreatePayload(scopeA.scopeKey, 'kd_01', 'kr_test_01', 'krop_revive_01'),
       expectedRevision: ok1.data.head.revision,
-    })
+    }))
     expect(staleTry.ok).toBe(false)
     repo.close()
   })
@@ -253,7 +319,7 @@ describe('Phase 14.9 independent release repository', () => {
         `kr_pg_${String(i).padStart(3, '0')}`,
         `krop_pg_${String(i).padStart(3, '0')}`,
       )
-      const res = await repo.create({ scope, ...p })
+      const res = await repo.create(withCreatePermit(scope, p))
       expect(res.ok).toBe(true)
     }
     const page1 = await repo.list(scope, { page: 1, pageSize: 20 })
@@ -280,28 +346,26 @@ describe('Phase 14.9 independent release repository', () => {
     })
     const scope = makeScope('alice')
     const p1 = makeReadyCreatePayload(scope.scopeKey, 'kd_lim_01', 'kr_lim_01', 'krop_lim_01')
-    const c1 = await limitedRepo.create({ scope, ...p1 })
+    const c1 = await limitedRepo.create(withCreatePermit(scope, p1))
     expect(c1.ok).toBe(true)
-    const c2 = await limitedRepo.create({
+    const c2 = await limitedRepo.create(withCreatePermit(
       scope,
-      ...makeReadyCreatePayload(scope.scopeKey, 'kd_lim_02', 'kr_lim_02', 'krop_lim_02'),
-    })
+      makeReadyCreatePayload(scope.scopeKey, 'kd_lim_02', 'kr_lim_02', 'krop_lim_02'),
+    ))
     expect(c2.ok).toBe(false)
     if (!c2.ok) expect(c2.code).toBe('RELEASE_LIMIT_EXCEEDED')
     // Version limit on same candidate
-    const v2 = await limitedRepo.create({
-      scope,
+    const v2 = await limitedRepo.create(withCreatePermit(scope, {
       ...makeReadyCreatePayload(scope.scopeKey, 'kd_lim_01', 'kr_lim_01', 'krop_lim_v2'),
       expectedRevision: 1,
-    })
+    }))
     expect(v2.ok).toBe(false)
     if (!v2.ok) expect(v2.code).toBe('RELEASE_LIMIT_EXCEEDED')
     // Optimistic concurrency conflict (stale revision)
-    const conflict = await limitedRepo.create({
-      scope,
+    const conflict = await limitedRepo.create(withCreatePermit(scope, {
       ...makeReadyCreatePayload(scope.scopeKey, 'kd_lim_01', 'kr_lim_01', 'krop_lim_stale'),
       expectedRevision: 99,
-    })
+    }))
     expect(conflict.ok).toBe(false)
     if (!conflict.ok) expect(conflict.code).toBe('RELEASE_CONFLICT')
     limitedRepo.close()
@@ -320,7 +384,7 @@ describe('Phase 14.9 independent release repository', () => {
         },
       },
     })
-    const qRes = await quotaRepo.create({ scope, ...p1 })
+    const qRes = await quotaRepo.create(withCreatePermit(scope, p1))
     expect(qRes.ok).toBe(false)
     if (!qRes.ok) expect(qRes.code).toBe('RELEASE_STORAGE_QUOTA')
     quotaRepo.close()
@@ -328,7 +392,7 @@ describe('Phase 14.9 independent release repository', () => {
     // Future schema degradation (read-only unsupported_schema)
     const idbFactory = new IDBFactory()
     const rawRepo = createIndexedDbReleaseRepository({ factory: idbFactory, dbName: 'patmail-rc-future-test' })
-    const okInit = await rawRepo.create({ scope, ...p1 })
+    const okInit = await rawRepo.create(withCreatePermit(scope, p1))
     expect(okInit.ok).toBe(true)
     rawRepo.close()
     await new Promise<void>((resolve, reject) => {
@@ -396,15 +460,15 @@ describe('Phase 14.9 independent release repository', () => {
     ).toBe(false)
 
     // Expected non-zero revision on missing head -> RELEASE_NOT_FOUND
-    const missingExpected = await repo.create({ scope, ...p1, expectedRevision: 5 })
+    const missingExpected = await repo.create(withCreatePermit(scope, { ...p1, expectedRevision: 5 }))
     expect(missingExpected.ok).toBe(false)
     if (!missingExpected.ok) expect(missingExpected.code).toBe('RELEASE_NOT_FOUND')
 
     // Create v1 then append immutable v2
-    const c1 = await repo.create({ scope, ...p1 })
+    const c1 = await repo.create(withCreatePermit(scope, p1))
     expect(c1.ok).toBe(true)
     const p2 = makeReadyCreatePayload(scope.scopeKey, 'kd_cov_01', 'kr_cov_01', 'krop_cov_02')
-    const c2 = await repo.create({ scope, ...p2, expectedRevision: 1, title: '第二版' })
+    const c2 = await repo.create(withCreatePermit(scope, { ...p2, expectedRevision: 1, title: '第二版' }))
     expect(c2.ok).toBe(true)
     if (c2.ok) expect(c2.data.head.headCandidateVersion).toBe(2)
 
@@ -438,24 +502,24 @@ describe('Phase 14.9 independent release repository', () => {
     // Revoke edge cases
     expect((await repo.revoke({ scope: badScope, releaseId: 'kr_cov_01', operationId: 'krop_r1', expectedRevision: 2, reason: 'manual_revoke' })).ok).toBe(false)
     expect((await repo.revoke({ scope, releaseId: 'bad', operationId: 'krop_r1', expectedRevision: 2, reason: 'manual_revoke' })).ok).toBe(false)
-    const revMissing = await repo.revoke({ scope, releaseId: 'kr_missing_01', operationId: 'krop_rm_01', expectedRevision: 1, reason: 'manual_revoke' })
+    const revMissing = await repo.revoke(withRevokePermit(scope, { releaseId: 'kr_missing_01', operationId: 'krop_rm_01', expectedRevision: 1, reason: 'manual_revoke' }))
     expect(revMissing.ok).toBe(false)
     if (!revMissing.ok) expect(revMissing.code).toBe('RELEASE_NOT_FOUND')
-    const revConflict = await repo.revoke({ scope, releaseId: 'kr_cov_01', operationId: 'krop_rc_01', expectedRevision: 99, reason: 'manual_revoke' })
+    const revConflict = await repo.revoke(withRevokePermit(scope, { releaseId: 'kr_cov_01', operationId: 'krop_rc_01', expectedRevision: 99, reason: 'manual_revoke' }))
     expect(revConflict.ok).toBe(false)
     if (!revConflict.ok) expect(revConflict.code).toBe('RELEASE_CONFLICT')
 
-    const revOk = await repo.revoke({ scope, releaseId: 'kr_cov_01', operationId: 'krop_rev_ok', expectedRevision: 2, reason: 'manual_revoke', note: '覆盖率测试' })
+    const revOk = await repo.revoke(withRevokePermit(scope, { releaseId: 'kr_cov_01', operationId: 'krop_rev_ok', expectedRevision: 2, reason: 'manual_revoke', note: '覆盖率测试' }))
     expect(revOk.ok).toBe(true)
     // Idempotent replay
-    const revReplay = await repo.revoke({ scope, releaseId: 'kr_cov_01', operationId: 'krop_rev_ok', expectedRevision: 2, reason: 'manual_revoke', note: '覆盖率测试' })
+    const revReplay = await repo.revoke(withRevokePermit(scope, { releaseId: 'kr_cov_01', operationId: 'krop_rev_ok', expectedRevision: 2, reason: 'manual_revoke', note: '覆盖率测试' }))
     expect(revReplay.ok && revReplay.data.idempotentReplay).toBe(true)
     // Same opId with different note -> RELEASE_IDEMPOTENCY_CONFLICT
-    const revIdempConflict = await repo.revoke({ scope, releaseId: 'kr_cov_01', operationId: 'krop_rev_ok', expectedRevision: 2, reason: 'security_concern', note: '篡改' })
+    const revIdempConflict = await repo.revoke(withRevokePermit(scope, { releaseId: 'kr_cov_01', operationId: 'krop_rev_ok', expectedRevision: 2, reason: 'security_concern', note: '篡改' }))
     expect(revIdempConflict.ok).toBe(false)
     if (!revIdempConflict.ok) expect(revIdempConflict.code).toBe('RELEASE_IDEMPOTENCY_CONFLICT')
     // Already revoked
-    const revAgain = await repo.revoke({ scope, releaseId: 'kr_cov_01', operationId: 'krop_rev_again', expectedRevision: 3, reason: 'manual_revoke' })
+    const revAgain = await repo.revoke(withRevokePermit(scope, { releaseId: 'kr_cov_01', operationId: 'krop_rev_again', expectedRevision: 3, reason: 'manual_revoke' }))
     expect(revAgain.ok).toBe(false)
     if (!revAgain.ok) expect(revAgain.code).toBe('RELEASE_ALREADY_REVOKED')
 
@@ -488,8 +552,8 @@ describe('Phase 14.9 independent release repository', () => {
     expect((await repo.load(scope, 'kr_cov_01')).ok).toBe(false)
     expect((await repo.listVersions(scope, 'kr_cov_01')).ok).toBe(false)
     expect((await repo.resolveReceipt(scope, 'krop_cov_01')).ok).toBe(false)
-    expect((await repo.create({ scope, ...p1, operationId: 'krop_after_close' })).ok).toBe(false)
-    expect((await repo.revoke({ scope, releaseId: 'kr_cov_01', operationId: 'krop_r_close', expectedRevision: 3, reason: 'manual_revoke' })).ok).toBe(false)
+    expect((await repo.create(withCreatePermit(scope, { ...p1, operationId: 'krop_after_close' }))).ok).toBe(false)
+    expect((await repo.revoke(withRevokePermit(scope, { releaseId: 'kr_cov_01', operationId: 'krop_r_close', expectedRevision: 3, reason: 'manual_revoke' }))).ok).toBe(false)
 
     // Sync channel publish + subscribe + storage event + unsubscribe
     const prevLs = (globalThis as { localStorage?: Storage }).localStorage

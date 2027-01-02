@@ -152,8 +152,8 @@ function makeVerifiedEvidence(
     scopeKey: head.scopeKey,
     runId: 'kt_run_001',
     completedAt: '2027-01-02T12:05:00.000Z',
-    trialPolicyVersion: 'trial-policy-v1',
-    fixtureVersion: 'trial-fixtures-v1',
+    trialPolicyVersion: '2027-01-02.v1',
+    fixtureVersion: 'synthetic.v1',
     matrixVersion: 'release-matrix-v1',
     designId: head.designId,
     designVersion: version.version,
@@ -283,14 +283,17 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
 
     const excelContent: DesignContentV1 = {
       title: '包含表格导出预览',
-      inputs: [],
+      inputs: [{ inputId: 'inp_rows', name: 'rows', label: '行数据', type: 'array', required: true }],
       steps: [
         {
           stepId: 'step-x',
           title: '导出',
           capabilityId: 'excel.export-sheet',
           capabilityVersion: 1,
-          bindings: {},
+          bindings: {
+            records: { source: 'input', inputId: 'inp_rows', name: 'rows' },
+            filename: { source: 'const', value: 'preview.xlsx' },
+          },
         },
       ],
     }
@@ -654,10 +657,20 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
     ).toBe('blocked')
 
     // Uncovered wenhao & geely blocked
+    const wenhaoCap = CAPABILITY_DEFINITIONS.find(c => c.id === 'file.extract-wenhao')!
+    const wenhaoKey = wenhaoCap.parameterSchema.find(p => p.required)?.key ?? 'filePath'
     const wenhaoFix = makeDesignFixture({
       title: '文号提取',
-      inputs: [],
-      steps: [{ stepId: 'sw', title: '提取', capabilityId: 'file.extract-wenhao', capabilityVersion: 1, bindings: {} }],
+      inputs: [{ inputId: 'inp_txt', name: 'text', label: '文本', type: wenhaoCap.parameterSchema.find(p => p.key === wenhaoKey)?.type ?? 'string', required: true }],
+      steps: [
+        {
+          stepId: 'sw',
+          title: '提取',
+          capabilityId: 'file.extract-wenhao',
+          capabilityVersion: 1,
+          bindings: { [wenhaoKey]: { source: 'input', inputId: 'inp_txt', name: 'text' } },
+        },
+      ],
     })
     const wenhaoRes = assessReleaseEligibility({
       head: wenhaoFix.head,

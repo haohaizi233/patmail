@@ -1,8 +1,11 @@
 // Dedicated Phase 14.9 IndexedDB adapter (`patmail-ocean-releases`, schema v1).
 // Atomic readwrite transactions spanning `heads`, `versions`, `receipts`, and `transitions`.
-// ZERO external awaits inside IDB transactions; mutations resolve strictly on `tx.oncomplete`.
+// Uses composite indexes for O(pageSize) pagination & O(k) card summaries with corrupted-head fallback.
+// Enforces application-layer commitPermit, assessmentDigest recomputation, and head/version cross-checks.
 
+import { validateDesignTextField } from '../designs/validation'
 import {
+  computeReleaseAssessmentDigest,
   computeReleaseCandidateDigest,
   computeReleaseRequestDigest,
   decodeReleaseHead,
@@ -12,10 +15,13 @@ import {
   measureSerializedJsonUtf8Bytes,
   sanitizeReleaseDisplayText,
 } from './codec'
+import { isValidDesignId } from './digests'
+import { consumeTrustedReleaseCommitPermit } from './commit-permit'
 import {
   RELEASE_KIND,
   RELEASE_LIMITS,
   RELEASE_SCHEMA_VERSION,
+  isValidAuthoritativeGraphContentId,
   isValidReleaseId,
   isValidReleaseOperationId,
   type ReleaseErrorCode,
@@ -62,6 +68,8 @@ export interface CreateIndexedDbReleaseRepositoryOptions {
   readonly limits?: Partial<ReleaseRepositoryLimits>
   readonly faultHooks?: ReleaseIdbFaultHooks
   readonly validateScopeStillActive?: (scope: TrustedDesignScope) => boolean
+  /** Application-layer integrity boundary. Defaults to true. */
+  readonly requireCommitPermit?: boolean
 }
 
 function fail<T>(
@@ -144,11 +152,27 @@ function ensureReleaseSchema(db: IDBDatabase): void {
   }
 }
 
+function compareHeadsDesc(
+  a: { updatedAt: string; releaseId: string },
+  b: { updatedAt: string; releaseId: string },
+): number {
+  if (a.updatedAt !== b.updatedAt) return b.updatedAt.localeCompare(a.updatedAt)
+  return b.releaseId.localeCompare(a.releaseId)
+}
+
+function idbReqToPromise<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error instanceof Error ? req.error : new Error('idb request error'))
+  })
+}
+
 export function createIndexedDbReleaseRepository(
   options: CreateIndexedDbReleaseRepositoryOptions = {},
 ): ReleaseRepository {
   const dbName = options.dbName ?? RELEASE_DB_NAME
   const now = options.now ?? (() => new Date().toISOString())
+  const requireCommitPermit = options.requireCommitPermit !== false
   const limits: ReleaseRepositoryLimits = {
     maxCandidatesPerScope: options.limits?.maxCandidatesPerScope ?? RELEASE_LIMITS.maxCandidatesPerScope,
     maxVersionsPerCandidate: options.limits?.maxVersionsPerCandidate ?? RELEASE_LIMITS.maxVersionsPerCandidate,
@@ -194,61 +218,255 @@ export function createIndexedDbReleaseRepository(
         return fail('RELEASE_SCOPE_INVALID', '当前账号作用域无效或未登录，无法读取发布候选。')
       }
       const { page, pageSize } = normalizePage(listOptions)
+      const start = (page - 1) * pageSize
+      const filterDesign = listOptions?.designId
+      const filterState = listOptions?.state && listOptions.state !== 'all' ? listOptions.state : undefined
+
       try {
         const db = await getDb()
-        const items: ReleaseHeadListItem[] = []
-        await new Promise<void>((resolve, reject) => {
+        const pageData = await new Promise<{ items: ReleaseHeadListItem[]; total: number }>((resolve, reject) => {
           const tx = db.transaction([STORE_RELEASE_HEADS], 'readonly')
           const store = tx.objectStore(STORE_RELEASE_HEADS)
-          const range = IDBKeyRange.bound([scope.scopeKey, ''], [scope.scopeKey, '\uffff'])
-          const req = store.openCursor(range)
-          req.onsuccess = () => {
-            const cursor = req.result
-            if (!cursor) {
-              resolve()
+          const idxAll = store.index(INDEX_RELEASE_HEADS_BY_SCOPE_UPDATED)
+          const scopeRange = IDBKeyRange.bound([scope.scopeKey, ''], [scope.scopeKey, '\uffff'])
+          const scopeIdxRange = IDBKeyRange.bound(
+            [scope.scopeKey, '', ''],
+            [scope.scopeKey, '\uffff', '\uffff'],
+          )
+
+          let storeCount = -1
+          let indexCount = -1
+          const runQuery = () => {
+            if (storeCount < 0 || indexCount < 0) return
+            // Fast indexed path ONLY when every record in scope is indexed (no corrupted unindexed heads).
+            if (storeCount === indexCount && !(filterDesign && filterState)) {
+              let index: IDBIndex
+              let range: IDBKeyRange
+              if (filterDesign) {
+                index = store.index(INDEX_RELEASE_HEADS_BY_SCOPE_DESIGN)
+                range = IDBKeyRange.bound(
+                  [scope.scopeKey, filterDesign, '', ''],
+                  [scope.scopeKey, filterDesign, '\uffff', '\uffff'],
+                )
+              } else if (filterState) {
+                index = store.index(INDEX_RELEASE_HEADS_BY_SCOPE_STATE_UPDATED)
+                range = IDBKeyRange.bound(
+                  [scope.scopeKey, filterState, '', ''],
+                  [scope.scopeKey, filterState, '\uffff', '\uffff'],
+                )
+              } else {
+                index = idxAll
+                range = scopeIdxRange
+              }
+              const cntReq = index.count(range)
+              cntReq.onsuccess = () => {
+                const total = cntReq.result
+                if (start >= total || total === 0) {
+                  resolve({ items: [], total })
+                  return
+                }
+                const items: ReleaseHeadListItem[] = []
+                let advanced = start === 0
+                const curReq = index.openCursor(range, 'prev')
+                curReq.onsuccess = () => {
+                  const cursor = curReq.result
+                  if (!cursor || items.length >= pageSize) {
+                    resolve({ items, total })
+                    return
+                  }
+                  if (!advanced) {
+                    advanced = true
+                    cursor.advance(start)
+                    return
+                  }
+                  const decoded = decodeReleaseHead(cursor.value)
+                  if (decoded.ok) {
+                    items.push({ releaseId: decoded.value.releaseId, head: decoded.value, health: decoded.health })
+                  } else {
+                    const rawRec = cursor.value as { releaseId?: unknown }
+                    const rid = typeof rawRec?.releaseId === 'string' ? rawRec.releaseId : 'unknown'
+                    items.push({ releaseId: rid, head: null, health: decoded.health })
+                  }
+                  cursor.continue()
+                }
+                curReq.onerror = () => reject(curReq.error instanceof Error ? curReq.error : new Error('cursor error'))
+              }
+              cntReq.onerror = () => reject(cntReq.error instanceof Error ? cntReq.error : new Error('count error'))
               return
             }
-            const decoded = decodeReleaseHead(cursor.value)
-            if (decoded.ok) {
-              const h = decoded.value
-              const matchDesign = !listOptions?.designId || h.designId === listOptions.designId
-              const matchState = !listOptions?.state || listOptions.state === 'all' || h.state === listOptions.state
-              if (matchDesign && matchState) {
-                items.push({ releaseId: h.releaseId, head: h, health: decoded.health })
+
+            // Fallback full scan preserves corrupted/unindexed records or supports combined filters.
+            const items: ReleaseHeadListItem[] = []
+            const req = store.openCursor(scopeRange)
+            req.onsuccess = () => {
+              const cursor = req.result
+              if (!cursor) {
+                items.sort((a, b) =>
+                  compareHeadsDesc(
+                    { updatedAt: a.head?.updatedAt ?? '', releaseId: a.releaseId },
+                    { updatedAt: b.head?.updatedAt ?? '', releaseId: b.releaseId },
+                  ),
+                )
+                resolve({ items: items.slice(start, start + pageSize), total: items.length })
+                return
               }
-            } else {
-              const rawRec = cursor.value as { releaseId?: unknown }
-              const rid = typeof rawRec?.releaseId === 'string' ? rawRec.releaseId : 'unknown'
-              if (!listOptions?.designId && (!listOptions?.state || listOptions.state === 'all')) {
-                items.push({ releaseId: rid, head: null, health: decoded.health })
+              const decoded = decodeReleaseHead(cursor.value)
+              if (decoded.ok) {
+                const h = decoded.value
+                const matchDesign = !filterDesign || h.designId === filterDesign
+                const matchState = !filterState || h.state === filterState
+                if (matchDesign && matchState) {
+                  items.push({ releaseId: h.releaseId, head: h, health: decoded.health })
+                }
+              } else {
+                const rawRec = cursor.value as { releaseId?: unknown; designId?: unknown }
+                const rid = typeof rawRec?.releaseId === 'string' ? rawRec.releaseId : 'unknown'
+                const matchDesign = !filterDesign || rawRec?.designId === filterDesign
+                if (matchDesign && !filterState) {
+                  items.push({ releaseId: rid, head: null, health: decoded.health })
+                }
               }
+              cursor.continue()
             }
-            cursor.continue()
+            req.onerror = () => reject(req.error instanceof Error ? req.error : new Error('cursor error'))
           }
-          req.onerror = () => reject(req.error instanceof Error ? req.error : new Error('cursor error'))
+
+          const c1 = store.count(scopeRange)
+          c1.onsuccess = () => {
+            storeCount = c1.result
+            runQuery()
+          }
+          c1.onerror = () => reject(c1.error instanceof Error ? c1.error : new Error('store count error'))
+
+          const c2 = idxAll.count(scopeIdxRange)
+          c2.onsuccess = () => {
+            indexCount = c2.result
+            runQuery()
+          }
+          c2.onerror = () => reject(c2.error instanceof Error ? c2.error : new Error('index count error'))
+
           tx.onerror = () => reject(tx.error instanceof Error ? tx.error : new Error('tx error'))
         })
-        items.sort((a, b) => {
-          const ua = a.head?.updatedAt ?? ''
-          const ub = b.head?.updatedAt ?? ''
-          if (ua !== ub) return ub.localeCompare(ua)
-          return b.releaseId.localeCompare(a.releaseId)
-        })
-        const total = items.length
-        const start = (page - 1) * pageSize
-        const slice = items.slice(start, start + pageSize)
+
         return {
           ok: true,
           data: {
-            items: slice,
-            total,
+            items: pageData.items,
+            total: pageData.total,
             page,
             pageSize,
-            hasMore: start + pageSize < total,
+            hasMore: start + pageSize < pageData.total,
           },
         }
       } catch (err) {
         const mapped = options.faultHooks?.mapError ? options.faultHooks.mapError(err, 'list') : err
+        const classified = classifyIdbError(mapped)
+        return fail(classified.code, classified.message)
+      }
+    },
+
+    async listLatestByDesignIds(
+      scope,
+      designIds,
+    ): Promise<ReleaseOperationResult<Readonly<Record<string, ReleaseHeadListItem | null>>>> {
+      if (!isScopeUsable(scope, options.validateScopeStillActive)) {
+        return fail('RELEASE_SCOPE_INVALID', '当前账号作用域无效或未登录，无法读取候选摘要。')
+      }
+      const uniqueIds = [...new Set(designIds.filter(d => typeof d === 'string' && d.length > 0))]
+      const result: Record<string, ReleaseHeadListItem | null> = {}
+      for (const did of uniqueIds) result[did] = null
+      if (uniqueIds.length === 0) return { ok: true, data: result }
+
+      try {
+        const db = await getDb()
+        const tx = db.transaction([STORE_RELEASE_HEADS], 'readonly')
+        const store = tx.objectStore(STORE_RELEASE_HEADS)
+        const idxAll = store.index(INDEX_RELEASE_HEADS_BY_SCOPE_UPDATED)
+        const idxDesign = store.index(INDEX_RELEASE_HEADS_BY_SCOPE_DESIGN)
+        const scopeRange = IDBKeyRange.bound([scope.scopeKey, ''], [scope.scopeKey, '\uffff'])
+        const scopeIdxRange = IDBKeyRange.bound(
+          [scope.scopeKey, '', ''],
+          [scope.scopeKey, '\uffff', '\uffff'],
+        )
+
+        const [storeCount, indexCount] = await Promise.all([
+          idbReqToPromise(store.count(scopeRange)),
+          idbReqToPromise(idxAll.count(scopeIdxRange)),
+        ])
+
+        if (storeCount === indexCount) {
+          await Promise.all(
+            uniqueIds.map(
+              did =>
+                new Promise<void>((resolve, reject) => {
+                  const range = IDBKeyRange.bound(
+                    [scope.scopeKey, did, '', ''],
+                    [scope.scopeKey, did, '\uffff', '\uffff'],
+                  )
+                  const req = idxDesign.openCursor(range, 'prev')
+                  req.onsuccess = () => {
+                    const cursor = req.result
+                    if (!cursor) {
+                      resolve()
+                      return
+                    }
+                    const decoded = decodeReleaseHead(cursor.value)
+                    if (decoded.ok) {
+                      result[did] = {
+                        releaseId: decoded.value.releaseId,
+                        head: decoded.value,
+                        health: decoded.health,
+                      }
+                    } else {
+                      const rawRec = cursor.value as { releaseId?: unknown }
+                      const rid = typeof rawRec?.releaseId === 'string' ? rawRec.releaseId : 'unknown'
+                      result[did] = { releaseId: rid, head: null, health: decoded.health }
+                    }
+                    resolve()
+                  }
+                  req.onerror = () => reject(req.error instanceof Error ? req.error : new Error('design cursor error'))
+                }),
+            ),
+          )
+        } else {
+          // Corrupted/unindexed fallback: scan primary store for scope and preserve corrupted rows.
+          const wanted = new Set(uniqueIds)
+          await new Promise<void>((resolve, reject) => {
+            const req = store.openCursor(scopeRange)
+            req.onsuccess = () => {
+              const cursor = req.result
+              if (!cursor) {
+                resolve()
+                return
+              }
+              const decoded = decodeReleaseHead(cursor.value)
+              if (decoded.ok) {
+                const h = decoded.value
+                if (wanted.has(h.designId)) {
+                  const existing = result[h.designId]
+                  if (
+                    !existing ||
+                    (existing.head && compareHeadsDesc(h, existing.head) < 0)
+                  ) {
+                    result[h.designId] = { releaseId: h.releaseId, head: h, health: decoded.health }
+                  }
+                }
+              } else {
+                const rawRec = cursor.value as { releaseId?: unknown; designId?: unknown }
+                if (typeof rawRec?.designId === 'string' && wanted.has(rawRec.designId)) {
+                  const rid = typeof rawRec.releaseId === 'string' ? rawRec.releaseId : 'unknown'
+                  result[rawRec.designId] = { releaseId: rid, head: null, health: decoded.health }
+                }
+              }
+              cursor.continue()
+            }
+            req.onerror = () => reject(req.error instanceof Error ? req.error : new Error('fallback cursor error'))
+          })
+        }
+
+        return { ok: true, data: result }
+      } catch (err) {
+        const mapped = options.faultHooks?.mapError ? options.faultHooks.mapError(err, 'listLatestByDesignIds') : err
         const classified = classifyIdbError(mapped)
         return fail(classified.code, classified.message)
       }
@@ -276,6 +494,7 @@ export function createIndexedDbReleaseRepository(
           let headHealth: ReleaseRecordHealth = { status: 'ok' }
           let version: ReleaseVersionRecord | null = null
           let versionHealth: ReleaseRecordHealth = { status: 'ok' }
+          let transitionHealth: ReleaseRecordHealth = { status: 'ok' }
           const transitions: ReleaseTransitionEvent[] = []
 
           const headReq = tx.objectStore(STORE_RELEASE_HEADS).get([scope.scopeKey, releaseId])
@@ -302,23 +521,73 @@ export function createIndexedDbReleaseRepository(
                   }
                 } else {
                   const decVer = decodeReleaseVersionRecord(verReq.result)
-                  if (!decVer.ok) versionHealth = decVer.health
-                  else version = decVer.value
+                  if (!decVer.ok) {
+                    versionHealth = decVer.health
+                  } else {
+                    const v = decVer.value
+                    // Cross-check head vs version without falsely rejecting historical versions.
+                    if (head) {
+                      if (
+                        v.scopeKey !== head.scopeKey ||
+                        v.releaseId !== head.releaseId ||
+                        v.designId !== head.designId ||
+                        v.candidateVersion > head.headCandidateVersion
+                      ) {
+                        versionHealth = {
+                          status: 'corrupted',
+                          reason: '候选版本与候选头身份或版本范围不一致。',
+                        }
+                      } else if (
+                        v.candidateVersion === head.headCandidateVersion &&
+                        (head.latestCandidateDigest !== v.candidateDigest ||
+                          head.designVersion !== v.designVersion ||
+                          head.designRevision !== v.designRevision ||
+                          head.designContentDigest !== v.designContentDigest ||
+                          head.frozenPlanDigest !== v.frozenPlanDigest ||
+                          head.policyVersion !== v.policyVersion ||
+                          head.policyDigest !== v.policyDigest ||
+                          head.catalogSignature !== v.catalogSignature ||
+                          head.rulesVersion !== v.rulesVersion ||
+                          head.graphContentId !== v.graphContentId)
+                      ) {
+                        versionHealth = {
+                          status: 'corrupted',
+                          reason: '最新候选版本与候选头摘要或基线不一致。',
+                        }
+                      } else {
+                        version = v
+                      }
+                    } else {
+                      version = v
+                    }
+                  }
                 }
               }
             }
-            const trRange = IDBKeyRange.bound([scope.scopeKey, releaseId, 0], [scope.scopeKey, releaseId, Number.MAX_SAFE_INTEGER])
+            const trRange = IDBKeyRange.bound(
+              [scope.scopeKey, releaseId, 0],
+              [scope.scopeKey, releaseId, Number.MAX_SAFE_INTEGER],
+            )
             const trReq = tx.objectStore(STORE_RELEASE_TRANSITIONS).openCursor(trRange)
             trReq.onsuccess = () => {
               const cursor = trReq.result
               if (!cursor) return
               const decTr = decodeReleaseTransitionEvent(cursor.value)
-              if (decTr.ok) transitions.push(decTr.value)
+              if (decTr.ok) {
+                transitions.push(decTr.value)
+              } else if (transitionHealth.status === 'ok') {
+                transitionHealth = decTr.health
+              }
               cursor.continue()
             }
           }
           tx.oncomplete = () => {
-            const health: ReleaseRecordHealth = headHealth.status !== 'ok' ? headHealth : versionHealth
+            const health: ReleaseRecordHealth =
+              headHealth.status !== 'ok'
+                ? headHealth
+                : versionHealth.status !== 'ok'
+                  ? versionHealth
+                  : transitionHealth
             resolve({ head, version, transitions, health })
           }
           tx.onerror = () => reject(tx.error instanceof Error ? tx.error : new Error('tx error'))
@@ -350,7 +619,10 @@ export function createIndexedDbReleaseRepository(
         await new Promise<void>((resolve, reject) => {
           const tx = db.transaction([STORE_RELEASE_VERSIONS], 'readonly')
           const store = tx.objectStore(STORE_RELEASE_VERSIONS)
-          const range = IDBKeyRange.bound([scope.scopeKey, releaseId, 0], [scope.scopeKey, releaseId, Number.MAX_SAFE_INTEGER])
+          const range = IDBKeyRange.bound(
+            [scope.scopeKey, releaseId, 0],
+            [scope.scopeKey, releaseId, Number.MAX_SAFE_INTEGER],
+          )
           const req = store.openCursor(range)
           req.onsuccess = () => {
             const cursor = req.result
@@ -422,16 +694,89 @@ export function createIndexedDbReleaseRepository(
       if (!isValidReleaseOperationId(input.operationId)) {
         return fail('RELEASE_VALIDATION_FAILED', '操作幂等 ID 格式非法（必须以 krop_ 开头）。')
       }
-      if (!input.assessment || !input.assessment.canConfirm || input.assessment.status !== 'eligible_for_confirmation') {
-        return fail('RELEASE_VALIDATION_FAILED', '资格审核未通过，禁止登记发布候选。')
+      if (!isValidDesignId(input.designId)) {
+        return fail('RELEASE_VALIDATION_FAILED', '源设计 ID 格式非法。')
       }
+      if (!isValidAuthoritativeGraphContentId(input.graphContentId)) {
+        return fail('RELEASE_VALIDATION_FAILED', '图谱内容 ID 不可用或为占位值，禁止写入。')
+      }
+      const titleCheck = validateDesignTextField(input.title, '候选标题', 120, { required: true })
+      if (!titleCheck.ok) {
+        return fail('RELEASE_VALIDATION_FAILED', titleCheck.message)
+      }
+      const title = sanitizeReleaseDisplayText(titleCheck.value, 120) || input.releaseId
+
       const evCheck = validatePersistedEvidenceSummary(input.evidenceSummary)
       if (!evCheck.ok) {
         return fail('RELEASE_EVIDENCE_INVALID', evCheck.reason)
       }
-      const title = sanitizeReleaseDisplayText(input.title, 120) || input.releaseId
+      const ev = evCheck.summary
+
+      const assessment = input.assessment
+      if (
+        !assessment ||
+        assessment.schemaVersion !== RELEASE_SCHEMA_VERSION ||
+        !assessment.canConfirm ||
+        assessment.status !== 'eligible_for_confirmation' ||
+        assessment.executionAllowed !== false ||
+        assessment.evidenceLevel !== 'synthetic_sandbox_only' ||
+        assessment.blockingItems.length > 0 ||
+        assessment.stepAssessments.length !== ev.stepCount ||
+        assessment.stepAssessments.some(s => !s.eligible || s.evidenceStatus !== 'verified')
+      ) {
+        return fail('RELEASE_VALIDATION_FAILED', '资格审核未通过或评估结构不完整，禁止登记发布候选。')
+      }
+
+      const recomputedAssessmentDigest = computeReleaseAssessmentDigest({
+        schemaVersion: assessment.schemaVersion,
+        status: assessment.status,
+        canConfirm: assessment.canConfirm,
+        executionAllowed: false,
+        evidenceLevel: assessment.evidenceLevel,
+        blockingItems: assessment.blockingItems,
+        reviewItems: assessment.reviewItems,
+        verifiedItems: assessment.verifiedItems,
+        uncoveredCapabilities: assessment.uncoveredCapabilities,
+        baseline: assessment.baseline,
+      })
+      if (recomputedAssessmentDigest !== assessment.assessmentDigest) {
+        return fail('RELEASE_VALIDATION_FAILED', '资格审核摘要校验失败，可能已被篡改。')
+      }
+
+      const b = assessment.baseline
+      if (
+        b.designId !== input.designId ||
+        b.designVersion !== input.designVersion ||
+        b.designRevision !== input.designRevision ||
+        b.designContentDigest !== input.designContentDigest ||
+        b.planDigest !== input.frozenPlanDigest ||
+        b.graphContentId !== input.graphContentId ||
+        b.catalogSignature !== input.catalogSignature ||
+        b.rulesVersion !== input.rulesVersion ||
+        b.policyVersion !== input.policyVersion ||
+        b.policyDigest !== input.policyDigest ||
+        ev.designId !== input.designId ||
+        ev.designVersion !== input.designVersion ||
+        ev.designRevision !== input.designRevision ||
+        ev.designContentDigest !== input.designContentDigest ||
+        ev.planDigest !== input.frozenPlanDigest ||
+        ev.graphContentId !== input.graphContentId ||
+        ev.catalogSignature !== input.catalogSignature ||
+        ev.rulesVersion !== input.rulesVersion
+      ) {
+        return fail('RELEASE_VALIDATION_FAILED', '候选写入参数与评估基线或试运行证据不一致。')
+      }
+
+      const expectedRevision = input.expectedRevision ?? 0
+      const intent: 'create_rc' | 'append_rc' =
+        input.intent ?? (expectedRevision === 0 ? 'create_rc' : 'append_rc')
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+        return fail('RELEASE_VALIDATION_FAILED', 'expectedRevision 非法。')
+      }
+
       const requestDigest = computeReleaseRequestDigest({
-        intent: 'create_rc',
+        intent,
+        expectedRevision,
         releaseId: input.releaseId,
         title,
         designId: input.designId,
@@ -444,10 +789,24 @@ export function createIndexedDbReleaseRepository(
         catalogSignature: input.catalogSignature,
         rulesVersion: input.rulesVersion,
         graphContentId: input.graphContentId,
-        evidenceDigest: evCheck.summary.evidenceDigest,
+        evidenceDigest: ev.evidenceDigest,
       })
 
-      const metaSize = measureSerializedJsonUtf8Bytes(evCheck.summary)
+      if (requireCommitPermit) {
+        const permitOk = consumeTrustedReleaseCommitPermit(input.commitPermit, {
+          scopeKey: input.scope.scopeKey,
+          releaseId: input.releaseId,
+          operationId: input.operationId,
+          intent,
+          expectedRevision,
+          requestDigest,
+        })
+        if (!permitOk) {
+          return fail('RELEASE_TICKET_INVALID', '缺少有效的宿主提交凭据，已拒绝直写发布候选仓库。')
+        }
+      }
+
+      const metaSize = measureSerializedJsonUtf8Bytes(ev)
       if (!metaSize.ok || metaSize.bytes > RELEASE_LIMITS.maxMetadataBytes) {
         return fail('RELEASE_SIZE_LIMIT_EXCEEDED', '审核元数据体积超过上限（16 KiB）。')
       }
@@ -513,14 +872,13 @@ export function createIndexedDbReleaseRepository(
                     }
                   } else {
                     outcome = fail('RELEASE_STORAGE_ABORTED', '幂等回执关联的候选记录已损坏。')
-                    abortTx()
+                    abortTx(true)
                   }
                 }
               }
               return
             }
 
-            // Fresh write: check head and limits
             const headReq = heads.get([input.scope.scopeKey, input.releaseId])
             headReq.onsuccess = () => {
               let existingHead: ReleaseHead | null = null
@@ -528,7 +886,7 @@ export function createIndexedDbReleaseRepository(
                 const decH = decodeReleaseHead(headReq.result)
                 if (!decH.ok) {
                   outcome = fail('RELEASE_STORAGE_ABORTED', '既有候选头记录损坏，已保护不覆盖。')
-                  abortTx()
+                  abortTx(true)
                   return
                 }
                 existingHead = decH.value
@@ -541,15 +899,26 @@ export function createIndexedDbReleaseRepository(
                   abortTx(true)
                   return
                 }
-                if (
-                  input.expectedRevision !== undefined &&
-                  existingHead.revision !== input.expectedRevision
-                ) {
+                if (existingHead.designId !== input.designId) {
+                  outcome = fail('RELEASE_CONFLICT', '发布候选关联的源设计 ID 不一致，拒绝覆盖。', {
+                    currentHead: existingHead,
+                  })
+                  abortTx(true)
+                  return
+                }
+                if (existingHead.revision !== expectedRevision) {
                   outcome = fail(
                     'RELEASE_CONFLICT',
                     '发布候选已被其他标签页更新，请刷新后重试。',
                     { currentHead: existingHead },
                   )
+                  abortTx(true)
+                  return
+                }
+                if (intent !== 'append_rc') {
+                  outcome = fail('RELEASE_CONFLICT', '候选已存在，需使用 append_rc 追加版本。', {
+                    currentHead: existingHead,
+                  })
                   abortTx(true)
                   return
                 }
@@ -561,7 +930,7 @@ export function createIndexedDbReleaseRepository(
                   abortTx(true)
                   return
                 }
-              } else if (input.expectedRevision !== undefined && input.expectedRevision !== 0) {
+              } else if (expectedRevision !== 0 || intent !== 'create_rc') {
                 outcome = fail('RELEASE_NOT_FOUND', '预期的发布候选不存在。')
                 abortTx(true)
                 return
@@ -586,7 +955,7 @@ export function createIndexedDbReleaseRepository(
                   catalogSignature: input.catalogSignature,
                   rulesVersion: input.rulesVersion,
                   graphContentId: input.graphContentId,
-                  evidenceDigest: evCheck.summary.evidenceDigest,
+                  evidenceDigest: ev.evidenceDigest,
                   executionAllowed: false,
                 })
 
@@ -613,7 +982,7 @@ export function createIndexedDbReleaseRepository(
                   state: 'qualified',
                   executionAllowed: false,
                   createdAt: timestamp,
-                  evidenceSummary: evCheck.summary,
+                  evidenceSummary: ev,
                 }
 
                 const headRecord: ReleaseHead = {
@@ -646,7 +1015,7 @@ export function createIndexedDbReleaseRepository(
                   schemaVersion: RELEASE_SCHEMA_VERSION,
                   scopeKey: input.scope.scopeKey,
                   operationId: input.operationId,
-                  intent: 'create_rc',
+                  intent,
                   releaseId: input.releaseId,
                   candidateVersion: nextVersion,
                   revision: nextRevision,
@@ -755,6 +1124,12 @@ export function createIndexedDbReleaseRepository(
       if (!isValidReleaseId(input.releaseId) || !isValidReleaseOperationId(input.operationId)) {
         return fail('RELEASE_VALIDATION_FAILED', '撤销参数 ID 格式非法。')
       }
+      if (input.note !== undefined && input.note.trim().length > 0) {
+        const noteCheck = validateDesignTextField(input.note, '撤销备注', 240, { allowEmpty: true })
+        if (!noteCheck.ok) {
+          return fail('RELEASE_VALIDATION_FAILED', noteCheck.message)
+        }
+      }
       const note = sanitizeReleaseDisplayText(input.note ?? '', 240)
       const requestDigest = computeReleaseRequestDigest({
         intent: 'revoke_rc',
@@ -763,6 +1138,20 @@ export function createIndexedDbReleaseRepository(
         reason: input.reason,
         note,
       })
+
+      if (requireCommitPermit) {
+        const permitOk = consumeTrustedReleaseCommitPermit(input.commitPermit, {
+          scopeKey: input.scope.scopeKey,
+          releaseId: input.releaseId,
+          operationId: input.operationId,
+          intent: 'revoke_rc',
+          expectedRevision: input.expectedRevision,
+          requestDigest,
+        })
+        if (!permitOk) {
+          return fail('RELEASE_TICKET_INVALID', '缺少有效的宿主撤销凭据，已拒绝直写发布候选仓库。')
+        }
+      }
 
       try {
         const db = await getDb()
@@ -810,7 +1199,7 @@ export function createIndexedDbReleaseRepository(
                   }
                 } else {
                   outcome = fail('RELEASE_STORAGE_ABORTED', '撤销回执关联记录异常。')
-                  abortTx()
+                  abortTx(true)
                 }
               }
               return

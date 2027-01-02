@@ -87,6 +87,7 @@ export type ReleaseStaleReason =
   | 'design_revision_changed'
   | 'design_digest_changed'
   | 'graph_changed'
+  | 'graph_unavailable'
   | 'catalog_changed'
   | 'rules_changed'
   | 'policy_version_changed'
@@ -134,6 +135,7 @@ export interface PersistedTrialEvidenceSummary {
   readonly designRevision: number
   readonly designContentDigest: string
   readonly planDigest: string
+  readonly trialPlanDigest?: string
   readonly graphContentId: string
   readonly catalogSignature: string
   readonly rulesVersion: string
@@ -145,6 +147,14 @@ export interface PersistedTrialEvidenceSummary {
   readonly honestDisclaimer: typeof RELEASE_HONEST_DISCLAIMER
 }
 
+export interface QualificationPlanInput {
+  readonly inputId: string
+  readonly name: string
+  readonly type: string
+  readonly required: boolean
+  readonly defaultValue?: unknown
+}
+
 export interface QualificationPlanStep {
   readonly stepId: string
   readonly title: string
@@ -154,6 +164,7 @@ export interface QualificationPlanStep {
   readonly dependsOn: readonly string[]
   readonly bindings: Readonly<Record<string, DesignBindingV1>>
   readonly resolvedDefaults: Readonly<Record<string, unknown>>
+  readonly declaredOutputItemFields?: Readonly<Record<string, readonly string[]>>
   readonly effectSet: readonly ReleaseEffectKind[]
   readonly verificationLevel: EffectVerificationLevel
   readonly requiredPermissionCategories: readonly string[]
@@ -165,6 +176,7 @@ export interface QualificationPlan {
   readonly kind: typeof QUALIFICATION_PLAN_KIND
   readonly executionAllowed: false
   readonly designTitle: string
+  readonly inputs: readonly QualificationPlanInput[]
   readonly inputNames: readonly string[]
   readonly steps: readonly QualificationPlanStep[]
   readonly effectSet: readonly ReleaseEffectKind[]
@@ -183,6 +195,7 @@ export interface EligibilityBaseline {
   readonly designRevision: number
   readonly designContentDigest: string
   readonly planDigest: string
+  readonly trialPlanDigest?: string
   readonly graphContentId: string
   readonly catalogSignature: string
   readonly rulesVersion: string
@@ -303,7 +316,7 @@ export interface ReleaseReceipt {
   readonly schemaVersion: 1
   readonly scopeKey: string
   readonly operationId: string
-  readonly intent: 'create_rc' | 'revoke_rc'
+  readonly intent: 'create_rc' | 'append_rc' | 'revoke_rc'
   readonly releaseId: string
   readonly candidateVersion: number
   readonly revision: number
@@ -407,6 +420,31 @@ export function isValidReleaseId(value: unknown): value is string {
 
 export function isValidReleaseOperationId(value: unknown): value is string {
   return typeof value === 'string' && RELEASE_OP_ID_RE.test(value)
+}
+
+const PLACEHOLDER_GRAPH_CONTENT_IDS = new Set([
+  'graph-current',
+  'unknown',
+  'default',
+  'pending',
+  'none',
+  'null',
+  'undefined',
+  'loading',
+  'unavailable',
+])
+
+/** Fail-closed check for authoritative graphContentId (rejects placeholders and control/whitespace chars). */
+export function isValidAuthoritativeGraphContentId(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (!trimmed || trimmed !== value || trimmed.length > 128) return false
+  if (PLACEHOLDER_GRAPH_CONTENT_IDS.has(trimmed.toLowerCase())) return false
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code <= 0x20 || code === 0x7f) return false
+  }
+  return true
 }
 
 const ALLOWED_TRANSITIONS: Readonly<Record<ReleaseReviewPhase, ReadonlySet<ReleaseReviewPhase>>> = {

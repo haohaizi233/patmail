@@ -1,29 +1,56 @@
-// Pure Phase 14.9 canonical JSON serializer, SHA-256 digests, strict whitelisted decoders,
-// UTF-8 budget helpers (reusing designs/codec.ts), and log/CSV display sanitizers.
+// Pure Phase 14.9 strict whitelisted decoders & re-exports of canonical digest helpers.
+// Enforces full structural validation, safe JSON checks, evidence validation, and candidateDigest recomputation.
 
-import {
-  measureSerializedJsonUtf8Bytes,
-  measureUtf8Bytes,
-  sha256Hex,
-} from '../designs/codec'
 import {
   RELEASE_KIND,
   RELEASE_LIMITS,
   RELEASE_SCHEMA_VERSION,
+  isValidAuthoritativeGraphContentId,
   isValidReleaseId,
   isValidReleaseOperationId,
-  type PersistedTrialEvidenceSummary,
   type ReleaseHead,
   type ReleaseReceipt,
   type ReleaseRecordHealth,
+  type ReleaseRevocationReason,
   type ReleaseTransitionEvent,
   type ReleaseVersionRecord,
 } from './contracts'
+import {
+  RELEASE_FORBIDDEN_KEYS,
+  canonicalizeReleaseJson,
+  computeQualificationPlanDigest,
+  computeReleaseAssessmentDigest,
+  computeReleaseCandidateDigest,
+  computeReleaseEvidenceDigest,
+  computeReleasePolicyDigest,
+  computeReleaseRequestDigest,
+  isNonEmptySafeString,
+  isPlainJsonObject,
+  isValidDesignId,
+  isValidIsoTimestamp,
+  measureSerializedJsonUtf8Bytes,
+  measureUtf8Bytes,
+  sanitizeReleaseDisplayText,
+  sha256Hex,
+  type CanonicalizeResult,
+} from './digests'
+import { validatePersistedEvidenceSummary } from './evidence'
 import { isValidDesignScopeKey } from './scope'
 
-export { measureSerializedJsonUtf8Bytes, measureUtf8Bytes, sha256Hex }
-
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+export {
+  canonicalizeReleaseJson,
+  computeQualificationPlanDigest,
+  computeReleaseAssessmentDigest,
+  computeReleaseCandidateDigest,
+  computeReleaseEvidenceDigest,
+  computeReleasePolicyDigest,
+  computeReleaseRequestDigest,
+  measureSerializedJsonUtf8Bytes,
+  measureUtf8Bytes,
+  sanitizeReleaseDisplayText,
+  sha256Hex,
+  type CanonicalizeResult,
+}
 
 const HEAD_ALLOWED_KEYS = new Set([
   'schemaVersion',
@@ -107,146 +134,22 @@ const TRANSITION_ALLOWED_KEYS = new Set([
   'createdAt',
 ])
 
-export type CanonicalizeResult =
-  | { readonly ok: true; readonly json: string; readonly bytes: number }
-  | { readonly ok: false; readonly reason: string }
+const ALLOWED_REVOCATION_REASONS = new Set<ReleaseRevocationReason>([
+  'manual_revoke',
+  'design_changed',
+  'policy_changed',
+  'security_concern',
+  'superseded',
+])
 
-function isPlainObject(value: object): boolean {
-  const proto = Object.getPrototypeOf(value) as object | null
-  return proto === Object.prototype || proto === null
-}
-
-function serializeCanonicalValue(value: unknown, depth: number, seen: Set<object>): string {
-  if (depth > RELEASE_LIMITS.maxJsonDepth) {
-    throw new Error(`对象嵌套深度超过上限（${RELEASE_LIMITS.maxJsonDepth}）。`)
-  }
-  if (value === null) return 'null'
-  if (typeof value === 'boolean') return value ? 'true' : 'false'
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new Error('不允许非有限数字（NaN/Infinity）。')
-    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
-      throw new Error('不允许超过安全范围的整数。')
-    }
-    return JSON.stringify(Object.is(value, -0) ? 0 : value)
-  }
-  if (typeof value === 'string') return JSON.stringify(value)
-  if (typeof value === 'undefined' || typeof value === 'function' || typeof value === 'symbol' || typeof value === 'bigint') {
-    throw new Error(`不支持的 JSON 值类型：${typeof value}。`)
-  }
-  if (typeof value !== 'object') {
-    throw new Error('不支持的非 JSON 对象。')
-  }
-  if (seen.has(value)) {
-    throw new Error('检测到循环引用，已拒绝序列化。')
-  }
-  seen.add(value)
-  try {
-    if (Array.isArray(value)) {
-      const parts: string[] = []
-      for (let i = 0; i < value.length; i += 1) {
-        const desc = Object.getOwnPropertyDescriptor(value, i)
-        if (desc && (desc.get || desc.set)) {
-          throw new Error('禁止 getter/setter 属性。')
-        }
-        parts.push(serializeCanonicalValue(value[i], depth + 1, seen))
-      }
-      return `[${parts.join(',')}]`
-    }
-    if (!isPlainObject(value)) {
-      throw new Error('仅允许普通 JSON 对象（禁止 Date/File/Blob/ArrayBuffer/自定义类实例）。')
-    }
-    const keys = Object.keys(value).sort()
-    const entries: string[] = []
-    for (const key of keys) {
-      if (FORBIDDEN_KEYS.has(key)) {
-        throw new Error(`禁止危险属性键：${key}。`)
-      }
-      const desc = Object.getOwnPropertyDescriptor(value, key)
-      if (!desc) continue
-      if (desc.get || desc.set) {
-        throw new Error(`禁止 getter/setter 属性：${key}。`)
-      }
-      if (desc.value === undefined) continue
-      entries.push(`${JSON.stringify(key)}:${serializeCanonicalValue(desc.value, depth + 1, seen)}`)
-    }
-    return `{${entries.join(',')}}`
-  } finally {
-    seen.delete(value)
-  }
-}
-
-export function canonicalizeReleaseJson(value: unknown): CanonicalizeResult {
-  try {
-    const json = serializeCanonicalValue(value, 0, new Set<object>())
-    const bytes = measureUtf8Bytes(json)
-    return { ok: true, json, bytes }
-  } catch (error) {
-    return {
-      ok: false,
-      reason: error instanceof Error ? error.message : '规范化 JSON 失败。',
-    }
-  }
-}
-
-function stableDigest(domainTag: string, payload: unknown): string {
-  const canon = canonicalizeReleaseJson(payload)
-  if (!canon.ok) {
-    throw new Error(`无法计算 ${domainTag} 摘要：${canon.reason}`)
-  }
-  return `${domainTag}:${sha256Hex(`${domainTag}\n${canon.json}`)}`
-}
-
-export function computeReleasePolicyDigest(payload: unknown): string {
-  return stableDigest('kr-policy', payload)
-}
-
-export function computeQualificationPlanDigest(payload: unknown): string {
-  return stableDigest('kr-plan', payload)
-}
-
-export function computeReleaseCandidateDigest(payload: unknown): string {
-  return stableDigest('kr-cand', payload)
-}
-
-export function computeReleaseEvidenceDigest(payload: unknown): string {
-  return stableDigest('kr-ev', payload)
-}
-
-export function computeReleaseAssessmentDigest(payload: unknown): string {
-  return stableDigest('kr-assess', payload)
-}
-
-export function computeReleaseRequestDigest(payload: unknown): string {
-  return stableDigest('kr-req', payload)
-}
-
-/**
- * Sanitize user-visible / log / CSV strings:
- * - strip control characters
- * - redact persistent scope keys if accidentally present
- * - prefix CSV formula characters (`=`, `+`, `-`, `@`, `\t`, `\r`)
- */
-export function sanitizeReleaseDisplayText(raw: unknown, maxLen = 200): string {
-  if (typeof raw !== 'string') return ''
-  let cleaned = ''
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i)
-    if (code >= 0x20 && code !== 0x7f) cleaned += raw[i]
-    else if (code === 0x0a) cleaned += ' '
-  }
-  cleaned = cleaned.replace(/kd-scope:v1:[^\s"'<>]+/g, '[current-account-scope]').trim()
-  if (/^[=+\-@\t\r]/.test(cleaned)) {
-    cleaned = `'${cleaned}`
-  }
-  return cleaned.slice(0, maxLen)
-}
+const ALLOWED_RECEIPT_INTENTS = new Set(['create_rc', 'append_rc', 'revoke_rc'])
 
 function checkUnknownAndForbiddenKeys(
   raw: Record<string, unknown>,
   allowed: ReadonlySet<string>,
 ): { ok: true } | { ok: false; reason: string } {
   for (const key of Object.keys(raw)) {
-    if (FORBIDDEN_KEYS.has(key)) return { ok: false, reason: `禁止危险键 ${key}` }
+    if (RELEASE_FORBIDDEN_KEYS.has(key)) return { ok: false, reason: `禁止危险键 ${key}` }
     if (!allowed.has(key)) return { ok: false, reason: `存在未授权字段 ${key}` }
     const desc = Object.getOwnPropertyDescriptor(raw, key)
     if (desc && (desc.get || desc.set)) return { ok: false, reason: `禁止 getter/setter 字段 ${key}` }
@@ -259,10 +162,10 @@ export type DecodeResult<T> =
   | { readonly ok: false; readonly health: ReleaseRecordHealth }
 
 export function decodeReleaseHead(raw: unknown): DecodeResult<ReleaseHead> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ok: false, health: { status: 'corrupted', reason: '候选头记录不是对象。' } }
+  if (!isPlainJsonObject(raw)) {
+    return { ok: false, health: { status: 'corrupted', reason: '候选头记录不是普通 JSON 对象。' } }
   }
-  const rec = raw as Record<string, unknown>
+  const rec = raw
   if (rec.schemaVersion !== RELEASE_SCHEMA_VERSION) {
     return {
       ok: false,
@@ -275,6 +178,11 @@ export function decodeReleaseHead(raw: unknown): DecodeResult<ReleaseHead> {
   }
   const keysOk = checkUnknownAndForbiddenKeys(rec, HEAD_ALLOWED_KEYS)
   if (!keysOk.ok) return { ok: false, health: { status: 'corrupted', reason: keysOk.reason } }
+  const canon = canonicalizeReleaseJson(rec)
+  if (!canon.ok) return { ok: false, health: { status: 'corrupted', reason: canon.reason } }
+  if (canon.bytes > RELEASE_LIMITS.maxMetadataBytes) {
+    return { ok: false, health: { status: 'corrupted', reason: '候选头记录体积超过上限。' } }
+  }
   if (rec.kind !== RELEASE_KIND || rec.executionAllowed !== false) {
     return { ok: false, health: { status: 'corrupted', reason: '候选记录违反非执行契约。' } }
   }
@@ -284,20 +192,50 @@ export function decodeReleaseHead(raw: unknown): DecodeResult<ReleaseHead> {
   if (rec.state !== 'qualified' && rec.state !== 'revoked') {
     return { ok: false, health: { status: 'corrupted', reason: '候选状态枚举非法。' } }
   }
-  if (!Number.isSafeInteger(rec.headCandidateVersion) || (rec.headCandidateVersion as number) < 1) {
-    return { ok: false, health: { status: 'corrupted', reason: '候选版本号非法。' } }
+  if (
+    !isNonEmptySafeString(rec.title, 120) ||
+    !isValidDesignId(rec.designId) ||
+    !Number.isSafeInteger(rec.headCandidateVersion) || (rec.headCandidateVersion as number) < 1 ||
+    !Number.isSafeInteger(rec.revision) || (rec.revision as number) < 1 ||
+    !Number.isSafeInteger(rec.designVersion) || (rec.designVersion as number) < 1 ||
+    !Number.isSafeInteger(rec.designRevision) || (rec.designRevision as number) < 1 ||
+    !isNonEmptySafeString(rec.designContentDigest, 256) ||
+    !isNonEmptySafeString(rec.frozenPlanDigest, 256) ||
+    !isNonEmptySafeString(rec.policyVersion, 128) ||
+    !isNonEmptySafeString(rec.policyDigest, 256) ||
+    !isNonEmptySafeString(rec.catalogSignature, 4096) ||
+    !isNonEmptySafeString(rec.rulesVersion, 128) ||
+    !isValidAuthoritativeGraphContentId(rec.graphContentId) ||
+    !isNonEmptySafeString(rec.latestCandidateDigest, 256) ||
+    rec.evidenceLevel !== 'synthetic_sandbox_only' ||
+    !isValidIsoTimestamp(rec.createdAt) ||
+    !isValidIsoTimestamp(rec.updatedAt)
+  ) {
+    return { ok: false, health: { status: 'corrupted', reason: '候选头记录缺失必要字段或字段非法。' } }
   }
-  if (!Number.isSafeInteger(rec.revision) || (rec.revision as number) < 1) {
-    return { ok: false, health: { status: 'corrupted', reason: '候选修订号非法。' } }
+  if (rec.state === 'revoked') {
+    if (
+      !isValidIsoTimestamp(rec.revokedAt) ||
+      !ALLOWED_REVOCATION_REASONS.has(rec.revocationReason as ReleaseRevocationReason)
+    ) {
+      return { ok: false, health: { status: 'corrupted', reason: '已撤销候选缺少合法撤销时间或原因。' } }
+    }
+    if (rec.revokedNote !== undefined && (typeof rec.revokedNote !== 'string' || rec.revokedNote.length > 240)) {
+      return { ok: false, health: { status: 'corrupted', reason: '候选撤销备注格式非法。' } }
+    }
+  } else {
+    if (rec.revokedAt !== undefined || rec.revocationReason !== undefined || rec.revokedNote !== undefined) {
+      return { ok: false, health: { status: 'corrupted', reason: 'qualified 状态不应包含撤销字段。' } }
+    }
   }
   return { ok: true, value: rec as unknown as ReleaseHead, health: { status: 'ok' } }
 }
 
 export function decodeReleaseVersionRecord(raw: unknown): DecodeResult<ReleaseVersionRecord> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ok: false, health: { status: 'corrupted', reason: '候选版本记录不是对象。' } }
+  if (!isPlainJsonObject(raw)) {
+    return { ok: false, health: { status: 'corrupted', reason: '候选版本记录不是普通 JSON 对象。' } }
   }
-  const rec = raw as Record<string, unknown>
+  const rec = raw
   if (rec.schemaVersion !== RELEASE_SCHEMA_VERSION) {
     return {
       ok: false,
@@ -310,31 +248,96 @@ export function decodeReleaseVersionRecord(raw: unknown): DecodeResult<ReleaseVe
   }
   const keysOk = checkUnknownAndForbiddenKeys(rec, VERSION_ALLOWED_KEYS)
   if (!keysOk.ok) return { ok: false, health: { status: 'corrupted', reason: keysOk.reason } }
+  const canon = canonicalizeReleaseJson(rec)
+  if (!canon.ok) return { ok: false, health: { status: 'corrupted', reason: canon.reason } }
+  if (canon.bytes > RELEASE_LIMITS.maxContentBytes + RELEASE_LIMITS.maxMetadataBytes) {
+    return { ok: false, health: { status: 'corrupted', reason: '候选版本体积超限或不可序列化。' } }
+  }
   if (rec.kind !== RELEASE_KIND || rec.executionAllowed !== false) {
     return { ok: false, health: { status: 'corrupted', reason: '候选版本违反非执行契约。' } }
   }
   if (!isValidDesignScopeKey(rec.scopeKey) || !isValidReleaseId(rec.releaseId)) {
     return { ok: false, health: { status: 'corrupted', reason: '候选版本作用域或 ID 非法。' } }
   }
-  const size = measureSerializedJsonUtf8Bytes(rec)
-  if (!size.ok || size.bytes > RELEASE_LIMITS.maxContentBytes + RELEASE_LIMITS.maxMetadataBytes) {
-    return { ok: false, health: { status: 'corrupted', reason: '候选版本体积超限或不可序列化。' } }
+  if (rec.state !== 'qualified' && rec.state !== 'revoked') {
+    return { ok: false, health: { status: 'corrupted', reason: '候选版本状态枚举非法。' } }
   }
-  if (!rec.evidenceSummary || typeof rec.evidenceSummary !== 'object') {
-    return { ok: false, health: { status: 'corrupted', reason: '候选版本缺少受控证据摘要。' } }
+  const candVer = rec.candidateVersion
+  const rev = rec.revision
+  const parentVer = rec.parentCandidateVersion
+  if (
+    !Number.isSafeInteger(candVer) || (candVer as number) < 1 ||
+    !Number.isSafeInteger(rev) || (rev as number) < 1 ||
+    !(parentVer === null || (Number.isSafeInteger(parentVer) && (parentVer as number) >= 1 && (parentVer as number) < (candVer as number)))
+  ) {
+    return { ok: false, health: { status: 'corrupted', reason: '候选版本号、修订号或父版本非法。' } }
   }
-  const ev = rec.evidenceSummary as PersistedTrialEvidenceSummary
-  if (ev.schemaVersion !== 1 || ev.evidenceLevel !== 'synthetic_sandbox_only') {
-    return { ok: false, health: { status: 'corrupted', reason: '候选版本证据摘要等级非法。' } }
+  if (
+    !isNonEmptySafeString(rec.title, 120) ||
+    !isValidDesignId(rec.designId) ||
+    !Number.isSafeInteger(rec.designVersion) || (rec.designVersion as number) < 1 ||
+    !Number.isSafeInteger(rec.designRevision) || (rec.designRevision as number) < 1 ||
+    !isNonEmptySafeString(rec.designContentDigest, 256) ||
+    !isNonEmptySafeString(rec.frozenPlanDigest, 256) ||
+    !isNonEmptySafeString(rec.policyVersion, 128) ||
+    !isNonEmptySafeString(rec.policyDigest, 256) ||
+    !isNonEmptySafeString(rec.catalogSignature, 4096) ||
+    !isNonEmptySafeString(rec.rulesVersion, 128) ||
+    !isValidAuthoritativeGraphContentId(rec.graphContentId) ||
+    !isNonEmptySafeString(rec.candidateDigest, 256) ||
+    !isValidIsoTimestamp(rec.createdAt)
+  ) {
+    return { ok: false, health: { status: 'corrupted', reason: '候选版本缺少必要字段或字段非法。' } }
   }
+
+  const evCheck = validatePersistedEvidenceSummary(rec.evidenceSummary)
+  if (!evCheck.ok) {
+    return { ok: false, health: { status: 'corrupted', reason: `候选版本证据摘要无效：${evCheck.reason}` } }
+  }
+  const ev = evCheck.summary
+  if (
+    ev.designId !== rec.designId ||
+    ev.designVersion !== rec.designVersion ||
+    ev.designRevision !== rec.designRevision ||
+    ev.designContentDigest !== rec.designContentDigest ||
+    ev.planDigest !== rec.frozenPlanDigest ||
+    ev.graphContentId !== rec.graphContentId ||
+    ev.catalogSignature !== rec.catalogSignature ||
+    ev.rulesVersion !== rec.rulesVersion
+  ) {
+    return { ok: false, health: { status: 'corrupted', reason: '候选版本基线与证据摘要字段不一致。' } }
+  }
+
+  const recomputedDigest = computeReleaseCandidateDigest({
+    schemaVersion: RELEASE_SCHEMA_VERSION,
+    kind: RELEASE_KIND,
+    releaseId: rec.releaseId,
+    candidateVersion: candVer,
+    designId: rec.designId,
+    designVersion: rec.designVersion,
+    designRevision: rec.designRevision,
+    designContentDigest: rec.designContentDigest,
+    frozenPlanDigest: rec.frozenPlanDigest,
+    policyVersion: rec.policyVersion,
+    policyDigest: rec.policyDigest,
+    catalogSignature: rec.catalogSignature,
+    rulesVersion: rec.rulesVersion,
+    graphContentId: rec.graphContentId,
+    evidenceDigest: ev.evidenceDigest,
+    executionAllowed: false,
+  })
+  if (recomputedDigest !== rec.candidateDigest) {
+    return { ok: false, health: { status: 'corrupted', reason: '候选版本 candidateDigest 校验失败（可能已被篡改）。' } }
+  }
+
   return { ok: true, value: rec as unknown as ReleaseVersionRecord, health: { status: 'ok' } }
 }
 
 export function decodeReleaseReceipt(raw: unknown): DecodeResult<ReleaseReceipt> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ok: false, health: { status: 'corrupted', reason: '回执记录不是对象。' } }
+  if (!isPlainJsonObject(raw)) {
+    return { ok: false, health: { status: 'corrupted', reason: '回执记录不是普通 JSON 对象。' } }
   }
-  const rec = raw as Record<string, unknown>
+  const rec = raw
   if (rec.schemaVersion !== RELEASE_SCHEMA_VERSION) {
     return {
       ok: false,
@@ -347,17 +350,31 @@ export function decodeReleaseReceipt(raw: unknown): DecodeResult<ReleaseReceipt>
   }
   const keysOk = checkUnknownAndForbiddenKeys(rec, RECEIPT_ALLOWED_KEYS)
   if (!keysOk.ok) return { ok: false, health: { status: 'corrupted', reason: keysOk.reason } }
+  const canon = canonicalizeReleaseJson(rec)
+  if (!canon.ok) return { ok: false, health: { status: 'corrupted', reason: canon.reason } }
   if (!isValidDesignScopeKey(rec.scopeKey) || !isValidReleaseOperationId(rec.operationId)) {
     return { ok: false, health: { status: 'corrupted', reason: '回执作用域或操作 ID 非法。' } }
+  }
+  if (
+    typeof rec.intent !== 'string' ||
+    !ALLOWED_RECEIPT_INTENTS.has(rec.intent) ||
+    !isValidReleaseId(rec.releaseId) ||
+    !Number.isSafeInteger(rec.candidateVersion) || (rec.candidateVersion as number) < 1 ||
+    !Number.isSafeInteger(rec.revision) || (rec.revision as number) < 1 ||
+    !isNonEmptySafeString(rec.requestDigest, 256) ||
+    (rec.resultState !== 'qualified' && rec.resultState !== 'revoked') ||
+    !isValidIsoTimestamp(rec.createdAt)
+  ) {
+    return { ok: false, health: { status: 'corrupted', reason: '回执记录缺少必要字段或枚举非法。' } }
   }
   return { ok: true, value: rec as unknown as ReleaseReceipt, health: { status: 'ok' } }
 }
 
 export function decodeReleaseTransitionEvent(raw: unknown): DecodeResult<ReleaseTransitionEvent> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ok: false, health: { status: 'corrupted', reason: '状态审计事件不是对象。' } }
+  if (!isPlainJsonObject(raw)) {
+    return { ok: false, health: { status: 'corrupted', reason: '状态审计事件不是普通 JSON 对象。' } }
   }
-  const rec = raw as Record<string, unknown>
+  const rec = raw
   if (rec.schemaVersion !== RELEASE_SCHEMA_VERSION) {
     return {
       ok: false,
@@ -370,5 +387,26 @@ export function decodeReleaseTransitionEvent(raw: unknown): DecodeResult<Release
   }
   const keysOk = checkUnknownAndForbiddenKeys(rec, TRANSITION_ALLOWED_KEYS)
   if (!keysOk.ok) return { ok: false, health: { status: 'corrupted', reason: keysOk.reason } }
+  const canon = canonicalizeReleaseJson(rec)
+  if (!canon.ok) return { ok: false, health: { status: 'corrupted', reason: canon.reason } }
+  if (
+    !isValidDesignScopeKey(rec.scopeKey) ||
+    !isValidReleaseId(rec.releaseId) ||
+    !Number.isSafeInteger(rec.transitionSeq) || (rec.transitionSeq as number) < 1 ||
+    !Number.isSafeInteger(rec.candidateVersion) || (rec.candidateVersion as number) < 1 ||
+    (rec.fromState !== 'none' && rec.fromState !== 'qualified' && rec.fromState !== 'revoked') ||
+    (rec.toState !== 'qualified' && rec.toState !== 'revoked') ||
+    (rec.fromState === 'revoked' && rec.toState === 'qualified') ||
+    !isValidReleaseOperationId(rec.operationId) ||
+    !isValidIsoTimestamp(rec.createdAt)
+  ) {
+    return { ok: false, health: { status: 'corrupted', reason: '状态审计事件缺少必要字段或转移非法。' } }
+  }
+  if (rec.reason !== undefined && !ALLOWED_REVOCATION_REASONS.has(rec.reason as ReleaseRevocationReason)) {
+    return { ok: false, health: { status: 'corrupted', reason: '状态审计事件撤销原因非法。' } }
+  }
+  if (rec.note !== undefined && (typeof rec.note !== 'string' || rec.note.length > 240)) {
+    return { ok: false, health: { status: 'corrupted', reason: '状态审计事件备注非法。' } }
+  }
   return { ok: true, value: rec as unknown as ReleaseTransitionEvent, health: { status: 'ok' } }
 }

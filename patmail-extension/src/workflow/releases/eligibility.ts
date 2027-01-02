@@ -4,15 +4,16 @@
 
 import type { CapabilityDefinition } from '../capabilities/types'
 import { CAPABILITY_DEFINITIONS } from '../capabilities/registry'
+import { computeDesignContentDigest } from '../designs/codec'
 import type { DesignHead, DesignRecordHealth, DesignVersion } from '../designs/contracts'
+import { TRIAL_FIXTURE_VERSION, TRIAL_POLICY_VERSION } from '../trials/contracts'
 import { buildQualificationPlan } from './candidate-plan'
-import { computeReleaseAssessmentDigest } from './codec'
 import {
   RELEASE_HONEST_DISCLAIMER,
   RELEASE_SCHEMA_VERSION,
+  isValidAuthoritativeGraphContentId,
   type EligibilityAssessment,
   type EligibilityBaseline,
-  type QualificationPlan,
   type ReleaseDiagnostic,
   type ReleaseEffectiveState,
   type ReleaseLiveContext,
@@ -20,6 +21,7 @@ import {
   type ReleaseStaleReason,
   type ReleaseStepAssessment,
 } from './contracts'
+import { computeReleaseAssessmentDigest } from './digests'
 import type { VerifiedTrialEvidenceSnapshot } from './evidence'
 import {
   evaluateReleaseCapability,
@@ -37,7 +39,9 @@ export interface AssessReleaseEligibilityInput {
   readonly graphContentId: string
   readonly policy?: ReleaseEligibilityPolicySnapshot
   readonly verifiedEvidence: VerifiedTrialEvidenceSnapshot | null
-  readonly planOverride?: QualificationPlan | null
+  readonly expectedTrialPolicyVersion?: string
+  readonly expectedFixtureVersion?: string
+  readonly expectedTrialPlanDigest?: string
 }
 
 export function assessReleaseEligibility(
@@ -68,6 +72,15 @@ export function assessReleaseEligibility(
     policyDigest: policy.policyDigest,
   })
 
+  if (!isValidAuthoritativeGraphContentId(input.graphContentId)) {
+    blockingItems.push({
+      code: 'RELEASE_GRAPH_UNAVAILABLE',
+      severity: 'error',
+      category: 'stale',
+      message: '当前知识海洋图谱版本无法核验或为占位值，已阻断候选审核。',
+      nextAction: '请确认图谱指针文件可用后重新审阅。',
+    })
+  }
   if (input.designHealth && input.designHealth.status !== 'ok') {
     blockingItems.push({
       code: 'RELEASE_DESIGN_UNHEALTHY',
@@ -84,7 +97,6 @@ export function assessReleaseEligibility(
       category: 'design',
       message: '未读取到权威个人设计版本，无法审核发布候选。',
     })
-    const baseline = makeBaseline('')
     return finalizeAssessment(
       blockingItems,
       reviewItems,
@@ -93,7 +105,7 @@ export function assessReleaseEligibility(
       [],
       [],
       'none',
-      baseline,
+      makeBaseline(''),
     )
   }
   if (input.head.lifecycle !== 'active') {
@@ -113,32 +125,61 @@ export function assessReleaseEligibility(
       message: '当前设计版本与权威能力目录不兼容，请先重新审阅并保存新版本。',
     })
   }
-  if (input.version.contentDigest !== input.head.contentDigest) {
+  if (input.head.scopeKey !== input.version.scopeKey || input.head.designId !== input.version.designId) {
+    blockingItems.push({
+      code: 'RELEASE_DESIGN_IDENTITY_MISMATCH',
+      severity: 'error',
+      category: 'design',
+      message: '设计头与版本记录的作用域或设计 ID 不一致，已阻断审核。',
+    })
+  }
+  if (input.head.headVersion !== input.version.version) {
+    blockingItems.push({
+      code: 'RELEASE_DESIGN_VERSION_MISMATCH',
+      severity: 'error',
+      category: 'stale',
+      message: `当前读取的设计版本（v${input.version.version}）与最新头版本（v${input.head.headVersion}）不一致，请刷新后重试。`,
+    })
+  }
+  let recomputedContentDigest = ''
+  try {
+    recomputedContentDigest = computeDesignContentDigest(input.version.content)
+  } catch {
+    recomputedContentDigest = ''
+  }
+  if (
+    !recomputedContentDigest ||
+    recomputedContentDigest !== input.version.contentDigest ||
+    input.version.contentDigest !== input.head.contentDigest
+  ) {
     blockingItems.push({
       code: 'RELEASE_DESIGN_DIGEST_MISMATCH',
       severity: 'error',
       category: 'stale',
-      message: '当前读取的设计版本摘要与最新头记录不一致，请刷新后重试。',
+      message: '当前读取的设计内容摘要与最新头记录不一致，请刷新后重试。',
     })
   }
 
-  const planRes = input.planOverride
-    ? { ok: true as const, plan: input.planOverride, diagnostics: [] as readonly ReleaseDiagnostic[] }
-    : buildQualificationPlan({
-        content: input.version.content,
-        catalogCapabilities: catalogCaps,
-        catalogSignature: input.catalogSignature,
-        rulesVersion: input.rulesVersion,
-        graphContentId: input.graphContentId,
-        policy,
-      })
+  // Always rebuild QualificationPlan authoritatively from version.content (no planOverride bypass).
+  const planRes = buildQualificationPlan({
+    content: input.version.content,
+    catalogCapabilities: catalogCaps,
+    catalogSignature: input.catalogSignature,
+    rulesVersion: input.rulesVersion,
+    graphContentId: input.graphContentId,
+    policy,
+  })
 
   if (!planRes.ok || !planRes.plan) {
     for (const d of planRes.diagnostics) {
-      if (d.severity === 'error') blockingItems.push(d)
-      else reviewItems.push(d)
+      if (d.severity === 'error') {
+        if (!blockingItems.some(b => b.code === d.code && b.stepId === d.stepId && b.path === d.path)) {
+          blockingItems.push(d)
+        }
+      } else {
+        reviewItems.push(d)
+      }
     }
-    const baseline = makeBaseline('')
     return finalizeAssessment(
       blockingItems,
       reviewItems,
@@ -147,12 +188,14 @@ export function assessReleaseEligibility(
       [],
       [],
       'none',
-      baseline,
+      makeBaseline(''),
     )
   }
 
   const plan = planRes.plan
   const ev = input.verifiedEvidence
+  const expectedTrialPolicyVersion = input.expectedTrialPolicyVersion ?? TRIAL_POLICY_VERSION
+  const expectedFixtureVersion = input.expectedFixtureVersion ?? TRIAL_FIXTURE_VERSION
   let evidenceLevel: 'none' | 'synthetic_sandbox_only' = 'none'
   let evidenceMatchesBaseline = false
 
@@ -168,29 +211,54 @@ export function assessReleaseEligibility(
     const mismatchReasons: string[] = []
     if (ev.terminalStatus !== 'succeeded') mismatchReasons.push('试运行终态非 succeeded')
     if (ev.scopeKey !== input.head.scopeKey) mismatchReasons.push('作用域不一致')
+    if (ev.trialPolicyVersion !== expectedTrialPolicyVersion) mismatchReasons.push('试运行策略版本不一致')
+    if (ev.fixtureVersion !== expectedFixtureVersion) mismatchReasons.push('试运行夹具版本不一致')
+    if (ev.matrixVersion !== policy.matrixVersion) mismatchReasons.push('准入矩阵版本不一致')
     if (ev.designId !== input.head.designId) mismatchReasons.push('设计 ID 不一致')
     if (ev.designVersion !== input.version.version) mismatchReasons.push('设计版本号不一致')
     if (ev.designRevision !== input.head.revision) mismatchReasons.push('设计修订号不一致')
     if (ev.designContentDigest !== input.version.contentDigest) mismatchReasons.push('设计内容摘要不一致')
     if (ev.planDigest !== plan.planDigest) mismatchReasons.push('资格计划摘要不一致')
+    if (input.expectedTrialPlanDigest && ev.trialPlanDigest !== input.expectedTrialPlanDigest) {
+      mismatchReasons.push('试运行执行计划摘要不一致')
+    }
     if (ev.graphContentId !== input.graphContentId) mismatchReasons.push('图谱内容 ID 不一致')
     if (ev.catalogSignature !== input.catalogSignature) mismatchReasons.push('能力目录签名不一致')
     if (ev.rulesVersion !== input.rulesVersion) mismatchReasons.push('规则版本不一致')
+
+    const seenEvSteps = new Set<string>()
+    const manualPauseSteps = new Set<string>()
     if (ev.stepCapabilities.length !== plan.steps.length) {
       mismatchReasons.push('步骤数量与试运行证据不一致')
     } else {
       for (let i = 0; i < plan.steps.length; i += 1) {
         const ps = plan.steps[i]
         const es = ev.stepCapabilities[i]
+        if (ps.mode === 'manual-pause') manualPauseSteps.add(ps.stepId)
+        if (seenEvSteps.has(es.stepId)) {
+          mismatchReasons.push(`步骤 ${es.stepId} 证据重复`)
+          continue
+        }
+        seenEvSteps.add(es.stepId)
         if (
           es.stepId !== ps.stepId ||
           es.capabilityId !== ps.capabilityId ||
           es.capabilityVersion !== ps.capabilityVersion ||
+          es.mode !== ps.mode ||
+          es.mode === 'disabled' ||
           es.status !== 'succeeded'
         ) {
-          mismatchReasons.push(`步骤 ${ps.stepId} 证据缺失或未成功`)
+          mismatchReasons.push(`步骤 ${ps.stepId} 证据、模式或状态不匹配`)
         }
       }
+    }
+
+    const manualSeen = new Set<string>()
+    for (const mid of ev.manualConfirmedStepIds) {
+      if (manualSeen.has(mid) || !manualPauseSteps.has(mid)) {
+        mismatchReasons.push(`人工确认步骤记录非法：${mid}`)
+      }
+      manualSeen.add(mid)
     }
 
     if (mismatchReasons.length > 0) {
@@ -262,7 +330,6 @@ export function assessReleaseEligibility(
       continue
     }
 
-    // Special strict check for manual.confirm@1: NEVER accept default/const confirmed=true!
     let manualBlocked = false
     if (decision.entry.rejectsDefaultTrueConfirmed) {
       const confirmedBinding = rawStep?.bindings?.confirmed
@@ -403,7 +470,7 @@ export interface LiveEffectiveStateResult {
 
 /**
  * Compute live effective state dynamically against authoritative design, graph, catalog, rules & policy.
- * Never treats a persisted `qualified` row as forever valid after any upstream drift.
+ * Fails closed when authoritative graphContentId is unavailable or a placeholder.
  */
 export function computeLiveReleaseEffectiveState(
   record: LiveEffectiveStateInput,
@@ -430,17 +497,22 @@ export function computeLiveReleaseEffectiveState(
     if (live.designHead.revision !== record.designRevision) staleReasons.push('design_revision_changed')
     if (live.designHead.contentDigest !== record.designContentDigest) staleReasons.push('design_digest_changed')
   }
-  if (live.graphContentId !== record.graphContentId) staleReasons.push('graph_changed')
+  if (!isValidAuthoritativeGraphContentId(live.graphContentId)) {
+    staleReasons.push('graph_unavailable')
+  } else if (live.graphContentId !== record.graphContentId) {
+    staleReasons.push('graph_changed')
+  }
   if (live.catalogSignature !== record.catalogSignature) staleReasons.push('catalog_changed')
   if (live.rulesVersion !== record.rulesVersion) staleReasons.push('rules_changed')
   if (live.policyVersion !== record.policyVersion) staleReasons.push('policy_version_changed')
   if (live.policyDigest !== record.policyDigest) staleReasons.push('policy_digest_changed')
 
   if (staleReasons.length > 0) {
+    const graphUnavailable = staleReasons.includes('graph_unavailable')
     return {
       effectiveState: 'stale',
       staleReasons,
-      displayLabel: '历史审核通过 · 当前已失效',
+      displayLabel: graphUnavailable ? '当前图谱无法核验' : '历史审核通过 · 当前已失效',
     }
   }
 

@@ -1,5 +1,6 @@
 // Pure Phase 14.9 Release Candidate repository port & fault-injection contract.
 
+import type { ReleaseCommitPermit } from './commit-permit'
 import type {
   EligibilityAssessment,
   PersistedTrialEvidenceSummary,
@@ -80,8 +81,10 @@ export interface CreateReleaseCandidateInput {
   readonly scope: TrustedDesignScope
   readonly releaseId: string
   readonly operationId: string
+  readonly intent?: 'create_rc' | 'append_rc'
   readonly expectedRevision?: number
   readonly expectedCandidateVersion?: number
+  readonly commitPermit?: ReleaseCommitPermit
   readonly title: string
   readonly designId: string
   readonly designVersion: number
@@ -104,6 +107,7 @@ export interface RevokeReleaseCandidateInput {
   readonly expectedRevision: number
   readonly reason: ReleaseRevocationReason
   readonly note?: string
+  readonly commitPermit?: ReleaseCommitPermit
 }
 
 export interface ReleaseRepositoryLimits {
@@ -120,6 +124,10 @@ export interface ReleaseIdbFaultHooks {
 
 export interface ReleaseRepository {
   list(scope: TrustedDesignScope, options?: ReleaseListOptions): Promise<ReleaseOperationResult<ReleaseListPage>>
+  listLatestByDesignIds?(
+    scope: TrustedDesignScope,
+    designIds: readonly string[],
+  ): Promise<ReleaseOperationResult<Readonly<Record<string, ReleaseHeadListItem | null>>>>
   load(
     scope: TrustedDesignScope,
     releaseId: string,
