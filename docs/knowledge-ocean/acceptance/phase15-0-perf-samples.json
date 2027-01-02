@@ -1,0 +1,65 @@
+{
+  "phase": "15.0",
+  "backend": "sqlite",
+  "generatedAt": "2027-01-02T18:26:34.267546Z",
+  "seedCounts": {
+    "organizations": 5,
+    "submissions": 10000,
+    "decisions": 50000,
+    "authorizationsSeeded": 20000,
+    "receipts": 20000,
+    "targetOrg": 1
+  },
+  "seedDurationMs": 894.8,
+  "warmupIterations": 5,
+  "metrics": {
+    "listPage20": {
+      "n": 30,
+      "minMs": 13.624,
+      "p50Ms": 14.812,
+      "p95Ms": 18.06,
+      "maxMs": 20.543,
+      "meanMs": 15.279
+    },
+    "listPage100": {
+      "n": 30,
+      "minMs": 13.671,
+      "p50Ms": 15.278,
+      "p95Ms": 19.206,
+      "maxMs": 19.893,
+      "meanMs": 15.385
+    },
+    "issueAndRedeem": {
+      "n": 30,
+      "minMs": 57.49,
+      "p50Ms": 60.387,
+      "p95Ms": 71.455,
+      "maxMs": 280.539,
+      "meanMs": 68.198
+    },
+    "singleGrantRace20": {
+      "total": 20,
+      "winners": 1,
+      "replays": 19
+    },
+    "independentGrant20": {
+      "total": 20,
+      "succeeded": 20,
+      "totalDurationMs": 919.63,
+      "throughputPerSec": 21.75
+    }
+  },
+  "budgets": {
+    "listPage20P95MaxMs": 250.0,
+    "listPage100P95MaxMs": 250.0,
+    "issueAndRedeemP95MaxMs": 300.0,
+    "listPage20Pass": true,
+    "listPage100Pass": true,
+    "issueAndRedeemPass": true
+  },
+  "explainListQuery": [
+    "{'id': 4, 'parent': 0, 'notused': 53, 'detail': 'SEARCH ocean_submissions USING COVERING INDEX idx_ocean_submissions_org_status_time (organization_id=? AND status=?)'}"
+  ],
+  "executionOccurred": false,
+  "executorInvocations": 0
+}

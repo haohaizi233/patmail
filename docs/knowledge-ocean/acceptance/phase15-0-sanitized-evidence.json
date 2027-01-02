@@ -1,0 +1,69 @@
+{
+  "phase": "15.0",
+  "commitSha": "50df786104ca9c061f5b198b2dda016da828f123",
+  "buildTarget": "chrome108",
+  "minimumChromeVersion": "108",
+  "browserVersion": "159.0.8154.6",
+  "backend": "postgresql",
+  "generatedAt": "2027-01-02T18:36:36.804Z",
+  "status": "pass",
+  "submissionId": "ers_2af192b6f9c24c9c",
+  "revokedGrantId": "eau_ef2b70778a8b4776",
+  "steps": [
+    {
+      "name": "default_off_gate_hidden",
+      "status": "pass",
+      "durationMs": 532
+    },
+    {
+      "name": "enable_gates_and_boundary_defenses",
+      "status": "pass",
+      "durationMs": 313
+    },
+    {
+      "name": "compose_trial_and_freeze_real_rc",
+      "status": "pass",
+      "durationMs": 2001
+    },
+    {
+      "name": "extension_drawer_submit_real_ui",
+      "status": "pass",
+      "durationMs": 563
+    },
+    {
+      "name": "observability_web_real_ui_workflow",
+      "status": "pass",
+      "durationMs": 6423
+    },
+    {
+      "name": "extension_drawer_redeem_and_revoked_block",
+      "status": "pass",
+      "durationMs": 228
+    },
+    {
+      "name": "zero_leak_persistence_audit",
+      "status": "pass",
+      "durationMs": 4
+    },
+    {
+      "name": "escape_20_cycles_viewports_and_crosstab_disable",
+      "status": "pass",
+      "durationMs": 3474
+    }
+  ],
+  "boundaryStats": {
+    "allDenied": true,
+    "executorInvocations": 0,
+    "productionExecutionEnabled": false
+  },
+  "receiptBannerSummary": "回执：ear_54398435d5e54157 kind: synthetic_authorization_validation executionOccurred: false executorInvocations: 0",
+  "easyBusinessRequestsDuringControlOps": 0,
+  "consoleErrorCount": 0,
+  "pageErrorCount": 0,
+  "screenshots": [
+    "docs/knowledge-ocean/acceptance/screenshots-phase15-0/01-pending-list-chrome108.png",
+    "docs/knowledge-ocean/acceptance/screenshots-phase15-0/02-approval-detail-chrome108.png",
+    "docs/knowledge-ocean/acceptance/screenshots-phase15-0/03-approved-unauthorized-chrome108.png",
+    "docs/knowledge-ocean/acceptance/screenshots-phase15-0/04-synthetic-auth-revoked-chrome108.png"
+  ]
+}

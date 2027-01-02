@@ -752,6 +752,9 @@ if (RELEASE_E2E_HOOKS_ENABLED && typeof window !== 'undefined') {
     configureEnterpriseControlForE2e(cfg: { baseUrl: string; clientToken: string | null; departmentId?: string }) {
       enterpriseControl.configureSession(cfg)
     },
+    getEnterpriseArtifactPreview() {
+      return enterpriseControl.artifactPreview.value
+    },
     async testEnterpriseBoundaryDefenses() {
       const adapter = createDenyingEnterpriseExecutionAdapter()
       const r1 = await adapter.execute({ id: 'ers_e2e_01', kind: 'ocean-enterprise-submission', executionAllowed: true })

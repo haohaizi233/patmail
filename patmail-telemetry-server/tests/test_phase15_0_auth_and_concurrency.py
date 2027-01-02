@@ -361,3 +361,160 @@ def test_a18_a21_a28_kill_switch_revocation_and_sentinel_leak_check(tmp_path: Pa
             # Intentional contamination negative control
             contaminated = audit_blob + f" {sentinel}"
             assert sentinel in contaminated
+
+
+@pytest.mark.postgres_only
+def test_a29_pg_backup_restore_no_resurrection(tmp_path: Path) -> None:
+    """A29: PostgreSQL pg_dump + restore preserves terminal REDEEMED/REVOKED grant states with zero resurrection."""
+    import os
+    import shutil
+    import subprocess
+    import uuid
+    from dataclasses import replace
+    from urllib.parse import urlparse, urlunparse
+
+    import psycopg2  # type: ignore[import-untyped]
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    base_url = (
+        os.environ.get("TELEMETRY_DATABASE_URL", "")
+        or os.environ.get("TEST_POSTGRES_URL", "")
+        or os.environ.get("PATMAIL_P15_DATABASE_URL", "")
+    )
+    if not base_url.startswith(("postgresql://", "postgres://")):
+        pytest.skip("PostgreSQL URL not configured for A29 backup/restore drill")
+
+    pg_bin = Path(r"D:\APP\postgresql\bin")
+    pg_dump = str(pg_bin / "pg_dump.exe") if (pg_bin / "pg_dump.exe").is_file() else shutil.which("pg_dump")
+    psql = str(pg_bin / "psql.exe") if (pg_bin / "psql.exe").is_file() else shutil.which("psql")
+    assert pg_dump and psql, "pg_dump and psql binaries are required for A29"
+
+    parsed = urlparse(base_url)
+    pg_env = {**os.environ}
+    if parsed.password:
+        pg_env["PGPASSWORD"] = parsed.password
+    host = parsed.hostname or "127.0.0.1"
+    port = str(parsed.port or 5432)
+    user = parsed.username or "postgres"
+
+    suffix = uuid.uuid4().hex[:8]
+    src_db = f"p15_a29_src_{suffix}"
+    dst_db = f"p15_a29_dst_{suffix}"
+    src_url = urlunparse(parsed._replace(path=f"/{src_db}", query=""))
+    dst_url = urlunparse(parsed._replace(path=f"/{dst_db}", query=""))
+
+    admin_conn = psycopg2.connect(base_url)
+    admin_conn.autocommit = True
+    try:
+        with admin_conn.cursor() as acur:
+            acur.execute(f'CREATE DATABASE "{src_db}"')
+            acur.execute(f'CREATE DATABASE "{dst_db}"')
+
+        _app1, client1, ctx1 = setup_ocean_env(src_url)
+        u1 = ctx1["users"]
+        _sub1, _bnd1, grant_redeemed, jws_redeemed = _issue_ready_grant(client1, ctx1, idem_suffix="a29r")
+        _sub2, _bnd2, grant_revoked, jws_revoked = _issue_ready_grant(client1, ctx1, idem_suffix="a29v")
+
+        # Redeem grant 1
+        r_red = client1.post(
+            "/api/v1/ocean-control/authorizations/redeem",
+            headers=u1["submit_a"]["headers"],
+            json={
+                "operationId": "op_a29_redeem",
+                "token": jws_redeemed,
+                "purpose": SYNTHETIC_AUTH_PURPOSE,
+                "installationId": ctx1["installation_id"],
+            },
+        )
+        assert r_red.status_code == 200, r_red.text
+
+        # Revoke grant 2
+        r_rev = client1.post(
+            f"/api/v1/ocean-control/authorizations/{grant_revoked}/revoke",
+            headers=u1["auth_a"]["headers"],
+        )
+        assert r_rev.status_code == 200, r_rev.text
+
+        _app1.state.db.close_pool()
+
+        dump_file = tmp_path / "p15_a29_backup.sql"
+        dump_res = subprocess.run(
+            [pg_dump, "-h", host, "-p", port, "-U", user, "-d", src_db, "--clean", "--if-exists", "-f", str(dump_file)],
+            env=pg_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dump_res.returncode == 0, dump_res.stderr
+
+        restore_res = subprocess.run(
+            [psql, "-h", host, "-p", port, "-U", user, "-d", dst_db, "-v", "ON_ERROR_STOP=1", "-f", str(dump_file)],
+            env=pg_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert restore_res.returncode == 0, restore_res.stderr
+
+        # Point a fresh app instance at restored DB using the exact same settings & signing keypair
+        app2 = create_app(replace(_app1.state.settings, database_url=dst_url))
+        client2 = TestClient(app2)
+        try:
+            with app2.state.db.transaction() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    app2.state.db.adapt_sql("SELECT grant_id, state FROM ocean_authorizations WHERE grant_id IN (?, ?)"),
+                    (grant_redeemed, grant_revoked),
+                )
+                states = {row["grant_id"]: row["state"] for row in cur.fetchall()}
+                assert states[grant_redeemed] == "REDEEMED"
+                assert states[grant_revoked] == "REVOKED"
+
+                cur.execute(
+                    app2.state.db.adapt_sql("SELECT COUNT(*) AS cnt FROM ocean_authorization_receipts WHERE grant_id = ?"),
+                    (grant_redeemed,),
+                )
+                assert int(cur.fetchone()["cnt"]) == 1
+
+                # Verify no raw JWS token leaked in dump file
+                dump_text = dump_file.read_text(encoding="utf-8")
+                assert jws_redeemed not in dump_text
+                assert jws_revoked not in dump_text
+
+            # Attempting to redeem either grant against restored DB MUST fail closed
+            r_retry_red = client2.post(
+                "/api/v1/ocean-control/authorizations/redeem",
+                headers=u1["submit_a"]["headers"],
+                json={
+                    "operationId": "op_a29_replay_after_restore",
+                    "token": jws_redeemed,
+                    "purpose": SYNTHETIC_AUTH_PURPOSE,
+                    "installationId": ctx1["installation_id"],
+                },
+            )
+            assert r_retry_red.status_code in {403, 409}, r_retry_red.text
+
+            r_retry_rev = client2.post(
+                "/api/v1/ocean-control/authorizations/redeem",
+                headers=u1["submit_a"]["headers"],
+                json={
+                    "operationId": "op_a29_revoked_after_restore",
+                    "token": jws_revoked,
+                    "purpose": SYNTHETIC_AUTH_PURPOSE,
+                    "installationId": ctx1["installation_id"],
+                },
+            )
+            assert r_retry_rev.status_code in {403, 409}, r_retry_rev.text
+        finally:
+            app2.state.db.close_pool()
+    finally:
+        with admin_conn.cursor() as acur:
+            for db_name in (src_db, dst_db):
+                acur.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                    (db_name,),
+                )
+                acur.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
+        admin_conn.close()

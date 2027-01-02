@@ -201,12 +201,19 @@ def test_contracts_policy_rbac_error_branches() -> None:
         assert_scope_access(p_empty, "org-1", "dept-x")
 
 
-def test_crypto_error_branches() -> None:
+def test_crypto_error_branches(tmp_path: Path) -> None:
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from app.ocean_control.crypto import OceanSigningKeyProvider
+
     priv_pem, pub_pem = generate_es256_keypair_pem()
     priv = load_private_key_pem(priv_pem)
     assert load_public_key_pem(pub_pem) is not None
     tok = sign_es256_jws("k1", priv, {"a": 1})
-    h, p, _s = tok.split(".")
+    h, p, s = tok.split(".")
     pub_map = {"k1": (pub_pem, "ACTIVE")}
 
     with pytest.raises(OceanControlError, match="jws_malformed"):
@@ -217,6 +224,59 @@ def test_crypto_error_branches() -> None:
         verify_es256_jws(f"{h}.{p}.AAAA", pub_map)
     with pytest.raises(OceanControlError, match="signing_key_invalid_status"):
         verify_es256_jws(tok, {"k1": (pub_pem, "DISABLED")})
+
+    # Invalid JSON / non-object header & payload / empty kid
+    bad_json_b64 = base64.urlsafe_b64encode(b"{not-json").rstrip(b"=").decode("ascii")
+    with pytest.raises(OceanControlError, match="jws_json_invalid"):
+        verify_es256_jws(f"{bad_json_b64}.{p}.{s}", pub_map)
+    arr_b64 = base64.urlsafe_b64encode(b"[1,2]").rstrip(b"=").decode("ascii")
+    with pytest.raises(OceanControlError, match="jws_parts_must_be_objects"):
+        verify_es256_jws(f"{arr_b64}.{p}.{s}", pub_map)
+    empty_kid_h = (
+        base64.urlsafe_b64encode(b'{"alg":"ES256","kid":"","typ":"patmail-ocean-auth+jws"}').rstrip(b"=").decode("ascii")
+    )
+    with pytest.raises(OceanControlError, match="jws_kid_missing"):
+        verify_es256_jws(f"{empty_kid_h}.{p}.{s}", pub_map)
+
+    # Non-P256 RSA key rejected by both loaders
+    rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    rsa_priv_pem = rsa_priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    rsa_pub_pem = (
+        rsa_priv.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("ascii")
+    )
+    with pytest.raises(OceanControlError, match="signing_key_must_be_p256"):
+        load_private_key_pem(rsa_priv_pem)
+    with pytest.raises(OceanControlError, match="public_key_must_be_p256"):
+        load_public_key_pem(rsa_pub_pem)
+
+    # Key provider: unconfigured, from key_file, set_active_key
+    empty_provider = OceanSigningKeyProvider.from_config(environment="test", key_id="", key_pem="", key_file="", is_test_key=True)
+    with pytest.raises(OceanControlError, match="signing_key_not_configured"):
+        empty_provider.get_active_key()
+
+    key_file = tmp_path / "es256.pem"
+    key_file.write_text(priv_pem, encoding="utf-8")
+    file_provider = OceanSigningKeyProvider.from_config(
+        environment="test", key_id="k_file", key_pem="", key_file=str(key_file), is_test_key=True
+    )
+    loaded = file_provider.get_active_key()
+    assert loaded.kid == "k_file"
+    file_provider.set_active_key(None)
+    with pytest.raises(OceanControlError, match="signing_key_not_configured"):
+        file_provider.get_active_key()
+
+    prod_provider = OceanSigningKeyProvider(None, environment="production")
+    with pytest.raises(OceanControlError, match="synthetic_test_key_forbidden_in_production"):
+        prod_provider.set_active_key(loaded)
 
 
 def test_router_lifecycle_review_withdraw_revoke_and_keys(tmp_path: Path) -> None:

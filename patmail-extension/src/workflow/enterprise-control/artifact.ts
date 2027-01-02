@@ -198,12 +198,15 @@ export function buildApprovalArtifactFromDesign(
   },
 ): ArtifactValidationResult {
   const inputs: ArtifactInputSpecV1[] = []
+  const inputIdMap = new Map<string, string>()
   for (const inp of content.inputs) {
     if (!VALID_INPUT_TYPES.has(inp.type)) {
       return { ok: false, reason: `unsupported_input_type_for_server_artifact:${inp.type}` }
     }
+    const mappedId = inp.inputId.startsWith('inp_') ? inp.inputId : `inp_${inp.inputId.replace(/^di_/, '')}`
+    inputIdMap.set(inp.inputId, mappedId)
     inputs.push({
-      inputId: inp.inputId,
+      inputId: mappedId,
       name: inp.name,
       type: inp.type as ArtifactInputSpecV1['type'],
       required: inp.required,
@@ -214,7 +217,7 @@ export function buildApprovalArtifactFromDesign(
     const bindings: Record<string, ArtifactBindingV1> = {}
     for (const [k, b] of Object.entries(step.bindings)) {
       if (b.source === 'input') {
-        bindings[k] = { source: 'input', inputId: b.inputId, name: b.name }
+        bindings[k] = { source: 'input', inputId: inputIdMap.get(b.inputId) ?? b.inputId, name: b.name }
       } else if (b.source === 'step') {
         bindings[k] = { source: 'step', stepId: b.stepId, path: b.path }
       } else if (b.source === 'const') {

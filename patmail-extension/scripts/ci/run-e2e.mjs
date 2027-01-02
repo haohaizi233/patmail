@@ -79,6 +79,11 @@ const SUITES = {
     needs: [],
     needsTestHooks: true,
   },
+  'enterprise-ocean-approvals': {
+    file: 'tests/e2e/enterprise-ocean-approvals.e2e.mjs',
+    needs: ['python'],
+    needsTestHooks: true,
+  },
   'workflow-scroll': { file: 'tests/e2e/workflow-scroll.e2e.mjs', needs: [] },
   'workflow-center-v3': { file: 'tests/e2e/workflow-center-v3.e2e.mjs', needs: [] },
   'workflow-center-performance': { file: 'tests/e2e/workflow-center-performance.e2e.mjs', needs: [] },

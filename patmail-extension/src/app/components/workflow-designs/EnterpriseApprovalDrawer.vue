@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import type { ArtifactValidationResult } from '../../../workflow/enterprise-control/artifact'
 import type {
   EnterpriseAuthorizationReceipt,
@@ -36,6 +36,13 @@ const redeemConfirmed = ref(false)
 const syntheticTokenInput = ref('')
 const installationIdInput = ref('')
 
+function handleWindowKeydown(ev: KeyboardEvent): void {
+  if (ev.key === 'Escape' && props.open) {
+    ev.preventDefault()
+    emit('close')
+  }
+}
+
 watch(
   () => props.open,
   isOpen => {
@@ -43,11 +50,24 @@ watch(
       submitConfirmed.value = false
       redeemConfirmed.value = false
       syntheticTokenInput.value = ''
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', handleWindowKeydown)
+      }
     } else {
       departmentId.value = props.defaultDepartmentId || 'dept-ip'
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', handleWindowKeydown)
+      }
     }
   },
+  { immediate: true },
 )
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleWindowKeydown)
+  }
+})
 
 function onSubmit(): void {
   if (!submitConfirmed.value) return
