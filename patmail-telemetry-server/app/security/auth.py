@@ -23,7 +23,7 @@ SENSITIVE_VALUE_PATTERNS = [
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"(?:cookie|authorization|x-api-key|password|secret)\s*[:=]\s*[^\s;,]+", re.IGNORECASE),
     re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"),
-    re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
+    re.compile(r"(?<![0-9A-Za-z])1[3-9]\d{9}(?![0-9A-Za-z])"),
     re.compile(r"\b(?:CN|PCT/CN|US|EP)\d{6,14}(?:\.\d|[A-Z]\d?)?\b", re.IGNORECASE),
     re.compile(r"(?<![0-9A-Za-z])(?:19|20)\d{10}\.[\dX](?![0-9A-Za-z])", re.IGNORECASE),
     re.compile(r"[A-Za-z]:\\(?:[^\s\\/:*?\"<>|\r\n]+\\)*[^\s\\/:*?\"<>|\r\n]*"),

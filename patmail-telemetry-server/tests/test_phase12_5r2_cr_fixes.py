@@ -14,6 +14,7 @@ import pytest
 
 from app.cli import main as cli_main
 from app.core.database import backfill_outcome_item_counts_in_tx
+from app.security.auth import detect_sensitive_event
 
 _FIXTURES_MOD = runpy.run_path(str(Path(__file__).resolve().parent / "test_phase12_5_fixtures.py"))
 _make_app = _FIXTURES_MOD["_make_app"]
@@ -365,7 +366,16 @@ def test_cr07_outcome_key_contract_and_dedup_capability(
     case = _get_case(fx, "F08")
     orig_post = client.post
 
+    valid_keys = [
+        "ok_v1_" + "13812345678a" + "b" * 52,
+        "ok_v1_" + "a" * 20 + "15987654321" + "c" * 33,
+        "ok_v1_" + "d" * 52 + "a18600001234",
+        "ok_v1_" + "e" * 64,
+    ]
+    valid_idx = 0
+
     def _mode_post(url: str, **kw: Any) -> Any:
+        nonlocal valid_idx
         if url.endswith("/events/batch"):
             for ev in kw["json"]["events"]:
                 if ev["eventType"] != "business.item.verified":
@@ -377,8 +387,13 @@ def test_cr07_outcome_key_contract_and_dedup_capability(
                 if mode == "bad_key":
                     ev["attributes"]["outcomeKey"] = "invalid!"
                 if mode == "valid":
-                    ev["attributes"]["outcomeKey"] = "ok_v1_" + uuid.uuid4().hex + uuid.uuid4().hex
-        return orig_post(url, **kw)
+                    ev["attributes"]["outcomeKey"] = valid_keys[valid_idx % len(valid_keys)]
+                    valid_idx += 1
+        resp = orig_post(url, **kw)
+        if url.endswith("/events/batch") and mode == "valid":
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["rejectedEvents"] == [], resp.text
+        return resp
 
     client.post = _mode_post  # type: ignore[method-assign]
     _ingest_case(client, fx, case, include_outcome_key=False)
@@ -393,6 +408,45 @@ def test_cr07_outcome_key_contract_and_dedup_capability(
     assert cov["verifiedItemCount"] == expected_items
     assert cov["uniqueOutcomes"] == expected_unique
     assert cov["dedupCapability"] == expected_cap
+
+
+def test_cr07_sensitive_phone_regex_ignores_hex_tokens_and_blocks_real_phones() -> None:
+    hex_ok_events = [
+        {
+            "eventType": "business.item.verified",
+            "attributes": {"outcomeKey": "ok_v1_" + "13812345678a" + "b" * 52},
+        },
+        {
+            "eventType": "business.item.verified",
+            "attributes": {"outcomeKey": "ok_v1_" + "a" * 20 + "15987654321" + "c" * 33},
+        },
+        {
+            "eventType": "business.item.verified",
+            "attributes": {"outcomeKey": "ok_v1_" + "d" * 52 + "a18600001234"},
+        },
+        {
+            "eventType": "business.item.verified",
+            "trace": {"traceId": "a13812345678b0000000000000000000"},
+        },
+        {
+            "eventType": "business.item.verified",
+            "workflow": {"runId": "run-f13912345678a"},
+        },
+    ]
+    for ev in hex_ok_events:
+        assert detect_sensitive_event(ev) is None, ev
+
+    real_phone_reasons = [
+        "13812345678",
+        "联系人13812345678",
+        "tel:13812345678",
+        "user_13812345678",
+    ]
+    for reason in real_phone_reasons:
+        detected = detect_sensitive_event(
+            {"eventType": "business.item.verified", "attributes": {"reason": reason}}
+        )
+        assert detected == "sensitive_attribute_value:reason", (reason, detected)
 
 
 @pytest.mark.dual_backend
