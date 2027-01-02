@@ -40,6 +40,8 @@ from app.domain.remote_sync import RemoteSyncError
 from app.domain.retention import evaluate_retention_dry_run
 from app.domain.sync_window import resolve_effective_window
 from app.domain.timestamps import ReportTimeRangeError, parse_rfc3339_utc
+from app.ocean_control.router import build_ocean_control_router
+from app.ocean_control.service import OceanControlService
 from app.repositories.account_analytics_repo import AccountAnalyticsRepository
 from app.repositories.analytics_repo import AnalyticsRepository
 from app.repositories.identity_repo import IdentityError, IdentityRepository
@@ -147,6 +149,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db.ensure_phase12_2_schema()
         db.ensure_phase12_4_schema()
         db.ensure_phase13_network_schema()
+        db.ensure_phase15_0_schema()
     repo = TelemetryRepository(db, report_timezone=cfg.report_timezone)
     identity_repo = IdentityRepository(db)
     account_analytics_repo = AccountAnalyticsRepository(db)
@@ -164,6 +167,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     ops_metrics = OpsMetricsCollector()
     alert_engine = AlertEngine(db)
+    ocean_service = OceanControlService(db, repo, cfg)
 
     app = FastAPI(title="PatMail Telemetry Server", version="2.2.0")
     app.state.settings = cfg
@@ -178,6 +182,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.analytics_cache = analytics_cache
     app.state.ops_metrics = ops_metrics
     app.state.alert_engine = alert_engine
+    app.state.ocean_service = ocean_service
+    app.include_router(build_ocean_control_router(ocean_service))
 
     def _bump_identity_rev(org_id: str) -> None:
         analytics_cache.bump_org(org_id)
@@ -308,6 +314,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "roles": list(principal.roles),
             "departmentIds": list(principal.department_ids),
             "permissions": resolve_role_permissions(principal.roles),
+            "oceanPermissions": ocean_service.resolve_user_ocean_permissions(principal.organization_id, principal.actor_id),
         }
 
     @app.post("/api/v1/admin/users")
@@ -830,6 +837,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "supportsSyncSessionReceipts": True,
             "supportsScheduledEmptyChecks": True,
             "supportsIdentityProtocol": True,
+            "oceanControlEnabled": bool(cfg.ocean_control_enabled),
             "protocolCapabilities": ["identity_scope_v1"],
         }
 

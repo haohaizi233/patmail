@@ -1935,6 +1935,23 @@ class Database:
             remaining = int((cnt_row["cnt"] if hasattr(cnt_row, "keys") else cnt_row[0]) if cnt_row else 0)
         return {"processed": processed, "remaining": remaining}
 
+    def ensure_phase15_0_schema(self) -> None:
+        """Idempotently ensure Phase 15.0 ocean_control tables & indexes exist on both SQLite and PostgreSQL."""
+        migration_path = Path(__file__).resolve().parents[2] / "migrations" / "025_phase15_0_ocean_control.sql"
+        if not migration_path.is_file():
+            raise RuntimeError(f"Missing Phase 15.0 migration file: {migration_path}")
+        ddl = migration_path.read_text(encoding="utf-8")
+        with self.transaction() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cleaned = "\n".join(ln for ln in ddl.splitlines() if not ln.strip().startswith("--"))
+                    for raw_stmt in cleaned.split(";"):
+                        stmt = raw_stmt.strip()
+                        if stmt:
+                            cur.execute(stmt)
+            else:
+                conn.executescript(ddl)
+
     def health_check(self) -> bool:
         try:
             with self.transaction() as conn:

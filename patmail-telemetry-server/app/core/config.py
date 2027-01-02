@@ -54,12 +54,22 @@ class Settings:
     analytics_cache_enabled: bool = True
     analytics_cache_max_entries: int = 256
     analytics_cache_ttl_seconds: float = 30.0
+    ocean_control_enabled: bool = False
+    ocean_submission_enabled: bool = False
+    ocean_synthetic_auth_enabled: bool = False
+    ocean_production_execution_enabled: bool = False
+    ocean_signing_key_pem: str = ""
+    ocean_signing_key_file: str = ""
+    ocean_signing_key_id: str = ""
+    ocean_signing_key_is_test: bool = False
 
     def validate_startup(self) -> None:
         try:
             ZoneInfo(self.report_timezone)
         except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
             raise RuntimeError(f"INVALID_REPORT_TIMEZONE: unknown IANA timezone {self.report_timezone!r}") from exc
+        if self.ocean_production_execution_enabled:
+            raise RuntimeError("SECURITY_FAIL_CLOSED: OCEAN_PRODUCTION_EXECUTION_ENABLED is forbidden in Phase 15.0.")
         if self.environment.lower() == "production":
             if self.allow_dev_header_auth:
                 raise RuntimeError("SECURITY_FAIL_CLOSED: TELEMETRY_ALLOW_DEV_HEADER_AUTH cannot be enabled in production.")
@@ -67,6 +77,10 @@ class Settings:
                 raise RuntimeError("SECURITY_FAIL_CLOSED: TELEMETRY_ALLOW_PUBLIC_ENROLL cannot be enabled in production.")
             if self.allow_auto_enroll:
                 raise RuntimeError("SECURITY_FAIL_CLOSED: TELEMETRY_ALLOW_AUTO_ENROLL cannot be enabled in production.")
+            if self.ocean_signing_key_is_test:
+                raise RuntimeError("SECURITY_FAIL_CLOSED: synthetic test key cannot be enabled in production.")
+            if self.ocean_synthetic_auth_enabled:
+                raise RuntimeError("SECURITY_FAIL_CLOSED: OCEAN_SYNTHETIC_AUTH_ENABLED cannot be enabled in production.")
             if not self.admin_api_key or len(self.admin_api_key) < 16:
                 raise RuntimeError("SECURITY_FAIL_CLOSED: TELEMETRY_ADMIN_KEY must be set (>= 16 chars) in production.")
 
@@ -93,4 +107,12 @@ def load_settings() -> Settings:
         analytics_cache_enabled=_parse_bool_env("TELEMETRY_ANALYTICS_CACHE_ENABLED", True),
         analytics_cache_max_entries=max(1, int(os.getenv("TELEMETRY_ANALYTICS_CACHE_MAX_ENTRIES", "256"))),
         analytics_cache_ttl_seconds=max(0.0, float(os.getenv("TELEMETRY_ANALYTICS_CACHE_TTL_SECONDS", "30"))),
+        ocean_control_enabled=_parse_bool_env("OCEAN_CONTROL_ENABLED", False),
+        ocean_submission_enabled=_parse_bool_env("OCEAN_SUBMISSION_ENABLED", False),
+        ocean_synthetic_auth_enabled=_parse_bool_env("OCEAN_SYNTHETIC_AUTH_ENABLED", False),
+        ocean_production_execution_enabled=_parse_bool_env("OCEAN_PRODUCTION_EXECUTION_ENABLED", False),
+        ocean_signing_key_pem=os.getenv("OCEAN_SIGNING_KEY_PEM", ""),
+        ocean_signing_key_file=os.getenv("OCEAN_SIGNING_KEY_FILE", "").strip(),
+        ocean_signing_key_id=os.getenv("OCEAN_SIGNING_KEY_ID", "").strip(),
+        ocean_signing_key_is_test=_parse_bool_env("OCEAN_SIGNING_KEY_IS_TEST", False),
     )
