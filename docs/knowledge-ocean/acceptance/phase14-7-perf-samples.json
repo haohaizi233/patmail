@@ -1,0 +1,39 @@
+{
+  "measuredAt": "2027-01-02T11:07:26.722Z",
+  "platform": "win32 10.0.19045 x64",
+  "buildTarget": "default",
+  "dataset": {
+    "designs": 100,
+    "versionsPerDesign": 20,
+    "totalVersions": 2000,
+    "pageSize": 20,
+    "maxDesignSteps": 32,
+    "maxDesignBindings": 128
+  },
+  "metrics": {
+    "listFirstPageMs": {
+      "n": 20,
+      "p50": 1.5,
+      "p95": 3.6,
+      "max": 3.7
+    },
+    "twoVersionCompareReadMs": {
+      "n": 20,
+      "p50": 0.2,
+      "p95": 0.4,
+      "max": 0.5
+    },
+    "confirmToTxCompleteMs": {
+      "n": 20,
+      "p50": 0.4,
+      "p95": 0.9,
+      "max": 6
+    },
+    "maxDesignWriteMs": 0.9
+  },
+  "budgetsMs": {
+    "listFirstPageP95": 300,
+    "confirmToTxCompleteP95": 250,
+    "twoVersionCompareP95": 150
+  }
+}
