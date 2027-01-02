@@ -23,6 +23,9 @@ export interface TrialPolicyEntry {
   readonly capabilityVersion: number
   readonly enabled: boolean
   readonly mode: TrialCapabilityMode
+  readonly executorKey: string
+  readonly effectSet: readonly string[]
+  readonly testRef: string
   readonly reason: string
   readonly fixtureId?: string
   readonly requiresHumanConfirm?: boolean
@@ -53,7 +56,9 @@ export interface TrialCompiledStep {
   readonly capabilityVersion: number
   readonly title: string
   readonly mode: TrialCapabilityMode
+  readonly dependsOn: readonly string[]
   readonly bindings: Readonly<Record<string, DesignBindingV1>>
+  readonly declaredOutputItemFields?: Readonly<Record<string, readonly string[]>>
   readonly fixtureId?: string
   readonly requiresHumanConfirm: boolean
 }
@@ -83,6 +88,7 @@ export interface TrialPlan {
   readonly hasArtifactPreview: boolean
   readonly hasFixtureSteps: boolean
   readonly runnable: boolean
+  readonly planDigest: string
   readonly diagnostics: readonly TrialDiagnostic[]
   readonly createdAt: string
 }
@@ -93,9 +99,11 @@ export type TrialRunStatus =
   | 'waiting_confirmation'
   | 'succeeded'
   | 'failed'
+  | 'blocked'
   | 'cancelled'
   | 'timed_out'
   | 'revoked'
+  | 'interrupted'
   | 'rejected'
 
 export type TrialStepStatus =

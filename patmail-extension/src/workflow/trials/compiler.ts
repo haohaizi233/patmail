@@ -4,11 +4,16 @@
 // NEVER compiles temp drafts (ko-temp-*), archived heads, corrupt/unsupported versions, or unapproved capabilities.
 
 import {
-  isDesignOnlyWorkflowRef,
+  DESIGN_SCHEMA_VERSION,
   type DesignHead,
   type DesignVersion,
 } from '../designs/contracts'
-import { evaluateStoredVersionCompatibility, validateDesignContent } from '../designs/validation'
+import {
+  evaluateStoredVersionCompatibility,
+  sanitizeAndValidateDesignSource,
+  sanitizeAndValidateVerificationBasis,
+  validateDesignContent,
+} from '../designs/validation'
 import {
   TRIAL_FIXTURE_VERSION,
   TRIAL_PLAN_SCHEMA_VERSION,
@@ -63,6 +68,7 @@ export function compileDesignVersionToTrialPlan(args: CompileTrialPlanArgs): Tri
     hasArtifactPreview: false,
     hasFixtureSteps: false,
     runnable: false,
+    planDigest: '',
     diagnostics,
     createdAt: nowIso,
   })
@@ -76,11 +82,37 @@ export function compileDesignVersionToTrialPlan(args: CompileTrialPlanArgs): Tri
     })
     return failPlan()
   }
-  if (isDesignOnlyWorkflowRef({ id: `ko-temp-${head.designId}` }) && head.lifecycle === 'archived') {
+  if (head.lifecycle === 'archived') {
     diagnostics.push({
       code: 'TRIAL_DESIGN_ARCHIVED',
       severity: 'error',
       message: '已归档的设计不允许启动试运行，请先恢复归档。',
+    })
+    return failPlan()
+  }
+  if (version.schemaVersion !== DESIGN_SCHEMA_VERSION) {
+    diagnostics.push({
+      code: 'TRIAL_UNSUPPORTED_SCHEMA',
+      severity: 'error',
+      message: `不支持的设计版本 schemaVersion=${String(version.schemaVersion)}，已阻断试运行。`,
+    })
+    return failPlan()
+  }
+  const cleanSource = sanitizeAndValidateDesignSource(version.source)
+  if (!cleanSource.ok) {
+    diagnostics.push({
+      code: 'TRIAL_INVALID_SOURCE',
+      severity: 'error',
+      message: cleanSource.message,
+    })
+    return failPlan()
+  }
+  const cleanBasis = sanitizeAndValidateVerificationBasis(version.verificationBasis)
+  if (!cleanBasis.ok) {
+    diagnostics.push({
+      code: 'TRIAL_INVALID_VERIFICATION_BASIS',
+      severity: 'error',
+      message: cleanBasis.message,
     })
     return failPlan()
   }
@@ -265,6 +297,13 @@ export function compileDesignVersionToTrialPlan(args: CompileTrialPlanArgs): Tri
     }
 
     seenStepIds.add(step.stepId)
+    const dependsOn = [
+      ...new Set(
+        bindingEntries
+          .filter(([, b]) => b.source === 'step' && seenStepIds.has(b.stepId) && b.stepId !== step.stepId)
+          .map(([, b]) => (b as { source: 'step'; stepId: string }).stepId),
+      ),
+    ]
     compiledSteps.push({
       index: i,
       stepId: step.stepId,
@@ -272,7 +311,9 @@ export function compileDesignVersionToTrialPlan(args: CompileTrialPlanArgs): Tri
       capabilityVersion: step.capabilityVersion,
       title: step.title,
       mode,
+      dependsOn,
       bindings: { ...step.bindings },
+      ...(step.declaredOutputItemFields ? { declaredOutputItemFields: { ...step.declaredOutputItemFields } } : {}),
       ...(decision.entry.fixtureId ? { fixtureId: decision.entry.fixtureId } : {}),
       requiresHumanConfirm: Boolean(decision.entry.requiresHumanConfirm || mode === 'manual-pause'),
     })
@@ -325,10 +366,14 @@ export function compileDesignVersionToTrialPlan(args: CompileTrialPlanArgs): Tri
     hasArtifactPreview,
     hasFixtureSteps,
     runnable: !hasErrors && compiledSteps.length > 0,
+    planDigest: '',
     diagnostics,
     createdAt: nowIso,
   }
-  return plan
+  return {
+    ...plan,
+    planDigest: plan.runnable ? computeTrialPlanDigest(plan) : '',
+  }
 }
 
 /**

@@ -8,7 +8,7 @@ import {
   parseTablePure,
 } from '../capabilities/pure-ops'
 import type { TrialArtifactPreview, TrialCapabilityMode } from './contracts'
-import { getTrialFixtureById, SYNTHETIC_EASY_RECORDS_VALUE } from './fixtures'
+import { getTrialFixtureById } from './fixtures'
 import { checkValueBudget, TRIAL_LIMITS, utf8ByteLength } from './limits'
 import { evaluateTrialCapability } from './policy'
 
@@ -120,11 +120,11 @@ export function executeTrialStepPure(input: ExecuteTrialStepInput): ExecuteTrial
     }
   }
 
-  switch (input.capabilityId) {
-    case 'file.parse-table': {
+  switch (decision.entry.executorKey) {
+    case 'trial.parse-table': {
       return parseTableTrialPure(input.params.rawText)
     }
-    case 'data.filter-records': {
+    case 'trial.filter-records': {
       const budgetErr = checkValueBudget(input.params.records, TRIAL_LIMITS.maxInputBytes)
       if (budgetErr) return { ok: false, code: budgetErr.code, message: budgetErr.message }
       const result = filterRecordsPure({
@@ -134,7 +134,7 @@ export function executeTrialStepPure(input: ExecuteTrialStepInput): ExecuteTrial
       })
       return { ok: true, value: result }
     }
-    case 'data.deduplicate-records': {
+    case 'trial.deduplicate-records': {
       const budgetErr = checkValueBudget(input.params.records, TRIAL_LIMITS.maxInputBytes)
       if (budgetErr) return { ok: false, code: budgetErr.code, message: budgetErr.message }
       const result = deduplicateRecordsPure({
@@ -143,13 +143,20 @@ export function executeTrialStepPure(input: ExecuteTrialStepInput): ExecuteTrial
       })
       return { ok: true, value: result }
     }
-    case 'easy.query-records': {
-      const fixture = getTrialFixtureById(input.fixtureId ?? decision.entry.fixtureId ?? 'synthetic-easy-records-v1')
-      const source = Array.isArray(input.params.records) && input.params.records.length > 0
-        ? input.params.records
-        : Array.isArray(fixture?.sampleValue)
-          ? fixture.sampleValue
-          : SYNTHETIC_EASY_RECORDS_VALUE
+    case 'trial.easy-query-fixture': {
+      const hasExplicitRecords = Array.isArray(input.params.records) && input.params.records.length > 0
+      const fixtureId = input.fixtureId ?? decision.entry.fixtureId ?? ''
+      const fixture = fixtureId ? getTrialFixtureById(fixtureId) : undefined
+      if (!hasExplicitRecords && (!fixture || !Array.isArray(fixture.sampleValue))) {
+        return {
+          ok: false,
+          code: 'TRIAL_FIXTURE_MISSING',
+          message: `未找到可用的离线合成夹具（${fixtureId || '未指定'}），已阻断模拟查询。`,
+        }
+      }
+      const source: readonly unknown[] = hasExplicitRecords
+        ? (input.params.records as readonly unknown[])
+        : (fixture!.sampleValue as readonly unknown[])
       const customer = asText(input.params.customer).trim().toLowerCase()
       const keyword = asText(input.params.keyword).trim().toLowerCase()
       const limit =
@@ -175,7 +182,7 @@ export function executeTrialStepPure(input: ExecuteTrialStepInput): ExecuteTrial
         },
       }
     }
-    case 'excel.export-sheet': {
+    case 'trial.excel-preview': {
       const records = Array.isArray(input.params.records) ? input.params.records : []
       const filename = asText(input.params.filename, 'trial-preview.xlsx') || 'trial-preview.xlsx'
       const sheetName = asText(input.params.sheetName, '导出预览') || '导出预览'
@@ -202,7 +209,7 @@ export function executeTrialStepPure(input: ExecuteTrialStepInput): ExecuteTrial
         value: preview,
       }
     }
-    case 'manual.confirm': {
+    case 'trial.manual-confirm': {
       return {
         ok: false,
         code: 'TRIAL_MANUAL_PAUSE_REQUIRED',

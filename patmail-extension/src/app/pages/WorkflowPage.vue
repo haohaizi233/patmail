@@ -673,6 +673,7 @@ const designTrials = useDesignTrials({
   trustedScope: personalDesigns.trustedScope,
   scopeEpoch: personalDesigns.scopeEpoch,
   telemetryEpoch: personalDesigns.telemetryEpoch,
+  activeRoute,
   repo: personalDesigns.repository,
 })
 const trialLocateTarget = ref<TrialGraphLocateTarget | null>(null)

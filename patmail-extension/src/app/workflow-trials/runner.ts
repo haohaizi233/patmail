@@ -12,7 +12,7 @@ import type {
   TrialRunSummary,
   TrialStepTrace,
 } from '../../workflow/trials/contracts'
-import { TRIAL_LIMITS } from '../../workflow/trials/limits'
+import { checkValueBudget, TRIAL_LIMITS } from '../../workflow/trials/limits'
 import { resolveTrialStepParams, validateTrialStepOutput } from '../../workflow/trials/resolver'
 import { sanitizeTrialErrorMessage } from '../../workflow/trials/sandbox-protocol'
 import { buildOutputPreview, buildTrialRunSummary, createInitialTraces } from '../../workflow/trials/trace'
@@ -79,8 +79,19 @@ export interface ActiveTrialHandle {
   }) => boolean
 }
 
-function collectDownstreamRequiredRecordFields(plan: TrialPlan, stepId: string): string[] {
+function collectDownstreamRequiredRecordFields(
+  plan: TrialPlan,
+  stepId: string,
+  runtimeInputs: Readonly<Record<string, unknown>>,
+): string[] {
   const fields = new Set<string>()
+  const currentStep = plan.steps.find(s => s.stepId === stepId)
+  const declared = currentStep?.declaredOutputItemFields?.records
+  if (declared) {
+    for (const f of declared) {
+      if (f && f.trim()) fields.add(f.trim())
+    }
+  }
   for (const candidate of plan.steps) {
     if (candidate.capabilityId !== 'data.filter-records' && candidate.capabilityId !== 'data.deduplicate-records') {
       continue
@@ -91,8 +102,13 @@ function collectDownstreamRequiredRecordFields(plan: TrialPlan, stepId: string):
     }
     const fieldBinding =
       candidate.capabilityId === 'data.filter-records' ? candidate.bindings.field : candidate.bindings.keyField
-    if (fieldBinding && fieldBinding.source === 'const' && typeof fieldBinding.value === 'string' && fieldBinding.value.trim()) {
+    if (fieldBinding?.source === 'const' && typeof fieldBinding.value === 'string' && fieldBinding.value.trim()) {
       fields.add(fieldBinding.value.trim())
+    } else if (fieldBinding?.source === 'input') {
+      const inputVal = runtimeInputs[fieldBinding.name]
+      if (typeof inputVal === 'string' && inputVal.trim()) {
+        fields.add(inputVal.trim())
+      }
     }
   }
   return [...fields]
@@ -206,16 +222,16 @@ export function startControlledTrial(options: RunTrialOptions): ActiveTrialHandl
       manualResolver = null
       r({ approved: false, reason: reason ?? '试运行已终止' })
     }
-    if (nextStatus === 'revoked') {
-      // Zero memory buffers on account/session revocation (T18/T19)
-      stepOutputs.clear()
-      completedStepIds.clear()
-      usedPromptTokens.clear()
+    // Always release memory buffers on every terminal state.
+    stepOutputs.clear()
+    completedStepIds.clear()
+    usedPromptTokens.clear()
+    if (nextStatus === 'revoked' || nextStatus === 'cancelled' || nextStatus === 'timed_out') {
       artifactPreviews.length = 0
       traces = traces.map(t => ({
         ...t,
         outputSample: null,
-        outputSummary: '会话已撤销，结果已清理',
+        outputSummary: nextStatus === 'revoked' ? '会话已撤销，结果已清理' : t.outputSummary,
       }))
     }
     finalSummary = buildTrialRunSummary({
@@ -486,7 +502,30 @@ export function startControlledTrial(options: RunTrialOptions): ActiveTrialHandl
           return finalize(isTimeout ? 'timed_out' : 'failed', errMsg)
         }
 
-        const requiredFields = collectDownstreamRequiredRecordFields(plan, step.stepId)
+        const outBudgetErr = checkValueBudget(res.output, TRIAL_LIMITS.maxStepOutputBytes)
+        if (outBudgetErr) {
+          traces[i] = {
+            ...traces[i],
+            status: 'failed',
+            finishedAt: new Date().toISOString(),
+            durationMs: stepDur,
+            errorCode: 'TRIAL_OUTPUT_BUDGET_EXCEEDED',
+            errorMessage: outBudgetErr.message,
+            outputSummary: '输出超限（已拒收）',
+            outputSample: null,
+          }
+          diagnostics.push({
+            code: 'TRIAL_OUTPUT_BUDGET_EXCEEDED',
+            severity: 'error',
+            stepId: step.stepId,
+            capabilityId: step.capabilityId,
+            message: outBudgetErr.message,
+          })
+          skipRemainingFrom(i + 1, `前序步骤「${step.title}」输出超过大小预算，后续步骤已跳过。`)
+          return finalize('failed', outBudgetErr.message)
+        }
+
+        const requiredFields = collectDownstreamRequiredRecordFields(plan, step.stepId, runtimeInputs)
         const contractCheck = validateTrialStepOutput(step, res.output, requiredFields)
         const preview = buildOutputPreview(res.output)
         if (!contractCheck.ok) {

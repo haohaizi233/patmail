@@ -24,7 +24,8 @@ import {
   SYNTHETIC_CSV_BASIC_VALUE,
   type TrialPrivacyWarning,
 } from '../../workflow/trials/fixtures'
-import { checkValueBudget, TRIAL_LIMITS } from '../../workflow/trials/limits'
+import { checkValueBudget, TRIAL_LIMITS, utf8ByteLength } from '../../workflow/trials/limits'
+import { subscribeDesignInvalidation } from '../../workflow/designs/sync-channel'
 import { createTrialReviewAuthority } from '../workflow-trials/review-authority'
 import { startControlledTrial, type ActiveTrialHandle, type TrialRunSnapshot } from '../workflow-trials/runner'
 import { createTrialNonce, type TrialSandboxTransport } from '../workflow-trials/sandbox-host'
@@ -33,6 +34,7 @@ export interface UseDesignTrialsOptions {
   readonly trustedScope: Ref<TrustedDesignScope | null>
   readonly scopeEpoch: Ref<number>
   readonly telemetryEpoch: Ref<string>
+  readonly activeRoute?: Ref<string>
   readonly repo: DesignRepository
   readonly createTransport?: (args: { runId: string; channelNonce: string }) => TrialSandboxTransport
 }
@@ -62,6 +64,9 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
   let openedScopeEpoch = 0
   let openedTelemetryEpoch = ''
   let gateUnsub: (() => void) | null = null
+  let syncUnsub: (() => void) | null = null
+  let coordChannel: BroadcastChannel | null = null
+  const tabId = createTrialNonce().slice(0, 12)
 
   const parsedRuntimeInputs = computed<{
     ok: boolean
@@ -83,7 +88,11 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
         continue
       }
       if (inp.type === 'string') {
-        values[inp.name] = text
+        if (utf8ByteLength(text) > TRIAL_LIMITS.maxInputBytes) {
+          fieldErrors[inp.name] = `「${inp.label || inp.name}」超过大小上限（最大 ${Math.floor(TRIAL_LIMITS.maxInputBytes / 1024)} KiB）。`
+        } else {
+          values[inp.name] = text
+        }
       } else if (inp.type === 'number' || inp.type === 'integer') {
         const num = Number(text)
         if (!Number.isFinite(num) || (inp.type === 'integer' && !Number.isInteger(num))) {
@@ -394,6 +403,11 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
         },
       })
       activeHandle = handle
+      try {
+        coordChannel?.postMessage({ type: 'trial:started', tabId, runId: handle.runId })
+      } catch {
+        // Ignore broadcast errors
+      }
       const summary = await handle.done
       if (!isScopeStillActive(runScope, runEpoch, runTelemetry)) {
         clearAllTrialState('')
@@ -493,6 +507,36 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
     },
   )
 
+  if (options.activeRoute) {
+    watch(options.activeRoute, route => {
+      if (route !== '/workflow' && (drawerOpen.value || activeHandle)) {
+        clearAllTrialState('已离开工作流页面，试运行已自动撤销并清理。')
+      }
+    })
+  }
+
+  syncUnsub = subscribeDesignInvalidation(() => {
+    if (activeHandle) {
+      clearAllTrialState('另一标签页已更新或归档设计，本次试运行已停止，不会混用新版本。')
+    }
+  })
+
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      coordChannel = new BroadcastChannel('patmail-ocean-trial-coord-v1')
+      coordChannel.onmessage = (ev: MessageEvent<unknown>) => {
+        const data = ev.data as { type?: unknown; tabId?: unknown } | null
+        if (data?.type === 'trial:started' && typeof data.tabId === 'string' && data.tabId !== tabId) {
+          if (activeHandle) {
+            clearAllTrialState('另一标签页已启动新的试运行，当前页试运行已自动停止。')
+          }
+        }
+      }
+    } catch {
+      coordChannel = null
+    }
+  }
+
   gateUnsub = subscribeKnowledgeOceanGateChange(() => {
     const enabled = isKnowledgeOceanTrialsEnabled()
     trialsEnabled.value = enabled
@@ -504,6 +548,16 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
   onBeforeUnmount(() => {
     gateUnsub?.()
     gateUnsub = null
+    syncUnsub?.()
+    syncUnsub = null
+    if (coordChannel) {
+      try {
+        coordChannel.close()
+      } catch {
+        // Ignore close errors
+      }
+      coordChannel = null
+    }
     clearAllTrialState('')
   })
 

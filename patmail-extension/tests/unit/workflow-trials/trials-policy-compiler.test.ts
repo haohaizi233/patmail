@@ -291,6 +291,7 @@ describe('Phase 14.8 Batch B: TrialPolicy, compiler, fixtures, resolver, and pur
         capabilityVersion: 1,
         title: '人工确认',
         mode: 'manual-pause',
+        dependsOn: [],
         bindings: { confirmed: { source: 'const', value: true } },
         requiresHumanConfirm: true,
       },
@@ -319,6 +320,7 @@ describe('Phase 14.8 Batch B: TrialPolicy, compiler, fixtures, resolver, and pur
       capabilityVersion: 1,
       title: '筛选',
       mode: 'pure-local' as const,
+      dependsOn: [] as const,
       bindings: {
         records: { source: 'const' as const, value: [] },
         field: { source: 'const' as const, value: 'status' },
@@ -343,6 +345,7 @@ describe('Phase 14.8 Batch B: TrialPolicy, compiler, fixtures, resolver, and pur
           capabilityVersion: 1,
           title: '解析B',
           mode: 'pure-local',
+          dependsOn: [],
           bindings: {},
           requiresHumanConfirm: false,
         },

@@ -413,7 +413,9 @@ async function navigate(next: Landing, nextCategory = '', remember = true): Prom
     void persist(() => ({ preferredLandingView: next }))
   }
   await nextTick()
-  if (seq === navSeq && scroller) scroller.scrollTop = saved?.scrollTop ?? 0
+  if (seq === navSeq && scroller && (remember || saved || next === 'designs')) {
+    scroller.scrollTop = saved?.scrollTop ?? 0
+  }
 }
 function clearSearch(): void {
   query.value = ''

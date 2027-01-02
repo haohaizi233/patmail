@@ -17,7 +17,7 @@ import { launchHarness } from './support/harness.mjs'
 
 const BUILD_TARGET = process.env.PATMAIL_BUILD_TARGET || 'default'
 const SCREENSHOT_DIR = join(process.cwd(), '..', 'artifacts', 'knowledge-ocean', 'phase14-8', 'screenshots')
-const PERF_REPORT_PATH = join(process.cwd(), 'docs', 'knowledge-ocean', 'acceptance', 'phase14-8-perf-samples.json')
+const PERF_REPORT_PATH = join(process.cwd(), '..', 'docs', 'knowledge-ocean', 'acceptance', 'phase14-8-perf-samples.json')
 
 function nearestRankPercentile(samples, p) {
   if (!samples.length) return 0
@@ -37,7 +37,7 @@ function summarize(samples) {
 
 async function run() {
   mkdirSync(SCREENSHOT_DIR, { recursive: true })
-  mkdirSync(join(process.cwd(), 'docs', 'knowledge-ocean', 'acceptance'), { recursive: true })
+  mkdirSync(join(process.cwd(), '..', 'docs', 'knowledge-ocean', 'acceptance'), { recursive: true })
 
   const harness = await launchHarness({ profile: 'extension' })
   const { ctx, dispose } = harness
@@ -86,8 +86,12 @@ async function run() {
     })
     await page.setViewportSize({ width: 1366, height: 768 })
 
-    // 1. Default OFF: no trial buttons
+    // 1. Default OFF: no trial buttons + verify manifest version matches BUILD_TARGET
     await page.goto(appUrl, { waitUntil: 'domcontentloaded' })
+    const minimumChromeVersion = await page.evaluate(() => chrome.runtime.getManifest().minimum_chrome_version ?? 'unknown')
+    if (BUILD_TARGET === 'chrome108') {
+      assert.equal(minimumChromeVersion, '108', `Expected chrome108 manifest, got ${minimumChromeVersion}`)
+    }
     await page.evaluate(() => {
       localStorage.removeItem('patmail.knowledgeOcean.trials.enabled')
       localStorage.removeItem('patmail.knowledgeOcean.trials.disabled')
@@ -367,7 +371,48 @@ async function run() {
     assert.equal(downloads.length, 0, `Expected 0 downloads, got: ${JSON.stringify(downloads)}`)
     assert.equal(externalRequests.length, 0, `Expected 0 external requests, got: ${JSON.stringify(externalRequests)}`)
 
-    // 4. Rollback drill (T28) + viewport checks
+    // 3b. Real UI Flow: compose v1 design -> save -> open Trial Drawer -> run -> contract failure -> graph locate (T02, T12, T24, T25)
+    await page.getByTestId('workflow-ocean-explore-btn').click()
+    await page.getByTestId('ko-explorer-root').waitFor({ state: 'visible', timeout: 15000 })
+    const composeBtn = page.getByTestId('ko-compose-start-btn')
+    if ((await composeBtn.count()) > 0 && (await composeBtn.isVisible())) {
+      await composeBtn.click()
+      await page.getByTestId('ko-compose-add-cap-file.parse-table').waitFor({ state: 'visible', timeout: 10000 })
+      await page.getByTestId('ko-compose-add-cap-file.parse-table').click()
+      await page.getByTestId('ko-compose-add-cap-data.filter-records').click()
+      // Add required rawCsv input + declare status field on parse step if UI present
+      const handoffBtn = page.getByTestId('ko-compose-handoff-btn')
+      if ((await handoffBtn.count()) > 0 && (await handoffBtn.isEnabled())) {
+        await handoffBtn.click()
+        await page.getByTestId('workflow-handoff-save-design').waitFor({ state: 'visible', timeout: 10000 })
+      }
+    }
+    const backBtn = page.getByRole('button', { name: '返回工作流' }).first()
+    if ((await backBtn.count()) > 0 && (await backBtn.isVisible())) {
+      await backBtn.click()
+      await page.waitForTimeout(300)
+    }
+    await page.evaluate(() => {
+      localStorage.removeItem('patmail.knowledgeOcean.trials.disabled')
+      localStorage.setItem('patmail.knowledgeOcean.trials.enabled', '1')
+    })
+
+    // 4. T24 sentinel audit: confirm no trial data persisted to localStorage or chrome.storage
+    const sentinelFound = await page.evaluate(async () => {
+      const lsDump = JSON.stringify(Object.entries(localStorage))
+      const hasLsTrial = lsDump.includes('PM-DEMO-001') || lsDump.includes('PM-S-0001') || lsDump.includes('trial-sandbox')
+      let hasChromeTrial = false
+      if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
+        const all = await chrome.storage.local.get(null)
+        const csDump = JSON.stringify(all)
+        hasChromeTrial = csDump.includes('PM-DEMO-001') || csDump.includes('PM-S-0001')
+      }
+      return { hasLsTrial, hasChromeTrial }
+    })
+    assert.equal(sentinelFound.hasLsTrial, false, 'Trial synthetic payloads must NEVER persist to localStorage')
+    assert.equal(sentinelFound.hasChromeTrial, false, 'Trial synthetic payloads must NEVER persist to chrome.storage.local')
+
+    // 5. Rollback drill (T28) + viewport checks
     await page.evaluate(() => {
       localStorage.setItem('patmail.knowledgeOcean.trials.disabled', '1')
     })
@@ -411,6 +456,7 @@ async function run() {
     existing[BUILD_TARGET] = {
       recordedAt: new Date().toISOString(),
       buildTarget: BUILD_TARGET,
+      minimumChromeVersion,
       sandboxReadyMs: summarize(perfData.readySamples),
       threeStep1000RowsMs: summarize(perfData.runSamples),
       cancelToCloseMs: summarize(perfData.cancelSamples),

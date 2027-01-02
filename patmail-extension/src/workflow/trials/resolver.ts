@@ -142,6 +142,16 @@ function resolveOneBinding(
   completedStepIds: ReadonlySet<string>,
 ): { ok: true; value: unknown } | ResolveTrialParamsError {
   if (binding.source === 'const') {
+    if (typeof binding.value === 'object' && binding.value !== null && !Array.isArray(binding.value)) {
+      if (!isPlainObject(binding.value)) {
+        return {
+          ok: false,
+          code: 'TRIAL_UNSUPPORTED_VALUE',
+          message: `步骤 ${step.title} 参数「${paramKey}」必须是普通对象。`,
+          field: paramKey,
+        }
+      }
+    }
     return { ok: true, value: binding.value }
   }
   if (binding.source === 'input') {
@@ -161,12 +171,29 @@ function resolveOneBinding(
         field: paramKey,
       }
     }
+    const desc = Object.getOwnPropertyDescriptor(runtimeInputs, binding.name)
+    if (desc && (desc.get || desc.set)) {
+      return {
+        ok: false,
+        code: 'TRIAL_UNSUPPORTED_VALUE',
+        message: `步骤 ${step.title} 的运行输入「${binding.name}」不能包含 getter/setter。`,
+        field: paramKey,
+      }
+    }
     const val = runtimeInputs[binding.name]
     if (val === undefined || val === null) {
       return {
         ok: false,
         code: 'TRIAL_MISSING_INPUT',
         message: `步骤 ${step.title} 的运行输入「${binding.name}」为空值。`,
+        field: paramKey,
+      }
+    }
+    if (typeof val === 'object' && !Array.isArray(val) && !isPlainObject(val)) {
+      return {
+        ok: false,
+        code: 'TRIAL_UNSUPPORTED_VALUE',
+        message: `步骤 ${step.title} 的运行输入「${binding.name}」必须是普通对象。`,
         field: paramKey,
       }
     }

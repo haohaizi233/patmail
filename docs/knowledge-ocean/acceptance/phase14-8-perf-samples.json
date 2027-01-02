@@ -1,26 +1,69 @@
 {
   "default": {
-    "recordedAt": "2027-01-02T12:26:59.321Z",
+    "recordedAt": "2027-01-02T12:46:10.653Z",
     "buildTarget": "default",
+    "minimumChromeVersion": "114",
     "sandboxReadyMs": {
       "n": 21,
-      "p50": 56.2,
-      "p95": 63.8,
-      "max": 72.3
+      "p50": 66.2,
+      "p95": 89,
+      "max": 103
     },
     "threeStep1000RowsMs": {
       "n": 20,
-      "p50": 8.9,
-      "p95": 9.7,
-      "max": 11.3
+      "p50": 10.1,
+      "p95": 19.8,
+      "max": 21.2
     },
     "cancelToCloseMs": {
       "n": 21,
       "p50": 0.1,
-      "p95": 0.2,
-      "max": 0.2
+      "p95": 0.3,
+      "max": 0.4
     },
-    "loopTerminatedMs": 83.4,
+    "loopTerminatedMs": 89.7,
+    "residualIframes": 0,
+    "escapeReport": {
+      "opaqueOrigin": true,
+      "chromeBlocked": true,
+      "localStorageBlocked": true,
+      "indexedDbBlocked": true,
+      "fetchBlocked": true,
+      "xhrBlocked": true,
+      "wsBlocked": true
+    },
+    "zeroDownloads": true,
+    "zeroExternalRequests": true,
+    "cspBlockedProbes": [
+      {
+        "url": "https://blocked.example.test/xhr",
+        "errorText": "csp"
+      }
+    ]
+  },
+  "chrome108": {
+    "recordedAt": "2027-01-02T12:47:03.349Z",
+    "buildTarget": "chrome108",
+    "minimumChromeVersion": "108",
+    "sandboxReadyMs": {
+      "n": 21,
+      "p50": 63.4,
+      "p95": 93.3,
+      "max": 167.7
+    },
+    "threeStep1000RowsMs": {
+      "n": 20,
+      "p50": 9,
+      "p95": 14,
+      "max": 16.3
+    },
+    "cancelToCloseMs": {
+      "n": 21,
+      "p50": 0.1,
+      "p95": 0.3,
+      "max": 0.7
+    },
+    "loopTerminatedMs": 81.1,
     "residualIframes": 0,
     "escapeReport": {
       "opaqueOrigin": true,
