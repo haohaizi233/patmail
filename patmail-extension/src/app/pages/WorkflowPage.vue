@@ -698,7 +698,6 @@ const workspaceReady = computed(() => workspace.connection.value.sessionStatus =
 const graphPointer = createAuthoritativeGraphPointerProvider({
   allowE2eOverride: RELEASE_E2E_HOOKS_ENABLED,
 })
-void graphPointer.refresh()
 
 const personalDesigns = usePersonalDesigns({
   connection: workspace.connection,
@@ -1244,12 +1243,24 @@ watch(
   () => designReleases.releasesEnabled.value,
   enabled => {
     if (enabled) {
+      void graphPointer.refresh()
       const ids = personalDesigns.listItems.value.map(i => i.designId)
       if (ids.length > 0) void designReleases.refreshSummaries(ids)
     } else {
       clearReleaseLocateTarget()
     }
   },
+  { immediate: true },
+)
+
+watch(
+  () => designTrials.trialsEnabled.value,
+  enabled => {
+    if (enabled) {
+      void graphPointer.refresh()
+    }
+  },
+  { immediate: true },
 )
 
 watch(
