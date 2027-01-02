@@ -13,12 +13,14 @@ defineProps<{
   page: number
   hasMore: boolean
   errorMessage: string
+  enterpriseApprovalEnabled?: boolean
 }>()
 
 const emit = defineEmits<{
   close: []
   'change-page': [page: number]
   revoke: [payload: { head: ReleaseHead; reason: ReleaseRevocationReason; note: string }]
+  'enterprise-approval': [head: ReleaseHead]
 }>()
 
 const pendingRevoke = ref<ReleaseHead | null>(null)
@@ -85,6 +87,14 @@ function confirmRevoke(): void {
               已失效原因：{{ row.staleReasons.join('、') }}
             </p>
             <div v-if="row.item.head.state === 'qualified'" class="wfrh-actions">
+              <button
+                v-if="enterpriseApprovalEnabled"
+                type="button"
+                class="workflow-button workflow-button-primary"
+                :disabled="submitting"
+                data-testid="release-open-enterprise-approval-btn"
+                @click="emit('enterprise-approval', row.item.head)"
+              >发起组织审批</button>
               <button
                 type="button"
                 class="workflow-button"

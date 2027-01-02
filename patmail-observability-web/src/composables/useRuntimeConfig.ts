@@ -32,6 +32,7 @@ export function useRuntimeConfig() {
   const catalogVersion = computed(() => runtimeConfig.value?.catalogVersion ?? null)
   const catalogDigest = computed(() => runtimeConfig.value?.catalogDigest ?? null)
   const catalogRevision = computed(() => runtimeConfig.value?.catalogRevision ?? 0)
+  const oceanControlEnabled = computed(() => Boolean(runtimeConfig.value?.oceanControlEnabled))
 
   async function loadRuntimeConfig(
     token: string,
@@ -114,6 +115,7 @@ export function useRuntimeConfig() {
     catalogVersion,
     catalogDigest,
     catalogRevision,
+    oceanControlEnabled,
     loadRuntimeConfig,
   }
 }

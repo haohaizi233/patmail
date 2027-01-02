@@ -96,6 +96,18 @@ export function usePermissions() {
     return roles.value.some(role => ROLE_PERMISSIONS[role]?.has(permission) ?? false)
   }
 
+  /**
+   * Independent Phase 15.0 Ocean Control permission check.
+   * Strictly reads server-issued `oceanPermissions`; NEVER falls back to telemetry ROLE_PERMISSIONS or `releases:read`.
+   */
+  function hasOceanPermission(permission: string): boolean {
+    if (!session.value) return false
+    const oceanPerms = session.value.oceanPermissions
+    return Array.isArray(oceanPerms) && oceanPerms.includes(permission)
+  }
+
+  const canReadOceanApprovals = computed(() => hasOceanPermission('ocean_release:read'))
+
   const canReadMetrics = computed(() => hasPermission('metrics:read'))
   const canReadEfficiency = computed(() => hasPermission('efficiency:read'))
   const canWriteBaselines = computed(() => hasPermission('baselines:write'))
@@ -125,6 +137,8 @@ export function usePermissions() {
   return {
     roles,
     hasPermission,
+    hasOceanPermission,
+    canReadOceanApprovals,
     canReadMetrics,
     canReadEfficiency,
     canWriteBaselines,

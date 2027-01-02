@@ -292,6 +292,7 @@ export interface SessionAuth {
   roles: string[]
   departmentIds: string[]
   permissions?: string[]
+  oceanPermissions?: string[]
 }
 
 export function buildHeaders(token: string): Record<string, string> {

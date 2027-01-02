@@ -20,7 +20,10 @@ export interface NavItem {
     | 'reconciliation'
     | 'identity'
     | 'policies'
+    | 'approvals'
   requiredPermission?: string
+  requiredOceanPermission?: string
+  requiresOceanControl?: boolean
 }
 
 export interface NavGroup {
@@ -165,6 +168,15 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         subtitle: '全局采集、增量上传窗口、工作流覆盖与限时诊断',
         icon: 'policies',
         requiredPermission: 'policy:read',
+      },
+      {
+        id: 'ocean-approvals',
+        path: '/ocean-approvals',
+        label: '工作流发布审批',
+        subtitle: '企业工作流发布候选审阅、合成授权治理与只读审计（无生产执行）',
+        icon: 'approvals',
+        requiredOceanPermission: 'ocean_release:read',
+        requiresOceanControl: true,
       },
     ],
   },

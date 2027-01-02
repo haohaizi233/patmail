@@ -54,6 +54,7 @@ async function refreshMe(): Promise<void> {
         roles: Array.isArray(me.roles) ? me.roles : session.value.roles,
         departmentIds: Array.isArray(me.departmentIds) ? me.departmentIds : session.value.departmentIds,
         permissions: Array.isArray(me.permissions) ? me.permissions : session.value.permissions,
+        oceanPermissions: Array.isArray(me.oceanPermissions) ? me.oceanPermissions : [],
       }
       session.value = next
       try {

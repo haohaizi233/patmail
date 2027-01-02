@@ -23,6 +23,7 @@ export interface RuntimeConfigResponse {
   supportsSyncSessionReceipts?: boolean
   supportsScheduledEmptyChecks?: boolean
   supportsIdentityProtocol?: boolean
+  oceanControlEnabled?: boolean
   protocolCapabilities?: string[]
 }
 
@@ -32,6 +33,7 @@ export interface AuthMeResponse {
   roles: string[]
   departmentIds: string[]
   permissions?: string[]
+  oceanPermissions?: string[]
 }
 
 export function fetchRuntimeConfig(token: string, signal?: AbortSignal): Promise<RuntimeConfigResponse> {

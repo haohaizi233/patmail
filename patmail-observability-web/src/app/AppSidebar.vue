@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { usePermissions } from '../composables/usePermissions'
+import { useRuntimeConfig } from '../composables/useRuntimeConfig'
 import { useSession } from '../composables/useSession'
 import { INHERITABLE_FILTER_KEYS } from '../utils/drilldown-query'
 import { NAV_GROUPS } from './navigation'
@@ -18,14 +19,20 @@ const emit = defineEmits<{
 const route = useRoute()
 const router = useRouter()
 const { session, logout } = useSession()
-const { hasPermission } = usePermissions()
+const { hasPermission, hasOceanPermission } = usePermissions()
+const { oceanControlEnabled } = useRuntimeConfig()
 
 const collapsedGroups = ref<Set<string>>(new Set())
 
 const visibleGroups = computed(() =>
   NAV_GROUPS.map(g => ({
     ...g,
-    items: g.items.filter(item => !item.requiredPermission || hasPermission(item.requiredPermission)),
+    items: g.items.filter(item => {
+      if (item.requiresOceanControl && !oceanControlEnabled.value) return false
+      if (item.requiredOceanPermission && !hasOceanPermission(item.requiredOceanPermission)) return false
+      if (item.requiredPermission && !hasPermission(item.requiredPermission)) return false
+      return true
+    }),
   })).filter(g => g.items.length > 0),
 )
 
@@ -108,6 +115,7 @@ function navigate(path: string): void {
               <path v-else-if="item.icon === 'remote-sync'" d="M4 9a6 6 0 0 1 10.3-4.2L16 6.5M16 11a6 6 0 0 1-10.3 4.2L4 13.5M16 3v3.5h-3.5M4 17v-3.5h3.5" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else-if="item.icon === 'reconciliation'" d="M4 6h5v8H4zM11 6h5v8h-5zM9 10h2" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else-if="item.icon === 'identity'" d="M10 3l6 2.5V10c0 3.5-2.5 6-6 7-3.5-1-6-3.5-6-7V5.5L10 3zM7.5 10l1.8 1.8L13 8" stroke-linecap="round" stroke-linejoin="round" />
+              <path v-else-if="item.icon === 'approvals'" d="M4 4h12v12H4zM7 10l2 2 4-4" stroke-linecap="round" stroke-linejoin="round" />
               <path v-else d="M10 3l6 2.5V10c0 3.5-2.5 6-6 7-3.5-1-6-3.5-6-7V5.5L10 3z" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
             <span v-if="!props.collapsed" class="sb-item-label">{{ item.label }}</span>

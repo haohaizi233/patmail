@@ -1,5 +1,6 @@
 import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-router'
 import { usePermissions } from '../composables/usePermissions'
+import { useRuntimeConfig } from '../composables/useRuntimeConfig'
 import { useSession } from '../composables/useSession'
 
 export interface FilterBarMeta {
@@ -227,6 +228,18 @@ const routes: RouteRecordRaw[] = [
       filterBar: { visible: false } satisfies FilterBarMeta,
     },
   },
+  {
+    path: '/ocean-approvals',
+    name: 'ocean-approvals',
+    component: () => import('../pages/administration/WorkflowApprovalsPage.vue'),
+    meta: {
+      title: '工作流发布审批',
+      subtitle: '企业工作流发布候选审阅、合成授权治理与只读审计（无生产执行）',
+      oceanControl: true,
+      oceanPermission: 'ocean_release:read',
+      filterBar: { visible: false } satisfies FilterBarMeta,
+    },
+  },
   { path: '/:pathMatch(.*)*', redirect: '/overview' },
 ]
 
@@ -238,9 +251,17 @@ export const router = createRouter({
 router.beforeEach(to => {
   const { isAuthenticated } = useSession()
   if (!isAuthenticated.value) return true
+  const { hasPermission, hasOceanPermission } = usePermissions()
+  const { oceanControlEnabled } = useRuntimeConfig()
+  if (to.meta?.oceanControl && !oceanControlEnabled.value && to.path !== '/overview') {
+    return { path: '/overview', query: { ...to.query, denied: '1' } }
+  }
+  const reqOceanPerm = to.meta?.oceanPermission
+  if (typeof reqOceanPerm === 'string' && reqOceanPerm && !hasOceanPermission(reqOceanPerm) && to.path !== '/overview') {
+    return { path: '/overview', query: { ...to.query, denied: '1' } }
+  }
   const reqPerm = to.meta?.permission
   if (typeof reqPerm === 'string' && reqPerm) {
-    const { hasPermission } = usePermissions()
     if (!hasPermission(reqPerm) && to.path !== '/overview') {
       return { path: '/overview', query: { ...to.query, denied: '1' } }
     }

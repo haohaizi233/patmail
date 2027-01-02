@@ -38,6 +38,9 @@ import DesignConflictBanner from '../components/workflow-designs/DesignConflictB
 import DesignTrialDrawer from '../components/workflow-designs/DesignTrialDrawer.vue'
 import DesignReleaseReview from '../components/workflow-designs/DesignReleaseReview.vue'
 import DesignReleaseHistory from '../components/workflow-designs/DesignReleaseHistory.vue'
+import EnterpriseApprovalDrawer from '../components/workflow-designs/EnterpriseApprovalDrawer.vue'
+import { useEnterpriseReleaseControl } from '../enterprise-control/useEnterpriseReleaseControl'
+import { createDenyingEnterpriseExecutionAdapter } from '../../workflow/enterprise-control/execution-boundary'
 import type { TrialGraphLocateTarget } from '../../workflow/trials/contracts'
 import type { ReleaseGraphLocateTarget } from '../../workflow/releases/contracts'
 import { subscribeReleaseInvalidation } from '../../workflow/releases/sync-channel'
@@ -727,8 +730,39 @@ const designReleases = useDesignReleases({
       ? getReleaseEligibilityPolicy({ policyVersion: e2ePolicyVersionOverride })
       : getReleaseEligibilityPolicy(),
 })
+const enterpriseControl = useEnterpriseReleaseControl({
+  trustedScope: personalDesigns.trustedScope,
+  scopeEpoch: personalDesigns.scopeEpoch,
+  telemetryEpoch: personalDesigns.telemetryEpoch,
+  activeRoute,
+})
+async function onOpenEnterpriseApprovalFromHistory(head: import('../../workflow/releases/contracts').ReleaseHead): Promise<void> {
+  designReleases.closeHistory()
+  const scope = personalDesigns.trustedScope.value
+  let designVer: import('../../workflow/designs/contracts').DesignVersion | null = null
+  if (scope) {
+    const loaded = await personalDesigns.repository.readVersion(scope, head.designId, head.designVersion)
+    if (loaded.ok) designVer = loaded.data
+  }
+  enterpriseControl.openDrawerForRelease(head, designVer)
+  void enterpriseControl.refreshStatus()
+}
 if (RELEASE_E2E_HOOKS_ENABLED && typeof window !== 'undefined') {
   ;(window as unknown as Record<string, unknown>).__patmailReleaseBoundaryProbe = {
+    configureEnterpriseControlForE2e(cfg: { baseUrl: string; clientToken: string | null; departmentId?: string }) {
+      enterpriseControl.configureSession(cfg)
+    },
+    async testEnterpriseBoundaryDefenses() {
+      const adapter = createDenyingEnterpriseExecutionAdapter()
+      const r1 = await adapter.execute({ id: 'ers_e2e_01', kind: 'ocean-enterprise-submission', executionAllowed: true })
+      const r2 = await adapter.execute({ id: 'eau_e2e_01', kind: 'ocean-execution-authorization', purpose: 'ocean.authorization.production-execution.v1' })
+      const r3 = await adapter.execute({ id: 'ear_e2e_01', kind: 'ocean-authorization-receipt', purpose: 'ocean.authorization.synthetic-redemption.v1' })
+      return {
+        allDenied: !r1.ok && !r2.ok && !r3.ok,
+        executorInvocations: adapter.getStats().executorInvocations,
+        productionExecutionEnabled: enterpriseControl.productionExecutionEnabled.value,
+      }
+    },
     setPolicyVersionOverride(version: string | null) {
       e2ePolicyVersionOverride = version
       const ids = personalDesigns.listItems.value.map(i => i.designId)
@@ -3678,9 +3712,32 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
     :page="designReleases.historyPage.value"
     :has-more="designReleases.historyHasMore.value"
     :error-message="designReleases.errorMessage.value"
+    :enterprise-approval-enabled="enterpriseControl.enterpriseApprovalEnabled.value"
     @close="designReleases.closeHistory()"
     @change-page="p => designReleases.openHistory(designReleases.activeHead.value?.designId, p)"
     @revoke="payload => designReleases.revokeCandidate(payload.head, payload.reason, payload.note)"
+    @enterprise-approval="head => void onOpenEnterpriseApprovalFromHistory(head)"
+  />
+
+  <EnterpriseApprovalDrawer
+    v-if="enterpriseControl.enterpriseApprovalEnabled.value"
+    :open="enterpriseControl.drawerOpen.value"
+    :synthetic-auth-enabled="enterpriseControl.syntheticAuthEnabled.value"
+    :release-head="enterpriseControl.activeReleaseHead.value"
+    :artifact-preview="enterpriseControl.artifactPreview.value"
+    :submissions="enterpriseControl.submissions.value"
+    :last-receipt="enterpriseControl.lastReceipt.value"
+    :default-department-id="enterpriseControl.defaultDepartmentId.value"
+    :loading="enterpriseControl.loadingList.value"
+    :submitting="enterpriseControl.submitting.value"
+    :redeeming="enterpriseControl.redeeming.value"
+    :error-message="enterpriseControl.errorMessage.value"
+    :status-message="enterpriseControl.statusMessage.value"
+    @close="enterpriseControl.closeDrawer()"
+    @refresh="() => void enterpriseControl.refreshStatus()"
+    @submit="payload => void enterpriseControl.submitForApproval(payload)"
+    @withdraw="payload => void enterpriseControl.withdrawSubmission(payload.submissionId, payload.expectedRevision)"
+    @redeem="payload => void enterpriseControl.redeemSyntheticToken(payload)"
   />
 
   <DesignVersionHistoryDrawer
