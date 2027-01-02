@@ -1,31 +1,45 @@
 // Vue composable wiring Phase 14.8 controlled sandbox trials to trusted scope & personal designs.
 // Strictly ZERO writes to IndexedDB, localStorage, chrome.storage, telemetry, recovery, or catalog-store.
+// Enforces immutable TrialSessionFence ownership for every async continuation (R01, R02, R04).
 
 import { computed, onBeforeUnmount, ref, watch, type Ref } from 'vue'
+import type { CapabilityCatalogIndex } from '../../knowledge-ocean/composition/types'
 import {
   isKnowledgeOceanTrialsEnabled,
   subscribeKnowledgeOceanGateChange,
 } from '../../knowledge-ocean/explorer-gate'
-import type { DesignHead, DesignVersion } from '../../workflow/designs/contracts'
+import { computeDesignContentDigest } from '../../workflow/designs/codec'
+import type {
+  DesignHead,
+  DesignRecordHealth,
+  DesignVersion,
+} from '../../workflow/designs/contracts'
 import type { DesignRepository } from '../../workflow/designs/repository'
 import { isSessionScopeValid, type TrustedDesignScope } from '../../workflow/designs/scope'
+import { subscribeDesignInvalidation } from '../../workflow/designs/sync-channel'
 import { getAuthoritativeDesignCatalog } from '../../workflow/designs/validation'
 import { compileDesignVersionToTrialPlan } from '../../workflow/trials/compiler'
 import type {
   TrialGraphLocateTarget,
   TrialManualPrompt,
   TrialPlan,
+  TrialPolicySnapshot,
   TrialRunSummary,
 } from '../../workflow/trials/contracts'
 import {
   checkTrialInputPrivacyWarnings,
+  computeCanonicalDigest,
   computeTrialInputDigest,
   getTrialFixtureById,
   SYNTHETIC_CSV_BASIC_VALUE,
   type TrialPrivacyWarning,
 } from '../../workflow/trials/fixtures'
-import { checkValueBudget, TRIAL_LIMITS, utf8ByteLength } from '../../workflow/trials/limits'
-import { subscribeDesignInvalidation } from '../../workflow/designs/sync-channel'
+import {
+  checkValueBudget,
+  TRIAL_LIMITS,
+  utf8ByteLength,
+} from '../../workflow/trials/limits'
+import { sanitizeTrialErrorMessage } from '../../workflow/trials/sandbox-protocol'
 import { createTrialReviewAuthority } from '../workflow-trials/review-authority'
 import { startControlledTrial, type ActiveTrialHandle, type TrialRunSnapshot } from '../workflow-trials/runner'
 import { createTrialNonce, type TrialSandboxTransport } from '../workflow-trials/sandbox-host'
@@ -37,6 +51,43 @@ export interface UseDesignTrialsOptions {
   readonly activeRoute?: Ref<string>
   readonly repo: DesignRepository
   readonly createTransport?: (args: { runId: string; channelNonce: string }) => TrialSandboxTransport
+  readonly getCatalog?: () => CapabilityCatalogIndex
+  readonly getTrialPolicy?: () => TrialPolicySnapshot
+  readonly currentGraphContentId?: Ref<string>
+}
+
+interface TrialSessionFence {
+  readonly generation: number
+  readonly attemptId: string
+  readonly scope: TrustedDesignScope
+  readonly scopeEpoch: number
+  readonly telemetryEpoch: string
+  readonly route: string
+  readonly designId: string
+  readonly openedAt: number
+  readonly abortController: AbortController
+}
+
+interface TrialRunOwner {
+  readonly generation: number
+  readonly attemptId: string
+  runId: string | null
+  handle: ActiveTrialHandle | null
+}
+
+function describeHealthError(health: DesignRecordHealth): string {
+  switch (health.status) {
+    case 'missing_head':
+      return `设计头记录缺失，无法启动试运行：${health.reason}`
+    case 'missing_version':
+      return `设计版本 v${health.version} 记录缺失，无法启动试运行：${health.reason}`
+    case 'unsupported_schema':
+      return `设计版本格式不受支持（schemaVersion=${String(health.schemaVersion)}），已阻断试运行。`
+    case 'corrupted':
+      return `设计记录损坏，已阻断试运行：${health.reason}`
+    case 'ok':
+      return ''
+  }
 }
 
 export function useDesignTrials(options: UseDesignTrialsOptions) {
@@ -59,10 +110,12 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
   const manualPrompt = ref<TrialManualPrompt | null>(null)
   const lastSummary = ref<TrialRunSummary | null>(null)
 
-  let activeHandle: ActiveTrialHandle | null = null
-  let openedScope: TrustedDesignScope | null = null
-  let openedScopeEpoch = 0
-  let openedTelemetryEpoch = ''
+  let generationCounter = 0
+  let activeFence: TrialSessionFence | null = null
+  const hasActiveFence = ref(false)
+  let activeRunOwner: TrialRunOwner | null = null
+  let disposed = false
+  let designInvalidationSeq = 0
   let gateUnsub: (() => void) | null = null
   let syncUnsub: (() => void) | null = null
   let coordChannel: BroadcastChannel | null = null
@@ -72,11 +125,13 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
     ok: boolean
     values: Record<string, unknown>
     fieldErrors: Record<string, string>
+    globalError: string
+    totalBytes: number
   }>(() => {
     const p = plan.value
     const values: Record<string, unknown> = {}
     const fieldErrors: Record<string, string> = {}
-    if (!p) return { ok: false, values, fieldErrors }
+    if (!p) return { ok: false, values, fieldErrors, globalError: '', totalBytes: 0 }
     for (const inp of p.inputs) {
       const text = rawInputs.value[inp.name] ?? ''
       if (!text.trim()) {
@@ -121,7 +176,14 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
         }
       }
     }
-    return { ok: Object.keys(fieldErrors).length === 0, values, fieldErrors }
+    const totalBytes = utf8ByteLength(JSON.stringify(values) ?? '')
+    return {
+      ok: Object.keys(fieldErrors).length === 0,
+      values,
+      fieldErrors,
+      globalError: '',
+      totalBytes,
+    }
   })
 
   const privacyWarnings = computed<TrialPrivacyWarning[]>(() => {
@@ -140,6 +202,10 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
     () =>
       trialsEnabled.value &&
       Boolean(options.trustedScope.value) &&
+      hasActiveFence.value &&
+      drawerOpen.value &&
+      phase.value === 'review' &&
+      !loadingPlan.value &&
       Boolean(plan.value?.runnable) &&
       parsedRuntimeInputs.value.ok &&
       humanConfirmed.value &&
@@ -147,57 +213,101 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
       !isRunning.value,
   )
 
-  function isScopeStillActive(expectedScope: TrustedDesignScope, expectedEpoch: number, expectedTelemetryEpoch: string): boolean {
+  function isFenceCurrent(
+    fence: TrialSessionFence | null,
+    opts?: { requireDrawerOpen?: boolean },
+  ): fence is TrialSessionFence {
+    if (disposed || !fence) return false
+    if (activeFence !== fence || fence.generation !== generationCounter) return false
+    if (fence.abortController.signal.aborted) return false
     if (!isKnowledgeOceanTrialsEnabled()) return false
-    if (!isSessionScopeValid(expectedScope, options.trustedScope.value)) return false
-    if (options.scopeEpoch.value !== expectedEpoch) return false
-    if (options.telemetryEpoch.value !== expectedTelemetryEpoch) return false
+    if (!isSessionScopeValid(fence.scope, options.trustedScope.value)) return false
+    if (options.scopeEpoch.value !== fence.scopeEpoch) return false
+    if (options.telemetryEpoch.value !== fence.telemetryEpoch) return false
+    if (options.activeRoute && options.activeRoute.value !== '/workflow') return false
+    if (opts?.requireDrawerOpen !== false && !drawerOpen.value) return false
     return true
   }
 
-  function clearAllTrialState(reason = ''): void {
-    if (activeHandle) {
-      activeHandle.revoke(reason || '会话或开关变化，试运行已撤销并清理。')
-      activeHandle = null
-    }
+  function invalidateReviewTicket(): void {
     authority.invalidateAll()
-    drawerOpen.value = false
+    activeTicketId.value = ''
+    activeRunNonce.value = ''
+  }
+
+  function invalidateSession(
+    reason = '',
+    opts?: { mode?: 'revoke' | 'cancel'; keepDrawerOpen?: boolean },
+  ): void {
+    // 1. Advance generation & detach owners FIRST so synchronous cancel/revoke callbacks cannot mutate state.
+    generationCounter += 1
+    const prevFence = activeFence
+    const prevRunOwner = activeRunOwner
+    activeFence = null
+    hasActiveFence.value = false
+    activeRunOwner = null
+    if (prevFence && !prevFence.abortController.signal.aborted) {
+      prevFence.abortController.abort(reason || 'session-invalidated')
+    }
+
+    // 2. Revoke any issued review ticket immediately.
+    invalidateReviewTicket()
+
+    // 3. Terminate any active handle (idempotent).
+    if (prevRunOwner?.handle) {
+      if (opts?.mode === 'cancel') {
+        prevRunOwner.handle.cancel(reason || '试运行已取消并清理。')
+      } else {
+        prevRunOwner.handle.revoke(reason || '会话或开关变化，试运行已撤销并清理。')
+      }
+    }
+
+    // 4. Unconditionally erase all reactive projections and inputs.
+    if (!opts?.keepDrawerOpen) {
+      drawerOpen.value = false
+    }
     loadingPlan.value = false
+    submitting.value = false
     phase.value = 'review'
     activeHead.value = null
     activeVersion.value = null
     plan.value = null
     rawInputs.value = {}
+    selectedFixtureId.value = 'synthetic-csv-basic-v1'
     humanConfirmed.value = false
-    activeTicketId.value = ''
-    activeRunNonce.value = ''
-    submitting.value = false
     snapshot.value = null
     manualPrompt.value = null
     lastSummary.value = null
-    openedScope = null
     errorMessage.value = reason
   }
 
+  function clearAllTrialState(reason = ''): void {
+    invalidateSession(reason, { mode: 'revoke', keepDrawerOpen: false })
+  }
+
   function reissueTicketIfReady(): void {
-    authority.invalidateAll()
-    activeTicketId.value = ''
-    activeRunNonce.value = ''
-    const scope = options.trustedScope.value
+    invalidateReviewTicket()
+    const fence = activeFence
+    if (!isFenceCurrent(fence) || phase.value !== 'review' || loadingPlan.value || submitting.value || isRunning.value) {
+      return
+    }
     const p = plan.value
     const h = activeHead.value
-    if (!scope || !p || !h || !p.runnable || !parsedRuntimeInputs.value.ok || !humanConfirmed.value) return
-    const cat = getAuthoritativeDesignCatalog()
+    if (!p || !h || !p.runnable || !parsedRuntimeInputs.value.ok || !humanConfirmed.value) return
+    const cat = getAuthoritativeDesignCatalog(options.getCatalog?.())
     const runNonce = createTrialNonce()
     const ticketId = authority.issueTicket({
-      scopeKey: scope.scopeKey,
-      sessionEpoch: options.scopeEpoch.value,
-      connectionVersion: scope.connectionVersion,
-      telemetryEpoch: options.telemetryEpoch.value,
+      scopeKey: fence.scope.scopeKey,
+      sessionEpoch: fence.scopeEpoch,
+      connectionVersion: fence.scope.connectionVersion,
+      accountEpoch: fence.scope.accountEpoch,
+      authEpoch: fence.scope.authEpoch,
+      telemetryEpoch: fence.telemetryEpoch,
       designId: p.designId,
       designVersion: p.designVersion,
       designRevision: p.designRevision,
       contentDigest: p.contentDigest,
+      planDigest: p.planDigest,
       graphContentId: p.source.graphContentId,
       catalogSignature: cat.registrySignature,
       rulesVersion: cat.rulesVersion,
@@ -230,65 +340,96 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
   }
 
   async function openTrialForDesign(designId: string): Promise<void> {
+    if (disposed) return
     if (!isKnowledgeOceanTrialsEnabled()) {
-      errorMessage.value = '试运行功能当前未开启。'
+      invalidateSession('试运行功能当前未开启。', { mode: 'revoke' })
       return
     }
     const scope = options.trustedScope.value
     if (!scope) {
-      errorMessage.value = '请先登录有效的知易通账号后再发起试运行。'
+      invalidateSession('请先登录有效的知易通账号后再发起试运行。', { mode: 'revoke' })
       return
     }
-    if (activeHandle) {
-      activeHandle.cancel('启动新的试运行审阅，已取消上一个任务。')
-      activeHandle = null
+    if (options.activeRoute && options.activeRoute.value !== '/workflow') {
+      invalidateSession('仅支持在工作流页面发起试运行。', { mode: 'revoke' })
+      return
     }
-    authority.invalidateAll()
-    openedScope = scope
-    openedScopeEpoch = options.scopeEpoch.value
-    openedTelemetryEpoch = options.telemetryEpoch.value
+
+    invalidateSession('启动新的试运行审阅，已取消上一个任务。', { mode: 'cancel', keepDrawerOpen: true })
+    const fence: TrialSessionFence = {
+      generation: ++generationCounter,
+      attemptId: `att_${generationCounter}_${createTrialNonce().slice(0, 8)}`,
+      scope: { ...scope },
+      scopeEpoch: options.scopeEpoch.value,
+      telemetryEpoch: options.telemetryEpoch.value,
+      route: options.activeRoute?.value ?? '/workflow',
+      designId,
+      openedAt: performance.now(),
+      abortController: new AbortController(),
+    }
+    activeFence = fence
+    hasActiveFence.value = true
     drawerOpen.value = true
     loadingPlan.value = true
     phase.value = 'review'
-    humanConfirmed.value = false
     errorMessage.value = ''
-    snapshot.value = null
-    manualPrompt.value = null
-    lastSummary.value = null
 
     try {
-      const loaded = await options.repo.load(scope, designId)
-      if (!isScopeStillActive(scope, openedScopeEpoch, openedTelemetryEpoch)) return
+      const loaded = await options.repo.load(fence.scope, designId)
+      if (!isFenceCurrent(fence)) return
       if (!loaded.ok) {
         plan.value = null
+        activeHead.value = null
+        activeVersion.value = null
         errorMessage.value = loaded.message
+        return
+      }
+      if (loaded.data.health.status !== 'ok') {
+        plan.value = null
+        activeHead.value = null
+        activeVersion.value = null
+        errorMessage.value = describeHealthError(loaded.data.health)
         return
       }
       if (!loaded.data.head || !loaded.data.version) {
         plan.value = null
+        activeHead.value = null
+        activeVersion.value = null
         errorMessage.value = '当前设计头或版本记录缺失或损坏，无法编译试运行计划。'
         return
       }
-      const cat = getAuthoritativeDesignCatalog()
+      const cat = getAuthoritativeDesignCatalog(options.getCatalog?.())
       const compiled = compileDesignVersionToTrialPlan({
         head: loaded.data.head,
         version: loaded.data.version,
+        ...(options.getTrialPolicy ? { policy: options.getTrialPolicy() } : {}),
         expectedCatalogSignature: cat.registrySignature,
         expectedRulesVersion: cat.rulesVersion,
       })
+      if (!isFenceCurrent(fence)) return
       activeHead.value = loaded.data.head
       activeVersion.value = loaded.data.version
       plan.value = compiled
       populateDefaultSyntheticInputs(compiled)
+    } catch (err) {
+      if (!isFenceCurrent(fence)) return
+      plan.value = null
+      activeHead.value = null
+      activeVersion.value = null
+      errorMessage.value = sanitizeTrialErrorMessage(err)
     } finally {
-      loadingPlan.value = false
+      if (activeFence === fence) {
+        loadingPlan.value = false
+      }
     }
   }
 
   function applyFixture(fixtureId: string): void {
     const fx = getTrialFixtureById(fixtureId)
     const p = plan.value
-    if (!fx || !p) return
+    if (!fx || !p || loadingPlan.value || submitting.value || isRunning.value || !isFenceCurrent(activeFence)) {
+      return
+    }
     selectedFixtureId.value = fixtureId
     const next = { ...rawInputs.value }
     for (const inp of p.inputs) {
@@ -300,139 +441,239 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
     }
     rawInputs.value = next
     humanConfirmed.value = false
-    authority.invalidateAll()
-    activeTicketId.value = ''
-    activeRunNonce.value = ''
+    invalidateReviewTicket()
   }
 
   function updateRawInput(name: string, value: string): void {
+    if (loadingPlan.value || submitting.value || isRunning.value || !isFenceCurrent(activeFence)) return
     rawInputs.value = { ...rawInputs.value, [name]: value }
     humanConfirmed.value = false
-    authority.invalidateAll()
-    activeTicketId.value = ''
-    activeRunNonce.value = ''
+    invalidateReviewTicket()
   }
 
   function setHumanConfirmed(confirmed: boolean): void {
+    if (loadingPlan.value || submitting.value || isRunning.value || !isFenceCurrent(activeFence)) return
     humanConfirmed.value = confirmed
     reissueTicketIfReady()
   }
 
   async function startTrial(): Promise<void> {
-    const scope = options.trustedScope.value
+    const fence = activeFence
+    if (
+      !isFenceCurrent(fence) ||
+      phase.value !== 'review' ||
+      loadingPlan.value ||
+      submitting.value ||
+      isRunning.value
+    ) {
+      return
+    }
     const p = plan.value
     const h = activeHead.value
-    if (!scope || !p || !h || !openedScope || submitting.value || isRunning.value) return
+    if (!p || !h || !p.runnable) return
     if (!humanConfirmed.value) {
       errorMessage.value = '请先勾选确认仅使用合成数据在本地沙箱试运行。'
       return
     }
     if (!parsedRuntimeInputs.value.ok) {
-      errorMessage.value = '请先修正输入字段错误后再开始试运行。'
+      errorMessage.value = parsedRuntimeInputs.value.globalError || '请先修正输入字段错误后再开始试运行。'
       return
     }
     if (!activeTicketId.value || !activeRunNonce.value) {
-      reissueTicketIfReady()
+      errorMessage.value = '试运行审阅凭据已失效，请重新勾选确认。'
+      humanConfirmed.value = false
+      invalidateReviewTicket()
+      return
     }
+
     const ticketId = activeTicketId.value
     const runNonce = activeRunNonce.value
+    const frozenInputs = structuredClone(parsedRuntimeInputs.value.values)
+    const frozenInputDigest = computeTrialInputDigest(frozenInputs)
+    const invalidationSeqAtStart = designInvalidationSeq
     submitting.value = true
     errorMessage.value = ''
 
     try {
-      // Async re-read authoritative head to block stale ticket / concurrent update (T04 / T06 / T21)
-      const freshLoaded = await options.repo.load(scope, p.designId)
-      if (!isScopeStillActive(openedScope, openedScopeEpoch, openedTelemetryEpoch)) {
-        clearAllTrialState('账号或开关已变更，旧试运行已取消。')
+      // Async re-read authoritative head + version + health to block stale ticket / concurrent update
+      const freshLoaded = await options.repo.load(fence.scope, p.designId)
+      if (!isFenceCurrent(fence)) return
+      if (designInvalidationSeq !== invalidationSeqAtStart) {
+        errorMessage.value = '审阅提交期间检测到设计变更，请重新审阅后再试运行。'
+        humanConfirmed.value = false
+        invalidateReviewTicket()
         return
       }
-      if (!freshLoaded.ok || !freshLoaded.data.head) {
-        errorMessage.value = freshLoaded.ok ? '设计头记录异常，请刷新后重试。' : freshLoaded.message
+      if (!freshLoaded.ok) {
+        errorMessage.value = freshLoaded.message
         humanConfirmed.value = false
-        authority.invalidateAll()
+        invalidateReviewTicket()
+        return
+      }
+      if (freshLoaded.data.health.status !== 'ok') {
+        errorMessage.value = describeHealthError(freshLoaded.data.health)
+        humanConfirmed.value = false
+        invalidateReviewTicket()
         return
       }
       const freshHeadData = freshLoaded.data.head
-      const cat = getAuthoritativeDesignCatalog()
+      const freshVersionData = freshLoaded.data.version
+      if (!freshHeadData || !freshVersionData) {
+        errorMessage.value = '当前设计头或权威版本记录缺失，已阻断试运行。'
+        humanConfirmed.value = false
+        invalidateReviewTicket()
+        return
+      }
+      if (freshHeadData.lifecycle !== 'active') {
+        errorMessage.value = '已归档的设计不允许启动试运行，请先恢复归档。'
+        humanConfirmed.value = false
+        invalidateReviewTicket()
+        return
+      }
+      if (freshHeadData.compatibilityStatus !== 'compatible') {
+        errorMessage.value = '当前设计版本兼容性需重新审阅，已阻断试运行。'
+        humanConfirmed.value = false
+        invalidateReviewTicket()
+        return
+      }
+      const recomputedDigest = computeDesignContentDigest(freshVersionData.content)
+      if (
+        recomputedDigest !== freshVersionData.contentDigest ||
+        recomputedDigest !== freshHeadData.contentDigest ||
+        recomputedDigest !== p.contentDigest
+      ) {
+        errorMessage.value = '设计内容摘要与权威版本不一致，请刷新并重新审阅。'
+        humanConfirmed.value = false
+        invalidateReviewTicket()
+        return
+      }
+
+      const cat = getAuthoritativeDesignCatalog(options.getCatalog?.())
+      const freshPlan = compileDesignVersionToTrialPlan({
+        head: freshHeadData,
+        version: freshVersionData,
+        ...(options.getTrialPolicy ? { policy: options.getTrialPolicy() } : {}),
+        expectedCatalogSignature: cat.registrySignature,
+        expectedRulesVersion: cat.rulesVersion,
+      })
+      if (
+        !freshPlan.runnable ||
+        freshPlan.planDigest !== p.planDigest ||
+        freshPlan.policyVersion !== p.policyVersion
+      ) {
+        errorMessage.value = '权威设计版本、能力目录或准入策略已变更，请重新审阅后再试运行。'
+        humanConfirmed.value = false
+        invalidateReviewTicket()
+        return
+      }
+
       const verify = authority.verifyTicket(ticketId, {
         gateEnabled: isKnowledgeOceanTrialsEnabled(),
-        scopeKey: scope.scopeKey,
-        sessionEpoch: options.scopeEpoch.value,
-        connectionVersion: scope.connectionVersion,
-        telemetryEpoch: options.telemetryEpoch.value,
+        scopeKey: fence.scope.scopeKey,
+        sessionEpoch: fence.scopeEpoch,
+        connectionVersion: fence.scope.connectionVersion,
+        accountEpoch: fence.scope.accountEpoch,
+        authEpoch: fence.scope.authEpoch,
+        telemetryEpoch: fence.telemetryEpoch,
         designId: freshHeadData.designId,
         designVersion: freshHeadData.headVersion,
         designRevision: freshHeadData.revision,
         contentDigest: freshHeadData.contentDigest,
-        graphContentId: p.source.graphContentId,
+        planDigest: freshPlan.planDigest,
+        graphContentId: freshVersionData.source.graphContentId,
         catalogSignature: cat.registrySignature,
         rulesVersion: cat.rulesVersion,
-        policyVersion: p.policyVersion,
-        inputDigest: computeTrialInputDigest(parsedRuntimeInputs.value.values),
+        policyVersion: freshPlan.policyVersion,
+        inputDigest: frozenInputDigest,
         runNonce,
       })
       if (!verify.ok) {
         errorMessage.value = verify.reason
         humanConfirmed.value = false
-        authority.invalidateAll()
+        invalidateReviewTicket()
         return
       }
+      if (!isFenceCurrent(fence)) return
+
       authority.consumeTicket(ticketId)
       activeTicketId.value = ''
       activeRunNonce.value = ''
 
+      const runOwner: TrialRunOwner = {
+        generation: fence.generation,
+        attemptId: fence.attemptId,
+        runId: null,
+        handle: null,
+      }
+      activeRunOwner = runOwner
       phase.value = 'running'
-      const runScope = openedScope
-      const runEpoch = openedScopeEpoch
-      const runTelemetry = openedTelemetryEpoch
 
       const handle = startControlledTrial({
-        plan: p,
-        runtimeInputs: parsedRuntimeInputs.value.values,
-        isScopeStillValid: () => isScopeStillActive(runScope, runEpoch, runTelemetry),
+        plan: freshPlan,
+        runtimeInputs: frozenInputs,
+        isScopeStillValid: () => activeRunOwner === runOwner && isFenceCurrent(fence),
         createTransport: options.createTransport,
         callbacks: {
           onUpdate: snap => {
-            if (!isScopeStillActive(runScope, runEpoch, runTelemetry)) return
+            if (activeRunOwner !== runOwner || !isFenceCurrent(fence)) return
             snapshot.value = snap
           },
           onManualPrompt: prompt => {
-            if (!isScopeStillActive(runScope, runEpoch, runTelemetry)) return
+            if (activeRunOwner !== runOwner || !isFenceCurrent(fence)) return
             manualPrompt.value = prompt
           },
         },
       })
-      activeHandle = handle
+      runOwner.runId = handle.runId
+      runOwner.handle = handle
+
       try {
-        coordChannel?.postMessage({ type: 'trial:started', tabId, runId: handle.runId })
+        const scopeHash = computeCanonicalDigest({ scope: fence.scope.scopeKey }, 'ts')
+        coordChannel?.postMessage({ type: 'trial:started', tabId, scopeHash, runId: handle.runId })
       } catch {
         // Ignore broadcast errors
       }
+
       const summary = await handle.done
-      if (!isScopeStillActive(runScope, runEpoch, runTelemetry)) {
-        clearAllTrialState('')
+      if (activeRunOwner !== runOwner || !isFenceCurrent(fence)) {
         return
       }
-      if (activeHandle?.runId === handle.runId) {
-        activeHandle = null
-      }
+      activeRunOwner = null
       lastSummary.value = summary
       phase.value = 'result'
+      if (summary.status === 'cancelled' || summary.status === 'timed_out' || summary.status === 'revoked') {
+        rawInputs.value = {}
+        humanConfirmed.value = false
+        manualPrompt.value = null
+      }
+    } catch (err) {
+      if (activeFence !== fence || !isFenceCurrent(fence)) return
+      errorMessage.value = sanitizeTrialErrorMessage(err)
+      humanConfirmed.value = false
+      invalidateReviewTicket()
+      if (activeRunOwner?.generation === fence.generation) {
+        activeRunOwner = null
+      }
+      phase.value = 'review'
     } finally {
-      submitting.value = false
+      if (activeFence === fence) {
+        submitting.value = false
+      }
     }
   }
 
   function cancelTrial(): void {
-    if (activeHandle) {
-      activeHandle.cancel('用户已取消试运行。')
+    const owner = activeRunOwner
+    if (owner?.handle) {
+      owner.handle.cancel('用户已取消试运行。')
     }
   }
 
   function resolveManualConfirm(approved: boolean, note?: string): boolean {
-    if (!activeHandle || !manualPrompt.value) return false
-    return activeHandle.resolveManualConfirm({
-      runId: activeHandle.runId,
+    const owner = activeRunOwner
+    if (!owner?.handle || !manualPrompt.value || !isFenceCurrent(activeFence)) return false
+    return owner.handle.resolveManualConfirm({
+      runId: owner.handle.runId,
       stepId: manualPrompt.value.stepId,
       promptToken: manualPrompt.value.promptToken,
       approved,
@@ -441,34 +682,28 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
   }
 
   function retryReview(): void {
-    if (isRunning.value) return
+    if (isRunning.value || !isFenceCurrent(activeFence)) return
     phase.value = 'review'
     humanConfirmed.value = false
     snapshot.value = null
     manualPrompt.value = null
     lastSummary.value = null
     errorMessage.value = ''
-    authority.invalidateAll()
-    activeTicketId.value = ''
-    activeRunNonce.value = ''
+    invalidateReviewTicket()
   }
 
   function closeDrawer(): void {
-    if (activeHandle) {
-      activeHandle.cancel('用户关闭试运行抽屉。')
-      activeHandle = null
-    }
-    drawerOpen.value = false
-    authority.invalidateAll()
-    humanConfirmed.value = false
-    activeTicketId.value = ''
-    activeRunNonce.value = ''
+    invalidateSession('', { mode: 'cancel', keepDrawerOpen: false })
   }
 
   function buildGraphLocateTarget(): TrialGraphLocateTarget | null {
+    if (!isFenceCurrent(activeFence)) return null
     const p = plan.value
     const s = snapshot.value
     if (!p || !s) return null
+    if (phase.value !== 'result' || (s.status !== 'succeeded' && s.status !== 'failed')) {
+      return null
+    }
     const stepStatuses: Record<string, TrialRunSummary['steps'][number]['status']> = {}
     let failedStepId: string | undefined
     for (const st of s.steps) {
@@ -492,32 +727,40 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
     }
   }
 
+  // Always clean up on any scope/epoch change — even when drawer is already closed (R01).
   watch(
     () => [
       options.trustedScope.value?.scopeKey ?? '',
+      options.trustedScope.value?.origin ?? '',
+      options.trustedScope.value?.tenantId ?? '',
+      options.trustedScope.value?.operatorId ?? '',
       options.trustedScope.value?.connectionVersion ?? 0,
+      options.trustedScope.value?.accountEpoch ?? 0,
       options.trustedScope.value?.authEpoch ?? 0,
+      options.trustedScope.value?.telemetryScopeEpoch ?? '',
       options.scopeEpoch.value,
       options.telemetryEpoch.value,
     ],
     () => {
-      if (drawerOpen.value || activeHandle) {
-        clearAllTrialState('')
-      }
+      invalidateSession('', { mode: 'revoke', keepDrawerOpen: false })
     },
   )
 
   if (options.activeRoute) {
     watch(options.activeRoute, route => {
-      if (route !== '/workflow' && (drawerOpen.value || activeHandle)) {
-        clearAllTrialState('已离开工作流页面，试运行已自动撤销并清理。')
+      if (route !== '/workflow') {
+        invalidateSession('已离开工作流页面，试运行已自动撤销并清理。', { mode: 'revoke', keepDrawerOpen: false })
       }
     })
   }
 
   syncUnsub = subscribeDesignInvalidation(() => {
-    if (activeHandle) {
-      clearAllTrialState('另一标签页已更新或归档设计，本次试运行已停止，不会混用新版本。')
+    designInvalidationSeq += 1
+    if (activeRunOwner) {
+      invalidateSession('另一标签页已更新或归档设计，本次试运行已停止，不会混用新版本。', {
+        mode: 'revoke',
+        keepDrawerOpen: false,
+      })
     }
   })
 
@@ -525,11 +768,18 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
     try {
       coordChannel = new BroadcastChannel('patmail-ocean-trial-coord-v1')
       coordChannel.onmessage = (ev: MessageEvent<unknown>) => {
-        const data = ev.data as { type?: unknown; tabId?: unknown } | null
-        if (data?.type === 'trial:started' && typeof data.tabId === 'string' && data.tabId !== tabId) {
-          if (activeHandle) {
-            clearAllTrialState('另一标签页已启动新的试运行，当前页试运行已自动停止。')
-          }
+        const data = ev.data as { type?: unknown; tabId?: unknown; scopeHash?: unknown } | null
+        if (data?.type !== 'trial:started' || typeof data.tabId !== 'string' || data.tabId === tabId) {
+          return
+        }
+        const currentFence = activeFence
+        if (!activeRunOwner || !currentFence) return
+        const currentScopeHash = computeCanonicalDigest({ scope: currentFence.scope.scopeKey }, 'ts')
+        if (typeof data.scopeHash === 'string' && data.scopeHash === currentScopeHash) {
+          invalidateSession('另一标签页已启动新的试运行，当前页试运行已自动停止。', {
+            mode: 'revoke',
+            keepDrawerOpen: false,
+          })
         }
       }
     } catch {
@@ -540,12 +790,13 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
   gateUnsub = subscribeKnowledgeOceanGateChange(() => {
     const enabled = isKnowledgeOceanTrialsEnabled()
     trialsEnabled.value = enabled
-    if (!enabled && (drawerOpen.value || activeHandle)) {
-      clearAllTrialState('')
+    if (!enabled) {
+      invalidateSession('', { mode: 'revoke', keepDrawerOpen: false })
     }
   })
 
   onBeforeUnmount(() => {
+    disposed = true
     gateUnsub?.()
     gateUnsub = null
     syncUnsub?.()
@@ -558,7 +809,7 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
       }
       coordChannel = null
     }
-    clearAllTrialState('')
+    invalidateSession('', { mode: 'revoke', keepDrawerOpen: false })
   })
 
   return {

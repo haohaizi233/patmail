@@ -6,11 +6,14 @@ export interface TrialReviewTicketContext {
   readonly scopeKey: string
   readonly sessionEpoch: number
   readonly connectionVersion: number
+  readonly accountEpoch?: number
+  readonly authEpoch?: number
   readonly telemetryEpoch: string
   readonly designId: string
   readonly designVersion: number
   readonly designRevision: number
   readonly contentDigest: string
+  readonly planDigest?: string
   readonly graphContentId: string
   readonly catalogSignature: string
   readonly rulesVersion: string
@@ -60,6 +63,8 @@ export function createTrialReviewAuthority(): TrialReviewAuthority {
         active.scopeKey !== live.scopeKey ||
         active.sessionEpoch !== live.sessionEpoch ||
         active.connectionVersion !== live.connectionVersion ||
+        (active.accountEpoch ?? 0) !== (live.accountEpoch ?? 0) ||
+        (active.authEpoch ?? 0) !== (live.authEpoch ?? 0) ||
         active.telemetryEpoch !== live.telemetryEpoch
       ) {
         return { ok: false, reason: '账号或会话已切换，旧的试运行确认已作废。' }
@@ -68,7 +73,8 @@ export function createTrialReviewAuthority(): TrialReviewAuthority {
         active.designId !== live.designId ||
         active.designVersion !== live.designVersion ||
         active.designRevision !== live.designRevision ||
-        active.contentDigest !== live.contentDigest
+        active.contentDigest !== live.contentDigest ||
+        (active.planDigest ?? '') !== (live.planDigest ?? '')
       ) {
         return { ok: false, reason: '设计版本或内容摘要已变化，请重新审阅后再试运行。' }
       }
