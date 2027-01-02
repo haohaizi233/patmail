@@ -120,6 +120,7 @@ const workspaceRecovery=createRecoveryClient()
 const workspaceReady=ref(false),materialsDurable=ref(false)
 const actions=computed(()=>hagueActionState({busy:busy.value,checking:oa.checking.value||authenticationRefreshing.value,listing:oa.listing.value,stopping:stopping.value,verified:oa.verified.value,workspaceReady:workspaceReady.value,materialsDurable:materialsDurable.value,pending:pendingRows.value.length,drafts:rows.value.filter(row=>row.decision&&!issues(row).length).length,saved:savedDraftRows.value.length}))
 let materialId='',ownsBatchLock=false,activeBatch:ActiveDraftBatch|undefined,workspaceTimer:ReturnType<typeof setTimeout>|undefined
+const batchLocked=ref(false)
 function workspaceSnapshot():HagueWorkspace {
   return JSON.parse(JSON.stringify({version:1,materialId,rows:workspaceRows(rows.value,materialId),selected:selected.value,concurrency:draftConcurrency.value,timeoutMs:draftTimeoutMs.value,transport:draftTransport.value,exportFormat:draftExportFormat.value,exportReproductions:draftExportReproductions.value,batch:draftBatch.value,current:draftProgress.value,activeBatch,approvedTab:oa.selected.value})) as HagueWorkspace
 }
@@ -131,7 +132,7 @@ async function persistWorkspace():Promise<void>{
   else await withHagueBatchLock(commit,()=>{})
 }
 async function ownWorkspace(work:()=>Promise<void>):Promise<void>{
-  await withHagueBatchLock(async()=>{ownsBatchLock=true;try{await work()}finally{ownsBatchLock=false}},()=>{notice.value='另一工作台正在执行海牙批次，本页保留记录，未重复写入。'})
+  await withHagueBatchLock(async()=>{ownsBatchLock=true;batchLocked.value=true;try{await work()}finally{ownsBatchLock=false;batchLocked.value=false}},()=>{notice.value='另一工作台正在执行海牙批次，本页保留记录，未重复写入。'})
 }
 function scheduleWorkspace():void {
   if(!workspaceReady.value||!materialId)return
@@ -578,9 +579,9 @@ function exportData(): void {
       <div id="hague-standalone-head-extra" class="workflow-head-extra" />
     </PageHead>
     <Teleport v-if="canTeleport && targetSelector" :to="targetSelector">
-      <OaSessionCard :disabled="busy || authenticationRefreshing" automatic platform="WIPO eHague" :tabs="oa.tabs.value" :selected="oa.selected.value" :state="oa.state.value" :message="oa.message.value" :checking="oa.checking.value" :listing="oa.listing.value" @update:selected="oa.selected.value = $event" @verify="verifyOa" @refresh="oa.refresh" @open="oa.open" />
+      <OaSessionCard :disabled="busy || batchLocked || authenticationRefreshing" automatic platform="WIPO eHague" :tabs="oa.tabs.value" :selected="oa.selected.value" :state="oa.state.value" :message="oa.message.value" :checking="oa.checking.value" :listing="oa.listing.value" @update:selected="oa.selected.value = $event" @verify="verifyOa" @refresh="oa.refresh" @open="oa.open" />
     </Teleport>
-    <OaSessionCard v-else-if="!canTeleport" :disabled="busy || authenticationRefreshing" automatic platform="WIPO eHague" :tabs="oa.tabs.value" :selected="oa.selected.value" :state="oa.state.value" :message="oa.message.value" :checking="oa.checking.value" :listing="oa.listing.value" @update:selected="oa.selected.value = $event" @verify="verifyOa" @refresh="oa.refresh" @open="oa.open" />
+    <OaSessionCard v-else-if="!canTeleport" :disabled="busy || batchLocked || authenticationRefreshing" automatic platform="WIPO eHague" :tabs="oa.tabs.value" :selected="oa.selected.value" :state="oa.state.value" :message="oa.message.value" :checking="oa.checking.value" :listing="oa.listing.value" @update:selected="oa.selected.value = $event" @verify="verifyOa" @refresh="oa.refresh" @open="oa.open" />
     <HagueDiagnostics :skipped-before-draft="!draftRunning && allDraftsSkipped(draftBatch)" />
     <section class="card hague-prepare">
       <header class="card-head">
