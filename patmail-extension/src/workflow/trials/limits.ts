@@ -241,7 +241,14 @@ export function validateTrialRuntimeInputs(
     const rawVal = present ? rawInputs[inp.name] : undefined
 
     if (parseStrings) {
-      const text = rawVal === undefined || rawVal === null ? '' : typeof rawVal === 'string' ? rawVal : String(rawVal)
+      const text =
+        rawVal === undefined || rawVal === null
+          ? ''
+          : typeof rawVal === 'string'
+            ? rawVal
+            : typeof rawVal === 'number' || typeof rawVal === 'boolean'
+              ? String(rawVal)
+              : JSON.stringify(rawVal) ?? ''
       if (!text.trim()) {
         if (inp.required) {
           fieldErrors[inp.name] = `请填写合成输入「${label}」。`

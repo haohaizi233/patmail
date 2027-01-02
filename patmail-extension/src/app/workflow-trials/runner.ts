@@ -238,7 +238,7 @@ export function startControlledTrial(options: RunTrialOptions): ActiveTrialHandl
           terminalListeners.delete(onTerminal)
           if (settled) return
           settled = true
-          reject(err)
+          reject(err instanceof Error ? err : new Error(sanitizeTrialErrorMessage(err)))
         },
       )
     })

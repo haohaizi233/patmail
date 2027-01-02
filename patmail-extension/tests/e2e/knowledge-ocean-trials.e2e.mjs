@@ -48,7 +48,7 @@ function summarize(samples) {
   }
 }
 
-async function capturePersistenceSnapshot(page, sentinels) {
+function capturePersistenceSnapshot(page, sentinels) {
   return page.evaluate(async sentinelList => {
     const containsAny = text => sentinelList.filter(s => text.includes(s))
     const lsDump = JSON.stringify(Object.entries(localStorage))
