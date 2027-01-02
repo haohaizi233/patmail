@@ -33,9 +33,13 @@ export interface DesignReviewAuthority {
       sessionEpoch: number
       gateEnabled: boolean
       contentDigest: string
+      expectedMode?: DesignReviewMode
       expectedHeadVersion?: number | null
       expectedRevision?: number | null
       targetDigest?: string
+      graphContentId?: string
+      catalogSignature?: string
+      rulesVersion?: string
     },
   ) => { ok: true; context: DesignReviewTicketContext } | { ok: false; reason: string }
   consumeTicket: (ticketId: string) => void
@@ -86,8 +90,20 @@ export function createDesignReviewAuthority(): DesignReviewAuthority {
       ) {
         return { ok: false, reason: '设计修订状态已变化，请重新审阅。' }
       }
+      if (live.expectedMode !== undefined && activeTicket.mode !== live.expectedMode) {
+        return { ok: false, reason: '审阅操作类型不匹配，请重新确认。' }
+      }
       if (live.targetDigest !== undefined && activeTicket.targetDigest !== live.targetDigest) {
         return { ok: false, reason: '待恢复版本内容摘要已变化，请重新审阅。' }
+      }
+      if (live.graphContentId !== undefined && activeTicket.graphContentId !== live.graphContentId) {
+        return { ok: false, reason: '知识海洋图谱版本已更新，旧的保存确认已失效，请重新审阅。' }
+      }
+      if (live.catalogSignature !== undefined && activeTicket.catalogSignature !== live.catalogSignature) {
+        return { ok: false, reason: '能力目录签名已更新，旧的保存确认已失效，请重新审阅。' }
+      }
+      if (live.rulesVersion !== undefined && activeTicket.rulesVersion !== live.rulesVersion) {
+        return { ok: false, reason: '校验规则版本已更新，旧的保存确认已失效，请重新审阅。' }
       }
       return {
         ok: true,

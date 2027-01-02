@@ -18,12 +18,14 @@ export interface TrustedDesignScope {
   /** Volatile session epochs used ONLY for in-memory validity checks (never persisted in PK). */
   readonly connectionVersion: number
   readonly accountEpoch: number
+  readonly authEpoch: number
   readonly telemetryScopeEpoch: string
 }
 
 export interface BuildTrustedDesignScopeOptions {
   tenantId?: string
   accountEpoch?: number
+  authEpoch?: number
   telemetryScopeEpoch?: string
 }
 
@@ -72,6 +74,7 @@ export function buildTrustedDesignScope(
     operatorId,
     connectionVersion: Number.isSafeInteger(connection.connectionVersion) ? connection.connectionVersion : 0,
     accountEpoch: Number.isSafeInteger(options.accountEpoch) ? (options.accountEpoch ?? 0) : 0,
+    authEpoch: Number.isSafeInteger(options.authEpoch) ? (options.authEpoch ?? 0) : 0,
     telemetryScopeEpoch: String(options.telemetryScopeEpoch ?? ''),
   }
 }
@@ -93,6 +96,7 @@ export function isSessionScopeValid(
     expected.scopeKey === current.scopeKey &&
     expected.connectionVersion === current.connectionVersion &&
     expected.accountEpoch === current.accountEpoch &&
+    expected.authEpoch === current.authEpoch &&
     expected.telemetryScopeEpoch === current.telemetryScopeEpoch
   )
 }

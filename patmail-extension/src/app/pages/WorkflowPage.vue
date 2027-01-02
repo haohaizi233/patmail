@@ -510,6 +510,11 @@ function onWindowKeyDownForHandoff(ev: KeyboardEvent): void {
         designPendingRemove.value = null
         return
       }
+      if (pendingDesignNav.value) {
+        ev.preventDefault()
+        cancelPendingDesignNav()
+        return
+      }
       if (personalDesigns.designExitConfirmOpen.value) {
         ev.preventDefault()
         personalDesigns.designExitConfirmOpen.value = false
@@ -665,6 +670,45 @@ const workflowCenterRef = ref<InstanceType<typeof WorkflowCenter> | null>(null)
 const designKeepEditingBtn = ref<HTMLButtonElement | null>(null)
 const designSelectedStepId = ref('')
 const designPendingRemove = ref<{ stepId: string; preview: HandoffRemoveStepPreview } | null>(null)
+const designInspectingGraphWithDirtyDraft = ref(false)
+interface PendingDesignNav {
+  kind: 'back' | 'locate-graph' | 'open-design'
+  message: string
+  discardLabel: string
+  allowKeepDraftInGraph?: boolean
+  onDiscardAndGo: () => void | Promise<void>
+  onKeepDraftInGraph?: () => void | Promise<void>
+}
+const pendingDesignNav = ref<PendingDesignNav | null>(null)
+
+function cancelPendingDesignNav(): void {
+  pendingDesignNav.value = null
+  personalDesigns.designExitConfirmOpen.value = false
+}
+
+function promptPendingDesignNav(next: PendingDesignNav): void {
+  pendingDesignNav.value = next
+  personalDesigns.designExitConfirmOpen.value = true
+  void nextTick(() => {
+    designKeepEditingBtn.value?.focus()
+  })
+}
+
+async function confirmDiscardPendingDesignNav(): Promise<void> {
+  const pending = pendingDesignNav.value
+  pendingDesignNav.value = null
+  personalDesigns.designExitConfirmOpen.value = false
+  if (!pending) return
+  await pending.onDiscardAndGo()
+}
+
+async function confirmKeepDraftForGraph(): Promise<void> {
+  const pending = pendingDesignNav.value
+  pendingDesignNav.value = null
+  personalDesigns.designExitConfirmOpen.value = false
+  if (!pending?.onKeepDraftInGraph) return
+  await pending.onKeepDraftInGraph()
+}
 const handoffSelectedStepOutputFields = computed(() => {
   const s = handoffSession.value
   if (!s || !handoffSelectedStepId.value) return {}
@@ -792,8 +836,11 @@ function onOpenSaveDesignFromEditor(mode: 'append' | 'save_as_new' = 'append'): 
   })
 }
 
-async function onOpenSavedDesign(designId: string, version?: number): Promise<void> {
+async function performOpenSavedDesign(designId: string, version?: number): Promise<void> {
   personalDesigns.closeSaveReview()
+  designInspectingGraphWithDirtyDraft.value = false
+  pendingDesignNav.value = null
+  personalDesigns.designExitConfirmOpen.value = false
   const ok = await personalDesigns.openDesignForEditing(designId, version)
   if (!ok) return
   handoffSession.value = null
@@ -806,7 +853,23 @@ async function onOpenSavedDesign(designId: string, version?: number): Promise<vo
   screen.value = 'explore'
 }
 
+async function onOpenSavedDesign(designId: string, version?: number): Promise<void> {
+  const ds = personalDesigns.designSession.value
+  if (ds && personalDesigns.designDirty.value) {
+    promptPendingDesignNav({
+      kind: 'open-design',
+      message: '当前设计有未保存修改，切换打开其他设计或版本将丢失这些修改。',
+      discardLabel: '放弃并打开目标版本',
+      onDiscardAndGo: () => performOpenSavedDesign(designId, version),
+    })
+    return
+  }
+  await performOpenSavedDesign(designId, version)
+}
+
 function returnToPersonalDesignsTab(): void {
+  designInspectingGraphWithDirtyDraft.value = false
+  pendingDesignNav.value = null
   screen.value = 'sea'
   void nextTick(() => {
     void workflowCenterRef.value?.openDesignsView()
@@ -816,9 +879,11 @@ function returnToPersonalDesignsTab(): void {
 function requestCloseDesignEditor(): void {
   if (!personalDesigns.designSession.value) return
   if (personalDesigns.designDirty.value) {
-    personalDesigns.designExitConfirmOpen.value = true
-    void nextTick(() => {
-      designKeepEditingBtn.value?.focus()
+    promptPendingDesignNav({
+      kind: 'back',
+      message: '放弃未保存的设计修改并返回「我的设计」？',
+      discardLabel: '放弃并返回',
+      onDiscardAndGo: confirmDiscardDesignEditor,
     })
     return
   }
@@ -830,6 +895,8 @@ function requestCloseDesignEditor(): void {
 }
 
 function confirmDiscardDesignEditor(): void {
+  pendingDesignNav.value = null
+  designInspectingGraphWithDirtyDraft.value = false
   personalDesigns.designExitConfirmOpen.value = false
   personalDesigns.designDirty.value = false
   personalDesigns.setDesignSession(null)
@@ -885,13 +952,52 @@ async function onLocateDesignInGraph(head: DesignHead): Promise<void> {
   screen.value = 'explore'
 }
 
-async function onLocateCurrentDesignInGraph(): Promise<void> {
+async function performLocateCurrentDesignInGraph(keepDirtyDraft: boolean): Promise<void> {
   const ds = personalDesigns.designSession.value
   if (!ds) return
   const target = await personalDesigns.buildLocateTargetForDesign(ds.design.designId, ds.design.baseVersion)
   if (!target) return
-  personalDesigns.setDesignSession(null)
+  if (keepDirtyDraft) {
+    designInspectingGraphWithDirtyDraft.value = true
+  } else {
+    designInspectingGraphWithDirtyDraft.value = false
+    personalDesigns.designDirty.value = false
+    personalDesigns.setDesignSession(null)
+  }
   screen.value = 'explore'
+}
+
+async function onLocateCurrentDesignInGraph(): Promise<void> {
+  const ds = personalDesigns.designSession.value
+  if (!ds) return
+  if (personalDesigns.designDirty.value) {
+    promptPendingDesignNav({
+      kind: 'locate-graph',
+      message: '当前设计有未保存修改。回到图谱前，请选择保留内存修改或放弃修改。',
+      discardLabel: '放弃修改并查看图谱',
+      allowKeepDraftInGraph: true,
+      onKeepDraftInGraph: () => performLocateCurrentDesignInGraph(true),
+      onDiscardAndGo: () => performLocateCurrentDesignInGraph(false),
+    })
+    return
+  }
+  await performLocateCurrentDesignInGraph(false)
+}
+
+function onExplorerBack(): void {
+  if (designInspectingGraphWithDirtyDraft.value && personalDesigns.designSession.value) {
+    personalDesigns.clearLocateTarget()
+    designInspectingGraphWithDirtyDraft.value = false
+    return
+  }
+  screen.value = 'sea'
+}
+
+function onExplorerClearDesignLocate(): void {
+  personalDesigns.clearLocateTarget()
+  if (designInspectingGraphWithDirtyDraft.value && personalDesigns.designSession.value) {
+    designInspectingGraphWithDirtyDraft.value = false
+  }
 }
 
 function onDesignRemoveStep(stepId: string): void {
@@ -973,6 +1079,17 @@ watch(
     if (!enabled) {
       designPendingRemove.value = null
       designSelectedStepId.value = ''
+      pendingDesignNav.value = null
+      designInspectingGraphWithDirtyDraft.value = false
+    }
+  },
+)
+watch(
+  () => personalDesigns.designSession.value,
+  session => {
+    if (!session) {
+      pendingDesignNav.value = null
+      designInspectingGraphWithDirtyDraft.value = false
     }
   },
 )
@@ -2338,16 +2455,16 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
   </div>
   <div
     v-if="screen === 'explore'"
-    v-show="!handoffSession && !personalDesigns.designSession.value"
+    v-show="!handoffSession && (!personalDesigns.designSession.value || designInspectingGraphWithDirtyDraft)"
     class="workflow-knowledge-ocean-explorer"
   >
     <KnowledgeOceanExplorer
-      :active="screen === 'explore' && !handoffSession && !personalDesigns.designSession.value"
+      :active="screen === 'explore' && !handoffSession && (!personalDesigns.designSession.value || designInspectingGraphWithDirtyDraft)"
       :handoff-busy="handoffBusy"
       :handoff-submit-error="handoffSubmitError"
       :design-locate-target="personalDesigns.locateTarget.value"
-      @back="screen = 'sea'"
-      @clear-design-locate="personalDesigns.clearLocateTarget()"
+      @back="onExplorerBack"
+      @clear-design-locate="onExplorerClearDesignLocate"
       @request-handoff="handleHandoffRequest"
       @review-context-change="onHandoffReviewContextChange"
       @clear-handoff-error="handoffSubmitError = ''"
@@ -2538,7 +2655,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
     </WorkflowWorkspace>
   </div>
   <div
-    v-if="screen === 'explore' && personalDesigns.designSession.value"
+    v-if="screen === 'explore' && personalDesigns.designSession.value && !designInspectingGraphWithDirtyDraft"
     class="workflow-handoff-editor-pane"
     data-testid="workflow-design-editor"
   >
@@ -2614,11 +2731,36 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
 
         <p v-if="personalDesigns.designNotice.value" class="workflow-alarm" role="alert">{{ personalDesigns.designNotice.value }}</p>
 
-        <div v-if="personalDesigns.designExitConfirmOpen.value" class="card" role="alertdialog" aria-label="放弃设计修改确认" style="margin-bottom:12px;border-color:#dc2626;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-          <span>放弃未保存的设计修改并返回「我的设计」？</span>
-          <span style="display:flex;gap:8px;">
-            <button ref="designKeepEditingBtn" type="button" class="workflow-button workflow-button-primary" @click="personalDesigns.designExitConfirmOpen.value = false">继续编辑</button>
-            <button type="button" class="ghost" @click="confirmDiscardDesignEditor">放弃并返回</button>
+        <div
+          v-if="personalDesigns.designExitConfirmOpen.value"
+          class="card"
+          role="alertdialog"
+          aria-label="未保存设计修改确认"
+          data-testid="workflow-design-exit-confirm"
+          style="margin-bottom:12px;border-color:#dc2626;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;"
+        >
+          <span>{{ pendingDesignNav?.message ?? '放弃未保存的设计修改并返回「我的设计」？' }}</span>
+          <span style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button
+              ref="designKeepEditingBtn"
+              type="button"
+              class="workflow-button workflow-button-primary"
+              data-testid="workflow-design-keep-editing"
+              @click="cancelPendingDesignNav"
+            >继续编辑</button>
+            <button
+              v-if="pendingDesignNav?.allowKeepDraftInGraph"
+              type="button"
+              class="workflow-button"
+              data-testid="workflow-design-keep-and-locate"
+              @click="confirmKeepDraftForGraph"
+            >保留修改并查看图谱</button>
+            <button
+              type="button"
+              class="ghost"
+              data-testid="workflow-design-discard-nav"
+              @click="confirmDiscardPendingDesignNav"
+            >{{ pendingDesignNav?.discardLabel ?? '放弃并返回' }}</button>
           </span>
         </div>
 

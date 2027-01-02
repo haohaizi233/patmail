@@ -29,9 +29,11 @@ import {
   type DesignCompatibilityReport,
   type DesignConstValue,
   type DesignInputV1,
+  type DesignSourceProvenance,
   type DesignStepV1,
   type DesignValidationIssue,
   type DesignValidationResult,
+  type DesignVerificationBasis,
   type DesignVersion,
 } from './contracts'
 import { DESIGN_SCOPE_PREFIX } from './scope'
@@ -159,6 +161,123 @@ function inspectRawSafety(
     return { ok: true }
   } finally {
     seen.delete(value)
+  }
+}
+
+const DESIGN_SOURCE_ALLOWED_KEYS = new Set(['graphContentId', 'catalogSignature', 'rulesVersion'])
+const DESIGN_VERIFICATION_BASIS_ALLOWED_KEYS = new Set([
+  'verifiedAt',
+  'graphContentId',
+  'catalogSignature',
+  'rulesVersion',
+])
+const MAX_PROVENANCE_FIELD_LENGTH = 256
+const MAX_CATALOG_SIGNATURE_LENGTH = 4096
+
+function validateProvenanceString(
+  raw: unknown,
+  label: string,
+  maxLength = MAX_PROVENANCE_FIELD_LENGTH,
+): { ok: true; value: string } | { ok: false; message: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, message: `${label}必须是字符串。` }
+  }
+  if (raw.length > maxLength) {
+    return { ok: false, message: `${label}长度不能超过 ${maxLength} 个字符。` }
+  }
+  if (hasControlChar(raw) || MULTILINE_OR_TAB_RE.test(raw)) {
+    return { ok: false, message: `${label}不能包含控制字符、换行或制表符。` }
+  }
+  if (raw.includes(DESIGN_SCOPE_PREFIX)) {
+    return { ok: false, message: `${label}不能包含内部作用域标识。` }
+  }
+  for (const pat of DESIGN_SENSITIVE_PATTERNS) {
+    if (pat.test(raw)) {
+      return { ok: false, message: `${label}疑似包含敏感信息或路径，已拒绝保存。` }
+    }
+  }
+  return { ok: true, value: raw }
+}
+
+/**
+ * Strict whitelist sanitizer & validator for DesignSourceProvenance (R03).
+ * Rejects unknown keys, prototype keys, control chars, sensitive strings, and oversized fields.
+ */
+export function sanitizeAndValidateDesignSource(
+  raw: unknown,
+): { ok: true; value: DesignSourceProvenance } | { ok: false; message: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, message: '来源元数据必须是普通对象。' }
+  }
+  for (const key of Object.getOwnPropertyNames(raw)) {
+    if (DESIGN_FORBIDDEN_KEYS.has(key)) {
+      return { ok: false, message: '来源元数据包含禁止的原型链键。' }
+    }
+    if (!DESIGN_SOURCE_ALLOWED_KEYS.has(key)) {
+      return { ok: false, message: `来源元数据包含未允许的字段：${key}` }
+    }
+  }
+  const graphContentId = validateProvenanceString(raw.graphContentId, 'graphContentId')
+  if (!graphContentId.ok) return graphContentId
+  const catalogSignature = validateProvenanceString(
+    raw.catalogSignature,
+    'catalogSignature',
+    MAX_CATALOG_SIGNATURE_LENGTH,
+  )
+  if (!catalogSignature.ok) return catalogSignature
+  const rulesVersion = validateProvenanceString(raw.rulesVersion, 'rulesVersion')
+  if (!rulesVersion.ok) return rulesVersion
+  return {
+    ok: true,
+    value: {
+      graphContentId: graphContentId.value,
+      catalogSignature: catalogSignature.value,
+      rulesVersion: rulesVersion.value,
+    },
+  }
+}
+
+/**
+ * Strict whitelist sanitizer & validator for DesignVerificationBasis (R03).
+ * Rejects unknown keys, prototype keys, invalid ISO timestamps, and sensitive strings.
+ */
+export function sanitizeAndValidateVerificationBasis(
+  raw: unknown,
+): { ok: true; value: DesignVerificationBasis } | { ok: false; message: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, message: '验证依据元数据必须是普通对象。' }
+  }
+  for (const key of Object.getOwnPropertyNames(raw)) {
+    if (DESIGN_FORBIDDEN_KEYS.has(key)) {
+      return { ok: false, message: '验证依据元数据包含禁止的原型链键。' }
+    }
+    if (!DESIGN_VERIFICATION_BASIS_ALLOWED_KEYS.has(key)) {
+      return { ok: false, message: `验证依据元数据包含未允许的字段：${key}` }
+    }
+  }
+  const verifiedAt = validateProvenanceString(raw.verifiedAt, 'verifiedAt')
+  if (!verifiedAt.ok) return verifiedAt
+  if (!verifiedAt.value || verifiedAt.value.length < 10 || Number.isNaN(Date.parse(verifiedAt.value))) {
+    return { ok: false, message: 'verifiedAt 必须是有效的 ISO 时间戳。' }
+  }
+  const graphContentId = validateProvenanceString(raw.graphContentId, 'graphContentId')
+  if (!graphContentId.ok) return graphContentId
+  const catalogSignature = validateProvenanceString(
+    raw.catalogSignature,
+    'catalogSignature',
+    MAX_CATALOG_SIGNATURE_LENGTH,
+  )
+  if (!catalogSignature.ok) return catalogSignature
+  const rulesVersion = validateProvenanceString(raw.rulesVersion, 'rulesVersion')
+  if (!rulesVersion.ok) return rulesVersion
+  return {
+    ok: true,
+    value: {
+      verifiedAt: verifiedAt.value,
+      graphContentId: graphContentId.value,
+      catalogSignature: catalogSignature.value,
+      rulesVersion: rulesVersion.value,
+    },
   }
 }
 

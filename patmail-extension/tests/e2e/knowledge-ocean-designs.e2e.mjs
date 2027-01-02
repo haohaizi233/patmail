@@ -266,7 +266,7 @@ async function run() {
     const scopeA = `kd-scope:v1:${encodeURIComponent(new URL(easyUrl).origin.toLowerCase())}:default:11111111-1111-1111-1111-111111111111`
     const savedDesignMeta = await page.evaluate(async scopeKey => {
       const db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open('patmail-ocean-designs', 1)
+        const req = indexedDB.open('patmail-ocean-designs')
         req.onsuccess = () => resolve(req.result)
         req.onerror = () => reject(req.error)
       })
@@ -285,7 +285,7 @@ async function run() {
       targetPage.evaluate(
         async ({ scopeKey, designId, expectedV, expectedRev, label }) => {
           const db = await new Promise((resolve, reject) => {
-            const req = indexedDB.open('patmail-ocean-designs', 1)
+            const req = indexedDB.open('patmail-ocean-designs')
             req.onsuccess = () => resolve(req.result)
             req.onerror = () => reject(req.error)
           })
@@ -338,7 +338,7 @@ async function run() {
 
     const abortCheck = await page.evaluate(async scopeKey => {
       const db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open('patmail-ocean-designs', 1)
+        const req = indexedDB.open('patmail-ocean-designs')
         req.onsuccess = () => resolve(req.result)
         req.onerror = () => reject(req.error)
       })

@@ -68,7 +68,12 @@ export interface DesignLoadedRecord {
 
 export interface DesignMutationCommit {
   status: 'committed' | 'unchanged'
+  /** Coherent head matching the committed version/receipt snapshot (never mixes old version with newer head). */
   head: DesignHead
+  /** Live latest head when an idempotent replay discovers the design has advanced past the original commit. */
+  currentHead?: DesignHead
+  /** True when replaying an older receipt whose version/revision lags behind live currentHead. */
+  staleHead?: boolean
   version?: DesignVersion
   receipt: DesignReceipt
   idempotentReplay: boolean

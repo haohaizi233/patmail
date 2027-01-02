@@ -29,7 +29,7 @@ import type {
   DesignRepository,
   DesignVersionSummary,
 } from '../../workflow/designs/repository'
-import { buildTrustedDesignScope, type TrustedDesignScope } from '../../workflow/designs/scope'
+import { buildTrustedDesignScope, isSessionScopeValid, type TrustedDesignScope } from '../../workflow/designs/scope'
 import { broadcastDesignInvalidation, subscribeDesignInvalidation } from '../../workflow/designs/sync-channel'
 import { getAuthoritativeDesignCatalog, validateDesignContent } from '../../workflow/designs/validation'
 import type { HandoffMappedSession } from '../workflow-handoff/validate-and-map-handoff'
@@ -123,6 +123,7 @@ export function usePersonalDesigns(options: UsePersonalDesignsOptions) {
     if (!designsEnabled.value) return null
     return buildTrustedDesignScope(options.connection.value, {
       accountEpoch: options.accountEpoch?.value ?? 0,
+      authEpoch: scopeEpoch.value,
       telemetryScopeEpoch: telemetryEpoch.value,
     })
   })
@@ -130,10 +131,8 @@ export function usePersonalDesigns(options: UsePersonalDesignsOptions) {
   const repo =
     options.repository ??
     createIndexedDbDesignRepository({
-      validateScopeStillActive: expected => {
-        const cur = trustedScope.value
-        return Boolean(cur && cur.scopeKey === expected.scopeKey)
-      },
+      validateScopeStillActive: expected =>
+        designsEnabled.value && isSessionScopeValid(expected, trustedScope.value),
     })
 
   const authority = createDesignReviewAuthority()
@@ -628,21 +627,25 @@ export function usePersonalDesigns(options: UsePersonalDesignsOptions) {
       }
     }
 
+    const epoch = scopeEpoch.value
+    const catalogIndex = getAuthoritativeDesignCatalog()
     const verify = authority.verifyTicket(sr.ticketId, {
       scopeKey: scope.scopeKey,
-      sessionEpoch: scopeEpoch.value,
+      sessionEpoch: epoch,
       gateEnabled: designsEnabled.value,
       contentDigest: recheck.contentDigest,
+      expectedMode: sr.mode,
       expectedHeadVersion: sr.expectedHeadVersion,
       expectedRevision: sr.expectedRevision,
+      graphContentId: sr.source.graphContentId,
+      catalogSignature: catalogIndex.registrySignature,
+      rulesVersion: catalogIndex.rulesVersion,
     })
     if (!verify.ok) {
       saveReview.value = { ...sr, humanConfirmed: false, error: verify.reason }
       return
     }
 
-    const epoch = scopeEpoch.value
-    const catalogIndex = getAuthoritativeDesignCatalog()
     const verificationBasis = {
       verifiedAt: new Date().toISOString(),
       graphContentId: sr.source.graphContentId,
@@ -709,6 +712,25 @@ export function usePersonalDesigns(options: UsePersonalDesignsOptions) {
 
       authority.consumeTicket(sr.ticketId)
       broadcastDesignInvalidation()
+      // R01: On idempotent replay where another tab already advanced the head, never replace editor state with stale head/version.
+      if (res.data.staleHead && res.data.currentHead) {
+        saveReview.value = {
+          ...sr,
+          submitting: false,
+          savedHead: null,
+          savedStatus: null,
+          error: `原操作已提交为 v${res.data.head.headVersion}，但其他页面已更新至 v${res.data.currentHead.headVersion}，请加载最新版。`,
+        }
+        conflict.value = {
+          designId: sr.designId,
+          currentHead: res.data.currentHead,
+          localContent: recheck.normalizedContent,
+          diff: null,
+          message: `原操作已提交为 v${res.data.head.headVersion}，当前最新为 v${res.data.currentHead.headVersion}。`,
+        }
+        void refreshList()
+        return
+      }
       saveReview.value = {
         ...sr,
         submitting: false,
@@ -964,21 +986,24 @@ export function usePersonalDesigns(options: UsePersonalDesignsOptions) {
       restorePreview.value = { ...rp, error: '请先勾选确认恢复操作。' }
       return
     }
+    const epoch = scopeEpoch.value
+    const catalogIndex = getAuthoritativeDesignCatalog()
     const verify = authority.verifyTicket(rp.ticketId, {
       scopeKey: scope.scopeKey,
-      sessionEpoch: scopeEpoch.value,
+      sessionEpoch: epoch,
       gateEnabled: designsEnabled.value,
       contentDigest: rp.targetDigest,
+      expectedMode: 'restore',
       expectedHeadVersion: rp.currentHeadVersion,
       expectedRevision: rp.currentRevision,
       targetDigest: rp.targetDigest,
+      catalogSignature: catalogIndex.registrySignature,
+      rulesVersion: catalogIndex.rulesVersion,
     })
     if (!verify.ok) {
       restorePreview.value = { ...rp, humanConfirmed: false, error: verify.reason }
       return
     }
-    const epoch = scopeEpoch.value
-    const catalogIndex = getAuthoritativeDesignCatalog()
     restorePreview.value = { ...rp, submitting: true, error: '' }
     const res = await repo.restore({
       scope,
@@ -1136,10 +1161,30 @@ export function usePersonalDesigns(options: UsePersonalDesignsOptions) {
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibility)
     }
+    if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
+      try {
+        const res = chrome.storage.local.get(TELEMETRY_SCOPE_EPOCH_STORAGE_KEY)
+        if (res && typeof (res as Promise<unknown>).then === 'function') {
+          void (res as Promise<Record<string, unknown>>)
+            .then(data => {
+              const raw = data?.[TELEMETRY_SCOPE_EPOCH_STORAGE_KEY]
+              const nextEpoch = raw === undefined || raw === null ? '' : String(raw)
+              if (nextEpoch !== telemetryEpoch.value) {
+                telemetryEpoch.value = nextEpoch
+                clearAllState('')
+              }
+            })
+            .catch(() => undefined)
+        }
+      } catch {
+        // Ignore storage read errors in restricted contexts
+      }
+    }
     if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
       csListener = (changes, area) => {
         if (area === 'local' && TELEMETRY_SCOPE_EPOCH_STORAGE_KEY in changes) {
-          telemetryEpoch.value = readTelemetryScopeEpoch()
+          const ch = changes[TELEMETRY_SCOPE_EPOCH_STORAGE_KEY] as { newValue?: unknown } | undefined
+          telemetryEpoch.value = ch?.newValue === undefined || ch?.newValue === null ? '' : String(ch.newValue)
           clearAllState('')
         }
       }

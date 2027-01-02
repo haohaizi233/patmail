@@ -38,18 +38,31 @@ import type {
   RestoreDesignVersionInput,
 } from './repository'
 import type { TrustedDesignScope } from './scope'
-import { validateDesignContent, evaluateStoredVersionCompatibility } from './validation'
+import {
+  evaluateStoredVersionCompatibility,
+  sanitizeAndValidateDesignSource,
+  sanitizeAndValidateVerificationBasis,
+  validateDesignContent,
+} from './validation'
 
 export const DESIGN_DB_NAME = 'patmail-ocean-designs'
-export const DESIGN_DB_VERSION = 1
+export const DESIGN_DB_VERSION = 2
 export const STORE_HEADS = 'heads'
 export const STORE_VERSIONS = 'versions'
+export const STORE_VERSION_SUMMARIES = 'version_summaries'
 export const STORE_RECEIPTS = 'receipts'
 export const INDEX_HEADS_BY_SCOPE_UPDATED = 'by_scope_updated'
 export const INDEX_HEADS_BY_SCOPE_LIFECYCLE_UPDATED = 'by_scope_lifecycle_updated'
 
 const DEFAULT_PAGE_SIZE = 20
 const MAX_PAGE_SIZE = 100
+const MAX_VERSION_RECORD_BYTES = DESIGN_LIMITS.maxContentBytes + DESIGN_LIMITS.maxEnvelopeBytes
+
+interface DesignVersionSummaryRecord extends DesignVersionSummary {
+  schemaVersion: number
+  scopeKey: string
+  designId: string
+}
 
 export interface CreateIndexedDbDesignRepositoryOptions {
   factory?: IDBFactory
@@ -131,7 +144,91 @@ function normalizePage(options?: { page?: number; pageSize?: number }): { page: 
   return { page, pageSize }
 }
 
-function ensureSchema(db: IDBDatabase): void {
+function assertVersionRecordBytes(record: DesignVersion): DesignOperationResult<true> {
+  const size = measureSerializedJsonUtf8Bytes(record)
+  if (!size.ok) return fail('DESIGN_VALIDATION_FAILED', size.reason)
+  if (size.bytes > MAX_VERSION_RECORD_BYTES) {
+    return fail(
+      'DESIGN_SIZE_LIMIT_EXCEEDED',
+      `设计版本记录体积（${size.bytes} bytes）超过上限（${MAX_VERSION_RECORD_BYTES} bytes）。`,
+    )
+  }
+  return { ok: true, data: true }
+}
+
+function makeSummaryRecordFromRaw(raw: unknown): DesignVersionSummaryRecord | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  const scopeKey = typeof r.scopeKey === 'string' ? r.scopeKey : ''
+  const designId = typeof r.designId === 'string' ? r.designId : ''
+  const version = Number(r.version)
+  if (!scopeKey || !designId || !Number.isSafeInteger(version) || version < 1) return null
+  const decoded = decodeDesignVersion(raw)
+  if (decoded.ok) {
+    return {
+      schemaVersion: DESIGN_SCHEMA_VERSION,
+      scopeKey: decoded.value.scopeKey,
+      designId: decoded.value.designId,
+      version: decoded.value.version,
+      parentVersion: decoded.value.parentVersion,
+      ...(decoded.value.restoredFromVersion !== undefined
+        ? { restoredFromVersion: decoded.value.restoredFromVersion }
+        : {}),
+      intent: decoded.value.intent,
+      createdAt: decoded.value.createdAt,
+      contentDigest: decoded.value.contentDigest,
+      title: decoded.value.content.title,
+      stepCount: decoded.value.content.steps.length,
+      health: { status: 'ok' },
+    }
+  }
+  return {
+    schemaVersion: DESIGN_SCHEMA_VERSION,
+    scopeKey,
+    designId,
+    version,
+    parentVersion: null,
+    intent: 'edit',
+    createdAt: '',
+    contentDigest: '',
+    title: '（记录异常，仅保护展示）',
+    stepCount: 0,
+    health: decoded.health,
+  }
+}
+
+function makeSummaryRecordFromVersion(version: DesignVersion): DesignVersionSummaryRecord {
+  return {
+    schemaVersion: DESIGN_SCHEMA_VERSION,
+    scopeKey: version.scopeKey,
+    designId: version.designId,
+    version: version.version,
+    parentVersion: version.parentVersion,
+    ...(version.restoredFromVersion !== undefined ? { restoredFromVersion: version.restoredFromVersion } : {}),
+    intent: version.intent,
+    createdAt: version.createdAt,
+    contentDigest: version.contentDigest,
+    title: version.content.title,
+    stepCount: version.content.steps.length,
+    health: { status: 'ok' },
+  }
+}
+
+function toPublicVersionSummary(rec: DesignVersionSummaryRecord): DesignVersionSummary {
+  return {
+    version: rec.version,
+    parentVersion: rec.parentVersion,
+    ...(rec.restoredFromVersion !== undefined ? { restoredFromVersion: rec.restoredFromVersion } : {}),
+    intent: rec.intent,
+    createdAt: rec.createdAt,
+    contentDigest: rec.contentDigest,
+    title: rec.title,
+    stepCount: rec.stepCount,
+    health: rec.health,
+  }
+}
+
+function ensureSchema(db: IDBDatabase, upgradeTx: IDBTransaction | null, oldVersion: number): void {
   if (!db.objectStoreNames.contains(STORE_HEADS)) {
     const heads = db.createObjectStore(STORE_HEADS, { keyPath: ['scopeKey', 'designId'] })
     heads.createIndex(INDEX_HEADS_BY_SCOPE_UPDATED, ['scopeKey', 'updatedAt', 'designId'], { unique: false })
@@ -143,6 +240,23 @@ function ensureSchema(db: IDBDatabase): void {
   }
   if (!db.objectStoreNames.contains(STORE_VERSIONS)) {
     db.createObjectStore(STORE_VERSIONS, { keyPath: ['scopeKey', 'designId', 'version'] })
+  }
+  if (!db.objectStoreNames.contains(STORE_VERSION_SUMMARIES)) {
+    const summaries = db.createObjectStore(STORE_VERSION_SUMMARIES, { keyPath: ['scopeKey', 'designId', 'version'] })
+    // Backfill summaries from existing v1 versions without altering or deleting any version/head record
+    if (oldVersion >= 1 && upgradeTx && db.objectStoreNames.contains(STORE_VERSIONS)) {
+      const versions = upgradeTx.objectStore(STORE_VERSIONS)
+      const cursorReq = versions.openCursor()
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result
+        if (!cursor) return
+        const summary = makeSummaryRecordFromRaw(cursor.value)
+        if (summary) {
+          summaries.put(summary)
+        }
+        cursor.continue()
+      }
+    }
   }
   if (!db.objectStoreNames.contains(STORE_RECEIPTS)) {
     db.createObjectStore(STORE_RECEIPTS, { keyPath: ['scopeKey', 'operationId'] })
@@ -232,8 +346,8 @@ export function createIndexedDbDesignRepository(
           reject(err instanceof Error ? err : new Error(String(err)))
           return
         }
-        req.onupgradeneeded = () => {
-          ensureSchema(req.result)
+        req.onupgradeneeded = ev => {
+          ensureSchema(req.result, req.transaction, ev.oldVersion)
         }
         req.onblocked = () => {
           faultHooks?.onOpen?.('blocked')
@@ -285,6 +399,19 @@ export function createIndexedDbDesignRepository(
     }
   }
 
+  function assertScopeOrAbort(
+    scope: TrustedDesignScope,
+    operationId: string,
+    finish: (outcome: InternalTxOutcome) => void,
+    message = '账号会话已变化，已中止本次写入。',
+  ): boolean {
+    if (!isValidScope(scope, validateScopeStillActive)) {
+      finish({ abort: true, result: fail('DESIGN_SCOPE_CHANGED', message, { operationId }) })
+      return false
+    }
+    return true
+  }
+
   function runReadWriteTx(
     db: IDBDatabase,
     opName: string,
@@ -293,6 +420,7 @@ export function createIndexedDbDesignRepository(
       tx: IDBTransaction,
       heads: IDBObjectStore,
       versions: IDBObjectStore,
+      summaries: IDBObjectStore,
       receipts: IDBObjectStore,
       finish: (outcome: InternalTxOutcome) => void,
     ) => void,
@@ -300,7 +428,7 @@ export function createIndexedDbDesignRepository(
     return new Promise(resolve => {
       let tx: IDBTransaction
       try {
-        tx = db.transaction([STORE_HEADS, STORE_VERSIONS, STORE_RECEIPTS], 'readwrite')
+        tx = db.transaction([STORE_HEADS, STORE_VERSIONS, STORE_VERSION_SUMMARIES, STORE_RECEIPTS], 'readwrite')
       } catch (err) {
         const mapped = faultHooks?.mapError ? faultHooks.mapError(err, opName) : err
         const classified = classifyIdbError(mapped)
@@ -350,8 +478,9 @@ export function createIndexedDbDesignRepository(
       try {
         const heads = tx.objectStore(STORE_HEADS)
         const versions = tx.objectStore(STORE_VERSIONS)
+        const summaries = tx.objectStore(STORE_VERSION_SUMMARIES)
         const receipts = tx.objectStore(STORE_RECEIPTS)
-        executor(tx, heads, versions, receipts, finish)
+        executor(tx, heads, versions, summaries, receipts, finish)
       } catch (err) {
         txError = err
         try {
@@ -406,16 +535,41 @@ export function createIndexedDbDesignRepository(
         })
         return
       }
+      const liveHead = hDecoded.value
+      const staleHead = liveHead.headVersion !== receipt.headVersion || liveHead.revision !== receipt.revision
       const vReq = versions.get([receipt.scopeKey, receipt.designId, receipt.headVersion])
       vReq.onsuccess = () => {
         const vDecoded = vReq.result !== undefined ? decodeDesignVersion(vReq.result) : null
+        // R01: Never mix an older committed version/receipt with an advanced live head.
+        let coherentHead = liveHead
+        if (staleHead && vDecoded && vDecoded.ok) {
+          const compat = evaluateStoredVersionCompatibility(vDecoded.value)
+          coherentHead = makeHeadFromVersion(
+            vDecoded.value,
+            receipt.revision,
+            liveHead.lifecycle,
+            liveHead.createdAt,
+            receipt.committedAt,
+            compat.status,
+          )
+        } else if (staleHead) {
+          coherentHead = {
+            ...liveHead,
+            headVersion: receipt.headVersion,
+            revision: receipt.revision,
+            ...(receipt.contentDigest ? { contentDigest: receipt.contentDigest } : {}),
+            updatedAt: receipt.committedAt,
+          }
+        }
         finish({
           abort: false,
           result: {
             ok: true,
             data: {
               status: receipt.status,
-              head: hDecoded.value,
+              head: coherentHead,
+              currentHead: liveHead,
+              staleHead,
               ...(vDecoded && vDecoded.ok ? { version: vDecoded.value } : {}),
               receipt,
               idempotentReplay: true,
@@ -424,13 +578,24 @@ export function createIndexedDbDesignRepository(
         })
       }
       vReq.onerror = () => {
+        const coherentHead = staleHead
+          ? {
+              ...liveHead,
+              headVersion: receipt.headVersion,
+              revision: receipt.revision,
+              ...(receipt.contentDigest ? { contentDigest: receipt.contentDigest } : {}),
+              updatedAt: receipt.committedAt,
+            }
+          : liveHead
         finish({
           abort: false,
           result: {
             ok: true,
             data: {
               status: receipt.status,
-              head: hDecoded.value,
+              head: coherentHead,
+              currentHead: liveHead,
+              staleHead,
               receipt,
               idempotentReplay: true,
             },
@@ -627,60 +792,77 @@ export function createIndexedDbDesignRepository(
       const opened = await openDb()
       if (!opened.ok) return opened
       const { page, pageSize } = normalizePage(opts)
+      const offset = (page - 1) * pageSize
 
       return new Promise(resolve => {
         try {
-          const tx = opened.data.transaction([STORE_VERSIONS], 'readonly')
-          const store = tx.objectStore(STORE_VERSIONS)
+          const tx = opened.data.transaction([STORE_VERSION_SUMMARIES, STORE_VERSIONS], 'readonly')
+          const summaries = tx.objectStore(STORE_VERSION_SUMMARIES)
+          const versions = tx.objectStore(STORE_VERSIONS)
           const range = IDBKeyRange.bound([scope.scopeKey, designId, 0], [scope.scopeKey, designId, Number.MAX_SAFE_INTEGER])
-          const items: DesignVersionSummary[] = []
-          const cursorReq = store.openCursor(range, 'prev')
-          cursorReq.onsuccess = () => {
-            const cursor = cursorReq.result
-            if (!cursor) return
-            const raw: unknown = cursor.value
-            const decoded = decodeDesignVersion(raw)
-            if (decoded.ok) {
-              items.push({
-                version: decoded.value.version,
-                parentVersion: decoded.value.parentVersion,
-                ...(decoded.value.restoredFromVersion !== undefined
-                  ? { restoredFromVersion: decoded.value.restoredFromVersion }
-                  : {}),
-                intent: decoded.value.intent,
-                createdAt: decoded.value.createdAt,
-                contentDigest: decoded.value.contentDigest,
-                title: decoded.value.content.title,
-                stepCount: decoded.value.content.steps.length,
-                health: { status: 'ok' },
-              })
-            } else {
-              const rawV =
-                raw && typeof raw === 'object' && 'version' in raw ? Number(raw.version) : 0
-              items.push({
-                version: Number.isSafeInteger(rawV) ? rawV : 0,
-                parentVersion: null,
-                intent: 'edit',
-                createdAt: '',
-                contentDigest: '',
-                title: '（记录异常，仅保护展示）',
-                stepCount: 0,
-                health: decoded.health,
-              })
+          const pageItems: DesignVersionSummary[] = []
+          let total = 0
+
+          const sCountReq = summaries.count(range)
+          const vCountReq = versions.count(range)
+          let sCount = -1
+          let vCount = -1
+
+          const readBoundedPage = (store: IDBObjectStore, isSummaryStore: boolean, expectedTotal: number) => {
+            total = expectedTotal
+            if (expectedTotal === 0 || offset >= expectedTotal) return
+            let skipped = false
+            const cursorReq = store.openCursor(range, 'prev')
+            cursorReq.onsuccess = () => {
+              const cursor = cursorReq.result
+              if (!cursor) return
+              if (offset > 0 && !skipped) {
+                skipped = true
+                cursor.advance(offset)
+                return
+              }
+              const raw: unknown = cursor.value
+              if (isSummaryStore) {
+                const rec = raw as DesignVersionSummaryRecord
+                pageItems.push(toPublicVersionSummary(rec))
+              } else {
+                const summary = makeSummaryRecordFromRaw(raw)
+                if (summary) pageItems.push(toPublicVersionSummary(summary))
+              }
+              if (pageItems.length < pageSize) {
+                cursor.continue()
+              }
             }
-            cursor.continue()
           }
+
+          const maybeStartCursor = () => {
+            if (sCount < 0 || vCount < 0) return
+            // Fast path: summaries match versions count -> ZERO reads/decodes of full version bodies!
+            if (sCount === vCount) {
+              readBoundedPage(summaries, true, sCount)
+            } else {
+              // Consistency fallback (e.g. out-of-band direct store write): still bounded to one page.
+              readBoundedPage(versions, false, vCount)
+            }
+          }
+
+          sCountReq.onsuccess = () => {
+            sCount = sCountReq.result
+            maybeStartCursor()
+          }
+          vCountReq.onsuccess = () => {
+            vCount = vCountReq.result
+            maybeStartCursor()
+          }
+
           tx.oncomplete = () => {
             if (!isValidScope(scope, validateScopeStillActive)) {
               resolve(fail('DESIGN_SCOPE_CHANGED', '账号会话已变化，已丢弃过期历史列表。'))
               return
             }
-            const total = items.length
-            const start = (page - 1) * pageSize
-            const slice = items.slice(start, start + pageSize)
             resolve({
               ok: true,
-              data: { items: slice, total, page, pageSize, hasMore: start + slice.length < total },
+              data: { items: pageItems, total, page, pageSize, hasMore: offset + pageItems.length < total },
             })
           }
           tx.onerror = () => {
@@ -831,6 +1013,18 @@ export function createIndexedDbDesignRepository(
           { operationId: input.operationId },
         )
       }
+      const cleanSource = sanitizeAndValidateDesignSource(input.source)
+      if (!cleanSource.ok) {
+        const opened = await openDb()
+        if (!opened.ok) return opened
+        return fail('DESIGN_VALIDATION_FAILED', cleanSource.message, { operationId: input.operationId })
+      }
+      const cleanBasis = sanitizeAndValidateVerificationBasis(input.verificationBasis)
+      if (!cleanBasis.ok) {
+        const opened = await openDb()
+        if (!opened.ok) return opened
+        return fail('DESIGN_VALIDATION_FAILED', cleanBasis.message, { operationId: input.operationId })
+      }
       const ts = now()
       const versionRecord: DesignVersion = {
         schemaVersion: DESIGN_SCHEMA_VERSION,
@@ -841,10 +1035,15 @@ export function createIndexedDbDesignRepository(
         intent: 'create',
         createdAt: ts,
         contentDigest: validated.contentDigest,
-        source: { ...input.source },
-        verificationBasis: { ...input.verificationBasis },
+        source: cleanSource.value,
+        verificationBasis: cleanBasis.value,
         content: validated.normalizedContent,
       }
+      const verByteCheck = assertVersionRecordBytes(versionRecord)
+      if (!verByteCheck.ok) return verByteCheck
+      const summaryRecord = makeSummaryRecordFromVersion(versionRecord)
+      const sumByteCheck = assertEnvelopeBytes(summaryRecord)
+      if (!sumByteCheck.ok) return sumByteCheck
       const compat = evaluateStoredVersionCompatibility(versionRecord)
       const headRecord = makeHeadFromVersion(versionRecord, 1, 'active', ts, ts, compat.status)
       const envCheck = assertEnvelopeBytes(headRecord)
@@ -869,23 +1068,24 @@ export function createIndexedDbDesignRepository(
         status: 'committed',
         committedAt: ts,
       }
+      const rcpByteCheck = assertEnvelopeBytes(receiptRecord)
+      if (!rcpByteCheck.ok) return rcpByteCheck
 
       const opened = await openDb()
       if (!opened.ok) return opened
 
-      return runReadWriteTx(opened.data, 'create', input.operationId, (tx, heads, versions, receipts, finish) => {
-        if (!isValidScope(input.scope, validateScopeStillActive)) {
-          finish({ abort: true, result: fail('DESIGN_SCOPE_CHANGED', '账号会话已变化，已中止保存。', { operationId: input.operationId }) })
-          return
-        }
+      return runReadWriteTx(opened.data, 'create', input.operationId, (tx, heads, versions, summaries, receipts, finish) => {
+        if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
         const rReq = receipts.get([input.scope.scopeKey, input.operationId])
         rReq.onsuccess = () => {
+          if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
           if (rReq.result !== undefined) {
             handleExistingReceipt(rReq.result, requestDigest, input.operationId, heads, versions, finish)
             return
           }
           const hReq = heads.get([input.scope.scopeKey, input.designId])
           hReq.onsuccess = () => {
+            if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
             if (hReq.result !== undefined) {
               finish({
                 abort: true,
@@ -899,6 +1099,7 @@ export function createIndexedDbDesignRepository(
               IDBKeyRange.bound([input.scope.scopeKey, '', ''], [input.scope.scopeKey, '\uffff', '\uffff']),
             )
             countReq.onsuccess = () => {
+              if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
               if (countReq.result >= DESIGN_LIMITS.maxDesignsPerScope) {
                 finish({
                   abort: true,
@@ -914,33 +1115,40 @@ export function createIndexedDbDesignRepository(
                 tx.abort()
               }
               faultHooks?.beforeVersionAdd?.({ op: 'create', designId: input.designId, version: 1, abort: abortTx })
+              if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
               const vAdd = versions.add(versionRecord)
               vAdd.onsuccess = () => {
                 faultHooks?.afterVersionAdd?.({ op: 'create', designId: input.designId, version: 1, abort: abortTx })
-                const hPut = heads.put(headRecord)
-                hPut.onsuccess = () => {
-                  faultHooks?.afterHeadPut?.({ op: 'create', designId: input.designId, version: 1, abort: abortTx })
-                  const rAdd = receipts.add(receiptRecord)
-                  rAdd.onsuccess = () => {
-                    faultHooks?.afterReceiptPut?.({
-                      op: 'create',
-                      designId: input.designId,
-                      operationId: input.operationId,
-                      abort: abortTx,
-                    })
-                    finish({
-                      abort: false,
-                      result: {
-                        ok: true,
-                        data: {
-                          status: 'committed',
-                          head: headRecord,
-                          version: versionRecord,
-                          receipt: receiptRecord,
-                          idempotentReplay: false,
+                if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
+                const sPut = summaries.put(summaryRecord)
+                sPut.onsuccess = () => {
+                  const hPut = heads.put(headRecord)
+                  hPut.onsuccess = () => {
+                    faultHooks?.afterHeadPut?.({ op: 'create', designId: input.designId, version: 1, abort: abortTx })
+                    if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
+                    const rAdd = receipts.add(receiptRecord)
+                    rAdd.onsuccess = () => {
+                      faultHooks?.afterReceiptPut?.({
+                        op: 'create',
+                        designId: input.designId,
+                        operationId: input.operationId,
+                        abort: abortTx,
+                      })
+                      if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
+                      finish({
+                        abort: false,
+                        result: {
+                          ok: true,
+                          data: {
+                            status: 'committed',
+                            head: headRecord,
+                            version: versionRecord,
+                            receipt: receiptRecord,
+                            idempotentReplay: false,
+                          },
                         },
-                      },
-                    })
+                      })
+                    }
                   }
                 }
               }
@@ -968,6 +1176,18 @@ export function createIndexedDbDesignRepository(
           { operationId: input.operationId },
         )
       }
+      const cleanSource = sanitizeAndValidateDesignSource(input.source)
+      if (!cleanSource.ok) {
+        const opened = await openDb()
+        if (!opened.ok) return opened
+        return fail('DESIGN_VALIDATION_FAILED', cleanSource.message, { operationId: input.operationId })
+      }
+      const cleanBasis = sanitizeAndValidateVerificationBasis(input.verificationBasis)
+      if (!cleanBasis.ok) {
+        const opened = await openDb()
+        if (!opened.ok) return opened
+        return fail('DESIGN_VALIDATION_FAILED', cleanBasis.message, { operationId: input.operationId })
+      }
       const nextVersion = input.expectedHeadVersion + 1
       const ts = now()
       const requestDigest = computeDesignRequestDigest({
@@ -982,19 +1202,18 @@ export function createIndexedDbDesignRepository(
       const opened = await openDb()
       if (!opened.ok) return opened
 
-      return runReadWriteTx(opened.data, 'append', input.operationId, (tx, heads, versions, receipts, finish) => {
-        if (!isValidScope(input.scope, validateScopeStillActive)) {
-          finish({ abort: true, result: fail('DESIGN_SCOPE_CHANGED', '账号会话已变化，已中止保存。', { operationId: input.operationId }) })
-          return
-        }
+      return runReadWriteTx(opened.data, 'append', input.operationId, (tx, heads, versions, summaries, receipts, finish) => {
+        if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
         const rReq = receipts.get([input.scope.scopeKey, input.operationId])
         rReq.onsuccess = () => {
+          if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
           if (rReq.result !== undefined) {
             handleExistingReceipt(rReq.result, requestDigest, input.operationId, heads, versions, finish)
             return
           }
           const hReq = heads.get([input.scope.scopeKey, input.designId])
           hReq.onsuccess = () => {
+            if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
             if (hReq.result === undefined) {
               finish({ abort: true, result: fail('DESIGN_NOT_FOUND', '目标设计不存在或已不在当前账号下。', { operationId: input.operationId }) })
               return
@@ -1082,10 +1301,16 @@ export function createIndexedDbDesignRepository(
               intent: 'edit',
               createdAt: ts,
               contentDigest: validated.contentDigest!,
-              source: { ...input.source },
-              verificationBasis: { ...input.verificationBasis },
+              source: cleanSource.value,
+              verificationBasis: cleanBasis.value,
               content: validated.normalizedContent!,
             }
+            const verByteCheck = assertVersionRecordBytes(versionRecord)
+            if (!verByteCheck.ok) {
+              finish({ abort: true, result: verByteCheck })
+              return
+            }
+            const summaryRecord = makeSummaryRecordFromVersion(versionRecord)
             const compat = evaluateStoredVersionCompatibility(versionRecord)
             const nextHead = makeHeadFromVersion(
               versionRecord,
@@ -1112,33 +1337,40 @@ export function createIndexedDbDesignRepository(
               tx.abort()
             }
             faultHooks?.beforeVersionAdd?.({ op: 'append', designId: input.designId, version: nextVersion, abort: abortTx })
+            if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
             const vAdd = versions.add(versionRecord)
             vAdd.onsuccess = () => {
               faultHooks?.afterVersionAdd?.({ op: 'append', designId: input.designId, version: nextVersion, abort: abortTx })
-              const hPut = heads.put(nextHead)
-              hPut.onsuccess = () => {
-                faultHooks?.afterHeadPut?.({ op: 'append', designId: input.designId, version: nextVersion, abort: abortTx })
-                const rAdd = receipts.add(receiptRecord)
-                rAdd.onsuccess = () => {
-                  faultHooks?.afterReceiptPut?.({
-                    op: 'append',
-                    designId: input.designId,
-                    operationId: input.operationId,
-                    abort: abortTx,
-                  })
-                  finish({
-                    abort: false,
-                    result: {
-                      ok: true,
-                      data: {
-                        status: 'committed',
-                        head: nextHead,
-                        version: versionRecord,
-                        receipt: receiptRecord,
-                        idempotentReplay: false,
+              if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
+              const sPut = summaries.put(summaryRecord)
+              sPut.onsuccess = () => {
+                const hPut = heads.put(nextHead)
+                hPut.onsuccess = () => {
+                  faultHooks?.afterHeadPut?.({ op: 'append', designId: input.designId, version: nextVersion, abort: abortTx })
+                  if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
+                  const rAdd = receipts.add(receiptRecord)
+                  rAdd.onsuccess = () => {
+                    faultHooks?.afterReceiptPut?.({
+                      op: 'append',
+                      designId: input.designId,
+                      operationId: input.operationId,
+                      abort: abortTx,
+                    })
+                    if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止保存。')) return
+                    finish({
+                      abort: false,
+                      result: {
+                        ok: true,
+                        data: {
+                          status: 'committed',
+                          head: nextHead,
+                          version: versionRecord,
+                          receipt: receiptRecord,
+                          idempotentReplay: false,
+                        },
                       },
-                    },
-                  })
+                    })
+                  }
                 }
               }
             }
@@ -1154,6 +1386,10 @@ export function createIndexedDbDesignRepository(
       if (input.targetVersion === input.expectedHeadVersion) {
         return fail('DESIGN_RESTORE_CURRENT_FORBIDDEN', '当前已是该版本，无需恢复。', { operationId: input.operationId })
       }
+      const cleanBasis = sanitizeAndValidateVerificationBasis(input.verificationBasis)
+      if (!cleanBasis.ok) {
+        return fail('DESIGN_VALIDATION_FAILED', cleanBasis.message, { operationId: input.operationId })
+      }
       const ts = now()
       const requestDigest = computeDesignRequestDigest({
         op: 'restore',
@@ -1168,19 +1404,18 @@ export function createIndexedDbDesignRepository(
       const opened = await openDb()
       if (!opened.ok) return opened
 
-      return runReadWriteTx(opened.data, 'restore', input.operationId, (tx, heads, versions, receipts, finish) => {
-        if (!isValidScope(input.scope, validateScopeStillActive)) {
-          finish({ abort: true, result: fail('DESIGN_SCOPE_CHANGED', '账号会话已变化，已中止恢复。', { operationId: input.operationId }) })
-          return
-        }
+      return runReadWriteTx(opened.data, 'restore', input.operationId, (tx, heads, versions, summaries, receipts, finish) => {
+        if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止恢复。')) return
         const rReq = receipts.get([input.scope.scopeKey, input.operationId])
         rReq.onsuccess = () => {
+          if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止恢复。')) return
           if (rReq.result !== undefined) {
             handleExistingReceipt(rReq.result, requestDigest, input.operationId, heads, versions, finish)
             return
           }
           const hReq = heads.get([input.scope.scopeKey, input.designId])
           hReq.onsuccess = () => {
+            if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止恢复。')) return
             if (hReq.result === undefined) {
               finish({ abort: true, result: fail('DESIGN_NOT_FOUND', '目标设计不存在。', { operationId: input.operationId }) })
               return
@@ -1277,6 +1512,17 @@ export function createIndexedDbDesignRepository(
                 })
                 return
               }
+              const cleanSrcSource = sanitizeAndValidateDesignSource(srcVersion.source)
+              if (!cleanSrcSource.ok) {
+                finish({
+                  abort: true,
+                  result: fail('DESIGN_CORRUPTED', `源版本来源元数据无效：${cleanSrcSource.message}`, {
+                    currentHead,
+                    operationId: input.operationId,
+                  }),
+                })
+                return
+              }
               const restoredDigest = restoredValidation.contentDigest
               const nextVersion = currentHead.headVersion + 1
               const restoredRecord: DesignVersion = {
@@ -1289,10 +1535,11 @@ export function createIndexedDbDesignRepository(
                 intent: 'restore',
                 createdAt: ts,
                 contentDigest: restoredDigest,
-                source: { ...srcVersion.source },
-                verificationBasis: { ...input.verificationBasis },
+                source: cleanSrcSource.value,
+                verificationBasis: cleanBasis.value,
                 content: restoredValidation.normalizedContent,
               }
+              const summaryRecord = makeSummaryRecordFromVersion(restoredRecord)
               const compat = evaluateStoredVersionCompatibility(restoredRecord)
               const nextHead = makeHeadFromVersion(
                 restoredRecord,
@@ -1319,33 +1566,40 @@ export function createIndexedDbDesignRepository(
                 tx.abort()
               }
               faultHooks?.beforeVersionAdd?.({ op: 'restore', designId: input.designId, version: nextVersion, abort: abortTx })
+              if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止恢复。')) return
               const vAdd = versions.add(restoredRecord)
               vAdd.onsuccess = () => {
                 faultHooks?.afterVersionAdd?.({ op: 'restore', designId: input.designId, version: nextVersion, abort: abortTx })
-                const hPut = heads.put(nextHead)
-                hPut.onsuccess = () => {
-                  faultHooks?.afterHeadPut?.({ op: 'restore', designId: input.designId, version: nextVersion, abort: abortTx })
-                  const rAdd = receipts.add(receiptRecord)
-                  rAdd.onsuccess = () => {
-                    faultHooks?.afterReceiptPut?.({
-                      op: 'restore',
-                      designId: input.designId,
-                      operationId: input.operationId,
-                      abort: abortTx,
-                    })
-                    finish({
-                      abort: false,
-                      result: {
-                        ok: true,
-                        data: {
-                          status: 'committed',
-                          head: nextHead,
-                          version: restoredRecord,
-                          receipt: receiptRecord,
-                          idempotentReplay: false,
+                if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止恢复。')) return
+                const sPut = summaries.put(summaryRecord)
+                sPut.onsuccess = () => {
+                  const hPut = heads.put(nextHead)
+                  hPut.onsuccess = () => {
+                    faultHooks?.afterHeadPut?.({ op: 'restore', designId: input.designId, version: nextVersion, abort: abortTx })
+                    if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止恢复。')) return
+                    const rAdd = receipts.add(receiptRecord)
+                    rAdd.onsuccess = () => {
+                      faultHooks?.afterReceiptPut?.({
+                        op: 'restore',
+                        designId: input.designId,
+                        operationId: input.operationId,
+                        abort: abortTx,
+                      })
+                      if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止恢复。')) return
+                      finish({
+                        abort: false,
+                        result: {
+                          ok: true,
+                          data: {
+                            status: 'committed',
+                            head: nextHead,
+                            version: restoredRecord,
+                            receipt: receiptRecord,
+                            idempotentReplay: false,
+                          },
                         },
-                      },
-                    })
+                      })
+                    }
                   }
                 }
               }
@@ -1369,22 +1623,18 @@ export function createIndexedDbDesignRepository(
       const opened = await openDb()
       if (!opened.ok) return opened
 
-      return runReadWriteTx(opened.data, 'archive', input.operationId, (_tx, heads, versions, receipts, finish) => {
-        if (!isValidScope(input.scope, validateScopeStillActive)) {
-          finish({
-            abort: true,
-            result: fail('DESIGN_SCOPE_CHANGED', '账号会话已变化，已中止归档。', { operationId: input.operationId }),
-          })
-          return
-        }
+      return runReadWriteTx(opened.data, 'archive', input.operationId, (_tx, heads, versions, _summaries, receipts, finish) => {
+        if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止归档。')) return
         const rReq = receipts.get([input.scope.scopeKey, input.operationId])
         rReq.onsuccess = () => {
+          if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止归档。')) return
           if (rReq.result !== undefined) {
             handleExistingReceipt(rReq.result, requestDigest, input.operationId, heads, versions, finish)
             return
           }
           const hReq = heads.get([input.scope.scopeKey, input.designId])
           hReq.onsuccess = () => {
+            if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止归档。')) return
             if (hReq.result === undefined) {
               finish({ abort: true, result: fail('DESIGN_NOT_FOUND', '未找到对应的个人设计。', { operationId: input.operationId }) })
               return
@@ -1471,22 +1721,18 @@ export function createIndexedDbDesignRepository(
       const opened = await openDb()
       if (!opened.ok) return opened
 
-      return runReadWriteTx(opened.data, 'unarchive', input.operationId, (_tx, heads, versions, receipts, finish) => {
-        if (!isValidScope(input.scope, validateScopeStillActive)) {
-          finish({
-            abort: true,
-            result: fail('DESIGN_SCOPE_CHANGED', '账号会话已变化，已中止取消归档。', { operationId: input.operationId }),
-          })
-          return
-        }
+      return runReadWriteTx(opened.data, 'unarchive', input.operationId, (_tx, heads, versions, _summaries, receipts, finish) => {
+        if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止取消归档。')) return
         const rReq = receipts.get([input.scope.scopeKey, input.operationId])
         rReq.onsuccess = () => {
+          if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止取消归档。')) return
           if (rReq.result !== undefined) {
             handleExistingReceipt(rReq.result, requestDigest, input.operationId, heads, versions, finish)
             return
           }
           const hReq = heads.get([input.scope.scopeKey, input.designId])
           hReq.onsuccess = () => {
+            if (!assertScopeOrAbort(input.scope, input.operationId, finish, '账号会话已变化，已中止取消归档。')) return
             if (hReq.result === undefined) {
               finish({ abort: true, result: fail('DESIGN_NOT_FOUND', '未找到对应的个人设计。', { operationId: input.operationId }) })
               return

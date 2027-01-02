@@ -440,7 +440,7 @@ describe('Phase 14.7 IndexedDB design repository', () => {
     // Directly inject a corrupt head, delete version 1 of missingVerId, and add an orphan version (missing_head)
     const orphanId = generateDesignId()
     await new Promise<void>((resolve, reject) => {
-      const req = factory.open(dbName, 1)
+      const req = factory.open(dbName)
       req.onerror = () => reject(req.error ?? new Error('open failed'))
       req.onsuccess = () => {
         const db = req.result
@@ -586,7 +586,7 @@ describe('Phase 14.7 IndexedDB design repository', () => {
       expectedRevision: 4,
     })
     await new Promise<void>((resolve, reject) => {
-      const req = factory.open(dbName, 1)
+      const req = factory.open(dbName)
       req.onerror = () => reject(req.error ?? new Error('open failed'))
       req.onsuccess = () => {
         const db = req.result
@@ -743,7 +743,7 @@ describe('Phase 14.7 IndexedDB design repository', () => {
 
     // Corrupt & unsupported schema in readVersion / compare
     await new Promise<void>((resolve, reject) => {
-      const req = factory.open(dbName, 1)
+      const req = factory.open(dbName)
       req.onerror = () => reject(req.error ?? new Error('open failed'))
       req.onsuccess = () => {
         const db = req.result
@@ -954,7 +954,7 @@ describe('Phase 14.7 IndexedDB design repository', () => {
     // Corrupt head, corrupt version, corrupt receipt
     const badReceiptOp = generateOperationId()
     await new Promise<void>((resolve, reject) => {
-      const req = factory.open(dbName, 1)
+      const req = factory.open(dbName)
       req.onerror = () => reject(req.error ?? new Error('open failed'))
       req.onsuccess = () => {
         const db = req.result
