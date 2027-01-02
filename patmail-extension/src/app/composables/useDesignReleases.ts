@@ -1,7 +1,9 @@
-// Vue composable wiring Phase 14.9 Release Candidate (RC) review, freeze, history & revoke.
-// Enforces immutable ReleaseSessionFence ownership on EVERY async continuation (A12, A13, A15, A24).
+// Vue composable wiring Phase 14.9-R Release Candidate (RC) review, freeze, history & revoke.
+// Enforces independent monotonic async request fencing (reviewSeq, historySeq, summarySeq,
+// commitSeq, revokeSeq, historyOpenGen), live routeGeneration, shallowRef/markRaw evidence handle,
+// non-destructive summary merge, and fail-closed graphContentId handling.
 
-import { computed, onBeforeUnmount, ref, watch, type Ref } from 'vue'
+import { computed, markRaw, onBeforeUnmount, ref, shallowRef, watch, type Ref } from 'vue'
 import {
   isKnowledgeOceanReleasesEnabled,
   subscribeKnowledgeOceanGateChange,
@@ -45,6 +47,7 @@ export interface UseDesignReleasesOptions {
   readonly designRepo: DesignRepository
   readonly releaseRepo?: ReleaseRepository
   readonly currentGraphContentId?: Ref<string>
+  readonly refreshLiveGraphContentId?: () => Promise<string>
   readonly getPolicy?: () => ReleaseEligibilityPolicySnapshot
 }
 
@@ -54,6 +57,7 @@ interface ReleaseSessionFence {
   readonly scopeEpoch: number
   readonly telemetryEpoch: string
   readonly route: string
+  readonly routeGeneration: number
   readonly gateGeneration: number
 }
 
@@ -79,8 +83,11 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
   const activeTicketId = ref('')
   const activeReleaseId = ref('')
   const activeOperationId = ref('')
+  const activeExpectedRevision = ref(0)
+  const activeIntent = ref<'create_rc' | 'append_rc'>('create_rc')
+  const activeParentCandidateVersion = ref<number | null>(null)
   const activeNonce = ref('')
-  const activeEvidenceHandle = ref<TrustedTrialEvidenceHandle | null>(null)
+  const activeEvidenceHandle = shallowRef<TrustedTrialEvidenceHandle | null>(null)
   const lastResultBanner = ref('')
   const errorMessage = ref('')
   const summaryByDesignId = ref<Record<string, DesignReleaseCardSummary>>({})
@@ -91,7 +98,15 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
   const historyFilterDesignId = ref<string | undefined>(undefined)
 
   let generationCounter = 0
+  let routeGeneration = 0
   let gateGeneration = 0
+  let reviewSeq = 0
+  let historySeq = 0
+  let historyOpenGen = 0
+  let summarySeq = 0
+  let commitSeq = 0
+  let revokeSeq = 0
+  let lastRequestedDesignIds: string[] = []
   let activeFence: ReleaseSessionFence | null = null
   const hasActiveFence = ref(false)
   let disposed = false
@@ -99,13 +114,23 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
   let designSyncUnsub: (() => void) | null = null
   let releaseSyncUnsub: (() => void) | null = null
 
-  const getGraphContentId = () => options.currentGraphContentId?.value || 'graph-current'
+  // Fail-closed: never fall back to placeholder 'graph-current'.
+  const getGraphContentId = () => options.currentGraphContentId?.value ?? ''
 
   const service = createReleaseService({
     designRepo: options.designRepo,
     releaseRepo,
     isGateEnabled: () => isKnowledgeOceanReleasesEnabled(),
     getPolicy: options.getPolicy,
+    refreshLiveGraphContentId: options.refreshLiveGraphContentId,
+    getLiveContext: () => ({
+      gateEnabled: isKnowledgeOceanReleasesEnabled(),
+      scope: options.trustedScope.value,
+      sessionEpoch: options.scopeEpoch.value,
+      routeGeneration,
+      gateGeneration,
+      graphContentId: getGraphContentId(),
+    }),
   })
 
   const canFreeze = computed(
@@ -125,10 +150,28 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
     if (disposed || !fence) return false
     if (activeFence !== fence || fence.generation !== generationCounter) return false
     if (fence.gateGeneration !== gateGeneration) return false
+    if (fence.routeGeneration !== routeGeneration) return false
     if (!isKnowledgeOceanReleasesEnabled()) return false
     if (!isSessionScopeValid(fence.scope, options.trustedScope.value)) return false
     if (options.scopeEpoch.value !== fence.scopeEpoch) return false
     if (options.telemetryEpoch.value !== fence.telemetryEpoch) return false
+    if (options.activeRoute && options.activeRoute.value !== '/workflow') return false
+    return true
+  }
+
+  function isOwnerTupleCurrent(owner: {
+    readonly scope: TrustedDesignScope
+    readonly scopeEpoch: number
+    readonly telemetryEpoch: string
+    readonly routeGeneration: number
+    readonly gateGeneration: number
+  }): boolean {
+    if (disposed || !isKnowledgeOceanReleasesEnabled()) return false
+    if (!isSessionScopeValid(owner.scope, options.trustedScope.value)) return false
+    if (options.scopeEpoch.value !== owner.scopeEpoch) return false
+    if (options.telemetryEpoch.value !== owner.telemetryEpoch) return false
+    if (owner.routeGeneration !== routeGeneration) return false
+    if (owner.gateGeneration !== gateGeneration) return false
     if (options.activeRoute && options.activeRoute.value !== '/workflow') return false
     return true
   }
@@ -138,6 +181,9 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
     activeTicketId.value = ''
     activeOperationId.value = ''
     activeReleaseId.value = ''
+    activeExpectedRevision.value = 0
+    activeIntent.value = 'create_rc'
+    activeParentCandidateVersion.value = null
     activeNonce.value = ''
     if (activeEvidenceHandle.value) {
       revokeTrialEvidenceHandle(activeEvidenceHandle.value)
@@ -147,11 +193,16 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
 
   function invalidateAll(reason = '', opts?: { keepHistoryOpen?: boolean }): void {
     generationCounter += 1
+    reviewSeq += 1
+    commitSeq += 1
+    revokeSeq += 1
     activeFence = null
     hasActiveFence.value = false
     revokeActiveEvidenceAndTicket()
     reviewOpen.value = false
     if (!opts?.keepHistoryOpen) {
+      historyOpenGen += 1
+      historySeq += 1
       historyOpen.value = false
       historyRows.value = []
       historyTotal.value = 0
@@ -176,6 +227,7 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
       scopeEpoch: options.scopeEpoch.value,
       telemetryEpoch: options.telemetryEpoch.value,
       route: options.activeRoute?.value ?? '/workflow',
+      routeGeneration,
       gateGeneration,
     }
     activeFence = fence
@@ -183,18 +235,49 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
     return fence
   }
 
-  async function refreshSummaries(designIds: readonly string[]): Promise<void> {
+  async function refreshSummaries(
+    designIds: readonly string[],
+    opts?: { readonly mode?: 'replace' | 'merge' },
+  ): Promise<void> {
     const scope = options.trustedScope.value
     if (!scope || !isKnowledgeOceanReleasesEnabled()) {
+      summarySeq += 1
       summaryByDesignId.value = {}
       return
     }
-    const gen = generationCounter
-    const map = await service.loadDesignReleaseSummaries(scope, designIds, getGraphContentId())
-    if (disposed || gen !== generationCounter || !isSessionScopeValid(scope, options.trustedScope.value)) {
-      return
+    const mode = opts?.mode ?? 'replace'
+    if (mode === 'merge') {
+      lastRequestedDesignIds = [...new Set([...lastRequestedDesignIds, ...designIds])]
+    } else {
+      lastRequestedDesignIds = [...new Set(designIds)]
     }
-    summaryByDesignId.value = map
+    const mySeq = ++summarySeq
+    const owner = {
+      scope,
+      scopeEpoch: options.scopeEpoch.value,
+      telemetryEpoch: options.telemetryEpoch.value,
+      routeGeneration,
+      gateGeneration,
+    }
+    const graphIdAtStart = getGraphContentId()
+    try {
+      const map = await service.loadDesignReleaseSummaries(scope, designIds, graphIdAtStart)
+      if (
+        disposed ||
+        mySeq !== summarySeq ||
+        !isOwnerTupleCurrent(owner) ||
+        getGraphContentId() !== graphIdAtStart
+      ) {
+        return
+      }
+      if (mode === 'merge') {
+        summaryByDesignId.value = { ...summaryByDesignId.value, ...map }
+      } else {
+        summaryByDesignId.value = map
+      }
+    } catch {
+      // Preserve previous valid state on transient summary refresh failure.
+    }
   }
 
   async function openReviewForDesign(
@@ -212,8 +295,11 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
     }
     revokeActiveEvidenceAndTicket()
     const fence = startFence(scope)
+    const myReviewSeq = ++reviewSeq
     reviewOpen.value = true
     historyOpen.value = false
+    historyOpenGen += 1
+    historySeq += 1
     loading.value = true
     submitting.value = false
     humanConfirmed.value = false
@@ -222,20 +308,20 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
     assessment.value = null
     lastResultBanner.value = ''
     errorMessage.value = ''
-    activeEvidenceHandle.value = opts?.evidenceHandle ?? null
+    activeEvidenceHandle.value = opts?.evidenceHandle ? markRaw(opts.evidenceHandle) : null
 
     try {
       const res = await service.reviewDesignForRelease({
         scope,
         sessionEpoch: fence.scopeEpoch,
-        routeGeneration: 1,
+        routeGeneration: fence.routeGeneration,
         gateGeneration: fence.gateGeneration,
         designId: head.designId,
         designVersion: head.headVersion,
         graphContentId: getGraphContentId(),
         evidenceHandle: activeEvidenceHandle.value,
       })
-      if (!isFenceCurrent(fence)) return
+      if (myReviewSeq !== reviewSeq || !isFenceCurrent(fence)) return
       if (!res.ok) {
         errorMessage.value = res.message
         return
@@ -245,13 +331,16 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
       assessment.value = res.data.assessment
       activeTicketId.value = res.data.ticketId
       activeReleaseId.value = res.data.releaseId
+      activeExpectedRevision.value = res.data.expectedRevision
+      activeIntent.value = res.data.intent
+      activeParentCandidateVersion.value = res.data.parentCandidateVersion
       activeOperationId.value = res.data.operationId
       activeNonce.value = res.data.nonce
     } catch (err) {
-      if (!isFenceCurrent(fence)) return
+      if (myReviewSeq !== reviewSeq || !isFenceCurrent(fence)) return
       errorMessage.value = err instanceof Error ? err.message : '加载发布候选审核失败。'
     } finally {
-      if (isFenceCurrent(fence)) {
+      if (myReviewSeq === reviewSeq && isFenceCurrent(fence)) {
         loading.value = false
       }
     }
@@ -260,8 +349,12 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
   async function freezeAndRegisterCandidate(): Promise<boolean> {
     const fence = activeFence
     if (!canFreeze.value || !isFenceCurrent(fence) || !activeHead.value) return false
+    const myCommitSeq = ++commitSeq
     const ticketId = activeTicketId.value
     const releaseId = activeReleaseId.value
+    const expectedRevision = activeExpectedRevision.value
+    const intent = activeIntent.value
+    const parentCandidateVersion = activeParentCandidateVersion.value
     const operationId = activeOperationId.value
     const nonce = activeNonce.value
     const head = activeHead.value
@@ -273,10 +366,13 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
       const res = await service.commitReleaseCandidate({
         scope: fence.scope,
         sessionEpoch: fence.scopeEpoch,
-        routeGeneration: 1,
+        routeGeneration: fence.routeGeneration,
         gateGeneration: fence.gateGeneration,
         ticketId,
         releaseId,
+        expectedRevision,
+        intent,
+        parentCandidateVersion,
         operationId,
         nonce,
         designId: head.designId,
@@ -284,7 +380,7 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
         graphContentId: getGraphContentId(),
         evidenceHandle,
       })
-      if (!isFenceCurrent(fence)) return false
+      if (myCommitSeq !== commitSeq || !isFenceCurrent(fence)) return false
       if (!res.ok) {
         errorMessage.value = res.message
         humanConfirmed.value = false
@@ -294,15 +390,15 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
       lastResultBanner.value = `已冻结候选 ${res.data.commit.head.releaseId}（v${res.data.commit.head.headCandidateVersion}）：${res.data.displayLabel}`
       revokeActiveEvidenceAndTicket()
       humanConfirmed.value = false
-      await refreshSummaries([head.designId])
+      await refreshSummaries([head.designId], { mode: 'merge' })
       return true
     } catch (err) {
-      if (!isFenceCurrent(fence)) return false
+      if (myCommitSeq !== commitSeq || !isFenceCurrent(fence)) return false
       errorMessage.value = err instanceof Error ? err.message : '登记发布候选失败。'
       humanConfirmed.value = false
       return false
     } finally {
-      if (isFenceCurrent(fence)) {
+      if (myCommitSeq === commitSeq && isFenceCurrent(fence)) {
         submitting.value = false
       }
     }
@@ -311,19 +407,27 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
   async function openHistory(designId?: string, page = 1): Promise<void> {
     const scope = options.trustedScope.value
     if (!isKnowledgeOceanReleasesEnabled() || !scope) return
+    const myHistorySeq = ++historySeq
+    const myOpenGen = historyOpenGen
+    const owner = {
+      scope,
+      scopeEpoch: options.scopeEpoch.value,
+      telemetryEpoch: options.telemetryEpoch.value,
+      routeGeneration,
+      gateGeneration,
+    }
     historyFilterDesignId.value = designId
     historyPage.value = page
     historyOpen.value = true
     loading.value = true
     errorMessage.value = ''
-    const gen = generationCounter
     try {
       const pageRes = await releaseRepo.list(scope, {
         designId,
         page,
         pageSize: 20,
       })
-      if (disposed || gen !== generationCounter || !isSessionScopeValid(scope, options.trustedScope.value)) {
+      if (disposed || myHistorySeq !== historySeq || myOpenGen !== historyOpenGen || !isOwnerTupleCurrent(owner)) {
         return
       }
       if (!pageRes.ok) {
@@ -331,6 +435,7 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
         return
       }
       const rows: ReleaseHistoryRow[] = []
+      const graphId = getGraphContentId()
       for (const item of pageRes.data.items) {
         if (!item.head) {
           rows.push({
@@ -341,7 +446,10 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
           })
           continue
         }
-        const live = await service.evaluateCandidateLiveState(scope, item.head, getGraphContentId())
+        const live = await service.evaluateCandidateLiveState(scope, item.head, graphId)
+        if (disposed || myHistorySeq !== historySeq || myOpenGen !== historyOpenGen || !isOwnerTupleCurrent(owner)) {
+          return
+        }
         rows.push({
           item,
           effectiveState: live.effectiveState,
@@ -349,14 +457,16 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
           displayLabel: live.displayLabel,
         })
       }
-      if (disposed || gen !== generationCounter || !isSessionScopeValid(scope, options.trustedScope.value)) {
-        return
-      }
       historyRows.value = rows
       historyTotal.value = pageRes.data.total
       historyHasMore.value = pageRes.data.hasMore
+    } catch (err) {
+      if (disposed || myHistorySeq !== historySeq || myOpenGen !== historyOpenGen || !isOwnerTupleCurrent(owner)) {
+        return
+      }
+      errorMessage.value = err instanceof Error ? err.message : '加载发布候选历史失败。'
     } finally {
-      if (gen === generationCounter) {
+      if (!disposed && myHistorySeq === historySeq) {
         loading.value = false
       }
     }
@@ -369,6 +479,14 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
   ): Promise<boolean> {
     const scope = options.trustedScope.value
     if (!scope || !isKnowledgeOceanReleasesEnabled()) return false
+    const myRevokeSeq = ++revokeSeq
+    const owner = {
+      scope,
+      scopeEpoch: options.scopeEpoch.value,
+      telemetryEpoch: options.telemetryEpoch.value,
+      routeGeneration,
+      gateGeneration,
+    }
     submitting.value = true
     errorMessage.value = ''
     try {
@@ -379,15 +497,31 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
         reason,
         note,
       })
+      if (disposed || myRevokeSeq !== revokeSeq || !isOwnerTupleCurrent(owner)) {
+        return false
+      }
       if (!res.ok) {
         errorMessage.value = res.message
         return false
       }
-      await openHistory(historyFilterDesignId.value, historyPage.value)
-      await refreshSummaries([head.designId])
+      if (historyOpen.value) {
+        await openHistory(historyFilterDesignId.value, historyPage.value)
+      }
+      if (disposed || myRevokeSeq !== revokeSeq || !isOwnerTupleCurrent(owner)) {
+        return false
+      }
+      await refreshSummaries([head.designId], { mode: 'merge' })
       return true
+    } catch (err) {
+      if (disposed || myRevokeSeq !== revokeSeq || !isOwnerTupleCurrent(owner)) {
+        return false
+      }
+      errorMessage.value = err instanceof Error ? err.message : '撤销发布候选失败。'
+      return false
     } finally {
-      submitting.value = false
+      if (!disposed && myRevokeSeq === revokeSeq) {
+        submitting.value = false
+      }
     }
   }
 
@@ -396,9 +530,17 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
   }
 
   function closeHistory(): void {
+    historyOpenGen += 1
+    historySeq += 1
     historyOpen.value = false
     historyRows.value = []
+    historyTotal.value = 0
+    historyPage.value = 1
+    historyHasMore.value = false
     historyFilterDesignId.value = undefined
+    if (!reviewOpen.value) {
+      loading.value = false
+    }
   }
 
   function buildReleaseGraphLocateTarget(focusStepId?: string): ReleaseGraphLocateTarget | null {
@@ -447,6 +589,8 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
       options.telemetryEpoch.value,
     ],
     () => {
+      summarySeq += 1
+      lastRequestedDesignIds = []
       summaryByDesignId.value = {}
       lastResultBanner.value = ''
       invalidateAll('')
@@ -455,8 +599,27 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
 
   if (options.activeRoute) {
     watch(options.activeRoute, route => {
+      routeGeneration += 1
       if (route !== '/workflow') {
         invalidateAll('已离开工作流页面，发布候选审核已自动撤销并清理。')
+      }
+    })
+  }
+
+  if (options.currentGraphContentId) {
+    watch(options.currentGraphContentId, (next, prev) => {
+      if (prev && next !== prev) {
+        if (reviewOpen.value) {
+          invalidateAll('当前知识海洋图谱版本已变更，旧审核确认已作废，请重新审核。', {
+            keepHistoryOpen: historyOpen.value,
+          })
+        }
+        if (historyOpen.value) {
+          void openHistory(historyFilterDesignId.value, historyPage.value)
+        }
+        if (lastRequestedDesignIds.length > 0) {
+          void refreshSummaries(lastRequestedDesignIds, { mode: 'replace' })
+        }
       }
     })
   }
@@ -466,6 +629,8 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
     const enabled = isKnowledgeOceanReleasesEnabled()
     releasesEnabled.value = enabled
     if (!enabled) {
+      summarySeq += 1
+      lastRequestedDesignIds = []
       summaryByDesignId.value = {}
       lastResultBanner.value = ''
       invalidateAll('')
@@ -474,7 +639,15 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
 
   designSyncUnsub = subscribeDesignInvalidation(() => {
     if (reviewOpen.value) {
-      invalidateAll('源设计已在另一标签页更新或归档，旧审核确认已作废，请重新审核。')
+      invalidateAll('源设计已在另一标签页更新或归档，旧审核确认已作废，请重新审核。', {
+        keepHistoryOpen: historyOpen.value,
+      })
+    }
+    if (historyOpen.value) {
+      void openHistory(historyFilterDesignId.value, historyPage.value)
+    }
+    if (lastRequestedDesignIds.length > 0) {
+      void refreshSummaries(lastRequestedDesignIds, { mode: 'replace' })
     }
   })
 
@@ -482,10 +655,14 @@ export function useDesignReleases(options: UseDesignReleasesOptions) {
     if (historyOpen.value) {
       void openHistory(historyFilterDesignId.value, historyPage.value)
     }
+    if (lastRequestedDesignIds.length > 0) {
+      void refreshSummaries(lastRequestedDesignIds, { mode: 'replace' })
+    }
   })
 
   onBeforeUnmount(() => {
     disposed = true
+    summarySeq += 1
     gateUnsub?.()
     gateUnsub = null
     designSyncUnsub?.()

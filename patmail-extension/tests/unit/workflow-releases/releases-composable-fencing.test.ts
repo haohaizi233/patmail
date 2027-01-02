@@ -136,6 +136,7 @@ describe('Phase 14.9 composable deferred fencing (A13) & graph locate target (A2
         activeRoute,
         designRepo: fakeDesignRepo as DesignRepository,
         releaseRepo,
+        currentGraphContentId: ref('graph-v1'),
       }),
     )!
 
