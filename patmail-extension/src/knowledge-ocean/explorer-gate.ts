@@ -29,6 +29,11 @@ export const KNOWLEDGE_OCEAN_DESIGNS_ENABLED = false
 export const KNOWLEDGE_OCEAN_DESIGNS_ENABLE_STORAGE_KEY = 'patmail.knowledgeOcean.designs.enabled'
 export const KNOWLEDGE_OCEAN_DESIGNS_DISABLE_STORAGE_KEY = 'patmail.knowledgeOcean.designs.disabled'
 
+/** Controlled sandbox trials for saved personal designs (zero writes/network/downloads, OFF by default). */
+export const KNOWLEDGE_OCEAN_TRIALS_ENABLED = false
+export const KNOWLEDGE_OCEAN_TRIALS_ENABLE_STORAGE_KEY = 'patmail.knowledgeOcean.trials.enabled'
+export const KNOWLEDGE_OCEAN_TRIALS_DISABLE_STORAGE_KEY = 'patmail.knowledgeOcean.trials.disabled'
+
 export const KNOWLEDGE_OCEAN_GATE_CHANGE_EVENT = 'patmail:knowledge-ocean-gate-change'
 
 const gateChangeListeners = new Set<() => void>()
@@ -89,6 +94,38 @@ export function setKnowledgeOceanHandoffEnabled(enabled: boolean): void {
       globalThis.localStorage.setItem(KNOWLEDGE_OCEAN_HANDOFF_ENABLE_STORAGE_KEY, '1')
     } else {
       globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_HANDOFF_ENABLE_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+  notifyKnowledgeOceanGateChange()
+}
+
+export function isKnowledgeOceanTrialsEnabled(): boolean {
+  if (!isKnowledgeOceanExplorerEnabled() || !isKnowledgeOceanDesignsEnabled()) return false
+  try {
+    if (typeof globalThis.localStorage !== 'undefined') {
+      if (globalThis.localStorage.getItem(KNOWLEDGE_OCEAN_TRIALS_DISABLE_STORAGE_KEY) === '1') {
+        return false
+      }
+      if (globalThis.localStorage.getItem(KNOWLEDGE_OCEAN_TRIALS_ENABLE_STORAGE_KEY) === '1') {
+        return true
+      }
+    }
+  } catch {
+    return false
+  }
+  return KNOWLEDGE_OCEAN_TRIALS_ENABLED
+}
+
+export function setKnowledgeOceanTrialsEnabled(enabled: boolean): void {
+  try {
+    if (typeof globalThis.localStorage === 'undefined') return
+    if (enabled) {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_TRIALS_DISABLE_STORAGE_KEY)
+      globalThis.localStorage.setItem(KNOWLEDGE_OCEAN_TRIALS_ENABLE_STORAGE_KEY, '1')
+    } else {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_TRIALS_ENABLE_STORAGE_KEY)
     }
   } catch {
     // Ignore storage access errors in restricted contexts

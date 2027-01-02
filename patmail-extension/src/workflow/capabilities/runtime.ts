@@ -5,6 +5,7 @@ import { isDesignOnlyWorkflowRef } from '../designs/contracts'
 import { evaluateMismatchRow, summarizeMismatchRows } from '../mismatch-check'
 import { parseGeelyMailBatch } from '../geely-proposal'
 import { resolveStepParameters } from './resolver'
+import { deduplicateRecordsPure, filterRecordsPure, parseTablePure } from './pure-ops'
 import { executeWorkflowAction } from '../runtime/execution-runtime'
 import type { WorkflowExecutionContext } from '../runtime/lifecycle-events'
 import type {
@@ -79,33 +80,11 @@ const DEFAULT_EXECUTORS: Record<string, CapabilityExecutorFn> = {
     return { records: filtered, total: filtered.length }
   },
 
-  'exec.data-filter': params => {
-    const source = Array.isArray(params.records) ? params.records : []
-    const field = asText(params.field, 'status')
-    const equals = asText(params.equals).trim()
-    const records = source.filter(row => {
-      if (!isRecord(row)) return false
-      const val = row[field]
-      if (equals) return asText(val) === equals
-      return val !== undefined && val !== null && asText(val).trim() !== ''
-    })
-    return { records, matchedCount: records.length }
-  },
+  'exec.data-filter': params =>
+    filterRecordsPure({ records: params.records, field: params.field, equals: params.equals }),
 
-  'exec.data-dedupe': params => {
-    const source = Array.isArray(params.records) ? params.records : []
-    const keyField = asText(params.keyField, 'caseVolume')
-    const seen = new Set<string>()
-    const records: unknown[] = []
-    for (const row of source) {
-      if (!isRecord(row)) continue
-      const key = asText(row[keyField]).trim()
-      if (!key || seen.has(key)) continue
-      seen.add(key)
-      records.push(row)
-    }
-    return { records, removedCount: source.length - records.length }
-  },
+  'exec.data-dedupe': params =>
+    deduplicateRecordsPure({ records: params.records, keyField: params.keyField }),
 
   'exec.excel-export': (params, { artifacts }) => {
     const records = Array.isArray(params.records) ? params.records : []
@@ -124,23 +103,7 @@ const DEFAULT_EXECUTORS: Record<string, CapabilityExecutorFn> = {
     return { artifactId: artifact.id, filename, rowCount: Math.max(0, rows.length - 1) }
   },
 
-  'exec.file-parse-table': params => {
-    const raw = asText(params.rawText).trim()
-    if (!raw) return { records: [], total: 0 }
-    const lines = raw.split(/\r?\n/).filter(l => l.trim().length > 0)
-    if (!lines.length) return { records: [], total: 0 }
-    const sep = lines[0].includes('\t') ? '\t' : ','
-    const headers = lines[0].split(sep).map(h => h.trim())
-    const records = lines.slice(1).map(line => {
-      const cells = line.split(sep).map(c => c.trim())
-      const obj: Record<string, string> = {}
-      headers.forEach((h, i) => {
-        if (h) obj[h] = cells[i] ?? ''
-      })
-      return obj
-    })
-    return { records, total: records.length }
-  },
+  'exec.file-parse-table': params => parseTablePure(params.rawText),
 
   'exec.mismatch-screen': params => {
     const source = Array.isArray(params.records) ? params.records : []
@@ -193,9 +156,13 @@ export async function runCompiledWorkflowPlan(
   plan: CompiledWorkflowPlan,
   options: RunPlanOptions = {}
 ): Promise<WorkflowRunResult> {
+  const planMeta = plan as unknown as { kind?: unknown; trialOnly?: unknown; executionAllowed?: unknown }
   if (
     isDesignOnlyWorkflowRef({ id: plan.workflowId }) ||
-    (plan as { executionAllowed?: unknown }).executionAllowed === false
+    planMeta.executionAllowed === false ||
+    planMeta.kind === 'ocean-trial-plan' ||
+    planMeta.kind === 'ocean-sandbox-trial' ||
+    planMeta.trialOnly === true
   ) {
     return {
       runId: 'design-blocked',

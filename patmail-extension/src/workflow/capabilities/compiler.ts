@@ -27,7 +27,14 @@ export function compileWorkflowDefinition(
   definition: WorkflowDefinition,
   options: CompileOptions = {}
 ): CompiledWorkflowPlan {
-  if (isDesignOnlyWorkflowRef(definition)) {
+  const defMeta = definition as unknown as { kind?: unknown; trialOnly?: unknown; executionAllowed?: unknown }
+  if (
+    isDesignOnlyWorkflowRef(definition) ||
+    defMeta.executionAllowed === false ||
+    defMeta.kind === 'ocean-trial-plan' ||
+    defMeta.kind === 'ocean-sandbox-trial' ||
+    defMeta.trialOnly === true
+  ) {
     return {
       workflowId: definition.id,
       runnable: false,
