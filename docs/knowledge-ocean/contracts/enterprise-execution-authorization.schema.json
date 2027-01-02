@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://patmail.local/schemas/knowledge-ocean/enterprise-execution-authorization.schema.json",
+  "title": "ExecutionAuthorizationV1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "kind",
+    "grantId",
+    "organizationId",
+    "subjectActorId",
+    "installationId",
+    "verifiedBindingId",
+    "verifiedBindingRevision",
+    "submissionId",
+    "submissionRevision",
+    "approvalSetDigest",
+    "sourceReleaseId",
+    "sourceCandidateVersion",
+    "sourceCandidateRevision",
+    "artifactDigest",
+    "policyRevision",
+    "policyDigest",
+    "gateEpoch",
+    "keyId",
+    "purpose",
+    "allowedCapabilities",
+    "maxRedemptions",
+    "state",
+    "executionAllowed",
+    "issuedAt",
+    "expiresAt"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "kind": { "const": "ocean-execution-authorization" },
+    "grantId": { "type": "string", "pattern": "^eau_[a-zA-Z0-9_-]{4,64}$" },
+    "organizationId": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "subjectActorId": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "installationId": { "type": "string", "minLength": 2, "maxLength": 128 },
+    "verifiedBindingId": { "type": "string", "pattern": "^bnd_[a-zA-Z0-9_-]{4,64}$" },
+    "verifiedBindingRevision": { "type": "integer", "minimum": 1 },
+    "submissionId": { "type": "string", "pattern": "^ers_[a-zA-Z0-9_-]{4,64}$" },
+    "submissionRevision": { "type": "integer", "minimum": 1 },
+    "approvalSetDigest": { "type": "string", "pattern": "^ec-approval-set:[0-9a-f]{64}$" },
+    "sourceReleaseId": { "type": "string", "pattern": "^kr_[a-zA-Z0-9_-]{2,80}$" },
+    "sourceCandidateVersion": { "type": "integer", "minimum": 1 },
+    "sourceCandidateRevision": { "type": "integer", "minimum": 1 },
+    "artifactDigest": { "type": "string", "pattern": "^ec-artifact:[0-9a-f]{64}$" },
+    "policyRevision": { "type": "integer", "minimum": 1 },
+    "policyDigest": { "type": "string", "pattern": "^ec-policy:[0-9a-f]{64}$" },
+    "gateEpoch": { "type": "integer", "minimum": 1 },
+    "keyId": { "type": "string", "minLength": 4, "maxLength": 64 },
+    "purpose": { "const": "ocean.authorization.synthetic-redemption.v1" },
+    "allowedCapabilities": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "version"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": ["file.parse-table", "data.filter-records", "data.deduplicate-records"]
+          },
+          "version": { "const": 1 }
+        }
+      }
+    },
+    "maxRedemptions": { "const": 1 },
+    "state": { "type": "string", "enum": ["ISSUED", "REDEEMED", "REVOKED", "EXPIRED"] },
+    "executionAllowed": { "const": false },
+    "issuedAt": { "type": "string", "minLength": 20, "maxLength": 40 },
+    "expiresAt": { "type": "string", "minLength": 20, "maxLength": 40 }
+  }
+}

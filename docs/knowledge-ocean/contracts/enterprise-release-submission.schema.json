@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://patmail.local/schemas/knowledge-ocean/enterprise-release-submission.schema.json",
+  "title": "EnterpriseReleaseSubmissionV1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "kind",
+    "submissionId",
+    "organizationId",
+    "departmentId",
+    "submitterActorId",
+    "revision",
+    "status",
+    "validityStatus",
+    "evidenceTier",
+    "executionAllowed",
+    "sourceReleaseId",
+    "sourceCandidateVersion",
+    "sourceCandidateRevision",
+    "sourceDesignId",
+    "sourceDesignVersion",
+    "sourceDesignRevision",
+    "sourceDesignContentDigest",
+    "frozenPlanDigest",
+    "evidenceDigest",
+    "artifactId",
+    "artifactDigest",
+    "policyRevision",
+    "policyDigest",
+    "riskLevel",
+    "requiredApprovals",
+    "createdAt",
+    "updatedAt"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "kind": { "const": "ocean-enterprise-submission" },
+    "submissionId": { "type": "string", "pattern": "^ers_[a-zA-Z0-9_-]{4,64}$" },
+    "organizationId": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "departmentId": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "submitterActorId": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "revision": { "type": "integer", "minimum": 1 },
+    "status": {
+      "type": "string",
+      "enum": ["SUBMITTED", "IN_REVIEW", "APPROVED", "REJECTED", "WITHDRAWN"]
+    },
+    "validityStatus": {
+      "type": "string",
+      "enum": ["CURRENT", "STALE", "REVOKED"]
+    },
+    "evidenceTier": {
+      "type": "string",
+      "enum": ["client_reported_synthetic", "server_verified_artifact"]
+    },
+    "executionAllowed": { "const": false },
+    "sourceReleaseId": { "type": "string", "pattern": "^kr_[a-zA-Z0-9_-]{2,80}$" },
+    "sourceCandidateVersion": { "type": "integer", "minimum": 1 },
+    "sourceCandidateRevision": { "type": "integer", "minimum": 1 },
+    "sourceDesignId": { "type": "string", "pattern": "^kd_[a-zA-Z0-9_-]{2,80}$" },
+    "sourceDesignVersion": { "type": "integer", "minimum": 1 },
+    "sourceDesignRevision": { "type": "integer", "minimum": 1 },
+    "sourceDesignContentDigest": { "type": "string", "minLength": 8, "maxLength": 160 },
+    "frozenPlanDigest": { "type": "string", "minLength": 8, "maxLength": 160 },
+    "evidenceDigest": { "type": "string", "minLength": 8, "maxLength": 160 },
+    "artifactId": { "type": "string", "pattern": "^art_[a-zA-Z0-9_-]{4,64}$" },
+    "artifactDigest": { "type": "string", "pattern": "^ec-artifact:[0-9a-f]{64}$" },
+    "policyRevision": { "type": "integer", "minimum": 1 },
+    "policyDigest": { "type": "string", "pattern": "^ec-policy:[0-9a-f]{64}$" },
+    "riskLevel": { "type": "string", "enum": ["low", "medium", "high", "denied"] },
+    "requiredApprovals": { "type": "integer", "minimum": 1, "maximum": 2 },
+    "blockingCodes": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 80 }
+    },
+    "createdAt": { "type": "string", "minLength": 20, "maxLength": 40 },
+    "updatedAt": { "type": "string", "minLength": 20, "maxLength": 40 }
+  }
+}

@@ -1,0 +1,594 @@
+{
+  "schemaVersion": 1,
+  "description": "Phase 15.0 cross-language canonical JSON, SHA-256 domain-separated digest, and ApprovalArtifactV1 golden vectors",
+  "vectorCount": 25,
+  "validVectors": [
+    {
+      "id": "v01-key-sort",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-request",
+      "input": {
+        "z": 1,
+        "a": 2,
+        "m": 3
+      },
+      "expectedCanonical": "{\"a\":2,\"m\":3,\"z\":1}",
+      "expectedDigest": "ec-request:0c13bbb43cd4108114a29afdfb0946dea7a434ba21a5ecda6bd460e697a52e1c"
+    },
+    {
+      "id": "v02-nested-objects",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-request",
+      "input": {
+        "outer": {
+          "b": true,
+          "a": null
+        },
+        "first": [
+          1,
+          2
+        ]
+      },
+      "expectedCanonical": "{\"first\":[1,2],\"outer\":{\"a\":null,\"b\":true}}",
+      "expectedDigest": "ec-request:4974c31e9232e106d3b45dfc3fc66f2ae8010fb662d4a3513ac259a135a217cb"
+    },
+    {
+      "id": "v03-arrays",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-request",
+      "input": {
+        "arr": [
+          3,
+          1,
+          2,
+          "x",
+          false,
+          null
+        ]
+      },
+      "expectedCanonical": "{\"arr\":[3,1,2,\"x\",false,null]}",
+      "expectedDigest": "ec-request:c52e28b9535936ff4405afd3861a5174101e36c68000da6fce53bcc940a9066e"
+    },
+    {
+      "id": "v04-bool-null",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-request",
+      "input": {
+        "t": true,
+        "f": false,
+        "n": null
+      },
+      "expectedCanonical": "{\"f\":false,\"n\":null,\"t\":true}",
+      "expectedDigest": "ec-request:0e0b80cb18a68d7318994c022780cb30ea3ea2a75f9e9487e909fc02983b5cea"
+    },
+    {
+      "id": "v05-integers",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-request",
+      "input": {
+        "zero": 0,
+        "pos": 42,
+        "neg": -17,
+        "maxSafe": 9007199254740991
+      },
+      "expectedCanonical": "{\"maxSafe\":9007199254740991,\"neg\":-17,\"pos\":42,\"zero\":0}",
+      "expectedDigest": "ec-request:f5b51b1f28b956aacb4c9c812ad251c6b3bd569098e0d15d74e01a3b16f1ff8b"
+    },
+    {
+      "id": "v06-neg-zero",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-request",
+      "input": {
+        "negZero": -0.0,
+        "posZero": 0
+      },
+      "expectedCanonical": "{\"negZero\":0,\"posZero\":0}",
+      "expectedDigest": "ec-request:173fdf6c393d039cf35fd8055c5105ecf4aa6e7e3344fd45fb270b940bb93352"
+    },
+    {
+      "id": "v07-unicode-cjk-emoji",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-request",
+      "input": {
+        "text": "中文测试🚀ok",
+        "键": "值"
+      },
+      "expectedCanonical": "{\"text\":\"中文测试🚀ok\",\"键\":\"值\"}",
+      "expectedDigest": "ec-request:1e3c2392012d33f9307a286744de626eabb2d4fd4a67e06e6027c28322f9b63e"
+    },
+    {
+      "id": "v08-escaped-quotes-backslash",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-request",
+      "input": {
+        "s": "a\"b\\c\nd"
+      },
+      "expectedCanonical": "{\"s\":\"a\\\"b\\\\c\\nd\"}",
+      "expectedDigest": "ec-request:d86f450b3706b3082c78fd2afca20413b400875c132ba6b796aebeffecdd314a"
+    },
+    {
+      "id": "v09-empty-containers",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-request",
+      "input": {
+        "emptyObj": {},
+        "emptyArr": []
+      },
+      "expectedCanonical": "{\"emptyArr\":[],\"emptyObj\":{}}",
+      "expectedDigest": "ec-request:a2646c541407ec6bf1b5ef98f06305d4c5e5dc33a2f59455eb64928e3a52defb"
+    },
+    {
+      "id": "v10-artifact-minimal",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-artifact",
+      "input": {
+        "schemaVersion": 1,
+        "kind": "ocean-approval-artifact",
+        "artifactId": "art_pilot_001",
+        "graphContentId": "graph-content-v2-synthetic",
+        "catalogSignature": "cat-sig-synthetic-v1",
+        "rulesVersion": "rules-v1",
+        "inputs": [
+          {
+            "inputId": "inp_csv",
+            "name": "rawCsv",
+            "type": "string",
+            "required": true
+          }
+        ],
+        "steps": [
+          {
+            "stepId": "step_parse",
+            "capabilityId": "file.parse-table",
+            "capabilityVersion": 1,
+            "bindings": {
+              "rawText": {
+                "source": "input",
+                "inputId": "inp_csv",
+                "name": "rawCsv"
+              }
+            }
+          },
+          {
+            "stepId": "step_filter",
+            "capabilityId": "data.filter-records",
+            "capabilityVersion": 1,
+            "bindings": {
+              "records": {
+                "source": "step",
+                "stepId": "step_parse",
+                "path": "records"
+              },
+              "field": {
+                "source": "const",
+                "valueKind": "field_identifier",
+                "token": "status"
+              },
+              "equals": {
+                "source": "const",
+                "valueKind": "enum_token",
+                "token": "active"
+              }
+            }
+          },
+          {
+            "stepId": "step_dedupe",
+            "capabilityId": "data.deduplicate-records",
+            "capabilityVersion": 1,
+            "bindings": {
+              "records": {
+                "source": "step",
+                "stepId": "step_filter",
+                "path": "records"
+              },
+              "keyField": {
+                "source": "const",
+                "valueKind": "field_identifier",
+                "token": "caseVolume"
+              }
+            }
+          }
+        ]
+      },
+      "expectedCanonical": "{\"artifactId\":\"art_pilot_001\",\"catalogSignature\":\"cat-sig-synthetic-v1\",\"graphContentId\":\"graph-content-v2-synthetic\",\"inputs\":[{\"inputId\":\"inp_csv\",\"name\":\"rawCsv\",\"required\":true,\"type\":\"string\"}],\"kind\":\"ocean-approval-artifact\",\"rulesVersion\":\"rules-v1\",\"schemaVersion\":1,\"steps\":[{\"bindings\":{\"rawText\":{\"inputId\":\"inp_csv\",\"name\":\"rawCsv\",\"source\":\"input\"}},\"capabilityId\":\"file.parse-table\",\"capabilityVersion\":1,\"stepId\":\"step_parse\"},{\"bindings\":{\"equals\":{\"source\":\"const\",\"token\":\"active\",\"valueKind\":\"enum_token\"},\"field\":{\"source\":\"const\",\"token\":\"status\",\"valueKind\":\"field_identifier\"},\"records\":{\"path\":\"records\",\"source\":\"step\",\"stepId\":\"step_parse\"}},\"capabilityId\":\"data.filter-records\",\"capabilityVersion\":1,\"stepId\":\"step_filter\"},{\"bindings\":{\"keyField\":{\"source\":\"const\",\"token\":\"caseVolume\",\"valueKind\":\"field_identifier\"},\"records\":{\"path\":\"records\",\"source\":\"step\",\"stepId\":\"step_filter\"}},\"capabilityId\":\"data.deduplicate-records\",\"capabilityVersion\":1,\"stepId\":\"step_dedupe\"}]}",
+      "expectedDigest": "ec-artifact:a8996d393087b36075d3b364cae6d06647dd382fc660d9adba21b82e484a4aa5"
+    },
+    {
+      "id": "v11-domain-submit",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-submit",
+      "input": {
+        "submissionId": "ers_demo_001",
+        "revision": 1,
+        "executionAllowed": false
+      },
+      "expectedCanonical": "{\"executionAllowed\":false,\"revision\":1,\"submissionId\":\"ers_demo_001\"}",
+      "expectedDigest": "ec-submit:7156f8fe3607cfb68b9a3c96b42c2b0320fdd2808941e2756f36391009ced585"
+    },
+    {
+      "id": "v12-domain-decision",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-decision",
+      "input": {
+        "approvalId": "eap_demo_001",
+        "decision": "APPROVED",
+        "reasonCode": "VERIFIED_LOW_RISK_PURE_PILOT"
+      },
+      "expectedCanonical": "{\"approvalId\":\"eap_demo_001\",\"decision\":\"APPROVED\",\"reasonCode\":\"VERIFIED_LOW_RISK_PURE_PILOT\"}",
+      "expectedDigest": "ec-decision:e6ec68d15ede9f9a054fb4bb54c49c17c378969561d0fa2ef200ab622fdf71d7"
+    },
+    {
+      "id": "v13-domain-auth-payload",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-auth-payload",
+      "input": {
+        "grantId": "eau_demo_001",
+        "purpose": "ocean.authorization.synthetic-redemption.v1",
+        "maxRedemptions": 1
+      },
+      "expectedCanonical": "{\"grantId\":\"eau_demo_001\",\"maxRedemptions\":1,\"purpose\":\"ocean.authorization.synthetic-redemption.v1\"}",
+      "expectedDigest": "ec-auth-payload:af69e87aff1733c5cf7a6e49c60c1722d71eeb1b4de15195073e14dc43d95dd9"
+    },
+    {
+      "id": "v14-domain-receipt",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-receipt",
+      "input": {
+        "receiptId": "ear_demo_001",
+        "receiptKind": "synthetic_authorization_validation",
+        "executionOccurred": false,
+        "executorInvocations": 0
+      },
+      "expectedCanonical": "{\"executionOccurred\":false,\"executorInvocations\":0,\"receiptId\":\"ear_demo_001\",\"receiptKind\":\"synthetic_authorization_validation\"}",
+      "expectedDigest": "ec-receipt:250aba1e65929af2d0f8c2b704b82b288a5113685652602a30b55ce96f6f7264"
+    },
+    {
+      "id": "v15-domain-policy-and-set",
+      "valid": true,
+      "kind": "canonical_digest",
+      "domainTag": "ec-policy",
+      "input": {
+        "policyRevision": 1,
+        "requiredApprovals": 1,
+        "allowedCapabilities": [
+          {
+            "id": "file.parse-table",
+            "version": 1
+          }
+        ]
+      },
+      "expectedCanonical": "{\"allowedCapabilities\":[{\"id\":\"file.parse-table\",\"version\":1}],\"policyRevision\":1,\"requiredApprovals\":1}",
+      "expectedDigest": "ec-policy:4b69bc9ecc660aae7b8c6198d2293f79bb7f62b210d3311050f4585d8bd6a613"
+    }
+  ],
+  "invalidVectors": [
+    {
+      "id": "i01-nan",
+      "valid": false,
+      "kind": "canonical_raw_json",
+      "rawJson": "{\"x\": NaN}",
+      "expectedError": "non_finite_number"
+    },
+    {
+      "id": "i02-unsafe-int",
+      "valid": false,
+      "kind": "canonical_value",
+      "input": {
+        "big": 9007199254740993
+      },
+      "expectedError": "unsafe_integer"
+    },
+    {
+      "id": "i03-duplicate-keys",
+      "valid": false,
+      "kind": "canonical_raw_json",
+      "rawJson": "{\"a\":1,\"a\":2}",
+      "expectedError": "duplicate_key"
+    },
+    {
+      "id": "i04-forbidden-key-proto",
+      "valid": false,
+      "kind": "canonical_raw_json",
+      "rawJson": "{\"__proto__\":{\"admin\":true}}",
+      "expectedError": "forbidden_key"
+    },
+    {
+      "id": "i05-depth-exceeded",
+      "valid": false,
+      "kind": "canonical_value",
+      "input": {
+        "n": {
+          "n": {
+            "n": {
+              "n": {
+                "n": {
+                  "n": {
+                    "n": {
+                      "n": {
+                        "n": {
+                          "n": {
+                            "n": {
+                              "n": {
+                                "n": {
+                                  "n": {
+                                    "n": {
+                                      "n": {
+                                        "n": {
+                                          "a": 1
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "expectedError": "depth_exceeded"
+    },
+    {
+      "id": "i06-cyclic-step-dep",
+      "valid": false,
+      "kind": "artifact",
+      "input": {
+        "schemaVersion": 1,
+        "kind": "ocean-approval-artifact",
+        "artifactId": "art_pilot_001",
+        "graphContentId": "graph-content-v2-synthetic",
+        "catalogSignature": "cat-sig-synthetic-v1",
+        "rulesVersion": "rules-v1",
+        "inputs": [
+          {
+            "inputId": "inp_csv",
+            "name": "rawCsv",
+            "type": "string",
+            "required": true
+          }
+        ],
+        "steps": [
+          {
+            "stepId": "s1",
+            "capabilityId": "data.filter-records",
+            "capabilityVersion": 1,
+            "bindings": {
+              "records": {
+                "source": "step",
+                "stepId": "s2",
+                "path": "records"
+              },
+              "field": {
+                "source": "const",
+                "valueKind": "field_identifier",
+                "token": "status"
+              }
+            }
+          },
+          {
+            "stepId": "s2",
+            "capabilityId": "data.filter-records",
+            "capabilityVersion": 1,
+            "bindings": {
+              "records": {
+                "source": "step",
+                "stepId": "s1",
+                "path": "records"
+              },
+              "field": {
+                "source": "const",
+                "valueKind": "field_identifier",
+                "token": "status"
+              }
+            }
+          }
+        ]
+      },
+      "expectedError": "cyclic_or_forward_step_reference"
+    },
+    {
+      "id": "i07-dangling-step-ref",
+      "valid": false,
+      "kind": "artifact",
+      "input": {
+        "schemaVersion": 1,
+        "kind": "ocean-approval-artifact",
+        "artifactId": "art_pilot_001",
+        "graphContentId": "graph-content-v2-synthetic",
+        "catalogSignature": "cat-sig-synthetic-v1",
+        "rulesVersion": "rules-v1",
+        "inputs": [
+          {
+            "inputId": "inp_csv",
+            "name": "rawCsv",
+            "type": "string",
+            "required": true
+          }
+        ],
+        "steps": [
+          {
+            "stepId": "s1",
+            "capabilityId": "data.filter-records",
+            "capabilityVersion": 1,
+            "bindings": {
+              "records": {
+                "source": "step",
+                "stepId": "missing_step",
+                "path": "records"
+              },
+              "field": {
+                "source": "const",
+                "valueKind": "field_identifier",
+                "token": "status"
+              }
+            }
+          }
+        ]
+      },
+      "expectedError": "dangling_step_reference"
+    },
+    {
+      "id": "i08-input-id-name-mismatch",
+      "valid": false,
+      "kind": "artifact",
+      "input": {
+        "schemaVersion": 1,
+        "kind": "ocean-approval-artifact",
+        "artifactId": "art_pilot_001",
+        "graphContentId": "graph-content-v2-synthetic",
+        "catalogSignature": "cat-sig-synthetic-v1",
+        "rulesVersion": "rules-v1",
+        "inputs": [
+          {
+            "inputId": "inp_csv",
+            "name": "rawCsv",
+            "type": "string",
+            "required": true
+          }
+        ],
+        "steps": [
+          {
+            "stepId": "step_parse",
+            "capabilityId": "file.parse-table",
+            "capabilityVersion": 1,
+            "bindings": {
+              "rawText": {
+                "source": "input",
+                "inputId": "inp_csv",
+                "name": "wrongName"
+              }
+            }
+          }
+        ]
+      },
+      "expectedError": "input_binding_mismatch"
+    },
+    {
+      "id": "i09-business-literal-in-const",
+      "valid": false,
+      "kind": "artifact",
+      "input": {
+        "schemaVersion": 1,
+        "kind": "ocean-approval-artifact",
+        "artifactId": "art_pilot_001",
+        "graphContentId": "graph-content-v2-synthetic",
+        "catalogSignature": "cat-sig-synthetic-v1",
+        "rulesVersion": "rules-v1",
+        "inputs": [
+          {
+            "inputId": "inp_csv",
+            "name": "rawCsv",
+            "type": "string",
+            "required": true
+          }
+        ],
+        "steps": [
+          {
+            "stepId": "step_parse",
+            "capabilityId": "file.parse-table",
+            "capabilityVersion": 1,
+            "bindings": {
+              "rawText": {
+                "source": "input",
+                "inputId": "inp_csv",
+                "name": "rawCsv"
+              }
+            }
+          },
+          {
+            "stepId": "step_filter",
+            "capabilityId": "data.filter-records",
+            "capabilityVersion": 1,
+            "bindings": {
+              "records": {
+                "source": "step",
+                "stepId": "step_parse",
+                "path": "records"
+              },
+              "field": {
+                "source": "const",
+                "valueKind": "field_identifier",
+                "token": "status"
+              },
+              "equals": {
+                "source": "const",
+                "valueKind": "enum_token",
+                "token": "alice@example.com"
+              }
+            }
+          }
+        ]
+      },
+      "expectedError": "invalid_const_token"
+    },
+    {
+      "id": "i10-disallowed-capability-excel",
+      "valid": false,
+      "kind": "artifact_policy",
+      "input": {
+        "schemaVersion": 1,
+        "kind": "ocean-approval-artifact",
+        "artifactId": "art_pilot_001",
+        "graphContentId": "graph-content-v2-synthetic",
+        "catalogSignature": "cat-sig-synthetic-v1",
+        "rulesVersion": "rules-v1",
+        "inputs": [
+          {
+            "inputId": "inp_csv",
+            "name": "rawCsv",
+            "type": "string",
+            "required": true
+          }
+        ],
+        "steps": [
+          {
+            "stepId": "step_parse",
+            "capabilityId": "file.parse-table",
+            "capabilityVersion": 1,
+            "bindings": {
+              "rawText": {
+                "source": "input",
+                "inputId": "inp_csv",
+                "name": "rawCsv"
+              }
+            }
+          },
+          {
+            "stepId": "step_export",
+            "capabilityId": "excel.export-sheet",
+            "capabilityVersion": 1,
+            "bindings": {
+              "records": {
+                "source": "step",
+                "stepId": "step_parse",
+                "path": "records"
+              }
+            }
+          }
+        ]
+      },
+      "expectedError": "disallowed_capability"
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://patmail.local/schemas/knowledge-ocean/enterprise-approval-decision.schema.json",
+  "title": "EnterpriseApprovalDecisionV1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "kind",
+    "approvalId",
+    "organizationId",
+    "submissionId",
+    "submissionRevision",
+    "artifactDigest",
+    "policyRevision",
+    "reviewerActorId",
+    "decision",
+    "reasonCode",
+    "decisionDigest",
+    "executionAllowed",
+    "decidedAt"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "kind": { "const": "ocean-enterprise-approval" },
+    "approvalId": { "type": "string", "pattern": "^eap_[a-zA-Z0-9_-]{4,64}$" },
+    "organizationId": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "submissionId": { "type": "string", "pattern": "^ers_[a-zA-Z0-9_-]{4,64}$" },
+    "submissionRevision": { "type": "integer", "minimum": 1 },
+    "artifactDigest": { "type": "string", "pattern": "^ec-artifact:[0-9a-f]{64}$" },
+    "policyRevision": { "type": "integer", "minimum": 1 },
+    "reviewerActorId": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "decision": { "type": "string", "enum": ["APPROVED", "REJECTED"] },
+    "reasonCode": {
+      "type": "string",
+      "enum": [
+        "VERIFIED_LOW_RISK_PURE_PILOT",
+        "ARTIFACT_UNVERIFIED",
+        "CAPABILITY_NOT_ALLOWED",
+        "POLICY_MISMATCH",
+        "EVIDENCE_INSUFFICIENT",
+        "SECURITY_RISK_REJECTED",
+        "OTHER_DOCUMENTED"
+      ]
+    },
+    "note": { "type": "string", "maxLength": 256 },
+    "decisionDigest": { "type": "string", "pattern": "^ec-decision:[0-9a-f]{64}$" },
+    "executionAllowed": { "const": false },
+    "decidedAt": { "type": "string", "minLength": 20, "maxLength": 40 }
+  }
+}
