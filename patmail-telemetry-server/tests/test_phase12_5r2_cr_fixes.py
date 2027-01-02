@@ -443,9 +443,7 @@ def test_cr07_sensitive_phone_regex_ignores_hex_tokens_and_blocks_real_phones() 
         "user_13812345678",
     ]
     for reason in real_phone_reasons:
-        detected = detect_sensitive_event(
-            {"eventType": "business.item.verified", "attributes": {"reason": reason}}
-        )
+        detected = detect_sensitive_event({"eventType": "business.item.verified", "attributes": {"reason": reason}})
         assert detected == "sensitive_attribute_value:reason", (reason, detected)
 
 
