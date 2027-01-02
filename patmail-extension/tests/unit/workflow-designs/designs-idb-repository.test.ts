@@ -626,4 +626,419 @@ describe('Phase 14.7 IndexedDB design repository', () => {
     repo1.close()
     repo2.close()
   })
+
+  it('covers readVersion, compare, list filters/search/pagination, and edge error branches', async () => {
+    const dbName = 'test-edge-branches'
+    let scopeActive = true
+    const repo = createIndexedDbDesignRepository({
+      factory,
+      dbName,
+      validateScopeStillActive: () => scopeActive,
+    })
+    const designId = generateDesignId()
+    const designId2 = generateDesignId()
+    const v1 = makeContent('Alpha 报告', 'ds_b')
+    const v2 = makeContent('Beta 更新', 'ds_a')
+
+    await repo.create({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId,
+      content: v1,
+      source: SOURCE,
+      verificationBasis: BASIS,
+    })
+    await repo.create({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId: designId2,
+      content: { ...makeContent('Gamma 描述项'), description: '唯一搜索词XYZ' },
+      source: SOURCE,
+      verificationBasis: BASIS,
+    })
+    await repo.append({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId,
+      expectedHeadVersion: 1,
+      expectedRevision: 1,
+      content: v2,
+      source: SOURCE,
+      verificationBasis: BASIS,
+    })
+
+    // readVersion ok + missing
+    const rv1 = await repo.readVersion(scopeA, designId, 1)
+    expect(rv1.ok && rv1.data.content.title).toBe('Alpha 报告')
+    const rvMissing = await repo.readVersion(scopeA, designId, 99)
+    expect(!rvMissing.ok && rvMissing.code === 'DESIGN_NOT_FOUND').toBe(true)
+
+    // compare ok + missing
+    const cmpOk = await repo.compare(scopeA, designId, 1, 2)
+    expect(cmpOk.ok && cmpOk.data.hasSemanticChanges).toBe(true)
+    const cmpMissing = await repo.compare(scopeA, designId, 1, 99)
+    expect(!cmpMissing.ok && cmpMissing.code === 'DESIGN_NOT_FOUND').toBe(true)
+
+    // list lifecycle='all', search by description, and pagination
+    const allPage1 = await repo.list(scopeA, { lifecycle: 'all', page: 1, pageSize: 1 })
+    expect(allPage1.ok && allPage1.data.total === 2 && allPage1.data.hasMore).toBe(true)
+    const allPage2 = await repo.list(scopeA, { lifecycle: 'all', page: 2, pageSize: 1 })
+    expect(allPage2.ok && allPage2.data.items.length === 1).toBe(true)
+    const searched = await repo.list(scopeA, { search: 'xyz' })
+    expect(searched.ok && searched.data.total === 1 && searched.data.items[0].designId === designId2).toBe(true)
+
+    // Duplicate create, restore current forbidden, restore digest mismatch, unarchive non-archived
+    const dup = await repo.create({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId,
+      content: v1,
+      source: SOURCE,
+      verificationBasis: BASIS,
+    })
+    expect(!dup.ok && dup.code === 'DESIGN_ALREADY_EXISTS').toBe(true)
+
+    const restoreSame = await repo.restore({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId,
+      expectedHeadVersion: 2,
+      expectedRevision: 2,
+      targetVersion: 2,
+      expectedTargetDigest: computeDesignContentDigest(v2),
+      verificationBasis: BASIS,
+    })
+    expect(!restoreSame.ok && restoreSame.code === 'DESIGN_RESTORE_CURRENT_FORBIDDEN').toBe(true)
+
+    const restoreMismatch = await repo.restore({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId,
+      expectedHeadVersion: 2,
+      expectedRevision: 2,
+      targetVersion: 1,
+      expectedTargetDigest: `sha256_${'0'.repeat(64)}`,
+      verificationBasis: BASIS,
+    })
+    expect(!restoreMismatch.ok && restoreMismatch.code === 'DESIGN_SOURCE_VERSION_MISMATCH').toBe(true)
+
+    const unarchActive = await repo.unarchive({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId,
+      expectedRevision: 2,
+    })
+    expect(!unarchActive.ok && unarchActive.code === 'DESIGN_NOT_ARCHIVED').toBe(true)
+
+    // Invalid IDs
+    const badIds = await repo.create({
+      scope: scopeA,
+      operationId: 'bad_op',
+      designId: 'bad_id',
+      content: v1,
+      source: SOURCE,
+      verificationBasis: BASIS,
+    })
+    expect(!badIds.ok && badIds.code === 'DESIGN_VALIDATION_FAILED').toBe(true)
+
+    // Corrupt & unsupported schema in readVersion / compare
+    await new Promise<void>((resolve, reject) => {
+      const req = factory.open(dbName, 1)
+      req.onerror = () => reject(req.error ?? new Error('open failed'))
+      req.onsuccess = () => {
+        const db = req.result
+        const tx = db.transaction(['versions'], 'readwrite')
+        tx.objectStore('versions').put({ schemaVersion: 99, scopeKey: scopeA.scopeKey, designId, version: 50 })
+        tx.objectStore('versions').put({ schemaVersion: 1, scopeKey: scopeA.scopeKey, designId, version: 51, bad: true })
+        tx.oncomplete = () => {
+          db.close()
+          resolve()
+        }
+        tx.onerror = () => reject(tx.error ?? new Error('tx failed'))
+      }
+    })
+    expect((await repo.readVersion(scopeA, designId, 50)).ok).toBe(false)
+    expect((await repo.readVersion(scopeA, designId, 51)).ok).toBe(false)
+    expect((await repo.compare(scopeA, designId, 50, 1)).ok).toBe(false)
+    expect((await repo.compare(scopeA, designId, 1, 51)).ok).toBe(false)
+
+    // Invalidated scope blocks all operations
+    scopeActive = false
+    expect((await repo.readVersion(scopeA, designId, 1)).ok).toBe(false)
+    expect((await repo.compare(scopeA, designId, 1, 2)).ok).toBe(false)
+    expect((await repo.list(scopeA)).ok).toBe(false)
+    expect((await repo.archive({ scope: scopeA, operationId: generateOperationId(), designId, expectedRevision: 2 })).ok).toBe(false)
+    expect((await repo.unarchive({ scope: scopeA, operationId: generateOperationId(), designId, expectedRevision: 2 })).ok).toBe(false)
+    repo.close()
+  })
+
+  it('covers openDb/tx error paths, corrupt/missing mutations, idempotent replays, and scope-flip inside tx', async () => {
+    // 1. openDb throws synchronously, fires onerror, and db.transaction throws InvalidStateError/Error
+    const throwOpenFactory = {
+      open() {
+        throw new Error('open exploded')
+      },
+    } as unknown as IDBFactory
+    const rThrow = createIndexedDbDesignRepository({ factory: throwOpenFactory, dbName: 't-open-throw' })
+    expect((await rThrow.list(scopeA)).ok).toBe(false)
+    rThrow.close()
+
+    const errorOpenFactory = {
+      open() {
+        const req = {
+          onupgradeneeded: null as ((ev: Event) => void) | null,
+          onblocked: null as ((ev: Event) => void) | null,
+          onerror: null as ((ev: Event) => void) | null,
+          onsuccess: null as ((ev: Event) => void) | null,
+          error: Object.assign(new Error('open failed'), { name: 'InvalidStateError' }),
+          result: null,
+        }
+        queueMicrotask(() => req.onerror?.(new Event('error')))
+        return req as unknown as IDBOpenDBRequest
+      },
+    } as unknown as IDBFactory
+    const rErrOpen = createIndexedDbDesignRepository({ factory: errorOpenFactory, dbName: 't-open-err' })
+    const errOpenRes = await rErrOpen.list(scopeA)
+    expect(!errOpenRes.ok && errOpenRes.code === 'DESIGN_STORAGE_UNAVAILABLE').toBe(true)
+    rErrOpen.close()
+
+    const txThrowFactory = {
+      open() {
+        const fakeDb = {
+          onversionchange: null as (() => void) | null,
+          onclose: null as (() => void) | null,
+          close() {
+            this.onclose?.()
+          },
+          transaction() {
+            throw Object.assign(new Error('closing'), { name: 'InvalidStateError' })
+          },
+        }
+        const req = {
+          onupgradeneeded: null as ((ev: Event) => void) | null,
+          onblocked: null as ((ev: Event) => void) | null,
+          onerror: null as ((ev: Event) => void) | null,
+          onsuccess: null as ((ev: Event) => void) | null,
+          result: fakeDb,
+        }
+        queueMicrotask(() => {
+          req.onsuccess?.(new Event('success'))
+          fakeDb.onversionchange?.()
+        })
+        return req as unknown as IDBOpenDBRequest
+      },
+    } as unknown as IDBFactory
+    const rTxThrow = createIndexedDbDesignRepository({ factory: txThrowFactory, dbName: 't-tx-throw' })
+    expect((await rTxThrow.list(scopeA)).ok).toBe(false)
+    expect((await rTxThrow.create({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId: generateDesignId(),
+      content: makeContent('tx throw'),
+      source: SOURCE,
+      verificationBasis: BASIS,
+    })).ok).toBe(false)
+    rTxThrow.close()
+
+    // 2. Mutations: missing/corrupt/replay/invalid content/oversize/resolveReceipt
+    const dbName = 'test-deep-branches'
+    const repo = createIndexedDbDesignRepository({ factory, dbName })
+    const designId = generateDesignId()
+    const corruptId = generateDesignId()
+    const v1 = makeContent('正常 v1')
+
+    expect((await repo.create({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId: generateDesignId(),
+      content: { title: '', inputs: [], steps: [] },
+      source: SOURCE,
+      verificationBasis: BASIS,
+    })).ok).toBe(false)
+
+    expect((await repo.create({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId: generateDesignId(),
+      content: { ...v1, description: 'a'.repeat(270000) },
+      source: SOURCE,
+      verificationBasis: BASIS,
+    })).ok).toBe(false)
+
+    await repo.create({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId,
+      content: v1,
+      source: SOURCE,
+      verificationBasis: BASIS,
+    })
+
+    // append missing / invalid / corrupt
+    const missingId = generateDesignId()
+    expect((await repo.append({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId: missingId,
+      expectedHeadVersion: 1,
+      expectedRevision: 1,
+      content: makeContent('missing'),
+      source: SOURCE,
+      verificationBasis: BASIS,
+    })).ok).toBe(false)
+    expect((await repo.append({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId,
+      expectedHeadVersion: 1,
+      expectedRevision: 1,
+      content: { title: '', inputs: [], steps: [] },
+      source: SOURCE,
+      verificationBasis: BASIS,
+    })).ok).toBe(false)
+
+    // restore missing design / missing src version / archived
+    expect((await repo.restore({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId: missingId,
+      expectedHeadVersion: 2,
+      expectedRevision: 2,
+      targetVersion: 1,
+      expectedTargetDigest: computeDesignContentDigest(v1),
+      verificationBasis: BASIS,
+    })).ok).toBe(false)
+    expect((await repo.restore({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId,
+      expectedHeadVersion: 1,
+      expectedRevision: 1,
+      targetVersion: 99,
+      expectedTargetDigest: computeDesignContentDigest(v1),
+      verificationBasis: BASIS,
+    })).ok).toBe(false)
+
+    // archive missing / stale / replay / already archived
+    expect((await repo.archive({ scope: scopeA, operationId: generateOperationId(), designId: missingId, expectedRevision: 1 })).ok).toBe(false)
+    expect((await repo.archive({ scope: scopeA, operationId: generateOperationId(), designId, expectedRevision: 99 })).ok).toBe(false)
+    const archOp = generateOperationId()
+    const arch1 = await repo.archive({ scope: scopeA, operationId: archOp, designId, expectedRevision: 1 })
+    expect(arch1.ok).toBe(true)
+    const archReplay = await repo.archive({ scope: scopeA, operationId: archOp, designId, expectedRevision: 1 })
+    expect(archReplay.ok && archReplay.data.idempotentReplay).toBe(true)
+    const archAgain = await repo.archive({ scope: scopeA, operationId: generateOperationId(), designId, expectedRevision: 2 })
+    expect(!archAgain.ok && archAgain.code === 'DESIGN_ARCHIVED').toBe(true)
+
+    // restore while archived
+    const restArch = await repo.restore({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId,
+      expectedHeadVersion: 2,
+      expectedRevision: 2,
+      targetVersion: 1,
+      expectedTargetDigest: computeDesignContentDigest(v1),
+      verificationBasis: BASIS,
+    })
+    expect(!restArch.ok && restArch.code === 'DESIGN_ARCHIVED').toBe(true)
+
+    // unarchive missing / ok / replay
+    expect((await repo.unarchive({ scope: scopeA, operationId: generateOperationId(), designId: missingId, expectedRevision: 1 })).ok).toBe(false)
+    const unarchOp = generateOperationId()
+    const ua1 = await repo.unarchive({ scope: scopeA, operationId: unarchOp, designId, expectedRevision: 2 })
+    expect(ua1.ok).toBe(true)
+    const uaReplay = await repo.unarchive({ scope: scopeA, operationId: unarchOp, designId, expectedRevision: 2 })
+    expect(uaReplay.ok && uaReplay.data.idempotentReplay).toBe(true)
+
+    // Corrupt head, corrupt version, corrupt receipt
+    const badReceiptOp = generateOperationId()
+    await new Promise<void>((resolve, reject) => {
+      const req = factory.open(dbName, 1)
+      req.onerror = () => reject(req.error ?? new Error('open failed'))
+      req.onsuccess = () => {
+        const db = req.result
+        const tx = db.transaction(['heads', 'versions', 'receipts'], 'readwrite')
+        tx.objectStore('heads').put({ kind: 'ocean-design', schemaVersion: 1, scopeKey: scopeA.scopeKey, designId: corruptId, bad: true })
+        tx.objectStore('versions').put({ schemaVersion: 1, scopeKey: scopeA.scopeKey, designId, version: 77, bad: true })
+        tx.objectStore('receipts').put({ schemaVersion: 1, scopeKey: scopeA.scopeKey, operationId: badReceiptOp, bad: true })
+        tx.oncomplete = () => {
+          db.close()
+          resolve()
+        }
+        tx.onerror = () => reject(tx.error ?? new Error('tx failed'))
+      }
+    })
+    expect((await repo.append({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId: corruptId,
+      expectedHeadVersion: 1,
+      expectedRevision: 1,
+      content: v1,
+      source: SOURCE,
+      verificationBasis: BASIS,
+    })).ok).toBe(false)
+    expect((await repo.restore({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId: corruptId,
+      expectedHeadVersion: 2,
+      expectedRevision: 2,
+      targetVersion: 1,
+      expectedTargetDigest: computeDesignContentDigest(v1),
+      verificationBasis: BASIS,
+    })).ok).toBe(false)
+    expect((await repo.restore({
+      scope: scopeA,
+      operationId: generateOperationId(),
+      designId,
+      expectedHeadVersion: 1,
+      expectedRevision: 3,
+      targetVersion: 77,
+      expectedTargetDigest: computeDesignContentDigest(v1),
+      verificationBasis: BASIS,
+    })).ok).toBe(false)
+    expect((await repo.archive({ scope: scopeA, operationId: generateOperationId(), designId: corruptId, expectedRevision: 1 })).ok).toBe(false)
+    expect((await repo.unarchive({ scope: scopeA, operationId: generateOperationId(), designId: corruptId, expectedRevision: 1 })).ok).toBe(false)
+    expect((await repo.create({ scope: scopeA, operationId: badReceiptOp, designId: generateDesignId(), content: v1, source: SOURCE, verificationBasis: BASIS })).ok).toBe(false)
+
+    // load/listVersions bad designId, listVersions with corrupt version, resolveReceipt non-dop & corrupt
+    expect((await repo.load(scopeA, 'bad_id')).ok).toBe(false)
+    expect((await repo.listVersions(scopeA, 'bad_id')).ok).toBe(false)
+    const lv = await repo.listVersions(scopeA, designId)
+    expect(lv.ok && lv.data.items.some(i => i.health.status !== 'ok')).toBe(true)
+    const rNull = await repo.resolveReceipt(scopeA, 'not-a-dop')
+    expect(rNull.ok && rNull.data === null).toBe(true)
+    expect((await repo.resolveReceipt(scopeA, badReceiptOp)).ok).toBe(false)
+    repo.close()
+
+    // 3. validateScopeStillActive flips false on the 2nd check (inside tx)
+    const makeFlipRepo = () => {
+      let calls = 0
+      return createIndexedDbDesignRepository({
+        factory,
+        dbName,
+        validateScopeStillActive: () => {
+          calls += 1
+          return calls <= 1
+        },
+      })
+    }
+    const r1 = makeFlipRepo()
+    expect((await r1.create({ scope: scopeA, operationId: generateOperationId(), designId: generateDesignId(), content: v1, source: SOURCE, verificationBasis: BASIS })).ok).toBe(false)
+    r1.close()
+    const r2 = makeFlipRepo()
+    expect((await r2.append({ scope: scopeA, operationId: generateOperationId(), designId, expectedHeadVersion: 1, expectedRevision: 3, content: makeContent('flip'), source: SOURCE, verificationBasis: BASIS })).ok).toBe(false)
+    r2.close()
+    const r3 = makeFlipRepo()
+    expect((await r3.restore({ scope: scopeA, operationId: generateOperationId(), designId, expectedHeadVersion: 2, expectedRevision: 3, targetVersion: 1, expectedTargetDigest: computeDesignContentDigest(v1), verificationBasis: BASIS })).ok).toBe(false)
+    r3.close()
+    const r4 = makeFlipRepo()
+    expect((await r4.archive({ scope: scopeA, operationId: generateOperationId(), designId, expectedRevision: 3 })).ok).toBe(false)
+    r4.close()
+    const r5 = makeFlipRepo()
+    expect((await r5.unarchive({ scope: scopeA, operationId: generateOperationId(), designId, expectedRevision: 3 })).ok).toBe(false)
+    r5.close()
+  })
 })

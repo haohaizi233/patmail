@@ -228,6 +228,8 @@ if (args.includes('--coverage-gate')) {
     },
   )
   const exitCode = report.status ?? 1
+  if (report.stdout) process.stdout.write(report.stdout)
+  if (report.stderr) process.stderr.write(report.stderr)
   writeEvidenceRecord(join(TEST_RESULTS_ROOT, 'ci', 'steps', 'vitest-coverage-gate.json'), {
     checkId: 'vitest:coverage-gate',
     context,

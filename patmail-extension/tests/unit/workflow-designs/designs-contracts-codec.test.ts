@@ -6,6 +6,7 @@ import {
   canonicalizeDesignContent,
   computeDesignContentDigest,
   decodeDesignHead,
+  decodeDesignReceipt,
   decodeDesignVersion,
   measureSerializedJsonUtf8Bytes,
   sha256Hex,
@@ -476,5 +477,237 @@ describe('Phase 14.7 contracts, codec & validation', () => {
       runtimeInputs: { rawText: 'status\nok' },
     })
     expect(okRun.ok).toBe(true)
+  })
+
+  it('covers malformed decoders and validation edge branches', () => {
+    expect(decodeDesignHead(null).ok).toBe(false)
+    expect(decodeDesignHead({ kind: 'wrong' }).ok).toBe(false)
+    expect(decodeDesignVersion(null).ok).toBe(false)
+    expect(decodeDesignVersion({ schemaVersion: 99 }).ok).toBe(false)
+    expect(decodeDesignReceipt(null).ok).toBe(false)
+    expect(decodeDesignReceipt({ schemaVersion: 99 }).ok).toBe(false)
+    expect(decodeDesignReceipt({ schemaVersion: 1, scopeKey: 'bad' }).ok).toBe(false)
+
+    // Empty / control-char title & duplicate stepId/inputId/name & forward/self refs
+    expect(validateDesignContent({ title: '', inputs: [], steps: [] }).ok).toBe(false)
+    expect(validateDesignContent({ title: 'bad\ntitle', inputs: [], steps: [] }).ok).toBe(false)
+    expect(validateDesignContent({ title: 'ok', description: 'bad\x00desc', inputs: [], steps: [] }).ok).toBe(false)
+
+    const dupAndBadRefs = makeThreeStepContent({
+      inputs: [
+        { inputId: 'di_1', name: 'same', label: '1', type: 'string', required: true },
+        { inputId: 'di_1', name: 'same', label: '2', type: 'string', required: true },
+      ],
+      steps: [
+        {
+          stepId: 'ds_dup',
+          capabilityId: 'file.parse-table',
+          capabilityVersion: 1,
+          title: 'S1',
+          bindings: {
+            rawText: { source: 'step', stepId: 'ds_dup', path: 'records' },
+          },
+          declaredOutputItemFields: { records: ['__proto__'] },
+        },
+        {
+          stepId: 'ds_dup',
+          capabilityId: 'data.filter-records',
+          capabilityVersion: 1,
+          title: 'S2',
+          bindings: {
+            records: { source: 'input', inputId: 'di_missing', name: 'missing' },
+          },
+        },
+      ],
+    })
+    expect(validateDesignContent(dupAndBadRefs).ok).toBe(false)
+
+    // Version mismatch triggers view_only compatibility
+    const verMismatch: DesignVersion = {
+      schemaVersion: 1,
+      scopeKey: 'kd-scope:v1:https%3A%2F%2Fa.test:default:op',
+      designId: 'kd_ver_mismatch',
+      version: 1,
+      parentVersion: null,
+      intent: 'create',
+      createdAt: '2027-01-02T10:00:00.000Z',
+      contentDigest: computeDesignContentDigest(
+        makeThreeStepContent({
+          steps: [
+            {
+              stepId: 'ds_v99',
+              capabilityId: 'file.parse-table',
+              capabilityVersion: 99,
+              title: '未来版本',
+              bindings: {},
+            },
+          ],
+        }),
+      ),
+      source: { graphContentId: 'g', catalogSignature: 's', rulesVersion: 'r' },
+      content: makeThreeStepContent({
+        steps: [
+          {
+            stepId: 'ds_v99',
+            capabilityId: 'file.parse-table',
+            capabilityVersion: 99,
+            title: '未来版本',
+            bindings: {},
+          },
+        ],
+      }),
+    }
+    const compat = evaluateStoredVersionCompatibility(verMismatch)
+    expect(compat.status).toBe('needs_review')
+    expect(compat.versionMismatches.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('covers exhaustive decodeDesignHead / decodeDesignVersion / decodeDesignReceipt rejection paths', () => {
+    const scopeKey = 'kd-scope:v1:https%3A%2F%2Fa.test:default:op'
+    const validHead = {
+      kind: 'ocean-design',
+      schemaVersion: 1,
+      scopeKey,
+      designId: 'kd_abc1234567890',
+      headVersion: 1,
+      revision: 1,
+      lifecycle: 'active',
+      title: 'Valid',
+      description: 'Desc',
+      stepCount: 0,
+      inputCount: 0,
+      capabilityIds: [],
+      contentDigest: `sha256_${'a'.repeat(64)}`,
+      compatibilityStatus: 'compatible',
+      createdAt: '2027-01-02T10:00:00.000Z',
+      updatedAt: '2027-01-02T10:00:00.000Z',
+    }
+    expect(decodeDesignHead(validHead).ok).toBe(true)
+    const badHeads = [
+      { ...validHead, scopeKey: 'invalid' },
+      { ...validHead, designId: 'bad' },
+      { ...validHead, headVersion: 0 },
+      { ...validHead, lifecycle: 'deleted' },
+      { ...validHead, title: '' },
+      { ...validHead, description: 123 },
+      { ...validHead, stepCount: -1 },
+      { ...validHead, capabilityIds: [123] },
+      { ...validHead, contentDigest: 'md5_bad' },
+      { ...validHead, compatibilityStatus: 'unknown' },
+      { ...validHead, createdAt: 'not-a-date' },
+      { ...validHead, executionAllowed: true },
+    ]
+    for (const h of badHeads) expect(decodeDesignHead(h).ok).toBe(false)
+
+    const validContent = makeThreeStepContent()
+    const validVer = {
+      schemaVersion: 1,
+      scopeKey,
+      designId: 'kd_abc1234567890',
+      version: 1,
+      parentVersion: null,
+      intent: 'create',
+      createdAt: '2027-01-02T10:00:00.000Z',
+      contentDigest: computeDesignContentDigest(validContent),
+      source: { graphContentId: 'g', catalogSignature: 's', rulesVersion: 'r' },
+      content: validContent,
+    }
+    expect(decodeDesignVersion(validVer).ok).toBe(true)
+    const badVers = [
+      { ...validVer, scopeKey: 'bad' },
+      { ...validVer, designId: 'bad' },
+      { ...validVer, version: 0 },
+      { ...validVer, parentVersion: 0 },
+      { ...validVer, restoredFromVersion: 0 },
+      { ...validVer, intent: 'bad' },
+      { ...validVer, createdAt: 'bad' },
+      { ...validVer, contentDigest: 'bad' },
+      { ...validVer, source: null },
+      { ...validVer, content: null },
+      { ...validVer, content: { ...validContent, title: '' } },
+      { ...validVer, content: { ...validContent, description: 42 } },
+      { ...validVer, content: { ...validContent, inputs: 'bad' } },
+      { ...validVer, content: { ...validContent, inputs: [null] } },
+      { ...validVer, content: { ...validContent, inputs: [{ inputId: '' }] } },
+      { ...validVer, content: { ...validContent, inputs: [{ inputId: 'di_1', name: '' }] } },
+      { ...validVer, content: { ...validContent, inputs: [{ inputId: 'di_1', name: 'a', label: 1 }] } },
+      { ...validVer, content: { ...validContent, inputs: [{ inputId: 'di_1', name: 'a', label: 'A', type: 'bad' }] } },
+      { ...validVer, content: { ...validContent, inputs: [{ inputId: 'di_1', name: 'a', label: 'A', type: 'string', required: 'yes' }] } },
+      { ...validVer, content: { ...validContent, steps: [null] } },
+      { ...validVer, content: { ...validContent, steps: [{ stepId: 'ko-temp-1' }] } },
+      { ...validVer, content: { ...validContent, steps: [{ stepId: 'ds_1', capabilityId: '' }] } },
+      { ...validVer, content: { ...validContent, steps: [{ stepId: 'ds_1', capabilityId: 'a', capabilityVersion: 0 }] } },
+      { ...validVer, content: { ...validContent, steps: [{ stepId: 'ds_1', capabilityId: 'a', capabilityVersion: 1, title: '' }] } },
+      { ...validVer, content: { ...validContent, steps: [{ stepId: 'ds_1', capabilityId: 'a', capabilityVersion: 1, title: 'T', bindings: null }] } },
+      { ...validVer, content: { ...validContent, steps: [{ stepId: 'ds_1', capabilityId: 'a', capabilityVersion: 1, title: 'T', bindings: { x: { source: 'const' } } }] } },
+      { ...validVer, content: { ...validContent, steps: [{ stepId: 'ds_1', capabilityId: 'a', capabilityVersion: 1, title: 'T', bindings: { x: { source: 'input', inputId: '', name: '' } } }] } },
+      { ...validVer, content: { ...validContent, steps: [{ stepId: 'ds_1', capabilityId: 'a', capabilityVersion: 1, title: 'T', bindings: { x: { source: 'step', stepId: 'ko-temp-1', path: 'a' } } }] } },
+      { ...validVer, content: { ...validContent, steps: [{ stepId: 'ds_1', capabilityId: 'a', capabilityVersion: 1, title: 'T', bindings: { x: { source: 'magic' } } }] } },
+      { ...validVer, content: { ...validContent, steps: [{ stepId: 'ds_1', capabilityId: 'a', capabilityVersion: 1, title: 'T', bindings: {}, declaredOutputItemFields: 'bad' }] } },
+      { ...validVer, content: { ...validContent, steps: [{ stepId: 'ds_1', capabilityId: 'a', capabilityVersion: 1, title: 'T', bindings: {}, provenance: 'bad' }] } },
+    ]
+    for (const v of badVers) expect(decodeDesignVersion(v).ok).toBe(false)
+
+    // validateDesignConstValue type & range branches
+    const enumSchema = { key: 'op', label: '操作符', type: 'enum' as const, required: false, options: [{ value: 'eq', label: '等于' }], description: '' }
+    expect(validateDesignConstValue('eq', enumSchema).ok).toBe(true)
+    expect(validateDesignConstValue('neq', enumSchema).ok).toBe(false)
+    const boolSchema = { key: 'flag', label: '开关', type: 'boolean' as const, required: false, description: '' }
+    expect(validateDesignConstValue('true', boolSchema).ok).toBe(false)
+    const intSchema = { key: 'n', label: '数量', type: 'integer' as const, required: false, constraints: { min: 1, max: 10 }, description: '' }
+    expect(validateDesignConstValue(1.5, intSchema).ok).toBe(false)
+    expect(validateDesignConstValue(0, intSchema).ok).toBe(false)
+    expect(validateDesignConstValue(11, intSchema).ok).toBe(false)
+    expect(validateDesignConstValue(Number.NaN, intSchema).ok).toBe(false)
+    const objSchema = { key: 'o', label: '对象', type: 'object' as const, required: false, description: '' }
+    expect(validateDesignConstValue({ a: 1 }, objSchema).ok).toBe(false)
+    expect(validateDesignConstValue(new Date(), intSchema).ok).toBe(false)
+    expect(validateDesignConstValue('x'.repeat(200), { key: 's', label: '文本', type: 'string' as const, required: false, description: '' }).ok).toBe(false)
+    expect(validateDesignConstValue('kd-scope:v1:leak', { key: 's', label: '文本', type: 'string' as const, required: false, description: '' }).ok).toBe(false)
+    expect(validateDesignConstValue(BigInt(1), intSchema).ok).toBe(false)
+  })
+
+  it('covers TextEncoder-absent UTF-8 / SHA-256 fallback and decodeDesignReceipt rejection branches', () => {
+    const origTextEncoder = globalThis.TextEncoder
+    const sample = 'abcé中😀x'
+    const expectedHash = sha256Hex(sample)
+    const expectedSize = measureSerializedJsonUtf8Bytes(sample)
+    try {
+      ;(globalThis as { TextEncoder?: typeof TextEncoder }).TextEncoder = undefined
+      expect(sha256Hex(sample)).toBe(expectedHash)
+      expect(measureSerializedJsonUtf8Bytes(sample)).toEqual(expectedSize)
+      expect(measureSerializedJsonUtf8Bytes('\uD800x').ok).toBe(true)
+      expect(sha256Hex('\uD800x')).toMatch(/^[0-9a-f]{64}$/)
+      expect(measureSerializedJsonUtf8Bytes(undefined).ok).toBe(false)
+    } finally {
+      ;(globalThis as { TextEncoder?: typeof TextEncoder }).TextEncoder = origTextEncoder
+    }
+
+    const scopeKey = 'kd-scope:v1:https%3A%2F%2Fa.test:default:op'
+    const validReceipt = {
+      schemaVersion: 1,
+      scopeKey,
+      operationId: 'dop_0123456789abcdef',
+      operationKind: 'create',
+      requestDigest: `sha256_${'b'.repeat(64)}`,
+      designId: 'kd_0123456789abcdef',
+      headVersion: 1,
+      revision: 1,
+      contentDigest: `sha256_${'c'.repeat(64)}`,
+      status: 'committed',
+      committedAt: '2027-01-02T10:00:00.000Z',
+    }
+    expect(decodeDesignReceipt(validReceipt).ok).toBe(true)
+    const badReceipts = [
+      { ...validReceipt, scopeKey: 'bad' },
+      { ...validReceipt, operationId: 'bad' },
+      { ...validReceipt, requestDigest: 'bad' },
+      { ...validReceipt, designId: 'bad' },
+      { ...validReceipt, headVersion: 0 },
+      { ...validReceipt, revision: 0 },
+      { ...validReceipt, status: 'pending' },
+      { ...validReceipt, committedAt: 'bad' },
+    ]
+    for (const r of badReceipts) expect(decodeDesignReceipt(r).ok).toBe(false)
   })
 })
