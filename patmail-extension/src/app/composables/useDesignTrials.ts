@@ -488,6 +488,38 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
         invalidateReviewTicket()
         return
       }
+      if (
+        freshHeadData.scopeKey !== fence.scope.scopeKey ||
+        freshVersionData.scopeKey !== fence.scope.scopeKey ||
+        freshHeadData.designId !== p.designId ||
+        freshVersionData.designId !== p.designId ||
+        freshHeadData.headVersion !== freshVersionData.version ||
+        freshHeadData.headVersion !== p.designVersion ||
+        freshHeadData.revision !== p.designRevision
+      ) {
+        errorMessage.value = '设计作用域、标识、版本或修订号已发生变化，请重新审阅后再试运行。'
+        humanConfirmed.value = false
+        invalidateReviewTicket()
+        return
+      }
+      if (
+        !freshVersionData.verificationBasis ||
+        freshVersionData.source.graphContentId !== freshVersionData.verificationBasis.graphContentId
+      ) {
+        errorMessage.value = '设计来源图谱与验证依据不一致，已阻断试运行。'
+        humanConfirmed.value = false
+        invalidateReviewTicket()
+        return
+      }
+      if (
+        options.currentGraphContentId?.value &&
+        freshVersionData.source.graphContentId !== options.currentGraphContentId.value
+      ) {
+        errorMessage.value = '当前知识海洋图谱快照已变化，请重新审阅后再试运行。'
+        humanConfirmed.value = false
+        invalidateReviewTicket()
+        return
+      }
       const recomputedDigest = computeDesignContentDigest(freshVersionData.content)
       if (
         recomputedDigest !== freshVersionData.contentDigest ||
@@ -514,6 +546,16 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
         freshPlan.policyVersion !== p.policyVersion
       ) {
         errorMessage.value = '权威设计版本、能力目录或准入策略已变更，请重新审阅后再试运行。'
+        humanConfirmed.value = false
+        invalidateReviewTicket()
+        return
+      }
+      const freshInputCheck = validateTrialRuntimeInputs(freshPlan, frozenInputs, { parseStrings: false })
+      if (!freshInputCheck.ok) {
+        errorMessage.value =
+          freshInputCheck.globalError ||
+          Object.values(freshInputCheck.fieldErrors)[0] ||
+          '试运行输入未通过权威重验，请重新审阅。'
         humanConfirmed.value = false
         invalidateReviewTicket()
         return
@@ -642,6 +684,9 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
     lastSummary.value = null
     errorMessage.value = ''
     invalidateReviewTicket()
+    if (plan.value && Object.keys(rawInputs.value).length === 0) {
+      populateDefaultSyntheticInputs(plan.value)
+    }
   }
 
   function closeDrawer(): void {

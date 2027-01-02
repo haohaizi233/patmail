@@ -26,6 +26,7 @@ import DesignConflictBanner from '../components/workflow-designs/DesignConflictB
 import DesignTrialDrawer from '../components/workflow-designs/DesignTrialDrawer.vue'
 import type { TrialGraphLocateTarget } from '../../workflow/trials/contracts'
 import { isSessionScopeValid, type TrustedDesignScope } from '../../workflow/designs/scope'
+import { subscribeDesignInvalidation } from '../../workflow/designs/sync-channel'
 import { getAuthoritativeDesignCatalog } from '../../workflow/designs/validation'
 import { buildDesignCandidateFromEditorSession } from '../workflow-designs/session-adapter'
 import type { DesignHead, DesignValidationIssue } from '../../workflow/designs/contracts'
@@ -698,6 +699,8 @@ function onLocateTrialInGraph(): void {
   const target = designTrials.buildGraphLocateTarget()
   if (!scope || !target) return
   const authCatalog = getAuthoritativeDesignCatalog()
+  designTrials.closeDrawer()
+  screen.value = 'explore'
   trialLocateContext.value = {
     target,
     scope: { ...scope },
@@ -706,9 +709,15 @@ function onLocateTrialInGraph(): void {
     catalogSignature: authCatalog.registrySignature,
     rulesVersion: authCatalog.rulesVersion,
   }
-  designTrials.closeDrawer()
-  screen.value = 'explore'
 }
+
+const unsubscribeDesignInvalidationForLocate = subscribeDesignInvalidation(() => {
+  clearTrialLocateTarget()
+})
+
+watch(handoffSession, next => {
+  if (next) clearTrialLocateTarget()
+})
 
 async function onLocateTrialStepInEditor(stepId: string): Promise<void> {
   const designId = designTrials.plan.value?.designId ?? ''
@@ -963,6 +972,7 @@ async function performOpenSavedDesign(designId: string, version?: number): Promi
 }
 
 async function onOpenSavedDesign(designId: string, version?: number): Promise<void> {
+  clearTrialLocateTarget()
   const ds = personalDesigns.designSession.value
   if (ds && personalDesigns.designDirty.value) {
     promptPendingDesignNav({
@@ -1497,6 +1507,7 @@ watch(activeRoute, route => {
   }
 })
 onBeforeUnmount(() => {
+  unsubscribeDesignInvalidationForLocate()
   cancelPendingSeaScrollRestore()
   if (screen.value === 'sea') saveCatalogScroll()
   if (catalogScrollerEl) {

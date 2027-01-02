@@ -1,6 +1,7 @@
-// Phase 14.8-R Batch A/E regression tests: R07 graph locate target scoping & symmetric cleanup.
-// Verifies that non-empty scope switches (A -> B), epoch bumps, gate disable, and route changes
-// clear trialLocateTarget immediately in WorkflowPage.
+// Phase 14.8-R R07 regression tests: active trial graph locate ownership & scope cleanup.
+// Actually enters trial-locate state in mounted WorkflowPage, verifies editor hides and
+// locate banner activates, then asserts non-empty A -> B switch, connectionVersion bump,
+// route change, and gate disable each immediately clear the ACTIVE trialLocateTarget.
 
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -17,12 +18,13 @@ import {
   setKnowledgeOceanTrialsEnabled,
 } from '../../../src/knowledge-ocean/explorer-gate'
 import { CAPABILITY_DEFINITIONS } from '../../../src/workflow/capabilities/registry'
+import { TRIAL_PROTOCOL_VERSION } from '../../../src/workflow/trials/contracts'
+import { executeTrialStepPure } from '../../../src/workflow/trials/sandbox-engine'
 
 const mockOperatorId = ref('op-A')
 const mockConnectionVersion = ref(1)
 const mockAccountEpoch = ref(1)
 const mockSessionStatus = ref<'authenticated' | 'unauthenticated'>('authenticated')
-const observedTrialLocateTargets: Array<unknown> = []
 
 const ordinaryDraft: WorkflowDefinition = {
   id: 'ordinary-flow-148r',
@@ -31,6 +33,62 @@ const ordinaryDraft: WorkflowDefinition = {
   steps: [{ id: 'ord-1', title: '普通步骤', detail: '说明', params: [] }],
   system: false,
 }
+
+vi.mock('../../../src/app/workflow-trials/sandbox-host', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../src/app/workflow-trials/sandbox-host')>()
+  return {
+    ...actual,
+    createIframeSandboxTransport: ({ runId, channelNonce }: { runId: string; channelNonce: string }) => {
+      let seq = 0
+      let destroyed = false
+      return {
+        ready: async () => undefined,
+        async executeStep(req: import('../../../src/app/workflow-trials/sandbox-host').TrialSandboxStepRequest) {
+          seq += 1
+          const exec = executeTrialStepPure({
+            capabilityId: req.capabilityId,
+            capabilityVersion: req.capabilityVersion,
+            mode: req.mode,
+            params: req.params,
+            ...(req.fixtureId ? { fixtureId: req.fixtureId } : {}),
+          })
+          if (!exec.ok) {
+            return {
+              protocolVersion: TRIAL_PROTOCOL_VERSION,
+              type: 'sandbox:step-result' as const,
+              channelNonce,
+              runId,
+              seq,
+              stepId: req.stepId,
+              status: 'failed' as const,
+              durationMs: 1,
+              errorCode: exec.code,
+              errorMessage: exec.message,
+            }
+          }
+          return {
+            protocolVersion: TRIAL_PROTOCOL_VERSION,
+            type: 'sandbox:step-result' as const,
+            channelNonce,
+            runId,
+            seq,
+            stepId: req.stepId,
+            status: 'succeeded' as const,
+            durationMs: 1,
+            output: exec.value,
+          }
+        },
+        cancel: () => {
+          destroyed = true
+        },
+        destroy: () => {
+          destroyed = true
+        },
+        isDestroyed: () => destroyed,
+      }
+    },
+  }
+})
 
 vi.mock('../../../src/recovery/client', () => ({
   createRecoveryClient: () => ({
@@ -153,15 +211,17 @@ vi.mock('../../../src/app/components/knowledge-ocean/KnowledgeOceanExplorer.vue'
         })
         emit('request-handoff', { proposal: review.proposal, humanConfirmed: true })
       }
-      return () => {
-        observedTrialLocateTargets.push(props.trialLocateTarget ?? null)
-        return h('div', { 'data-testid': 'stub-ko-explorer' }, [
+      return () =>
+        h('div', { 'data-testid': 'stub-ko-explorer' }, [
           h('button', { type: 'button', 'data-testid': 'stub-open-handoff', onClick: openTemp }, '打开临时'),
           props.trialLocateTarget
-            ? h('div', { 'data-testid': 'stub-trial-locate-active' }, String((props.trialLocateTarget as { label?: string }).label ?? ''))
+            ? h(
+                'div',
+                { 'data-testid': 'stub-trial-locate-active' },
+                String((props.trialLocateTarget as { label?: string }).label ?? ''),
+              )
             : null,
         ])
-      }
     },
   }),
 }))
@@ -190,7 +250,7 @@ async function flushAsync(times = 6): Promise<void> {
   }
 }
 
-async function waitForEl<T extends Element>(root: ParentNode, selector: string, maxRounds = 30): Promise<T> {
+async function waitForEl<T extends Element>(root: ParentNode, selector: string, maxRounds = 40): Promise<T> {
   for (let i = 0; i < maxRounds; i += 1) {
     const found = root.querySelector<T>(selector)
     if (found) return found
@@ -198,6 +258,41 @@ async function waitForEl<T extends Element>(root: ParentNode, selector: string, 
     await nextTick()
   }
   throw new Error(`Timed out waiting for selector: ${selector}`)
+}
+
+async function saveAndRunToLocate(host: HTMLElement): Promise<void> {
+  host.querySelector<HTMLButtonElement>('[data-testid="workflow-ocean-explore-btn"]')!.click()
+  await flushAsync(6)
+  ;(await waitForEl<HTMLButtonElement>(host, '[data-testid="stub-open-handoff"]')).click()
+  await flushAsync(6)
+
+  ;(await waitForEl<HTMLButtonElement>(host, '[data-testid="workflow-handoff-save-design"]')).click()
+  await flushAsync(4)
+  const saveChk = await waitForEl<HTMLInputElement>(host, '[data-testid="design-save-confirm-checkbox"]')
+  saveChk.checked = true
+  saveChk.dispatchEvent(new Event('change'))
+  await flushAsync(2)
+  ;(await waitForEl<HTMLButtonElement>(host, '[data-testid="design-save-confirm-btn"]')).click()
+  await waitForEl(host, '[data-testid="design-save-success"]')
+  ;(await waitForEl<HTMLButtonElement>(host, '[data-testid="design-save-open-btn"]')).click()
+  await waitForEl(host, '[data-testid="workflow-design-editor"]')
+
+  const trialBtn = await waitForEl<HTMLButtonElement>(host, '[data-testid="workflow-design-trial-btn"]')
+  trialBtn.click()
+  await waitForEl(host, '[data-testid="design-trial-drawer"]')
+  const tChk = await waitForEl<HTMLInputElement>(host, '[data-testid="trial-confirm-checkbox"]')
+  tChk.checked = true
+  tChk.dispatchEvent(new Event('change'))
+  await flushAsync(3)
+  const startBtn = await waitForEl<HTMLButtonElement>(host, '[data-testid="trial-start-btn"]')
+  expect(startBtn.disabled).toBe(false)
+  startBtn.click()
+
+  await waitForEl(host, '[data-testid="trial-status-bar"] [data-status="succeeded"]')
+  const locateBtn = await waitForEl<HTMLButtonElement>(host, '[data-testid="trial-locate-graph-btn"]')
+  locateBtn.click()
+  await waitForEl(host, '[data-testid="stub-trial-locate-active"]')
+  expect(host.querySelector('[data-testid="workflow-design-editor"]')).toBeNull()
 }
 
 beforeAll(() => {
@@ -209,7 +304,6 @@ beforeAll(() => {
 beforeEach(() => {
   vi.useFakeTimers()
   ;(globalThis as { indexedDB?: IDBFactory }).indexedDB = new IDBFactory()
-  observedTrialLocateTargets.length = 0
   mockOperatorId.value = 'op-A'
   mockConnectionVersion.value = 1
   mockAccountEpoch.value = 1
@@ -236,47 +330,63 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('Phase 14.8-R R07: trial graph locate ownership & scope cleanup', () => {
-  it('clears trialLocateTarget immediately when switching non-empty account A -> B or bumping connectionVersion', async () => {
-    const activeRoute = ref('/workflow')
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const app = createApp(WorkflowPage)
-    app.directive('hint', {})
-    app.provide('activeRoute', activeRoute)
-    app.mount(host)
+describe('Phase 14.8-R R07: active trial graph locate ownership & scope cleanup', () => {
+  it('clears active trialLocateTarget on non-empty A -> B switch, connectionVersion bump, route leave, and gate disable', async () => {
+    const cases: Array<{ name: string; trigger: (activeRoute: { value: string }) => void }> = [
+      {
+        name: 'non-empty account switch A -> B',
+        trigger: () => {
+          mockOperatorId.value = 'op-B'
+          mockAccountEpoch.value += 1
+        },
+      },
+      {
+        name: 'connectionVersion bump with same scopeKey',
+        trigger: () => {
+          mockConnectionVersion.value += 1
+        },
+      },
+      {
+        name: 'route leave away from /workflow',
+        trigger: activeRoute => {
+          activeRoute.value = '/workspace'
+        },
+      },
+      {
+        name: 'trials gate disabled',
+        trigger: () => {
+          setKnowledgeOceanTrialsEnabled(false)
+        },
+      },
+    ]
 
-    try {
-      await flushAsync(8)
-      host.querySelector<HTMLButtonElement>('[data-testid="workflow-ocean-explore-btn"]')!.click()
-      await flushAsync(6)
-      ;(await waitForEl<HTMLButtonElement>(host, '[data-testid="stub-open-handoff"]')).click()
-      await flushAsync(6)
+    for (const c of cases) {
+      ;(globalThis as { indexedDB?: IDBFactory }).indexedDB = new IDBFactory()
+      mockOperatorId.value = 'op-A'
+      mockConnectionVersion.value = 1
+      mockAccountEpoch.value = 1
+      setKnowledgeOceanTrialsEnabled(true)
 
-      // Save v1 design
-      ;(await waitForEl<HTMLButtonElement>(host, '[data-testid="workflow-handoff-save-design"]')).click()
-      await flushAsync(4)
-      const saveChk = await waitForEl<HTMLInputElement>(host, '[data-testid="design-save-confirm-checkbox"]')
-      saveChk.checked = true
-      saveChk.dispatchEvent(new Event('change'))
-      await flushAsync(2)
-      ;(await waitForEl<HTMLButtonElement>(host, '[data-testid="design-save-confirm-btn"]')).click()
-      await waitForEl(host, '[data-testid="design-save-success"]')
-      ;(await waitForEl<HTMLButtonElement>(host, '[data-testid="design-save-open-btn"]')).click()
-      await waitForEl(host, '[data-testid="workflow-design-editor"]')
+      const activeRoute = ref('/workflow')
+      const host = document.createElement('div')
+      document.body.appendChild(host)
+      const app = createApp(WorkflowPage)
+      app.directive('hint', {})
+      app.provide('activeRoute', activeRoute)
+      app.mount(host)
 
-      // Verify trial button present & active
-      const trialBtn = await waitForEl<HTMLButtonElement>(host, '[data-testid="workflow-design-trial-btn"]')
-      expect(trialBtn.disabled).toBe(false)
+      try {
+        await flushAsync(8)
+        await saveAndRunToLocate(host)
+        expect(host.querySelector('[data-testid="stub-trial-locate-active"]'), c.name).not.toBeNull()
 
-      // Switch account A -> B while checking non-empty scopeKey watcher
-      mockOperatorId.value = 'op-B'
-      mockAccountEpoch.value = 2
-      await flushAsync(4)
-      expect(host.querySelector('[data-testid="stub-trial-locate-active"]')).toBeNull()
-    } finally {
-      app.unmount()
-      host.remove()
+        c.trigger(activeRoute)
+        await flushAsync(6)
+        expect(host.querySelector('[data-testid="stub-trial-locate-active"]'), c.name).toBeNull()
+      } finally {
+        app.unmount()
+        host.remove()
+      }
     }
   })
 })
