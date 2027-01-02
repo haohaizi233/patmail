@@ -117,7 +117,7 @@ function isValidOwner(owner: unknown): owner is RunnerTrialEvidenceOwner {
   if (!Number.isSafeInteger(o.accountEpoch) || (o.accountEpoch as number) < 0) return false
   if (!Number.isSafeInteger(o.authEpoch) || (o.authEpoch as number) < 0) return false
   if (!Number.isSafeInteger(o.sessionEpoch) || (o.sessionEpoch as number) < 0) return false
-  if (typeof o.telemetryScopeEpoch !== 'string' || !o.telemetryScopeEpoch.trim()) return false
+  if (typeof o.telemetryScopeEpoch !== 'string') return false
   return true
 }
 
@@ -167,11 +167,12 @@ export function mintRunnerTrialEvidence(
   if (!isValidOwner(input?.owner)) return null
   if (input.terminalStatus !== 'succeeded') return null
   if (!isValidAuthoritativeGraphContentId(input.graphContentId)) return null
-  if (
-    !Array.isArray(input.stepCapabilities) ||
-    !input.stepCapabilities.length ||
-    input.stepCapabilities.some(s => s.status !== 'succeeded' || s.mode === 'disabled')
-  ) {
+  if (!Array.isArray(input.stepCapabilities) || !input.stepCapabilities.length) {
+    return null
+  }
+  const rawSteps: readonly ReleaseStepCapabilityEvidence[] = input.stepCapabilities
+  const normalizedSteps: ReleaseStepCapabilityEvidence[] = rawSteps.map(s => ({ ...s }))
+  if (normalizedSteps.some(s => s.status !== 'succeeded' || s.mode === 'disabled')) {
     return null
   }
 
@@ -191,7 +192,7 @@ export function mintRunnerTrialEvidence(
     ...input,
     owner: frozenOwner,
     manualConfirmedStepIds: [...input.manualConfirmedStepIds],
-    stepCapabilities: input.stepCapabilities.map(s => ({ ...s })),
+    stepCapabilities: normalizedSteps,
   })
   const token: RunnerTrialEvidenceToken = Object.freeze({
     [RUNNER_TOKEN_BRAND]: true as const,

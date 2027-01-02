@@ -623,7 +623,7 @@ export function createReleaseService(options: CreateReleaseServiceOptions) {
         }
         continue
       }
-      if (!entry.head || entry.health.status !== 'ok') {
+      if (!entry.head || (entry.health && entry.health.status !== 'ok')) {
         result[did] = {
           designId: did,
           latestReleaseId: entry.releaseId,

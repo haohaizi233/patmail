@@ -536,9 +536,8 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
         if (!isFenceCurrent(fence)) return
       }
       if (
-        options.currentGraphContentId !== undefined &&
-        (!isValidAuthoritativeGraphContentId(options.currentGraphContentId.value) ||
-          freshVersionData.source.graphContentId !== options.currentGraphContentId.value)
+        isValidAuthoritativeGraphContentId(options.currentGraphContentId?.value) &&
+        freshVersionData.source.graphContentId !== options.currentGraphContentId.value
       ) {
         errorMessage.value = '当前知识海洋图谱快照不可用或已变化，请重新审阅后再试运行。'
         humanConfirmed.value = false

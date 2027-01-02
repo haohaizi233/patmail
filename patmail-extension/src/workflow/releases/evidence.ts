@@ -167,7 +167,8 @@ export function buildPersistedTrialEvidenceSummary(
 
   const seenStepIds = new Set<string>()
   const manualPauseStepIds = new Set<string>()
-  const stepCapabilities: ReleaseStepCapabilityEvidence[] = verified.stepCapabilities.map(s => {
+  const rawSteps: readonly ReleaseStepCapabilityEvidence[] = verified.stepCapabilities
+  const stepCapabilities: ReleaseStepCapabilityEvidence[] = rawSteps.map(s => {
     if (s.status !== 'succeeded') {
       throw new Error(`步骤 ${s.stepId} 未处于 succeeded 状态，禁止构建证据摘要。`)
     }

@@ -1,74 +1,164 @@
 {
   "targets": {
     "default": {
-      "generatedAt": "2027-01-02T15:01:03.844Z",
+      "generatedAt": "2027-01-02T16:51:42.422Z",
       "buildTarget": "default",
-      "commitSha": "226b69520a1d22469a8319de89c73f118f2c1dbd",
+      "commitSha": "e17ec29fa441f7132e5a77fff64a2700353100cc",
       "minimumChromeVersion": "114",
       "browserVersion": "159.0.8154.6",
-      "stepCount": 11,
+      "stepCount": 16,
       "steps": [
         {
           "step": "gate-default-off",
           "status": "PASS",
-          "durationMs": 517
+          "durationMs": 509
         },
         {
           "step": "enable-gates-and-connect",
           "status": "PASS",
-          "durationMs": 202
+          "durationMs": 200
         },
         {
           "step": "compose-handoff-save-pure-design",
           "status": "PASS",
-          "durationMs": 1126
+          "durationMs": 1131
+        },
+        {
+          "step": "compose-handoff-save-excel-blocked-design",
+          "status": "PASS",
+          "durationMs": 510
         },
         {
           "step": "release-review-without-trial-blocked",
           "status": "PASS",
-          "durationMs": 457
+          "durationMs": 451
         },
         {
           "step": "trial-to-release-review-and-freeze-once",
           "status": "PASS",
-          "durationMs": 3403
+          "durationMs": 2897
+        },
+        {
+          "step": "fixture-and-artifact-preview-blocked",
+          "status": "PASS",
+          "durationMs": 470
+        },
+        {
+          "step": "no-reload-cross-tab-gate-disable",
+          "status": "PASS",
+          "durationMs": 332
+        },
+        {
+          "step": "in-review-design-mutation-invalidates-ticket",
+          "status": "PASS",
+          "durationMs": 1087
         },
         {
           "step": "execution-boundary-defenses",
           "status": "PASS",
-          "durationMs": 158
+          "durationMs": 11
         },
         {
-          "step": "policy-upgrade-marks-stale",
+          "step": "policy-and-graph-unavailable-marks-stale",
           "status": "PASS",
-          "durationMs": 592
+          "durationMs": 234
+        },
+        {
+          "step": "real-browser-idb-500-head-bench",
+          "status": "PASS",
+          "durationMs": 1326
         },
         {
           "step": "release-step-graph-locate-and-exit",
           "status": "PASS",
-          "durationMs": 714
+          "durationMs": 412
         },
         {
           "step": "revoke-cross-tab-and-account-isolation",
           "status": "PASS",
-          "durationMs": 1563
+          "durationMs": 1129
         },
         {
           "step": "rollback-gate-disable",
           "status": "PASS",
-          "durationMs": 240
+          "durationMs": 194
         },
         {
           "step": "viewports-cleanup-and-sentinel-audit",
           "status": "PASS",
-          "durationMs": 3418
+          "durationMs": 3161
         }
       ],
       "drawerCloseCleanupLatency": {
         "n": 20,
         "p50Ms": 2,
         "p95Ms": 3,
-        "maxMs": 3
+        "maxMs": 6
+      },
+      "evidenceRegistryCountersAfter20Cycles": {
+        "activeRunnerTokens": 0,
+        "activeHostHandles": 0
+      },
+      "chromiumIdb500HeadBench": {
+        "totalHeads": 500,
+        "paginationPageSize20": {
+          "n": 20,
+          "budgetP95Ms": 200,
+          "p50Ms": 6.1,
+          "p95Ms": 7.2,
+          "maxMs": 8.4,
+          "rawSamplesMs": [
+            8.4,
+            6.1,
+            5.8,
+            6,
+            6.7,
+            6.2,
+            5.8,
+            5.7,
+            6,
+            5.9,
+            5.6,
+            7.2,
+            6.1,
+            6.3,
+            6.2,
+            5.8,
+            6.6,
+            6.1,
+            6.1,
+            6.4
+          ]
+        },
+        "listLatestByDesignIds20": {
+          "n": 20,
+          "budgetP95Ms": 200,
+          "p50Ms": 3.5,
+          "p95Ms": 4.3,
+          "maxMs": 4.4,
+          "rawSamplesMs": [
+            3.8,
+            3.4,
+            3.4,
+            4.2,
+            3.9,
+            3.4,
+            3.7,
+            4.4,
+            3.5,
+            4.3,
+            3.5,
+            3.4,
+            3.8,
+            3.5,
+            3.4,
+            3.4,
+            3.7,
+            3.9,
+            3.6,
+            3.4
+          ]
+        }
       },
       "boundaryProbeResult": {
         "compiledRcBlocked": true,
@@ -78,11 +168,16 @@
         "catalogClean": true,
         "templateRejected": true,
         "adapterDenied": true,
+        "blockedExecutorCalls": 0,
+        "positiveExecutorCalls": 1,
         "executorCalls": 0,
         "positiveControlSucceeded": true
       },
       "downloadsCount": 0,
       "externalRequestsCount": 0,
+      "easyBusinessRequestsDuringReleaseOpsCount": 0,
+      "consoleErrorsCount": 0,
+      "pageErrorsCount": 0,
       "rcCountsAfterFreeze": {
         "heads": {
           "count": 1,
@@ -102,7 +197,8 @@
         }
       },
       "sentinelZeroVerified": true,
-      "negativeControlDetected": true,
+      "negativeControl3DomainsDetected": true,
+      "optionalIdbAbsentReasons": {},
       "finalIdbSummary": {
         "patmail-automation-tasks": {
           "bundles": {
@@ -118,19 +214,19 @@
         },
         "patmail-ocean-designs": {
           "heads": {
-            "count": 1,
+            "count": 2,
             "sentinelHits": []
           },
           "receipts": {
-            "count": 1,
+            "count": 4,
             "sentinelHits": []
           },
           "version_summaries": {
-            "count": 1,
+            "count": 2,
             "sentinelHits": []
           },
           "versions": {
-            "count": 1,
+            "count": 2,
             "sentinelHits": []
           }
         },
@@ -178,7 +274,7 @@
             "sentinelHits": []
           },
           "events": {
-            "count": 20,
+            "count": 24,
             "sentinelHits": []
           },
           "identity_bindings": {
@@ -221,74 +317,164 @@
       }
     },
     "chrome108": {
-      "generatedAt": "2027-01-02T15:01:23.249Z",
+      "generatedAt": "2027-01-02T16:52:20.202Z",
       "buildTarget": "chrome108",
-      "commitSha": "226b69520a1d22469a8319de89c73f118f2c1dbd",
+      "commitSha": "e17ec29fa441f7132e5a77fff64a2700353100cc",
       "minimumChromeVersion": "108",
       "browserVersion": "159.0.8154.6",
-      "stepCount": 11,
+      "stepCount": 16,
       "steps": [
         {
           "step": "gate-default-off",
           "status": "PASS",
-          "durationMs": 440
+          "durationMs": 489
         },
         {
           "step": "enable-gates-and-connect",
           "status": "PASS",
-          "durationMs": 178
+          "durationMs": 174
         },
         {
           "step": "compose-handoff-save-pure-design",
           "status": "PASS",
-          "durationMs": 1095
+          "durationMs": 1160
+        },
+        {
+          "step": "compose-handoff-save-excel-blocked-design",
+          "status": "PASS",
+          "durationMs": 482
         },
         {
           "step": "release-review-without-trial-blocked",
           "status": "PASS",
-          "durationMs": 492
+          "durationMs": 463
         },
         {
           "step": "trial-to-release-review-and-freeze-once",
           "status": "PASS",
-          "durationMs": 5061
+          "durationMs": 2916
+        },
+        {
+          "step": "fixture-and-artifact-preview-blocked",
+          "status": "PASS",
+          "durationMs": 6838
+        },
+        {
+          "step": "no-reload-cross-tab-gate-disable",
+          "status": "PASS",
+          "durationMs": 1582
+        },
+        {
+          "step": "in-review-design-mutation-invalidates-ticket",
+          "status": "PASS",
+          "durationMs": 1496
         },
         {
           "step": "execution-boundary-defenses",
           "status": "PASS",
-          "durationMs": 29
+          "durationMs": 13
         },
         {
-          "step": "policy-upgrade-marks-stale",
+          "step": "policy-and-graph-unavailable-marks-stale",
           "status": "PASS",
-          "durationMs": 88
+          "durationMs": 239
+        },
+        {
+          "step": "real-browser-idb-500-head-bench",
+          "status": "PASS",
+          "durationMs": 2295
         },
         {
           "step": "release-step-graph-locate-and-exit",
           "status": "PASS",
-          "durationMs": 581
+          "durationMs": 552
         },
         {
           "step": "revoke-cross-tab-and-account-isolation",
           "status": "PASS",
-          "durationMs": 1690
+          "durationMs": 1588
         },
         {
           "step": "rollback-gate-disable",
           "status": "PASS",
-          "durationMs": 286
+          "durationMs": 319
         },
         {
           "step": "viewports-cleanup-and-sentinel-audit",
           "status": "PASS",
-          "durationMs": 5075
+          "durationMs": 12998
         }
       ],
       "drawerCloseCleanupLatency": {
         "n": 20,
-        "p50Ms": 2,
-        "p95Ms": 3,
-        "maxMs": 3
+        "p50Ms": 3,
+        "p95Ms": 17,
+        "maxMs": 19
+      },
+      "evidenceRegistryCountersAfter20Cycles": {
+        "activeRunnerTokens": 0,
+        "activeHostHandles": 0
+      },
+      "chromiumIdb500HeadBench": {
+        "totalHeads": 500,
+        "paginationPageSize20": {
+          "n": 20,
+          "budgetP95Ms": 200,
+          "p50Ms": 10.7,
+          "p95Ms": 11.2,
+          "maxMs": 13.6,
+          "rawSamplesMs": [
+            13.6,
+            11.1,
+            10.6,
+            10.6,
+            10.7,
+            10.8,
+            10.8,
+            10.8,
+            10.6,
+            10.8,
+            10.7,
+            10.5,
+            11.2,
+            10.9,
+            10.5,
+            10.6,
+            10.6,
+            10.6,
+            10.7,
+            10.8
+          ]
+        },
+        "listLatestByDesignIds20": {
+          "n": 20,
+          "budgetP95Ms": 200,
+          "p50Ms": 6.4,
+          "p95Ms": 7.1,
+          "maxMs": 7.1,
+          "rawSamplesMs": [
+            7.1,
+            6.2,
+            6.3,
+            6.4,
+            6.8,
+            6.4,
+            6.7,
+            6.4,
+            6.4,
+            6.1,
+            6.7,
+            6.2,
+            6.4,
+            6.1,
+            6.2,
+            6.4,
+            6.2,
+            6.6,
+            6.3,
+            7.1
+          ]
+        }
       },
       "boundaryProbeResult": {
         "compiledRcBlocked": true,
@@ -298,11 +484,16 @@
         "catalogClean": true,
         "templateRejected": true,
         "adapterDenied": true,
+        "blockedExecutorCalls": 0,
+        "positiveExecutorCalls": 1,
         "executorCalls": 0,
         "positiveControlSucceeded": true
       },
       "downloadsCount": 0,
       "externalRequestsCount": 0,
+      "easyBusinessRequestsDuringReleaseOpsCount": 0,
+      "consoleErrorsCount": 0,
+      "pageErrorsCount": 0,
       "rcCountsAfterFreeze": {
         "heads": {
           "count": 1,
@@ -322,7 +513,8 @@
         }
       },
       "sentinelZeroVerified": true,
-      "negativeControlDetected": true,
+      "negativeControl3DomainsDetected": true,
+      "optionalIdbAbsentReasons": {},
       "finalIdbSummary": {
         "patmail-automation-tasks": {
           "bundles": {
@@ -338,19 +530,19 @@
         },
         "patmail-ocean-designs": {
           "heads": {
-            "count": 1,
+            "count": 2,
             "sentinelHits": []
           },
           "receipts": {
-            "count": 1,
+            "count": 4,
             "sentinelHits": []
           },
           "version_summaries": {
-            "count": 1,
+            "count": 2,
             "sentinelHits": []
           },
           "versions": {
-            "count": 1,
+            "count": 2,
             "sentinelHits": []
           }
         },
@@ -398,7 +590,7 @@
             "sentinelHits": []
           },
           "events": {
-            "count": 25,
+            "count": 26,
             "sentinelHits": []
           },
           "identity_bindings": {

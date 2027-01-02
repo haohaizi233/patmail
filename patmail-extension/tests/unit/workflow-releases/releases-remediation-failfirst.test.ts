@@ -742,17 +742,18 @@ describe('Phase 14.9-R fail-first remediation tests (R01–R09)', () => {
     const lsStore = new Map<string, string>()
     const prevLs = (globalThis as { localStorage?: Storage }).localStorage
     if (!prevLs) {
-      Object.defineProperty(globalThis, 'localStorage', {
-        configurable: true,
-        value: {
-          getItem: (k: string) => lsStore.get(k) ?? null,
-          setItem: (k: string, v: string) => { lsStore.set(k, v) },
-          removeItem: (k: string) => { lsStore.delete(k) },
-          clear: () => { lsStore.clear() },
-          key: (i: number) => [...lsStore.keys()][i] ?? null,
-          get length() { return lsStore.size },
-        },
-      })
+      const fakeStore = {
+        getItem: (k: string) => lsStore.get(k) ?? null,
+        setItem: (k: string, v: string) => { lsStore.set(k, v) },
+        removeItem: (k: string) => { lsStore.delete(k) },
+        clear: () => { lsStore.clear() },
+        key: (i: number) => [...lsStore.keys()][i] ?? null,
+        get length() { return lsStore.size },
+      }
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: fakeStore })
+      if (typeof window !== 'undefined') {
+        Object.defineProperty(window, 'localStorage', { configurable: true, value: fakeStore })
+      }
     }
     try {
       setKnowledgeOceanDesignsEnabled(true)

@@ -57,7 +57,7 @@ import { isSessionScopeValid, type TrustedDesignScope } from '../../workflow/des
 import { subscribeDesignInvalidation } from '../../workflow/designs/sync-channel'
 import { getAuthoritativeDesignCatalog } from '../../workflow/designs/validation'
 import { buildDesignCandidateFromEditorSession } from '../workflow-designs/session-adapter'
-import type { DesignHead, DesignValidationIssue } from '../../workflow/designs/contracts'
+import type { DesignContentV1, DesignHead, DesignValidationIssue } from '../../workflow/designs/contracts'
 import type { DesignDiffLocateTarget } from '../../workflow/designs/diff'
 import {
   reassessHandoffSession,
@@ -740,6 +740,126 @@ if (RELEASE_E2E_HOOKS_ENABLED && typeof window !== 'undefined') {
     },
     getEvidenceRegistryCounters() {
       return getTrialEvidenceRegistryCounters()
+    },
+    inspectFixtureAndExcelReleaseBlocking() {
+      const scope = personalDesigns.trustedScope.value
+      if (!scope) throw new Error('trustedScope missing')
+      const cat = getAuthoritativeDesignCatalog()
+      const policy = getReleaseEligibilityPolicy()
+      const graphId = graphPointer.graphContentId.value
+      const blockedContent: DesignContentV1 = {
+        title: 'E2E夹具与导出阻断链',
+        inputs: [],
+        steps: [
+          {
+            stepId: 'step-q',
+            title: '查询',
+            capabilityId: 'easy.query-records',
+            capabilityVersion: 1,
+            bindings: {},
+          },
+          {
+            stepId: 'step-x',
+            title: '导出',
+            capabilityId: 'excel.export-sheet',
+            capabilityVersion: 1,
+            bindings: {
+              records: { source: 'step' as const, stepId: 'step-q', path: 'records' },
+              filename: { source: 'const' as const, value: 'preview.xlsx' },
+              sheetName: { source: 'const' as const, value: '导出清单' },
+            },
+          },
+        ],
+      }
+      const digest = computeDesignContentDigest(blockedContent)
+      const head = {
+        schemaVersion: 1 as const,
+        kind: 'ocean-design' as const,
+        scopeKey: scope.scopeKey,
+        designId: 'kd_e2e_blocked_fx',
+        title: blockedContent.title,
+        description: '',
+        lifecycle: 'active' as const,
+        headVersion: 1,
+        revision: 1,
+        contentDigest: digest,
+        stepCount: 2,
+        inputCount: 0,
+        capabilityIds: ['easy.query-records', 'excel.export-sheet'],
+        compatibilityStatus: 'compatible' as const,
+        createdAt: '2027-01-02T12:00:00.000Z',
+        updatedAt: '2027-01-02T12:00:00.000Z',
+      }
+      const version = {
+        schemaVersion: 1 as const,
+        scopeKey: scope.scopeKey,
+        designId: head.designId,
+        version: 1,
+        parentVersion: null,
+        intent: 'create' as const,
+        createdAt: head.createdAt,
+        contentDigest: digest,
+        content: blockedContent,
+        source: { graphContentId: graphId, catalogSignature: cat.registrySignature, rulesVersion: cat.rulesVersion },
+      }
+      const planRes = buildQualificationPlan({
+        content: blockedContent,
+        catalogSignature: cat.registrySignature,
+        rulesVersion: cat.rulesVersion,
+        graphContentId: graphId,
+        policy,
+      })
+      if (!planRes.ok || !planRes.plan) throw new Error('blocked fixture/excel plan build failed')
+      const verifiedEvidence = {
+        scopeKey: scope.scopeKey,
+        runId: 'kt_e2e_blocked_fx',
+        completedAt: '2027-01-02T12:01:00.000Z',
+        trialPolicyVersion: TRIAL_POLICY_VERSION,
+        fixtureVersion: TRIAL_FIXTURE_VERSION,
+        matrixVersion: RELEASE_MATRIX_VERSION,
+        designId: head.designId,
+        designVersion: 1,
+        designRevision: 1,
+        designContentDigest: digest,
+        planDigest: planRes.plan.planDigest,
+        graphContentId: graphId,
+        catalogSignature: cat.registrySignature,
+        rulesVersion: cat.rulesVersion,
+        terminalStatus: 'succeeded' as const,
+        manualConfirmedStepIds: [] as string[],
+        stepCapabilities: [
+          { stepId: 'step-q', capabilityId: 'easy.query-records', capabilityVersion: 1, mode: 'fixture' as const, status: 'succeeded' as const },
+          { stepId: 'step-x', capabilityId: 'excel.export-sheet', capabilityVersion: 1, mode: 'artifact-preview' as const, status: 'succeeded' as const },
+        ],
+      }
+      const withoutEvidence = assessReleaseEligibility({
+        head,
+        version,
+        catalogSignature: cat.registrySignature,
+        rulesVersion: cat.rulesVersion,
+        graphContentId: graphId,
+        policy,
+        verifiedEvidence: null,
+      })
+      const withEvidence = assessReleaseEligibility({
+        head,
+        version,
+        catalogSignature: cat.registrySignature,
+        rulesVersion: cat.rulesVersion,
+        graphContentId: graphId,
+        policy,
+        verifiedEvidence,
+      })
+      return {
+        status: withEvidence.status,
+        canConfirm: withEvidence.canConfirm,
+        blockingCodes: withEvidence.blockingItems.map(i => i.code),
+        withoutEvidence: {
+          status: withoutEvidence.status,
+          canConfirm: withoutEvidence.canConfirm,
+          blockingCodes: withoutEvidence.blockingItems.map(i => i.code),
+        },
+      }
     },
     async runBrowser500HeadBench() {
       const scope = personalDesigns.trustedScope.value

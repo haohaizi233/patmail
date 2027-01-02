@@ -28,6 +28,7 @@
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration",
     "test:regression": "vitest run tests/regression",
+    "bench:ocean-releases": "vitest run tests/unit/workflow-releases/releases-perf-and-matrix.test.ts",
     "test:coverage": "vitest run --coverage",
     "test:all": "vitest run && node tests/e2e/extension.e2e.mjs && node tests/e2e/limit-query.e2e.mjs && node tests/e2e/download.e2e.mjs && node tests/e2e/native-browser-download.e2e.mjs && node tests/e2e/file-pages.e2e.mjs",
     "test:e2e": "node tests/e2e/extension.e2e.mjs && node tests/e2e/limit-query.e2e.mjs && node tests/e2e/download.e2e.mjs && node tests/e2e/native-browser-download.e2e.mjs && node tests/e2e/file-pages.e2e.mjs",
