@@ -125,15 +125,25 @@ export function compileDesignVersionToTrialPlan(args: CompileTrialPlanArgs): Tri
     ...(args.expectedRulesVersion ? { expectedRulesVersion: args.expectedRulesVersion } : {}),
   })
   if (!validated.ok) {
-    for (const item of [...validated.blockingItems, ...validated.reviewItems].slice(0, 8)) {
-      diagnostics.push({
-        code: item.code,
-        severity: 'error',
-        message: item.message,
-        ...(item.stepId ? { stepId: item.stepId } : {}),
-      })
+    const remaining = [...validated.blockingItems, ...validated.reviewItems].filter(item => {
+      if (item.code !== 'HANDOFF_UNSUPPORTED_OPERATION_TYPE' || !item.stepId) return true
+      const step = version.content.steps.find(s => s.stepId === item.stepId)
+      if (!step) return true
+      // Phase 14.8 TrialPolicy explicitly authorizes admitted fixture / manual-pause capabilities
+      // independently of Phase 14.6's pure-only handoff restriction.
+      return !evaluateTrialCapability(step.capabilityId, step.capabilityVersion, policy).allowed
+    })
+    if (remaining.length > 0) {
+      for (const item of remaining.slice(0, 8)) {
+        diagnostics.push({
+          code: item.code,
+          severity: 'error',
+          message: item.message,
+          ...(item.stepId ? { stepId: item.stepId } : {}),
+        })
+      }
+      return failPlan()
     }
-    return failPlan()
   }
 
   const content = version.content

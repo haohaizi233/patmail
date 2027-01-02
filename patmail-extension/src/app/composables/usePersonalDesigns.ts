@@ -1210,6 +1210,8 @@ export function usePersonalDesigns(options: UsePersonalDesignsOptions) {
   return {
     designsEnabled,
     trustedScope,
+    scopeEpoch,
+    telemetryEpoch,
     repository: repo,
     listItems,
     listTotal,

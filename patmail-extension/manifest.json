@@ -6,7 +6,11 @@
   "description": "专利发文辅助插件：页面语义扫描、只读文件查询与本地查询模板。",
   "permissions": ["tabs", "storage", "unlimitedStorage", "scripting", "alarms", "downloads", "webNavigation", "debugger", "nativeMessaging"],
   "content_security_policy": {
-    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+    "sandbox": "sandbox allow-scripts; default-src 'none'; script-src 'self' blob:; worker-src blob:; connect-src 'none'; img-src 'none'; style-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'"
+  },
+  "sandbox": {
+    "pages": ["trial-sandbox.html"]
   },
   "host_permissions": ["http://183.36.43.66:88/*", "http://d.hiseeip.com:88/*", "http://183.36.43.44:88/*", "http://z.hiseeip.com:88/*", "https://ip.pcl.ac.cn:81/*", "https://11.139.66.114:8080/*", "http://127.0.0.1/*", "http://localhost/*", "http://43.138.138.200:8588/*", "http://43.138.138.200:8099/*", "https://inanshan.sjhcip.com/*", "https://api.xiaomimimo.com/*", "https://oa.jihualab.net/*", "https://hague.wipo.int/*", "https://www.pbc.gov.cn/*", "https://exmail.qq.com/*", "https://ipms.midea.com/*", "https://ipms.tcl.com/*", "https://cponline.cnipa.gov.cn/*", "https://cpquery.cponline.cnipa.gov.cn/*", "https://interactive.cponline.cnipa.gov.cn/*", "https://api.cponline.cnipa.gov.cn/*"],
   "background": {

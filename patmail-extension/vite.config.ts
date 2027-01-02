@@ -36,7 +36,8 @@ export default defineConfig(({ mode }) => {
         input: {
           popup: resolve(root, 'src/popup/index.html'),
           background: resolve(root, 'src/background/index.ts'),
-          app: resolve(root, 'app.html')
+          app: resolve(root, 'app.html'),
+          'trial-sandbox': resolve(root, 'trial-sandbox.html')
         },
         output: {
           entryFileNames: '[name].js',
