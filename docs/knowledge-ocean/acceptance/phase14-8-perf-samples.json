@@ -1,27 +1,30 @@
 {
   "default": {
-    "recordedAt": "2027-01-02T12:46:10.653Z",
+    "recordedAt": "2027-01-02T13:56:17.590Z",
+    "commitSha": "fde7e118d6fe102bb45b9926f84f77651ddc911b",
     "buildTarget": "default",
     "minimumChromeVersion": "114",
+    "browserVersion": "159.0.8154.6",
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
     "sandboxReadyMs": {
       "n": 21,
-      "p50": 66.2,
-      "p95": 89,
-      "max": 103
+      "p50": 53.4,
+      "p95": 59.1,
+      "max": 81.5
     },
     "threeStep1000RowsMs": {
       "n": 20,
-      "p50": 10.1,
-      "p95": 19.8,
-      "max": 21.2
+      "p50": 8.6,
+      "p95": 10.3,
+      "max": 11.5
     },
     "cancelToCloseMs": {
       "n": 21,
       "p50": 0.1,
-      "p95": 0.3,
-      "max": 0.4
+      "p95": 0.2,
+      "max": 0.2
     },
-    "loopTerminatedMs": 89.7,
+    "loopTerminatedMs": 82.5,
     "residualIframes": 0,
     "escapeReport": {
       "opaqueOrigin": true,
@@ -34,36 +37,106 @@
     },
     "zeroDownloads": true,
     "zeroExternalRequests": true,
+    "zeroEasyRequestsDuringTrial": true,
     "cspBlockedProbes": [
       {
         "url": "https://blocked.example.test/xhr",
         "errorText": "csp"
       }
-    ]
+    ],
+    "stepLedger": [
+      {
+        "step": "gate-default-off",
+        "status": "PASS",
+        "durationMs": 467
+      },
+      {
+        "step": "enable-gates-and-connect",
+        "status": "PASS",
+        "durationMs": 260
+      },
+      {
+        "step": "mv3-sandbox-isolation-and-perf",
+        "status": "PASS",
+        "durationMs": 1480
+      },
+      {
+        "step": "real-ui-compose-and-save-v1",
+        "status": "PASS",
+        "durationMs": 1141
+      },
+      {
+        "step": "real-ui-card-trial-and-graph-locate",
+        "status": "PASS",
+        "durationMs": 1166
+      },
+      {
+        "step": "real-ui-editor-contract-fail-and-locate",
+        "status": "PASS",
+        "durationMs": 602
+      },
+      {
+        "step": "real-ui-account-switch-isolation",
+        "status": "PASS",
+        "durationMs": 745
+      },
+      {
+        "step": "zero-persistence-full-audit",
+        "status": "PASS",
+        "durationMs": 1007
+      },
+      {
+        "step": "r03-live-missing-version-blocks-start",
+        "status": "PASS",
+        "durationMs": 195
+      },
+      {
+        "step": "rollback-and-viewports",
+        "status": "PASS",
+        "durationMs": 784
+      }
+    ],
+    "zeroPersistenceAudit": {
+      "localStorageHits": [],
+      "sessionStorageHits": [],
+      "chromeLocalHits": [],
+      "chromeSessionHits": [],
+      "idbStoresChecked": [
+        "patmail-automation-tasks",
+        "patmail-execution-ledger",
+        "patmail-ocean-designs",
+        "patmail-rag",
+        "patmail-recovery",
+        "patmail-telemetry"
+      ]
+    }
   },
   "chrome108": {
-    "recordedAt": "2027-01-02T12:47:03.349Z",
+    "recordedAt": "2027-01-02T13:56:43.044Z",
+    "commitSha": "fde7e118d6fe102bb45b9926f84f77651ddc911b",
     "buildTarget": "chrome108",
     "minimumChromeVersion": "108",
+    "browserVersion": "159.0.8154.6",
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
     "sandboxReadyMs": {
       "n": 21,
-      "p50": 63.4,
-      "p95": 93.3,
-      "max": 167.7
+      "p50": 50.7,
+      "p95": 56.5,
+      "max": 72.1
     },
     "threeStep1000RowsMs": {
       "n": 20,
-      "p50": 9,
-      "p95": 14,
-      "max": 16.3
+      "p50": 8.3,
+      "p95": 9.3,
+      "max": 11.1
     },
     "cancelToCloseMs": {
       "n": 21,
       "p50": 0.1,
-      "p95": 0.3,
-      "max": 0.7
+      "p95": 0.2,
+      "max": 0.3
     },
-    "loopTerminatedMs": 81.1,
+    "loopTerminatedMs": 87.2,
     "residualIframes": 0,
     "escapeReport": {
       "opaqueOrigin": true,
@@ -76,11 +149,78 @@
     },
     "zeroDownloads": true,
     "zeroExternalRequests": true,
+    "zeroEasyRequestsDuringTrial": true,
     "cspBlockedProbes": [
       {
         "url": "https://blocked.example.test/xhr",
         "errorText": "csp"
       }
-    ]
+    ],
+    "stepLedger": [
+      {
+        "step": "gate-default-off",
+        "status": "PASS",
+        "durationMs": 440
+      },
+      {
+        "step": "enable-gates-and-connect",
+        "status": "PASS",
+        "durationMs": 180
+      },
+      {
+        "step": "mv3-sandbox-isolation-and-perf",
+        "status": "PASS",
+        "durationMs": 1415
+      },
+      {
+        "step": "real-ui-compose-and-save-v1",
+        "status": "PASS",
+        "durationMs": 1106
+      },
+      {
+        "step": "real-ui-card-trial-and-graph-locate",
+        "status": "PASS",
+        "durationMs": 1219
+      },
+      {
+        "step": "real-ui-editor-contract-fail-and-locate",
+        "status": "PASS",
+        "durationMs": 560
+      },
+      {
+        "step": "real-ui-account-switch-isolation",
+        "status": "PASS",
+        "durationMs": 1060
+      },
+      {
+        "step": "zero-persistence-full-audit",
+        "status": "PASS",
+        "durationMs": 2113
+      },
+      {
+        "step": "r03-live-missing-version-blocks-start",
+        "status": "PASS",
+        "durationMs": 393
+      },
+      {
+        "step": "rollback-and-viewports",
+        "status": "PASS",
+        "durationMs": 11813
+      }
+    ],
+    "zeroPersistenceAudit": {
+      "localStorageHits": [],
+      "sessionStorageHits": [],
+      "chromeLocalHits": [],
+      "chromeSessionHits": [],
+      "idbStoresChecked": [
+        "patmail-automation-tasks",
+        "patmail-execution-ledger",
+        "patmail-ocean-designs",
+        "patmail-rag",
+        "patmail-recovery",
+        "patmail-telemetry"
+      ]
+    }
   }
 }

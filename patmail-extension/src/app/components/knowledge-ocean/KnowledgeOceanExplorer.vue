@@ -2751,7 +2751,7 @@ onBeforeUnmount(() => {
 
       <div v-if="trialLocateResolution" class="ko-card" data-testid="ocean-trial-path-banner" role="status" style="border-color:#7c3aed;margin-bottom:6px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-          <strong>试运行路径 · {{ trialLocateResolution.target.label }}</strong>
+          <strong>{{ trialLocateResolution.target.label }}</strong>
           <button type="button" class="ko-btn ko-btn-sm" data-testid="ocean-trial-path-exit" @click="exitTrialLocate">退出试运行高亮</button>
         </div>
         <div style="font-size:11px;margin-top:4px;">
