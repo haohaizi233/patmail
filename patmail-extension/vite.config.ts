@@ -1,8 +1,7 @@
 import { resolve } from 'node:path'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
-import { copyManifestPlugin, resolveBuildProfile } from './vite.manifest.ts'
-import { buildTrialSandboxPlugin } from './vite.trial-sandbox.ts'
+import { buildTrialSandboxPlugin, copyManifestPlugin, resolveBuildProfile } from './vite.manifest.ts'
 
 const root = import.meta.dirname
 

@@ -2,6 +2,7 @@
 // Ensures high coverage across sandbox-protocol, resolver, compiler, trace, limits, sandbox-engine, and runner.
 
 import { describe, expect, it } from 'vitest'
+import { deduplicateRecordsPure, filterRecordsPure, parseTablePure } from '../../../src/workflow/capabilities/pure-ops'
 import { computeDesignContentDigest } from '../../../src/workflow/designs/codec'
 import type { DesignContentV1, DesignHead, DesignVersion } from '../../../src/workflow/designs/contracts'
 import { getAuthoritativeDesignCatalog } from '../../../src/workflow/designs/validation'
@@ -372,5 +373,167 @@ describe('Phase 14.8 deep CR edge-case & branch coverage', () => {
     const summary = await handle.done
     expect(summary.status).toBe('failed')
     expect(summary.steps[0]?.errorCode).toBe('TRIAL_OUTPUT_BUDGET_EXCEEDED')
+  })
+
+  it('covers compiler structural guard branches and pure-ops edge cases', () => {
+    const baseInput = (idx: number) => ({
+      inputId: `in_${idx}`,
+      name: `field_${idx}`,
+      label: `字段${idx}`,
+      type: 'string' as const,
+      required: false,
+    })
+
+    // >32 inputs
+    const tooManyInputs = makeHV({
+      title: '超多输入',
+      inputs: Array.from({ length: TRIAL_LIMITS.maxInputs + 1 }, (_, i) => baseInput(i)),
+      steps: [
+        {
+          stepId: 'st_1',
+          capabilityId: 'file.parse-table',
+          capabilityVersion: 1,
+          title: '解析',
+          bindings: { rawText: { source: 'const', value: 'a\n1' } },
+        },
+      ],
+    })
+    expect(compileDesignVersionToTrialPlan(tooManyInputs).runnable).toBe(false)
+
+    // >32 steps
+    const tooManySteps = makeHV({
+      title: '超多步骤',
+      inputs: [],
+      steps: Array.from({ length: TRIAL_LIMITS.maxSteps + 1 }, (_, i) => ({
+        stepId: `st_${i}`,
+        capabilityId: 'file.parse-table',
+        capabilityVersion: 1,
+        title: `解析${i}`,
+        bindings: { rawText: { source: 'const', value: 'a\n1' } },
+      })),
+    })
+    expect(compileDesignVersionToTrialPlan(tooManySteps).runnable).toBe(false)
+
+    // duplicate stepId
+    const dupStepId = makeHV({
+      title: '重复步骤',
+      inputs: [],
+      steps: [
+        {
+          stepId: 'st_dup',
+          capabilityId: 'file.parse-table',
+          capabilityVersion: 1,
+          title: '解析1',
+          bindings: { rawText: { source: 'const', value: 'a\n1' } },
+        },
+        {
+          stepId: 'st_dup',
+          capabilityId: 'file.parse-table',
+          capabilityVersion: 1,
+          title: '解析2',
+          bindings: { rawText: { source: 'const', value: 'b\n2' } },
+        },
+      ],
+    })
+    expect(compileDesignVersionToTrialPlan(dupStepId).runnable).toBe(false)
+
+    // forward reference
+    const forwardRef = makeHV({
+      title: '前向引用',
+      inputs: [],
+      steps: [
+        {
+          stepId: 'st_first',
+          capabilityId: 'data.filter-records',
+          capabilityVersion: 1,
+          title: '筛选',
+          bindings: { records: { source: 'step', stepId: 'st_later', path: 'records' } },
+        },
+        {
+          stepId: 'st_later',
+          capabilityId: 'file.parse-table',
+          capabilityVersion: 1,
+          title: '解析',
+          bindings: { rawText: { source: 'const', value: 'a\n1' } },
+        },
+      ],
+    })
+    expect(compileDesignVersionToTrialPlan(forwardRef).runnable).toBe(false)
+
+    // dangerous param key
+    const dangerousParam = makeHV({
+      title: '危险参数键',
+      inputs: [],
+      steps: [
+        {
+          stepId: 'st_d',
+          capabilityId: 'file.parse-table',
+          capabilityVersion: 1,
+          title: '解析',
+          bindings: Object.fromEntries([
+            ['rawText', { source: 'const', value: 'a\n1' }],
+            ['__proto__', { source: 'const', value: 'bad' }],
+          ]) as never,
+        },
+      ],
+    })
+    expect(compileDesignVersionToTrialPlan(dangerousParam).runnable).toBe(false)
+
+    // pure-ops edge cases: number, boolean, null, undefined, object, empty rawText, non-record rows
+    expect(parseTablePure('')).toEqual({ records: [], total: 0 })
+    expect(parseTablePure('   \n  \r\n ')).toEqual({ records: [], total: 0 })
+    expect(parseTablePure(null)).toEqual({ records: [], total: 0 })
+    expect(parseTablePure(undefined)).toEqual({ records: [], total: 0 })
+    expect(parseTablePure(123)).toEqual({ records: [], total: 0 })
+    expect(parseTablePure(true)).toEqual({ records: [], total: 0 })
+    expect(parseTablePure({ a: 1 })).toEqual({ records: [], total: 0 })
+    expect(parseTablePure('colA\tcolB\n1\t2\n3')).toEqual({
+      records: [
+        { colA: '1', colB: '2' },
+        { colA: '3', colB: '' },
+      ],
+      total: 2,
+    })
+
+    expect(
+      filterRecordsPure({
+        records: 'not-array',
+        field: 'status',
+      }),
+    ).toEqual({ records: [], matchedCount: 0 })
+    expect(
+      filterRecordsPure({
+        records: [null, 'str', 42, { status: 'ok' }, { status: 'skip' }, { status: '' }, { status: null }],
+        field: 'status',
+        equals: 'ok',
+      }),
+    ).toEqual({ records: [{ status: 'ok' }], matchedCount: 1 })
+    expect(
+      filterRecordsPure({
+        records: [{ status: 1 }, { status: false }, { status: null }, { status: undefined }, { status: '   ' }],
+      }),
+    ).toEqual({ records: [{ status: 1 }, { status: false }], matchedCount: 2 })
+
+    expect(
+      deduplicateRecordsPure({
+        records: 'not-array',
+        keyField: 'caseVolume',
+      }),
+    ).toEqual({ records: [], removedCount: 0 })
+    expect(
+      deduplicateRecordsPure({
+        records: [
+          null,
+          'bad',
+          { caseVolume: '' },
+          { caseVolume: 'CV-1' },
+          { caseVolume: 'CV-1' },
+          { caseVolume: 'CV-2' },
+        ],
+      }),
+    ).toEqual({
+      records: [{ caseVolume: 'CV-1' }, { caseVolume: 'CV-2' }],
+      removedCount: 4,
+    })
   })
 })
