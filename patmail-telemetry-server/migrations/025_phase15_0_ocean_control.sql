@@ -218,8 +218,8 @@ CREATE TABLE IF NOT EXISTS ocean_authorizations (
     issued_by TEXT NOT NULL,
     issued_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
-    issued_at_ms INTEGER NOT NULL,
-    expires_at_ms INTEGER NOT NULL,
+    issued_at_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NOT NULL,
     revoked_at TEXT,
     revoked_by TEXT,
     PRIMARY KEY (organization_id, grant_id)
@@ -251,7 +251,7 @@ CREATE TABLE IF NOT EXISTS ocean_authorization_receipts (
     executor_invocations INTEGER NOT NULL DEFAULT 0,
     receipt_digest TEXT NOT NULL,
     redeemed_at TEXT NOT NULL,
-    redeemed_at_ms INTEGER NOT NULL,
+    redeemed_at_ms BIGINT NOT NULL,
     PRIMARY KEY (organization_id, receipt_id),
     UNIQUE (organization_id, grant_id)
 );
