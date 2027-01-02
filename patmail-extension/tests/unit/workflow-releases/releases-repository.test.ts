@@ -18,6 +18,10 @@ import {
   RELEASE_DB_NAME,
   createIndexedDbReleaseRepository,
 } from '../../../src/workflow/releases/indexed-db'
+import {
+  publishReleaseInvalidation,
+  subscribeReleaseInvalidation,
+} from '../../../src/workflow/releases/sync-channel'
 import { getReleaseEligibilityPolicy } from '../../../src/workflow/releases/policy'
 import { buildTrustedDesignScope } from '../../../src/workflow/releases/scope'
 
@@ -348,5 +352,176 @@ describe('Phase 14.9 independent release repository', () => {
       expect(listAfterFuture.data.items.some(i => i.health.status === 'unsupported_schema')).toBe(true)
     }
     readerRepo.close()
+  })
+
+  it('covers load, list filters, listVersions, resolveReceipt, v2 append, revoke edge cases, close & sync-channel', async () => {
+    const idbFactory = new IDBFactory()
+    const repo = createIndexedDbReleaseRepository({
+      factory: idbFactory,
+      dbName: 'patmail-rc-full-cov-test',
+    })
+    const scope = makeScope('alice')
+    const badScope = { ...scope, scopeKey: '' }
+
+    // Invalid scope & IDs across all entry points
+    expect((await repo.list(badScope)).ok).toBe(false)
+    expect((await repo.load(badScope, 'kr_cov_01')).ok).toBe(false)
+    expect((await repo.load(scope, 'bad-id')).ok).toBe(false)
+    expect((await repo.listVersions(badScope, 'kr_cov_01')).ok).toBe(false)
+    expect((await repo.listVersions(scope, 'bad-id')).ok).toBe(false)
+    expect((await repo.resolveReceipt(badScope, 'krop_cov_01')).ok).toBe(false)
+    expect((await repo.resolveReceipt(scope, 'bad-op')).ok).toBe(false)
+
+    const p1 = makeReadyCreatePayload(scope.scopeKey, 'kd_cov_01', 'kr_cov_01', 'krop_cov_01')
+    expect((await repo.create({ scope: badScope, ...p1 })).ok).toBe(false)
+    expect((await repo.create({ scope, ...p1, releaseId: 'bad-id' })).ok).toBe(false)
+    expect((await repo.create({ scope, ...p1, operationId: 'bad-op' })).ok).toBe(false)
+    expect(
+      (
+        await repo.create({
+          scope,
+          ...p1,
+          assessment: { ...p1.assessment, canConfirm: false, status: 'blocked' },
+        })
+      ).ok,
+    ).toBe(false)
+    expect(
+      (
+        await repo.create({
+          scope,
+          ...p1,
+          evidenceSummary: { ...p1.evidenceSummary, evidenceLevel: 'bad' as never },
+        })
+      ).ok,
+    ).toBe(false)
+
+    // Expected non-zero revision on missing head -> RELEASE_NOT_FOUND
+    const missingExpected = await repo.create({ scope, ...p1, expectedRevision: 5 })
+    expect(missingExpected.ok).toBe(false)
+    if (!missingExpected.ok) expect(missingExpected.code).toBe('RELEASE_NOT_FOUND')
+
+    // Create v1 then append immutable v2
+    const c1 = await repo.create({ scope, ...p1 })
+    expect(c1.ok).toBe(true)
+    const p2 = makeReadyCreatePayload(scope.scopeKey, 'kd_cov_01', 'kr_cov_01', 'krop_cov_02')
+    const c2 = await repo.create({ scope, ...p2, expectedRevision: 1, title: '第二版' })
+    expect(c2.ok).toBe(true)
+    if (c2.ok) expect(c2.data.head.headCandidateVersion).toBe(2)
+
+    // Load latest & explicit version
+    const loadedLatest = await repo.load(scope, 'kr_cov_01')
+    expect(loadedLatest.ok && loadedLatest.data.version?.candidateVersion).toBe(2)
+    expect(loadedLatest.ok && loadedLatest.data.transitions.length).toBe(2)
+    const loadedV1 = await repo.load(scope, 'kr_cov_01', 1)
+    expect(loadedV1.ok && loadedV1.data.version?.candidateVersion).toBe(1)
+    const loadedMissingVer = await repo.load(scope, 'kr_cov_01', 99)
+    expect(loadedMissingVer.ok && loadedMissingVer.data.health.status).toBe('missing_version')
+
+    // List filters (designId & state)
+    const filteredDesign = await repo.list(scope, { designId: 'kd_cov_01', state: 'qualified' })
+    expect(filteredDesign.ok && filteredDesign.data.total).toBe(1)
+    const filteredRevoked = await repo.list(scope, { designId: 'kd_cov_01', state: 'revoked' })
+    expect(filteredRevoked.ok && filteredRevoked.data.total).toBe(0)
+
+    // listVersions pagination
+    const vp1 = await repo.listVersions(scope, 'kr_cov_01', { page: 1, pageSize: 1 })
+    expect(vp1.ok && vp1.data.total).toBe(2)
+    expect(vp1.ok && vp1.data.items.length).toBe(1)
+    expect(vp1.ok && vp1.data.hasMore).toBe(true)
+
+    // resolveReceipt found & not found
+    const rFound = await repo.resolveReceipt(scope, 'krop_cov_01')
+    expect(rFound.ok && rFound.data?.operationId).toBe('krop_cov_01')
+    const rMiss = await repo.resolveReceipt(scope, 'krop_missing_99')
+    expect(rMiss.ok && rMiss.data).toBeNull()
+
+    // Revoke edge cases
+    expect((await repo.revoke({ scope: badScope, releaseId: 'kr_cov_01', operationId: 'krop_r1', expectedRevision: 2, reason: 'manual_revoke' })).ok).toBe(false)
+    expect((await repo.revoke({ scope, releaseId: 'bad', operationId: 'krop_r1', expectedRevision: 2, reason: 'manual_revoke' })).ok).toBe(false)
+    const revMissing = await repo.revoke({ scope, releaseId: 'kr_missing_01', operationId: 'krop_rm_01', expectedRevision: 1, reason: 'manual_revoke' })
+    expect(revMissing.ok).toBe(false)
+    if (!revMissing.ok) expect(revMissing.code).toBe('RELEASE_NOT_FOUND')
+    const revConflict = await repo.revoke({ scope, releaseId: 'kr_cov_01', operationId: 'krop_rc_01', expectedRevision: 99, reason: 'manual_revoke' })
+    expect(revConflict.ok).toBe(false)
+    if (!revConflict.ok) expect(revConflict.code).toBe('RELEASE_CONFLICT')
+
+    const revOk = await repo.revoke({ scope, releaseId: 'kr_cov_01', operationId: 'krop_rev_ok', expectedRevision: 2, reason: 'manual_revoke', note: '覆盖率测试' })
+    expect(revOk.ok).toBe(true)
+    // Idempotent replay
+    const revReplay = await repo.revoke({ scope, releaseId: 'kr_cov_01', operationId: 'krop_rev_ok', expectedRevision: 2, reason: 'manual_revoke', note: '覆盖率测试' })
+    expect(revReplay.ok && revReplay.data.idempotentReplay).toBe(true)
+    // Same opId with different note -> RELEASE_IDEMPOTENCY_CONFLICT
+    const revIdempConflict = await repo.revoke({ scope, releaseId: 'kr_cov_01', operationId: 'krop_rev_ok', expectedRevision: 2, reason: 'security_concern', note: '篡改' })
+    expect(revIdempConflict.ok).toBe(false)
+    if (!revIdempConflict.ok) expect(revIdempConflict.code).toBe('RELEASE_IDEMPOTENCY_CONFLICT')
+    // Already revoked
+    const revAgain = await repo.revoke({ scope, releaseId: 'kr_cov_01', operationId: 'krop_rev_again', expectedRevision: 3, reason: 'manual_revoke' })
+    expect(revAgain.ok).toBe(false)
+    if (!revAgain.ok) expect(revAgain.code).toBe('RELEASE_ALREADY_REVOKED')
+
+    // Inject corrupted version record & test listVersions degradation
+    await new Promise<void>((resolve, reject) => {
+      const req = idbFactory.open('patmail-rc-full-cov-test', 1)
+      req.onsuccess = () => {
+        const db = req.result
+        const tx = db.transaction(['versions', 'heads'], 'readwrite')
+        tx.objectStore('versions').put({ schemaVersion: 99, scopeKey: scope.scopeKey, releaseId: 'kr_cov_01', candidateVersion: 99 })
+        tx.objectStore('heads').put({ schemaVersion: 1, scopeKey: scope.scopeKey, releaseId: 'kr_corrupt_01', kind: 'wrong' })
+        tx.oncomplete = () => {
+          db.close()
+          resolve()
+        }
+        tx.onerror = () => reject(tx.error instanceof Error ? tx.error : new Error('tx error'))
+      }
+      req.onerror = () => reject(req.error instanceof Error ? req.error : new Error('open error'))
+    })
+    const versAfterCorrupt = await repo.listVersions(scope, 'kr_cov_01')
+    expect(versAfterCorrupt.ok && versAfterCorrupt.data.items.some(v => v.health.status === 'unsupported_schema')).toBe(true)
+    const loadCorrupt = await repo.load(scope, 'kr_corrupt_01')
+    expect(loadCorrupt.ok && loadCorrupt.data.health.status).toBe('corrupted')
+
+    // Close then verify unavailable error
+    repo.close()
+    const afterCloseList = await repo.list(scope)
+    expect(afterCloseList.ok).toBe(false)
+    if (!afterCloseList.ok) expect(afterCloseList.code).toBe('RELEASE_STORAGE_UNAVAILABLE')
+    expect((await repo.load(scope, 'kr_cov_01')).ok).toBe(false)
+    expect((await repo.listVersions(scope, 'kr_cov_01')).ok).toBe(false)
+    expect((await repo.resolveReceipt(scope, 'krop_cov_01')).ok).toBe(false)
+    expect((await repo.create({ scope, ...p1, operationId: 'krop_after_close' })).ok).toBe(false)
+    expect((await repo.revoke({ scope, releaseId: 'kr_cov_01', operationId: 'krop_r_close', expectedRevision: 3, reason: 'manual_revoke' })).ok).toBe(false)
+
+    // Sync channel publish + subscribe + storage event + unsubscribe
+    const prevLs = (globalThis as { localStorage?: Storage }).localStorage
+    const store = new Map<string, string>()
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, String(v))
+        },
+        removeItem: (k: string) => {
+          store.delete(k)
+        },
+      },
+    })
+    let calls = 0
+    const unsub = subscribeReleaseInvalidation(() => {
+      calls += 1
+    })
+    publishReleaseInvalidation()
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new StorageEvent('storage', { key: 'patmail.oceanReleases.invalidation.v1' }))
+      window.dispatchEvent(new StorageEvent('storage', { key: 'unrelated.key' }))
+    }
+    unsub()
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new StorageEvent('storage', { key: 'patmail.oceanReleases.invalidation.v1' }))
+    }
+    expect(calls).toBeGreaterThanOrEqual(1)
+    if (prevLs !== undefined) {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevLs })
+    }
   })
 })
