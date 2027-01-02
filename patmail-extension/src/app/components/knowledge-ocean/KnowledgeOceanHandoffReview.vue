@@ -10,6 +10,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: []
+  recheck: []
   locate: [payload: { stepId: string; parameterKey?: string }]
   submit: [payload: { humanConfirmed: boolean; lastLocatedStepId?: string | null }]
 }>()
@@ -18,9 +19,11 @@ const humanConfirmed = ref(false)
 const lastLocatedStepId = ref<string | null>(null)
 const expandedStepIds = ref<Record<string, boolean>>({})
 
-// Reset explicit human confirmation whenever proposal identity, scope, revision, catalog, or blocking/review counts change
+// Reset explicit human confirmation whenever proposal identity, content digest, scope, revision, rules, graph, catalog, or counts change.
+// Locating another step within the SAME reviewed content keeps proposalId/contentDigest unchanged and preserves humanConfirmed.
 watch(
-  () => `${props.review.proposal.proposalId}:${props.review.proposal.scopeToken}:${props.review.proposal.sourceRevision}:${props.review.proposal.catalogSignature}:${props.review.blockingCount}:${props.review.reviewCount}`,
+  () =>
+    `${props.review.proposal.proposalId}:${props.review.proposal.contentDigest}:${props.review.proposal.scopeToken}:${props.review.proposal.sourceRevision}:${props.review.proposal.graphContentId}:${props.review.proposal.rulesVersion}:${props.review.proposal.catalogSignature}:${props.review.blockingCount}:${props.review.reviewCount}`,
   () => {
     humanConfirmed.value = false
   },
@@ -107,9 +110,15 @@ function onSubmit(): void {
       class="ko-error-banner"
       data-testid="ko-handoff-submit-error"
       role="alert"
-      style="font-size:11px;"
+      style="font-size:11px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;"
     >
-      {{ submitError }}
+      <span>{{ submitError }}</span>
+      <button
+        type="button"
+        class="ko-btn ko-btn-sm"
+        data-testid="ko-handoff-recheck"
+        @click="emit('recheck')"
+      >重新检查</button>
     </div>
 
     <div class="ko-handoff-scroll">

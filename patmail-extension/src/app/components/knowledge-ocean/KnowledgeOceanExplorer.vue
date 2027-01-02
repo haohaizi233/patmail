@@ -18,6 +18,7 @@ import {
   isKnowledgeOceanHandoffEnabled,
   isKnowledgeOceanImpactAnalysisEnabled,
   isKnowledgeOceanRuntimeReplayEnabled,
+  subscribeKnowledgeOceanGateChange,
 } from '../../../knowledge-ocean/explorer-gate'
 import { buildHandoffReview, type HandoffProposal, type HandoffReviewSummary } from '../../../knowledge-ocean/composition/handoff-proposal'
 import { buildCapabilityCatalog } from '../../../knowledge-ocean/composition/catalog-adapter'
@@ -104,12 +105,20 @@ const emit = defineEmits<{
     payload: {
       proposal: HandoffProposal
       humanConfirmed: boolean
-      scopeToken: string
-      graphContentId: string
-      sourceRevision: number
-      selectedSourceStepId: string | null
     },
   ]
+  'review-context-change': [
+    ctx: {
+      active: boolean
+      scopeToken: string
+      sourceRevision: number
+      graphContentId: string
+      catalogSignature: string
+      rulesVersion: string
+      contentDigest: string
+    } | null,
+  ]
+  'clear-handoff-error': []
   'scope-invalidated': []
   'handoff-gate-disabled': []
 }>()
@@ -272,6 +281,7 @@ let savedStaticSnapshot: {
   previousAssetId: string | null
 } | null = null
 let storageChangeListener: ((changes: Record<string, unknown>, area: string) => void) | null = null
+let unsubscribeGateChange: (() => void) | null = null
 
 let controller: ReturnType<typeof createOceanInteractionController> | null = null
 let unsubscribeController: (() => void) | null = null
@@ -1927,14 +1937,53 @@ function openHandoffReview(): void {
     return
   }
   if (!compositionActive.value || compositionDraft.value.steps.length === 0) return
+  emit('clear-handoff-error')
   handoffReviewOpen.value = true
   rightCollapsed.value = false
+  const rev = compositionHandoffReview.value
+  if (rev) {
+    emit('review-context-change', {
+      active: true,
+      scopeToken: compositionScopeToken.value,
+      sourceRevision: compositionDraft.value.revision ?? 0,
+      graphContentId: domainView.value?.manifest.contentId ?? '',
+      catalogSignature: rev.proposal.catalogSignature,
+      rulesVersion: rev.proposal.rulesVersion,
+      contentDigest: rev.proposal.contentDigest,
+    })
+  }
   syncDiagnostics()
 }
 
 function closeHandoffReview(): void {
   handoffReviewOpen.value = false
   compositionHeldStepId.value = null
+  emit('review-context-change', null)
+  syncDiagnostics()
+}
+
+function onHandoffRecheck(): void {
+  const nextHandoff = isKnowledgeOceanHandoffEnabled()
+  handoffEnabled.value = nextHandoff
+  if (!nextHandoff) {
+    handoffReviewOpen.value = false
+    emit('handoff-gate-disabled')
+    syncDiagnostics()
+    return
+  }
+  emit('clear-handoff-error')
+  const rev = compositionHandoffReview.value
+  if (rev) {
+    emit('review-context-change', {
+      active: true,
+      scopeToken: compositionScopeToken.value,
+      sourceRevision: compositionDraft.value.revision ?? 0,
+      graphContentId: domainView.value?.manifest.contentId ?? '',
+      catalogSignature: rev.proposal.catalogSignature,
+      rulesVersion: rev.proposal.rulesVersion,
+      contentDigest: rev.proposal.contentDigest,
+    })
+  }
   syncDiagnostics()
 }
 
@@ -1952,8 +2001,6 @@ function onHandoffSubmit(payload: { humanConfirmed: boolean; lastLocatedStepId?:
     emit('handoff-gate-disabled')
     return
   }
-  const graphContentId = domainView.value?.manifest.contentId ?? ''
-  const sourceRevision = compositionDraft.value.revision ?? 0
   const selectedSourceStepId = payload.lastLocatedStepId ?? compositionSelectedStepId.value
   const proposal =
     selectedSourceStepId !== compositionHandoffReview.value.proposal.selectedSourceStepId
@@ -1962,10 +2009,6 @@ function onHandoffSubmit(payload: { humanConfirmed: boolean; lastLocatedStepId?:
   emit('request-handoff', {
     proposal,
     humanConfirmed: payload.humanConfirmed,
-    scopeToken: compositionScopeToken.value,
-    graphContentId,
-    sourceRevision,
-    selectedSourceStepId,
   })
 }
 
@@ -2149,7 +2192,11 @@ function onFallbackCameraDelta(patch: Partial<OceanCameraState>): void {
   controller?.setCamera(patch)
 }
 
-watch(() => [props.active, activeRoute.value], ([isActive, route]) => {
+watch(() => [props.active, activeRoute.value], ([isActive, route], [prevActive]) => {
+  if (prevActive === true && isActive === false && handoffReviewOpen.value) {
+    handoffReviewOpen.value = false
+    compositionHeldStepId.value = null
+  }
   if (isActive && route !== '/workflow' && typeof route === 'string' && isCompositionDirty()) {
     pendingRouteTarget.value = route
     location.hash = '#/workflow'
@@ -2184,7 +2231,7 @@ watch(compositionVisualOverlay, overlay => {
   syncDiagnostics()
 })
 
-function onWindowStorage(ev: StorageEvent): void {
+function syncGateState(evKey?: string | null): void {
   const nextComp = isKnowledgeOceanCompositionEnabled()
   const nextHandoff = isKnowledgeOceanHandoffEnabled()
   if (nextComp !== compositionEnabled.value) {
@@ -2194,14 +2241,40 @@ function onWindowStorage(ev: StorageEvent): void {
     handoffEnabled.value = nextHandoff
     if (!nextHandoff) {
       handoffReviewOpen.value = false
+      emit('review-context-change', null)
       emit('handoff-gate-disabled')
     }
     syncDiagnostics()
-  } else if (ev.key && ev.key.includes('knowledgeOcean.handoff') && !nextHandoff) {
+  } else if (evKey && evKey.includes('knowledgeOcean.handoff') && !nextHandoff) {
     handoffReviewOpen.value = false
+    emit('review-context-change', null)
     emit('handoff-gate-disabled')
     syncDiagnostics()
   }
+}
+
+watch(
+  compositionHandoffReview,
+  rev => {
+    if (!rev || !handoffReviewOpen.value || !handoffEnabled.value || !compositionActive.value) {
+      emit('review-context-change', null)
+      return
+    }
+    emit('review-context-change', {
+      active: true,
+      scopeToken: compositionScopeToken.value,
+      sourceRevision: compositionDraft.value.revision ?? 0,
+      graphContentId: domainView.value?.manifest.contentId ?? '',
+      catalogSignature: rev.proposal.catalogSignature,
+      rulesVersion: rev.proposal.rulesVersion,
+      contentDigest: rev.proposal.contentDigest,
+    })
+  },
+  { immediate: true },
+)
+
+function onWindowStorage(ev: StorageEvent): void {
+  syncGateState(ev.key)
 }
 
 onMounted(() => {
@@ -2211,6 +2284,7 @@ onMounted(() => {
   window.addEventListener('blur', onWindowBlur)
   window.addEventListener('pointerup', onStagePointerUp)
   window.addEventListener('storage', onWindowStorage)
+  unsubscribeGateChange = subscribeKnowledgeOceanGateChange(() => syncGateState())
   document.addEventListener('visibilitychange', onVisibilityChange)
 
   if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
@@ -2336,6 +2410,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('blur', onWindowBlur)
   window.removeEventListener('pointerup', onStagePointerUp)
   window.removeEventListener('storage', onWindowStorage)
+  unsubscribeGateChange?.()
+  unsubscribeGateChange = null
   document.removeEventListener('visibilitychange', onVisibilityChange)
   unsubscribeController?.()
   unsubscribeController = null
@@ -3027,6 +3103,7 @@ onBeforeUnmount(() => {
         :busy="props.handoffBusy"
         :submit-error="props.handoffSubmitError"
         @close="closeHandoffReview"
+        @recheck="onHandoffRecheck"
         @locate="onHandoffLocate"
         @submit="onHandoffSubmit"
       />
