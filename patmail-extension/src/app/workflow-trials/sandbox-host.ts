@@ -3,7 +3,7 @@
 // Supports injecting deterministic transports in unit tests while using the real iframe+Worker in Chromium.
 
 import { TRIAL_PROTOCOL_VERSION } from '../../workflow/trials/contracts'
-import { TRIAL_LIMITS } from '../../workflow/trials/limits'
+import { measureSerializedUtf8Bytes, TRIAL_LIMITS } from '../../workflow/trials/limits'
 import {
   validateSandboxToHostMessage,
   type HostExecuteStepMessage,
@@ -17,7 +17,18 @@ export interface TrialSandboxStepRequest {
   readonly mode: 'pure-local' | 'fixture' | 'artifact-preview' | 'manual-pause'
   readonly params: Record<string, unknown>
   readonly fixtureId?: string
+  readonly timeoutMs?: number
   readonly testHookMode?: 'infinite-loop' | 'slow-step' | 'escape-probe'
+}
+
+let activeTransportsCount = 0
+let activeIframesCount = 0
+
+export function getSandboxHostCounters(): { activeTransports: number; activeIframes: number } {
+  return {
+    activeTransports: activeTransportsCount,
+    activeIframes: activeIframesCount,
+  }
 }
 
 export interface TrialSandboxTransport {
@@ -63,6 +74,8 @@ export function createIframeSandboxTransport(
   let iframe: HTMLIFrameElement | null = null
   let port: MessagePort | null = null
   let destroyed = false
+  let trackedTransport = false
+  let trackedIframe = false
   let outSeq = 0
   let lastInSeq = 0
   let expectedStepId: string | undefined
@@ -118,6 +131,10 @@ export function createIframeSandboxTransport(
   const destroy = () => {
     if (destroyed) return
     destroyed = true
+    if (trackedTransport) {
+      trackedTransport = false
+      activeTransportsCount = Math.max(0, activeTransportsCount - 1)
+    }
     clearTimers()
     if (port) {
       try {
@@ -148,6 +165,10 @@ export function createIframeSandboxTransport(
         // Ignore remove errors
       }
       iframe = null
+    }
+    if (trackedIframe) {
+      trackedIframe = false
+      activeIframesCount = Math.max(0, activeIframesCount - 1)
     }
     rejectPending('沙箱已销毁。')
   }
@@ -240,6 +261,10 @@ export function createIframeSandboxTransport(
     }, readyTimeoutMs)
 
     document.body.appendChild(el)
+    trackedTransport = true
+    trackedIframe = true
+    activeTransportsCount += 1
+    activeIframesCount += 1
   }
 
   return {
@@ -248,6 +273,10 @@ export function createIframeSandboxTransport(
       if (destroyed || !port) {
         return Promise.reject(new Error('沙箱已关闭，无法执行步骤。'))
       }
+      const effectiveStepMs = Math.max(
+        1,
+        Math.min(Math.floor(req.timeoutMs ?? TRIAL_LIMITS.stepTimeoutMs), TRIAL_LIMITS.stepTimeoutMs),
+      )
       return new Promise<SandboxStepResultMessage>((resolve, reject) => {
         expectedStepId = req.stepId
         stepResolve = resolve
@@ -264,8 +293,17 @@ export function createIframeSandboxTransport(
           capabilityVersion: req.capabilityVersion,
           mode: req.mode,
           params: req.params,
+          timeoutMs: effectiveStepMs,
           ...(req.fixtureId ? { fixtureId: req.fixtureId } : {}),
           ...(req.testHookMode ? { testHookMode: req.testHookMode } : {}),
+        }
+        const msgSize = measureSerializedUtf8Bytes(msg)
+        if (!msgSize.ok || msgSize.bytes > TRIAL_LIMITS.maxProtocolMessageBytes) {
+          stepResolve = null
+          stepReject = null
+          expectedStepId = undefined
+          reject(new Error(`向沙箱发送的消息超过协议体积上限（最大 ${Math.floor(TRIAL_LIMITS.maxProtocolMessageBytes / 1024)} KiB）。`))
+          return
         }
         stepTimer = setTimeout(() => {
           const timeoutMsg: SandboxStepResultMessage = {
@@ -276,13 +314,13 @@ export function createIframeSandboxTransport(
             seq: lastInSeq + 1,
             stepId: req.stepId,
             status: 'timed_out',
-            durationMs: TRIAL_LIMITS.stepTimeoutMs + 500,
+            durationMs: effectiveStepMs + 250,
             errorCode: 'TRIAL_STEP_TIMEOUT',
-            errorMessage: `步骤执行超时（>${TRIAL_LIMITS.stepTimeoutMs}ms），宿主已强制销毁沙箱。`,
+            errorMessage: `步骤执行超时（>${effectiveStepMs}ms），宿主已强制销毁沙箱。`,
           }
           settlePendingStep(timeoutMsg)
           destroy()
-        }, TRIAL_LIMITS.stepTimeoutMs + 500)
+        }, effectiveStepMs + 250)
         try {
           port?.postMessage(msg)
         } catch {

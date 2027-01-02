@@ -86,6 +86,7 @@ export function resolveTrialStepParams(
   runtimeInputs: Readonly<Record<string, unknown>>,
   stepOutputs: ReadonlyMap<string, unknown>,
   completedStepIds: ReadonlySet<string>,
+  optionalInputNames?: ReadonlySet<string>,
 ): ResolveTrialParamsResult | ResolveTrialParamsError {
   const allowed = ALLOWED_PARAMS_BY_CAPABILITY[step.capabilityId]
   const params: Record<string, unknown> = {}
@@ -105,6 +106,16 @@ export function resolveTrialStepParams(
         code: 'TRIAL_UNKNOWN_PARAM',
         message: `步骤 ${step.title} 包含未声明的参数「${paramKey}」。`,
         field: paramKey,
+      }
+    }
+    if (
+      binding.source === 'input' &&
+      optionalInputNames?.has(binding.name) &&
+      (!hasOwn(runtimeInputs, binding.name) || runtimeInputs[binding.name] === undefined)
+    ) {
+      const required = REQUIRED_PARAMS_BY_CAPABILITY[step.capabilityId] ?? []
+      if (!required.includes(paramKey)) {
+        continue
       }
     }
     const resolved = resolveOneBinding(step, paramKey, binding, runtimeInputs, stepOutputs, completedStepIds)

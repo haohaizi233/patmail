@@ -35,9 +35,7 @@ import {
   type TrialPrivacyWarning,
 } from '../../workflow/trials/fixtures'
 import {
-  checkValueBudget,
-  TRIAL_LIMITS,
-  utf8ByteLength,
+  validateTrialRuntimeInputs,
 } from '../../workflow/trials/limits'
 import { sanitizeTrialErrorMessage } from '../../workflow/trials/sandbox-protocol'
 import { createTrialReviewAuthority } from '../workflow-trials/review-authority'
@@ -129,60 +127,14 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
     totalBytes: number
   }>(() => {
     const p = plan.value
-    const values: Record<string, unknown> = {}
-    const fieldErrors: Record<string, string> = {}
-    if (!p) return { ok: false, values, fieldErrors, globalError: '', totalBytes: 0 }
-    for (const inp of p.inputs) {
-      const text = rawInputs.value[inp.name] ?? ''
-      if (!text.trim()) {
-        if (inp.required) {
-          fieldErrors[inp.name] = `请填写合成输入「${inp.label || inp.name}」。`
-        } else {
-          values[inp.name] = ''
-        }
-        continue
-      }
-      if (inp.type === 'string') {
-        if (utf8ByteLength(text) > TRIAL_LIMITS.maxInputBytes) {
-          fieldErrors[inp.name] = `「${inp.label || inp.name}」超过大小上限（最大 ${Math.floor(TRIAL_LIMITS.maxInputBytes / 1024)} KiB）。`
-        } else {
-          values[inp.name] = text
-        }
-      } else if (inp.type === 'number' || inp.type === 'integer') {
-        const num = Number(text)
-        if (!Number.isFinite(num) || (inp.type === 'integer' && !Number.isInteger(num))) {
-          fieldErrors[inp.name] = `「${inp.label || inp.name}」必须是有效${inp.type === 'integer' ? '整数' : '数字'}。`
-        } else {
-          values[inp.name] = num
-        }
-      } else if (inp.type === 'boolean') {
-        if (text === 'true' || text === 'false') {
-          values[inp.name] = text === 'true'
-        } else {
-          fieldErrors[inp.name] = `「${inp.label || inp.name}」必须是 true 或 false。`
-        }
-      } else {
-        try {
-          const parsed = JSON.parse(text) as unknown
-          if (inp.type === 'array' && !Array.isArray(parsed)) {
-            fieldErrors[inp.name] = `「${inp.label || inp.name}」必须是 JSON 数组。`
-          } else {
-            const err = checkValueBudget(parsed, TRIAL_LIMITS.maxInputBytes)
-            if (err) fieldErrors[inp.name] = err.message
-            else values[inp.name] = parsed
-          }
-        } catch {
-          fieldErrors[inp.name] = `「${inp.label || inp.name}」不是合法 JSON。`
-        }
-      }
-    }
-    const totalBytes = utf8ByteLength(JSON.stringify(values) ?? '')
+    if (!p) return { ok: false, values: {}, fieldErrors: {}, globalError: '', totalBytes: 0 }
+    const validated = validateTrialRuntimeInputs(p, rawInputs.value, { parseStrings: true })
     return {
-      ok: Object.keys(fieldErrors).length === 0,
-      values,
-      fieldErrors,
-      globalError: '',
-      totalBytes,
+      ok: validated.ok,
+      values: validated.values,
+      fieldErrors: validated.fieldErrors,
+      globalError: validated.globalError,
+      totalBytes: validated.totalBytes,
     }
   })
 
@@ -722,6 +674,13 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
       rulesVersion: p.source.rulesVersion,
       capabilityIds: [...new Set(p.steps.map(st => `${st.capabilityId}@v${st.capabilityVersion}`))],
       stepStatuses,
+      steps: s.steps.map(st => ({
+        stepId: st.stepId,
+        title: st.title,
+        capabilityId: st.capabilityId,
+        capabilityVersion: st.capabilityVersion,
+        status: st.status,
+      })),
       ...(failedStepId ? { failedStepId } : {}),
       label: `试运行路径 · ${p.title} v${p.designVersion}`,
     }

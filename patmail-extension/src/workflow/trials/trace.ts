@@ -16,6 +16,7 @@ const MAX_PREVIEW_ROWS = 5
 export function buildOutputPreview(output: unknown): {
   sample: unknown
   bytes: number
+  previewBytes: number
   truncated: boolean
   summary: string
 } {
@@ -23,7 +24,7 @@ export function buildOutputPreview(output: unknown): {
   try {
     serialized = JSON.stringify(output)
   } catch {
-    return { sample: null, bytes: 0, truncated: false, summary: '输出无法序列化' }
+    return { sample: null, bytes: 0, previewBytes: 0, truncated: false, summary: '输出无法序列化' }
   }
   const bytes = utf8ByteLength(serialized)
   let summary = `${bytes} 字节`
@@ -63,7 +64,14 @@ export function buildOutputPreview(output: unknown): {
       reason: `超过单步输出预算（最大 ${Math.floor(TRIAL_LIMITS.maxStepOutputBytes / 1024)} KiB）。`,
     }
   }
-  return { sample, bytes, truncated, summary }
+  let previewBytes = 0
+  try {
+    previewBytes = sample === null || sample === undefined ? 0 : utf8ByteLength(JSON.stringify(sample))
+  } catch {
+    sample = null
+    previewBytes = 0
+  }
+  return { sample, bytes, previewBytes, truncated, summary }
 }
 
 export function createInitialTraces(plan: TrialPlan): TrialStepTrace[] {
@@ -119,11 +127,21 @@ export function buildTrialRunSummary(args: {
   artifactPreviews: readonly TrialArtifactPreview[]
   diagnostics: readonly TrialDiagnostic[]
   terminationReason?: string
+  peakRetainedBytes?: number
 }): TrialRunSummary {
   const completedSteps = args.steps.filter(s => s.status === 'succeeded').length
   let retainedBytes = 0
   const boundedSteps = args.steps.map(step => {
-    const nextTotal = retainedBytes + step.outputBytes
+    let sampleBytes = 0
+    try {
+      sampleBytes =
+        step.outputSample === null || step.outputSample === undefined
+          ? 0
+          : utf8ByteLength(JSON.stringify(step.outputSample))
+    } catch {
+      sampleBytes = 0
+    }
+    const nextTotal = retainedBytes + sampleBytes
     if (nextTotal > TRIAL_LIMITS.maxTotalRetainedBytes) {
       return {
         ...step,
@@ -152,6 +170,7 @@ export function buildTrialRunSummary(args: {
     completedSteps,
     totalSteps: args.plan.steps.length,
     retainedBytes,
+    ...(args.peakRetainedBytes !== undefined ? { peakRetainedBytes: args.peakRetainedBytes } : {}),
     zeroBusinessWrites: true,
     zeroRealRequests: true,
     zeroDownloads: true,

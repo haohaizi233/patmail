@@ -24,6 +24,7 @@ export interface HostExecuteStepMessage {
   readonly mode: 'pure-local' | 'fixture' | 'artifact-preview' | 'manual-pause'
   readonly params: Record<string, unknown>
   readonly fixtureId?: string
+  readonly timeoutMs?: number
   readonly testHookMode?: 'infinite-loop' | 'slow-step' | 'escape-probe'
 }
 
@@ -283,6 +284,11 @@ export function validateHostToSandboxMessage(
             ? (msg.params as Record<string, unknown>)
             : {},
         ...(typeof msg.fixtureId === 'string' ? { fixtureId: msg.fixtureId } : {}),
+        ...(typeof msg.timeoutMs === 'number' &&
+        Number.isFinite(msg.timeoutMs) &&
+        msg.timeoutMs > 0
+          ? { timeoutMs: Math.max(1, Math.min(Math.floor(msg.timeoutMs), TRIAL_LIMITS.stepTimeoutMs)) }
+          : {}),
         ...(msg.testHookMode === 'infinite-loop' ||
         msg.testHookMode === 'slow-step' ||
         msg.testHookMode === 'escape-probe'

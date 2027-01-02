@@ -171,6 +171,7 @@ export interface TrialRunSummary {
   readonly completedSteps: number
   readonly totalSteps: number
   readonly retainedBytes: number
+  readonly peakRetainedBytes?: number
   readonly zeroBusinessWrites: true
   readonly zeroRealRequests: true
   readonly zeroDownloads: true
@@ -178,6 +179,14 @@ export interface TrialRunSummary {
   readonly artifactPreviews: readonly TrialArtifactPreview[]
   readonly diagnostics: readonly TrialDiagnostic[]
   readonly terminationReason?: string
+}
+
+export interface TrialGraphLocateStepRef {
+  readonly stepId: string
+  readonly title: string
+  readonly capabilityId: string
+  readonly capabilityVersion: number
+  readonly status: TrialStepStatus
 }
 
 export interface TrialGraphLocateTarget {
@@ -190,6 +199,7 @@ export interface TrialGraphLocateTarget {
   readonly rulesVersion: string
   readonly capabilityIds: readonly string[]
   readonly stepStatuses: Readonly<Record<string, TrialStepStatus>>
+  readonly steps?: readonly TrialGraphLocateStepRef[]
   readonly failedStepId?: string
   readonly label: string
 }

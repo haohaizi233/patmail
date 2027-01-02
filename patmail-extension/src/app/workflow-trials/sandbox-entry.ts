@@ -177,6 +177,10 @@ window.addEventListener('message', (ev: MessageEvent<unknown>) => {
       startWorker()
     }
     activeStepId = checked.message.stepId
+    const effectiveTimeoutMs = Math.max(
+      1,
+      Math.min(checked.message.timeoutMs ?? TRIAL_LIMITS.stepTimeoutMs, TRIAL_LIMITS.stepTimeoutMs),
+    )
     clearStepTimer()
     activeStepTimer = setTimeout(() => {
       const timedStep = activeStepId
@@ -192,12 +196,12 @@ window.addEventListener('message', (ev: MessageEvent<unknown>) => {
           seq: outSeq,
           stepId: timedStep,
           status: 'timed_out',
-          durationMs: TRIAL_LIMITS.stepTimeoutMs,
+          durationMs: effectiveTimeoutMs,
           errorCode: 'TRIAL_STEP_TIMEOUT',
-          errorMessage: `步骤执行超过单步预算（${TRIAL_LIMITS.stepTimeoutMs}ms），已强制终止隔离 Worker。`,
+          errorMessage: `步骤执行超过单步预算（${effectiveTimeoutMs}ms），已强制终止隔离 Worker。`,
         })
       }
-    }, TRIAL_LIMITS.stepTimeoutMs)
+    }, effectiveTimeoutMs)
     worker?.postMessage(checked.message)
   }
 
