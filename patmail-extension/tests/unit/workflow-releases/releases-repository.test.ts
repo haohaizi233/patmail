@@ -46,7 +46,7 @@ function makeReadyCreatePayload(scopeKey: string, designId = 'kd_repo_01', relea
         title: '解析',
         capabilityId: 'file.parse-table',
         capabilityVersion: 1,
-        bindings: { content: { source: 'input', name: 'csv_text' } },
+        bindings: { rawText: { source: 'input', name: 'csv_text' } },
       },
     ],
   }

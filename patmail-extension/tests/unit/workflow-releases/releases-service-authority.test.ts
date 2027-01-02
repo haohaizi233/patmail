@@ -145,7 +145,7 @@ describe('Phase 14.9 gate, review authority, trusted evidence & host service', (
             title: '解析',
             capabilityId: 'file.parse-table',
             capabilityVersion: 1,
-            bindings: { content: { source: 'input', name: 'csv_text' } },
+            bindings: { rawText: { source: 'input', name: 'csv_text' } },
           },
         ],
       },

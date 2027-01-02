@@ -59,7 +59,7 @@ function makePureThreeStepContent(overrides: Partial<DesignContentV1> = {}): Des
         capabilityId: 'file.parse-table',
         capabilityVersion: 1,
         bindings: {
-          content: { source: 'input', name: 'csv_text' },
+          rawText: { source: 'input', name: 'csv_text' },
         },
         declaredOutputItemFields: {
           records: ['caseNo', 'status'],
@@ -245,7 +245,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
     expect(evaluateReleaseCapability('custom.evil-write', 1, undefined, policy).eligible).toBe(false)
 
     const reconciled = reconcileReleasePolicyWithCatalog(
-      [...CAPABILITY_DEFINITIONS, { ...parseCap, id: 'future.unreviewed-cap', name: '未审核能力' }],
+      [...CAPABILITY_DEFINITIONS, { ...parseCap, id: 'future.unreviewed-cap', title: '未审核能力' }],
       policy,
     )
     expect(reconciled.entries.some(e => e.capabilityId === 'future.unreviewed-cap' && e.auditStatus === 'unaudited')).toBe(true)

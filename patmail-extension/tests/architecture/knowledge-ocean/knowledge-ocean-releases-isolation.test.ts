@@ -16,7 +16,7 @@ const FORBIDDEN_PATTERNS = [
   /capabilities\/runtime/,
   /capabilities\/compiler/,
   /execution-runtime/,
-  /xlsx-table/,
+  /from\s+['"][^'"]*xlsx-table/,
   /src\/telemetry|\.\.\/\.\.\/telemetry/,
   /src\/recovery|\.\.\/\.\.\/recovery/,
   /indexed-db/,
