@@ -1,5 +1,6 @@
 import { isRunnableWorkflow, type WorkflowDefinition } from '../catalog'
 import { isDesignOnlyWorkflowRef } from '../designs/contracts'
+import { isReleaseCandidateRef } from '../releases/contracts'
 import { getCapability } from './registry'
 import { validateParameterValue } from './resolver'
 import type {
@@ -30,6 +31,7 @@ export function compileWorkflowDefinition(
   const defMeta = definition as unknown as { kind?: unknown; trialOnly?: unknown; executionAllowed?: unknown }
   if (
     isDesignOnlyWorkflowRef(definition) ||
+    isReleaseCandidateRef(definition) ||
     defMeta.executionAllowed === false ||
     defMeta.kind === 'ocean-trial-plan' ||
     defMeta.kind === 'ocean-sandbox-trial' ||

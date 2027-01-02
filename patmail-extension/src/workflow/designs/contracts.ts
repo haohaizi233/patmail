@@ -262,15 +262,45 @@ export interface DesignValidationResult {
 export function isDesignOnlyWorkflowRef(candidate: unknown): boolean {
   if (!candidate || typeof candidate !== 'object') return false
   const rec = candidate as Record<string, unknown>
-  if (rec.kind === DESIGN_KIND || rec.kind === 'design-only') return true
-  if (rec.executionAllowed === false) return true
-  if (typeof rec.id === 'string' && (rec.id.startsWith(DESIGN_ID_PREFIX) || rec.id.startsWith('ko-temp-'))) {
+  if (
+    rec.kind === DESIGN_KIND ||
+    rec.kind === 'design-only' ||
+    rec.kind === 'ocean-trial-plan' ||
+    rec.kind === 'ocean-sandbox-trial' ||
+    rec.kind === 'ocean-release-candidate' ||
+    rec.kind === 'ocean-release-qualification-plan'
+  ) {
     return true
   }
-  if (typeof rec.workflowId === 'string' && (rec.workflowId.startsWith(DESIGN_ID_PREFIX) || rec.workflowId.startsWith('ko-temp-'))) {
+  if (rec.executionAllowed === false || rec.trialOnly === true) return true
+  if (
+    typeof rec.id === 'string' &&
+    (rec.id.startsWith(DESIGN_ID_PREFIX) ||
+      rec.id.startsWith('ko-temp-') ||
+      rec.id.startsWith('kr_') ||
+      rec.id.startsWith('krop_'))
+  ) {
+    return true
+  }
+  if (
+    typeof rec.workflowId === 'string' &&
+    (rec.workflowId.startsWith(DESIGN_ID_PREFIX) ||
+      rec.workflowId.startsWith('ko-temp-') ||
+      rec.workflowId.startsWith('kr_') ||
+      rec.workflowId.startsWith('krop_'))
+  ) {
     return true
   }
   if (typeof rec.designId === 'string' && rec.designId.startsWith(DESIGN_ID_PREFIX)) {
+    return true
+  }
+  if (typeof rec.releaseId === 'string' && rec.releaseId.trim().length > 0) {
+    return true
+  }
+  if (typeof rec.frozenPlanDigest === 'string' && rec.frozenPlanDigest.length > 0) {
+    return true
+  }
+  if (rec.qualificationPlan !== undefined) {
     return true
   }
   return false

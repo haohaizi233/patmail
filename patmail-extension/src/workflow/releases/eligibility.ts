@@ -59,7 +59,7 @@ export function assessReleaseEligibility(
     designId: input.head?.designId ?? input.version?.designId ?? '',
     designVersion: input.version?.version ?? input.head?.headVersion ?? 0,
     designRevision: input.head?.revision ?? 0,
-    designContentDigest: input.version?.contentDigest ?? input.head?.latestContentDigest ?? '',
+    designContentDigest: input.version?.contentDigest ?? input.head?.contentDigest ?? '',
     planDigest,
     graphContentId: input.graphContentId,
     catalogSignature: input.catalogSignature,
@@ -113,7 +113,7 @@ export function assessReleaseEligibility(
       message: '当前设计版本与权威能力目录不兼容，请先重新审阅并保存新版本。',
     })
   }
-  if (input.version.contentDigest !== input.head.latestContentDigest) {
+  if (input.version.contentDigest !== input.head.contentDigest) {
     blockingItems.push({
       code: 'RELEASE_DESIGN_DIGEST_MISMATCH',
       severity: 'error',
@@ -428,7 +428,7 @@ export function computeLiveReleaseEffectiveState(
     if (live.designHead.compatibilityStatus !== 'compatible') staleReasons.push('design_incompatible')
     if (live.designHead.headVersion !== record.designVersion) staleReasons.push('design_version_changed')
     if (live.designHead.revision !== record.designRevision) staleReasons.push('design_revision_changed')
-    if (live.designHead.latestContentDigest !== record.designContentDigest) staleReasons.push('design_digest_changed')
+    if (live.designHead.contentDigest !== record.designContentDigest) staleReasons.push('design_digest_changed')
   }
   if (live.graphContentId !== record.graphContentId) staleReasons.push('graph_changed')
   if (live.catalogSignature !== record.catalogSignature) staleReasons.push('catalog_changed')

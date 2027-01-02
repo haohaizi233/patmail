@@ -31,9 +31,9 @@ describe('Phase 14.9 production execution boundary defenses (A18)', () => {
 
     // Compiler refuses RC and QualificationPlan
     const compiledRc = compileWorkflowDefinition(rcLike as never)
-    expect(compiledRc.ok).toBe(false)
+    expect(compiledRc.runnable).toBe(false)
     const compiledPlan = compileWorkflowDefinition(qualPlanLike as never)
-    expect(compiledPlan.ok).toBe(false)
+    expect(compiledPlan.runnable).toBe(false)
 
     // Runtime refuses RC / QualificationPlan with ZERO executor calls
     let executorCalls = 0
@@ -43,8 +43,8 @@ describe('Phase 14.9 production execution boundary defenses (A18)', () => {
         return { records: [] }
       },
     }
-    const runRes = await runCompiledWorkflowPlan(qualPlanLike as never, {}, { executors: fakeExecutors as never })
-    expect(runRes.status).not.toBe('succeeded')
+    const runRes = await runCompiledWorkflowPlan(qualPlanLike as never, { executors: fakeExecutors as never })
+    expect(runRes.ok).toBe(false)
     expect(executorCalls).toBe(0)
 
     // Catalog normalization drops kr_* and ocean-release-* without migrating them to migrated-*
@@ -62,5 +62,31 @@ describe('Phase 14.9 production execution boundary defenses (A18)', () => {
     expect(denied.code).toBe('RELEASE_EXECUTION_NOT_AUTHORIZED')
     expect(denied.executorInvocations).toBe(0)
     expect(adapter.getStats().deniedCount).toBe(1)
+
+    // Positive control: a normal non-RC capability workflow compiles & runs cleanly
+    const normalWorkflow = {
+      id: 'flow-positive-control',
+      label: '正常纯本地工作流',
+      summary: '正对照',
+      system: false,
+      inputs: [{ name: 'csv', label: 'CSV', type: 'string', required: true }],
+      steps: [
+        {
+          id: 'extra-step-1',
+          title: '解析',
+          detail: '解析',
+          capabilityId: 'file.parse-table',
+          capabilityVersion: 1,
+          bindings: { rawText: { source: 'input', name: 'csv' } },
+          params: [],
+        },
+      ],
+    }
+    const compiledOk = compileWorkflowDefinition(normalWorkflow as never)
+    expect(compiledOk.runnable, JSON.stringify(compiledOk.diagnostics)).toBe(true)
+    if (compiledOk.runnable) {
+      const runOk = await runCompiledWorkflowPlan(compiledOk, { runtimeInputs: { csv: 'a,b\n1,2' } })
+      expect(runOk.ok).toBe(true)
+    }
   })
 })

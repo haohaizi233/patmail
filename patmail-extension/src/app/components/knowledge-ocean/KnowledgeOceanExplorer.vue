@@ -95,6 +95,7 @@ import {
 import type { LabelPlacementResult, PlacedLabel } from './rendering/label-placer'
 import type { DesignGraphLocateTarget } from '../../workflow-designs/session-adapter'
 import type { TrialGraphLocateTarget } from '../../../workflow/trials/contracts'
+import type { ReleaseGraphLocateTarget } from '../../../workflow/releases/contracts'
 import './knowledge-ocean-explorer.css'
 
 const props = defineProps<{
@@ -103,12 +104,14 @@ const props = defineProps<{
   handoffSubmitError?: string
   designLocateTarget?: DesignGraphLocateTarget | null
   trialLocateTarget?: TrialGraphLocateTarget | null
+  releaseLocateTarget?: ReleaseGraphLocateTarget | null
 }>()
 
 const emit = defineEmits<{
   back: []
   'clear-design-locate': []
   'clear-trial-locate': []
+  'clear-release-locate': []
   'request-handoff': [
     payload: {
       proposal: HandoffProposal
@@ -426,6 +429,43 @@ const trialLocateResolution = computed(() => {
 function exitTrialLocate(): void {
   restoreDesignLocateView()
   emit('clear-trial-locate')
+}
+
+const releaseLocateResolution = computed(() => {
+  const target = props.releaseLocateTarget
+  const view = domainView.value
+  if (!target) return null
+  const nodes = view?.projection.visibleNodes ?? []
+  const matched: Array<{ stepId: string; stepTitle: string; capabilityId: string; version: number; status: string; nodeId: string }> = []
+  const missing: Array<{ stepId: string; stepTitle: string; ref: string }> = []
+  for (const step of target.steps) {
+    const capId = step.capabilityId
+    const expectedIds = new Set([`capability:${capId}`, capId])
+    const found = nodes.find(n => n.kind === 'capability' && expectedIds.has(n.id))
+    const regCap = getCapability(capId)
+    if (found && regCap && regCap.version === step.capabilityVersion) {
+      matched.push({
+        stepId: step.stepId,
+        stepTitle: step.title,
+        capabilityId: capId,
+        version: step.capabilityVersion,
+        status: step.status,
+        nodeId: found.id,
+      })
+    } else {
+      missing.push({
+        stepId: step.stepId,
+        stepTitle: step.title,
+        ref: `${capId}@v${step.capabilityVersion}`,
+      })
+    }
+  }
+  return { target, matched, missing }
+})
+
+function exitReleaseLocate(): void {
+  restoreDesignLocateView()
+  emit('clear-release-locate')
 }
 
 let controller: ReturnType<typeof createOceanInteractionController> | null = null
@@ -2746,6 +2786,27 @@ onBeforeUnmount(() => {
         </div>
         <div v-else style="font-size:11px;color:#94a3b8;">
           {{ replayAccessState !== 'authorized' ? replayAccessReason : replayPagingError || (replayLoading ? '正在扫描…' : '暂无记录') }}
+        </div>
+      </div>
+
+      <div v-if="releaseLocateResolution" class="ko-card" data-testid="ocean-release-locate-banner" role="status" style="border-color:#0f766e;margin-bottom:6px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <strong>{{ releaseLocateResolution.target.label }}</strong>
+          <button type="button" class="ko-btn ko-btn-sm" data-testid="ocean-release-locate-exit" @click="exitReleaseLocate">退出候选定位</button>
+        </div>
+        <div style="font-size:11px;margin-top:4px;">
+          已定位 {{ releaseLocateResolution.matched.length }} 项候选能力节点（仅用于审核核验，非执行授权）
+        </div>
+        <ul v-if="releaseLocateResolution.matched.length" style="margin:4px 0 0 14px;padding:0;font-size:11px;">
+          <li v-for="m in releaseLocateResolution.matched" :key="m.stepId">
+            <button type="button" class="ko-btn ko-btn-sm" @click="controller?.clickNode(m.nodeId)">
+              {{ m.stepTitle }} · {{ m.capabilityId }}@v{{ m.version }}
+            </button>
+            <span style="margin-left:4px;opacity:0.85;">[{{ m.status }}]</span>
+          </li>
+        </ul>
+        <div v-if="releaseLocateResolution.missing.length" data-testid="ocean-release-locate-missing" style="font-size:11px;color:#b45309;margin-top:4px;">
+          当前版本无对应资产：{{ releaseLocateResolution.missing.map(ms => `${ms.stepTitle}(${ms.ref})`).join('、') }}
         </div>
       </div>
 

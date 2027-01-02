@@ -45,28 +45,28 @@ function makePureThreeStepContent(overrides: Partial<DesignContentV1> = {}): Des
     description: 'parse -> filter -> dedupe',
     inputs: [
       {
+        inputId: 'inp_csv_text',
         name: 'csv_text',
         label: 'CSV 文本',
         type: 'string',
         required: true,
-        fieldCompleteness: 'unknown',
       },
     ],
     steps: [
       {
-        stableStepId: 'step-parse',
+        stepId: 'step-parse',
         title: '解析表格',
         capabilityId: 'file.parse-table',
         capabilityVersion: 1,
         bindings: {
-          rawText: { source: 'input', name: 'csv_text' },
+          rawText: { source: 'input', inputId: 'inp_csv_text', name: 'csv_text' },
         },
         declaredOutputItemFields: {
           records: ['caseNo', 'status'],
         },
       },
       {
-        stableStepId: 'step-filter',
+        stepId: 'step-filter',
         title: '过滤记录',
         capabilityId: 'data.filter-records',
         capabilityVersion: 1,
@@ -77,7 +77,7 @@ function makePureThreeStepContent(overrides: Partial<DesignContentV1> = {}): Des
         },
       },
       {
-        stableStepId: 'step-dedupe',
+        stepId: 'step-dedupe',
         title: '去重记录',
         capabilityId: 'data.deduplicate-records',
         capabilityVersion: 1,
@@ -104,16 +104,16 @@ function makeDesignFixture(content: DesignContentV1 = makePureThreeStepContent()
     lifecycle: 'active',
     headVersion: 1,
     revision: 1,
-    latestContentDigest: contentDigest,
+    contentDigest,
     stepCount: content.steps.length,
     inputCount: content.inputs.length,
+    capabilityIds: content.steps.map(s => s.capabilityId),
     compatibilityStatus: 'compatible',
     createdAt: '2027-01-02T12:00:00.000Z',
     updatedAt: '2027-01-02T12:00:00.000Z',
   }
   const version: DesignVersion = {
     schemaVersion: 1,
-    kind: 'ocean-design',
     scopeKey: head.scopeKey,
     designId: head.designId,
     version: 1,
@@ -123,17 +123,15 @@ function makeDesignFixture(content: DesignContentV1 = makePureThreeStepContent()
     contentDigest,
     content,
     source: {
-      sourceKind: 'ocean-handoff',
       graphContentId: 'graph-v1',
-      catalogSignature: catalog.catalogSignature,
+      catalogSignature: catalog.registrySignature,
       rulesVersion: catalog.rulesVersion,
-      sourceRevision: 1,
     },
     verificationBasis: {
+      verifiedAt: '2027-01-02T12:00:00.000Z',
       graphContentId: 'graph-v1',
-      catalogSignature: catalog.catalogSignature,
+      catalogSignature: catalog.registrySignature,
       rulesVersion: catalog.rulesVersion,
-      validatedAt: '2027-01-02T12:00:00.000Z',
     },
   }
   return { head, version, catalog }
@@ -165,7 +163,7 @@ function makeVerifiedEvidence(
     terminalStatus: 'succeeded',
     manualConfirmedStepIds: [],
     stepCapabilities: version.content.steps.map(s => ({
-      stepId: s.stableStepId,
+      stepId: s.stepId,
       capabilityId: s.capabilityId,
       capabilityVersion: s.capabilityVersion,
       mode: s.capabilityId === 'manual.confirm'
@@ -200,7 +198,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
     const policy = getReleaseEligibilityPolicy()
     const planRes = buildQualificationPlan({
       content: version.content,
-      catalogSignature: catalog.catalogSignature,
+      catalogSignature: catalog.registrySignature,
       rulesVersion: catalog.rulesVersion,
       graphContentId: 'graph-v1',
       policy,
@@ -213,14 +211,14 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
       head,
       version,
       planRes.plan!.planDigest,
-      catalog.catalogSignature,
+      catalog.registrySignature,
       catalog.rulesVersion,
     )
     const assessment = assessReleaseEligibility({
       head,
       version,
       catalogCapabilities: CAPABILITY_DEFINITIONS,
-      catalogSignature: catalog.catalogSignature,
+      catalogSignature: catalog.registrySignature,
       rulesVersion: catalog.rulesVersion,
       graphContentId: 'graph-v1',
       policy,
@@ -258,7 +256,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
       inputs: [],
       steps: [
         {
-          stableStepId: 'step-q',
+          stepId: 'step-q',
           title: '查询',
           capabilityId: 'easy.query-records',
           capabilityVersion: 1,
@@ -271,7 +269,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
       head: easyFix.head,
       version: easyFix.version,
       catalogCapabilities: CAPABILITY_DEFINITIONS,
-      catalogSignature: easyFix.catalog.catalogSignature,
+      catalogSignature: easyFix.catalog.registrySignature,
       rulesVersion: easyFix.catalog.rulesVersion,
       graphContentId: 'graph-v1',
       policy,
@@ -285,7 +283,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
       inputs: [],
       steps: [
         {
-          stableStepId: 'step-x',
+          stepId: 'step-x',
           title: '导出',
           capabilityId: 'excel.export-sheet',
           capabilityVersion: 1,
@@ -298,7 +296,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
       head: excelFix.head,
       version: excelFix.version,
       catalogCapabilities: CAPABILITY_DEFINITIONS,
-      catalogSignature: excelFix.catalog.catalogSignature,
+      catalogSignature: excelFix.catalog.registrySignature,
       rulesVersion: excelFix.catalog.rulesVersion,
       graphContentId: 'graph-v1',
       policy,
@@ -315,7 +313,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
       inputs: [],
       steps: [
         {
-          stableStepId: 'step-m',
+          stepId: 'step-m',
           title: '人工确认',
           capabilityId: 'manual.confirm',
           capabilityVersion: 1,
@@ -330,7 +328,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
       head: fix.head,
       version: fix.version,
       catalogCapabilities: CAPABILITY_DEFINITIONS,
-      catalogSignature: fix.catalog.catalogSignature,
+      catalogSignature: fix.catalog.registrySignature,
       rulesVersion: fix.catalog.rulesVersion,
       graphContentId: 'graph-v1',
       policy,
@@ -354,8 +352,8 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
     const dup = buildQualificationPlan({
       content: makePureThreeStepContent({
         steps: [
-          { stableStepId: 'dup', title: 'A', capabilityId: 'file.parse-table', capabilityVersion: 1, bindings: {} },
-          { stableStepId: 'dup', title: 'B', capabilityId: 'file.parse-table', capabilityVersion: 1, bindings: {} },
+          { stepId: 'dup', title: 'A', capabilityId: 'file.parse-table', capabilityVersion: 1, bindings: {} },
+          { stepId: 'dup', title: 'B', capabilityId: 'file.parse-table', capabilityVersion: 1, bindings: {} },
         ],
       }),
       catalogSignature: 'sig',
@@ -371,7 +369,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
         inputs: [],
         steps: [
           {
-            stableStepId: 's1',
+            stepId: 's1',
             title: '过滤',
             capabilityId: 'data.filter-records',
             capabilityVersion: 1,
@@ -382,7 +380,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
             },
           },
           {
-            stableStepId: 's2',
+            stepId: 's2',
             title: '解析',
             capabilityId: 'file.parse-table',
             capabilityVersion: 1,
@@ -403,7 +401,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
     const policy = getReleaseEligibilityPolicy()
     const planRes = buildQualificationPlan({
       content: version.content,
-      catalogSignature: catalog.catalogSignature,
+      catalogSignature: catalog.registrySignature,
       rulesVersion: catalog.rulesVersion,
       graphContentId: 'graph-v1',
       policy,
@@ -412,7 +410,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
       head,
       version,
       planRes.plan!.planDigest,
-      catalog.catalogSignature,
+      catalog.registrySignature,
       catalog.rulesVersion,
       { designVersion: 99 },
     )
@@ -420,7 +418,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
       head,
       version,
       catalogCapabilities: CAPABILITY_DEFINITIONS,
-      catalogSignature: catalog.catalogSignature,
+      catalogSignature: catalog.registrySignature,
       rulesVersion: catalog.rulesVersion,
       graphContentId: 'graph-v1',
       policy,
@@ -437,7 +435,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
         designRevision: 1,
         designContentDigest: version.contentDigest,
         graphContentId: 'graph-v1',
-        catalogSignature: catalog.catalogSignature,
+        catalogSignature: catalog.registrySignature,
         rulesVersion: catalog.rulesVersion,
         policyVersion: RELEASE_POLICY_VERSION,
         policyDigest: policy.policyDigest,
@@ -446,7 +444,7 @@ describe('Phase 14.9 pure release policy, qualification plan & eligibility', () 
         designHead: { ...head, revision: 2 },
         designHealth: { status: 'ok' },
         graphContentId: 'graph-v2',
-        catalogSignature: catalog.catalogSignature,
+        catalogSignature: catalog.registrySignature,
         rulesVersion: catalog.rulesVersion,
         policyVersion: 'release-eligibility-policy-v2',
         policyDigest: 'different-policy-digest',

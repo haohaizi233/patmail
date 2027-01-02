@@ -142,6 +142,35 @@ export function parseTemplateImportJson(
     return { ok: false, kind: 'unknown', items: [], issues: rootIssues }
   }
 
+  const parsedKind = typeof parsed.kind === 'string' ? parsed.kind : ''
+  const parsedId = typeof parsed.id === 'string' ? parsed.id : ''
+  if (
+    parsed.executionAllowed === false ||
+    parsed.trialOnly === true ||
+    parsedKind === 'ocean-design' ||
+    parsedKind === 'ocean-trial-plan' ||
+    parsedKind === 'ocean-sandbox-trial' ||
+    parsedKind === 'ocean-release-candidate' ||
+    parsedKind === 'ocean-release-qualification-plan' ||
+    parsedId.startsWith('kd_') ||
+    parsedId.startsWith('ko-temp-') ||
+    parsedId.startsWith('kr_') ||
+    parsedId.startsWith('krop_')
+  ) {
+    return {
+      ok: false,
+      kind: 'unknown',
+      items: [],
+      issues: [
+        {
+          path: '$',
+          code: 'INVALID_FORMAT',
+          message: '严禁将个人设计、试运行计划或发布候选作为工作台模板导入。',
+        },
+      ],
+    }
+  }
+
   if (parsed.schemaVersion !== WORKSPACE_TEMPLATE_SCHEMA_VERSION && parsed.schemaVersion !== WORKSPACE_TEMPLATE_SCHEMA_VERSION_V2) {
     return {
       ok: false,

@@ -497,8 +497,28 @@ export function workflowMetadataList(input: unknown): string[] {
   return [...new Set(values.map(item => clip(item, 60)).filter(Boolean))].slice(0, 20)
 }
 
+function isNonExecutableCatalogItem(raw: Record<string, unknown>): boolean {
+  const kind = typeof raw.kind === 'string' ? raw.kind : ''
+  const id = typeof raw.id === 'string' ? raw.id : ''
+  return (
+    raw.executionAllowed === false ||
+    raw.trialOnly === true ||
+    kind === 'ocean-design' ||
+    kind === 'ocean-trial-plan' ||
+    kind === 'ocean-sandbox-trial' ||
+    kind === 'ocean-release-candidate' ||
+    kind === 'ocean-release-qualification-plan' ||
+    id.startsWith('kd_') ||
+    id.startsWith('ko-temp-') ||
+    id.startsWith('kr_') ||
+    id.startsWith('krop_') ||
+    (typeof raw.releaseId === 'string' && raw.releaseId.trim().length > 0)
+  )
+}
+
 function parseExtraWorkflow(raw: unknown, usedIds: ReadonlySet<string> = new Set()): WorkflowDefinition | null {
   if (!isRecord(raw) || typeof raw.id !== 'string') return null
+  if (isNonExecutableCatalogItem(raw)) return null
   if (SYSTEM_IDS.has(raw.id) || !/^[a-zA-Z][a-zA-Z0-9-]{0,40}$/.test(raw.id)) return null
   let targetId = raw.id
   if (RESERVED_TOOL_IDS.has(targetId) || usedIds.has(targetId)) {

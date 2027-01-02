@@ -40,14 +40,14 @@ function makeReadyCreatePayload(scopeKey: string, designId = 'kd_repo_01', relea
   const policy = getReleaseEligibilityPolicy()
   const content: DesignContentV1 = {
     title: '仓储测试候选',
-    inputs: [{ name: 'csv_text', label: 'CSV', type: 'string', required: true, fieldCompleteness: 'unknown' }],
+    inputs: [{ inputId: 'inp_csv_text', name: 'csv_text', label: 'CSV', type: 'string', required: true }],
     steps: [
       {
-        stableStepId: 'step-parse',
+        stepId: 'step-parse',
         title: '解析',
         capabilityId: 'file.parse-table',
         capabilityVersion: 1,
-        bindings: { rawText: { source: 'input', name: 'csv_text' } },
+        bindings: { rawText: { source: 'input', inputId: 'inp_csv_text', name: 'csv_text' } },
       },
     ],
   }
@@ -62,16 +62,16 @@ function makeReadyCreatePayload(scopeKey: string, designId = 'kd_repo_01', relea
     lifecycle: 'active',
     headVersion: 1,
     revision: 1,
-    latestContentDigest: digest,
+    contentDigest: digest,
     stepCount: 1,
     inputCount: 1,
+    capabilityIds: ['file.parse-table'],
     compatibilityStatus: 'compatible',
     createdAt: '2027-01-02T12:00:00.000Z',
     updatedAt: '2027-01-02T12:00:00.000Z',
   }
   const version: DesignVersion = {
     schemaVersion: 1,
-    kind: 'ocean-design',
     scopeKey,
     designId,
     version: 1,
@@ -81,16 +81,14 @@ function makeReadyCreatePayload(scopeKey: string, designId = 'kd_repo_01', relea
     contentDigest: digest,
     content,
     source: {
-      sourceKind: 'ocean-handoff',
       graphContentId: 'graph-v1',
-      catalogSignature: catalog.catalogSignature,
+      catalogSignature: catalog.registrySignature,
       rulesVersion: catalog.rulesVersion,
-      sourceRevision: 1,
     },
   }
   const planRes = buildQualificationPlan({
     content,
-    catalogSignature: catalog.catalogSignature,
+    catalogSignature: catalog.registrySignature,
     rulesVersion: catalog.rulesVersion,
     graphContentId: 'graph-v1',
     policy,
@@ -108,7 +106,7 @@ function makeReadyCreatePayload(scopeKey: string, designId = 'kd_repo_01', relea
     designContentDigest: digest,
     planDigest: planRes.plan!.planDigest,
     graphContentId: 'graph-v1',
-    catalogSignature: catalog.catalogSignature,
+    catalogSignature: catalog.registrySignature,
     rulesVersion: catalog.rulesVersion,
     terminalStatus: 'succeeded',
     manualConfirmedStepIds: [],
@@ -121,7 +119,7 @@ function makeReadyCreatePayload(scopeKey: string, designId = 'kd_repo_01', relea
     head,
     version,
     catalogCapabilities: CAPABILITY_DEFINITIONS,
-    catalogSignature: catalog.catalogSignature,
+    catalogSignature: catalog.registrySignature,
     rulesVersion: catalog.rulesVersion,
     graphContentId: 'graph-v1',
     policy,
@@ -138,7 +136,7 @@ function makeReadyCreatePayload(scopeKey: string, designId = 'kd_repo_01', relea
     frozenPlanDigest: planRes.plan!.planDigest,
     policyVersion: policy.policyVersion,
     policyDigest: policy.policyDigest,
-    catalogSignature: catalog.catalogSignature,
+    catalogSignature: catalog.registrySignature,
     rulesVersion: catalog.rulesVersion,
     graphContentId: 'graph-v1',
     evidenceSummary,

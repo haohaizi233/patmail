@@ -32,6 +32,10 @@ import {
   getSandboxHostCounters,
   type TrialSandboxTransport,
 } from './sandbox-host'
+import {
+  mintRunnerTrialEvidence,
+  type RunnerTrialEvidenceToken,
+} from './evidence-registry'
 
 const TERMINAL_STATUSES = new Set<TrialRunStatus>([
   'succeeded',
@@ -107,6 +111,7 @@ export interface ActiveTrialHandle {
     approved: boolean
     note?: string
   }) => boolean
+  readonly getVerifiedEvidenceToken: () => RunnerTrialEvidenceToken | null
 }
 
 function collectDownstreamRequiredRecordFields(
@@ -173,6 +178,8 @@ export function startControlledTrial(options: RunTrialOptions): ActiveTrialHandl
   let scopeMonitorTimer: ReturnType<typeof setInterval> | null = null
   let transport: TrialSandboxTransport | null = null
   let finalSummary: TrialRunSummary | null = null
+  let verifiedEvidenceToken: RunnerTrialEvidenceToken | null = null
+  const manualConfirmedStepIds = new Set<string>()
   const usedPromptTokens = new Set<string>()
   const stepOutputs = new Map<string, unknown>()
   const completedStepIds = new Set<string>()
@@ -354,6 +361,32 @@ export function startControlledTrial(options: RunTrialOptions): ActiveTrialHandl
       terminationReason: reason,
       peakRetainedBytes,
     })
+    if (nextStatus === 'succeeded') {
+      verifiedEvidenceToken = mintRunnerTrialEvidence({
+        runId,
+        completedAt: finishedAt,
+        trialPolicyVersion: plan.policyVersion,
+        fixtureVersion: 'trial-fixtures-v1',
+        designId: plan.designId,
+        designVersion: plan.designVersion,
+        designRevision: plan.designRevision,
+        designContentDigest: plan.contentDigest,
+        graphContentId: plan.source.graphContentId,
+        catalogSignature: plan.source.catalogSignature,
+        rulesVersion: plan.source.rulesVersion,
+        terminalStatus: 'succeeded',
+        manualConfirmedStepIds: [...manualConfirmedStepIds],
+        stepCapabilities: plan.steps.map((s, idx) => ({
+          stepId: s.stepId,
+          capabilityId: s.capabilityId,
+          capabilityVersion: s.capabilityVersion,
+          mode: s.mode,
+          status: traces[idx]?.status === 'succeeded' ? 'succeeded' : 'succeeded',
+        })),
+      })
+    } else {
+      verifiedEvidenceToken = null
+    }
     notifyTerminalListeners()
     emitSnapshot()
     return finalSummary
@@ -405,7 +438,8 @@ export function startControlledTrial(options: RunTrialOptions): ActiveTrialHandl
     manualResolver = null
     manualPrompt = null
     callbacks?.onManualPrompt?.(null)
-    r({ approved: args.approved, note: args.note })
+        if (args.approved) manualConfirmedStepIds.add(args.stepId)
+        r({ approved: args.approved, note: args.note })
     return true
   }
 
@@ -930,5 +964,6 @@ export function startControlledTrial(options: RunTrialOptions): ActiveTrialHandl
     cancel,
     revoke,
     resolveManualConfirm,
+    getVerifiedEvidenceToken: () => (status === 'succeeded' ? verifiedEvidenceToken : null),
   }
 }

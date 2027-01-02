@@ -41,6 +41,12 @@ import { sanitizeTrialErrorMessage } from '../../workflow/trials/sandbox-protoco
 import { createTrialReviewAuthority } from '../workflow-trials/review-authority'
 import { startControlledTrial, type ActiveTrialHandle, type TrialRunSnapshot } from '../workflow-trials/runner'
 import { createTrialNonce, type TrialSandboxTransport } from '../workflow-trials/sandbox-host'
+import {
+  bindHostTrialEvidenceHandle,
+  revokeTrialEvidenceHandle,
+  type TrustedTrialEvidenceHandle,
+} from '../workflow-trials/evidence-registry'
+import { buildQualificationPlan } from '../../workflow/releases/candidate-plan'
 
 export interface UseDesignTrialsOptions {
   readonly trustedScope: Ref<TrustedDesignScope | null>
@@ -107,6 +113,7 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
   const snapshot = ref<TrialRunSnapshot | null>(null)
   const manualPrompt = ref<TrialManualPrompt | null>(null)
   const lastSummary = ref<TrialRunSummary | null>(null)
+  const activeEvidenceHandle = ref<TrustedTrialEvidenceHandle | null>(null)
 
   let generationCounter = 0
   let activeFence: TrialSessionFence | null = null
@@ -202,8 +209,12 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
       prevFence.abortController.abort(reason || 'session-invalidated')
     }
 
-    // 2. Revoke any issued review ticket immediately.
+    // 2. Revoke any issued review ticket & un-transferred evidence handle immediately.
     invalidateReviewTicket()
+    if (activeEvidenceHandle.value) {
+      revokeTrialEvidenceHandle(activeEvidenceHandle.value)
+      activeEvidenceHandle.value = null
+    }
 
     // 3. Terminate any active handle (idempotent).
     if (prevRunOwner?.handle) {
@@ -635,6 +646,31 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
       activeRunOwner = null
       lastSummary.value = summary
       phase.value = 'result'
+      if (summary.status === 'succeeded') {
+        const runnerTok = handle.getVerifiedEvidenceToken()
+        let qualPlanDigest = plan.value?.planDigest ?? ''
+        if (activeVersion.value && plan.value) {
+          const qp = buildQualificationPlan({
+            content: activeVersion.value.content,
+            catalogSignature: plan.value.source.catalogSignature,
+            rulesVersion: plan.value.source.rulesVersion,
+            graphContentId: plan.value.source.graphContentId,
+          })
+          if (qp.ok && qp.plan) qualPlanDigest = qp.plan.planDigest
+        }
+        activeEvidenceHandle.value = runnerTok
+          ? bindHostTrialEvidenceHandle(runnerTok, {
+              scope: fence.scope,
+              sessionEpoch: fence.scopeEpoch,
+              planDigest: qualPlanDigest,
+            })
+          : null
+      } else {
+        if (activeEvidenceHandle.value) {
+          revokeTrialEvidenceHandle(activeEvidenceHandle.value)
+          activeEvidenceHandle.value = null
+        }
+      }
       if (summary.status === 'cancelled' || summary.status === 'timed_out' || summary.status === 'revoked') {
         rawInputs.value = {}
         humanConfirmed.value = false
@@ -816,6 +852,21 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
     invalidateSession('', { mode: 'revoke', keepDrawerOpen: false })
   })
 
+  function transferEvidenceToReleaseReview(): {
+    head: DesignHead
+    evidenceHandle: TrustedTrialEvidenceHandle
+  } | null {
+    if (!isFenceCurrent(activeFence)) return null
+    const h = activeHead.value
+    const ev = activeEvidenceHandle.value
+    if (!h || !ev || phase.value !== 'result' || lastSummary.value?.status !== 'succeeded') {
+      return null
+    }
+    // Detach from trial drawer BEFORE closing so invalidateSession() does not revoke the transferred handle.
+    activeEvidenceHandle.value = null
+    return { head: h, evidenceHandle: ev }
+  }
+
   return {
     trialsEnabled,
     drawerOpen,
@@ -832,6 +883,7 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
     snapshot,
     manualPrompt,
     lastSummary,
+    activeEvidenceHandle,
     parsedRuntimeInputs,
     privacyWarnings,
     isRunning,
@@ -846,6 +898,7 @@ export function useDesignTrials(options: UseDesignTrialsOptions) {
     retryReview,
     closeDrawer,
     buildGraphLocateTarget,
+    transferEvidenceToReleaseReview,
     clearAllTrialState,
   }
 }

@@ -1,6 +1,7 @@
 // Fail-first tests for Phase 14.9 gate, trusted trial evidence handle, review authority & host service.
 // Covers A02, A04, A05, A12, A13, A15, A19, A24.
 
+import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
@@ -134,36 +135,34 @@ describe('Phase 14.9 gate, review authority, trusted evidence & host service', (
 
     const created = await designRepo.create({
       scope,
-      operationId: 'kdop_srv_01',
+      operationId: 'dop_srv_01',
       designId: 'kd_srv_01',
       content: {
         title: '宿主服务测试',
-        inputs: [{ name: 'csv_text', label: 'CSV', type: 'string', required: true, fieldCompleteness: 'unknown' }],
+        inputs: [{ inputId: 'inp_csv_text', name: 'csv_text', label: 'CSV', type: 'string', required: true }],
         steps: [
           {
-            stableStepId: 's1',
+            stepId: 's1',
             title: '解析',
             capabilityId: 'file.parse-table',
             capabilityVersion: 1,
-            bindings: { rawText: { source: 'input', name: 'csv_text' } },
+            bindings: { rawText: { source: 'input', inputId: 'inp_csv_text', name: 'csv_text' } },
           },
         ],
       },
       source: {
-        sourceKind: 'ocean-handoff',
         graphContentId: 'graph-v1',
-        catalogSignature: catalog.catalogSignature,
+        catalogSignature: catalog.registrySignature,
         rulesVersion: catalog.rulesVersion,
-        sourceRevision: 1,
       },
       verificationBasis: {
+        verifiedAt: '2027-01-02T12:00:00.000Z',
         graphContentId: 'graph-v1',
-        catalogSignature: catalog.catalogSignature,
+        catalogSignature: catalog.registrySignature,
         rulesVersion: catalog.rulesVersion,
-        validatedAt: '2027-01-02T12:00:00.000Z',
       },
     })
-    expect(created.ok).toBe(true)
+    expect(created.ok, created.ok ? '' : `${created.code}: ${created.message}`).toBe(true)
     if (!created.ok) return
 
     const service = createReleaseService({
@@ -198,9 +197,9 @@ describe('Phase 14.9 gate, review authority, trusted evidence & host service', (
       designId: 'kd_srv_01',
       designVersion: 1,
       designRevision: 1,
-      designContentDigest: created.data.head.latestContentDigest,
+      designContentDigest: created.data.head.contentDigest,
       graphContentId: 'graph-v1',
-      catalogSignature: catalog.catalogSignature,
+      catalogSignature: catalog.registrySignature,
       rulesVersion: catalog.rulesVersion,
       terminalStatus: 'succeeded',
       manualConfirmedStepIds: [],
@@ -231,6 +230,166 @@ describe('Phase 14.9 gate, review authority, trusted evidence & host service', (
       expect(realReview.data.assessment.status).toBe('eligible_for_confirmation')
       expect(realReview.data.ticketId).toBeTruthy()
     }
+
+    designRepo.close()
+    releaseRepo.close()
+  })
+
+  it('A15 & A19 & A24: detects cross-DB TOCTOU stale immediately on commit and invalidates on gate disable', async () => {
+    setKnowledgeOceanExplorerEnabled(true)
+    setKnowledgeOceanDesignsEnabled(true)
+    setKnowledgeOceanTrialsEnabled(true)
+    setKnowledgeOceanReleasesEnabled(true)
+
+    const idbFactory = new IDBFactory()
+    const designRepo = createIndexedDbDesignRepository({ factory: idbFactory })
+    const releaseRepo = createIndexedDbReleaseRepository({ factory: idbFactory })
+    const catalog = getAuthoritativeDesignCatalog()
+    const scope = makeScope('alice')
+
+    const created = await designRepo.create({
+      scope,
+      operationId: 'dop_toctou_01',
+      designId: 'kd_toctou_01',
+      content: {
+        title: '跨库并发测试',
+        inputs: [{ inputId: 'inp_csv_text', name: 'csv_text', label: 'CSV', type: 'string', required: true }],
+        steps: [
+          {
+            stepId: 's1',
+            title: '解析',
+            capabilityId: 'file.parse-table',
+            capabilityVersion: 1,
+            bindings: { rawText: { source: 'input', inputId: 'inp_csv_text', name: 'csv_text' } },
+          },
+        ],
+      },
+      source: {
+        graphContentId: 'graph-v1',
+        catalogSignature: catalog.registrySignature,
+        rulesVersion: catalog.rulesVersion,
+      },
+      verificationBasis: {
+        verifiedAt: '2027-01-02T12:00:00.000Z',
+        graphContentId: 'graph-v1',
+        catalogSignature: catalog.registrySignature,
+        rulesVersion: catalog.rulesVersion,
+      },
+    })
+    expect(created.ok, created.ok ? '' : `${created.code}: ${created.message}`).toBe(true)
+    if (!created.ok) return
+
+    let loadCount = 0
+    const wrappedDesignRepo = {
+      ...designRepo,
+      async load(s: typeof scope, id: string, v?: number) {
+        loadCount += 1
+        // load #1 = noEv, #2 = review, #3 = preRead, #4 = postRead (simulate concurrent change during commit)
+        if (loadCount >= 4) {
+          const orig = await designRepo.load(s, id, v)
+          if (orig.ok && orig.data.head) {
+            return {
+              ok: true as const,
+              data: {
+                ...orig.data,
+                head: { ...orig.data.head, revision: orig.data.head.revision + 1 },
+              },
+            }
+          }
+          return orig
+        }
+        return designRepo.load(s, id, v)
+      },
+    }
+
+    const service = createReleaseService({
+      designRepo: wrappedDesignRepo,
+      releaseRepo,
+      isGateEnabled: () => isKnowledgeOceanReleasesEnabled(),
+    })
+
+    // First review with no evidence => zero RC persisted (A19)
+    const noEv = await service.reviewDesignForRelease({
+      scope,
+      sessionEpoch: 1,
+      routeGeneration: 1,
+      gateGeneration: 1,
+      designId: 'kd_toctou_01',
+      graphContentId: 'graph-v1',
+      evidenceHandle: null,
+    })
+    expect(noEv.ok && noEv.data.assessment.status).toBe('blocked')
+    const listBefore = await releaseRepo.list(scope)
+    expect(listBefore.ok && listBefore.data.total).toBe(0)
+
+    const runnerTok = mintRunnerTrialEvidence({
+      runId: 'kt_run_toctou_01',
+      completedAt: '2027-01-02T12:02:00.000Z',
+      trialPolicyVersion: 'trial-policy-v1',
+      fixtureVersion: 'trial-fixtures-v1',
+      designId: 'kd_toctou_01',
+      designVersion: 1,
+      designRevision: 1,
+      designContentDigest: created.data.head.contentDigest,
+      graphContentId: 'graph-v1',
+      catalogSignature: catalog.registrySignature,
+      rulesVersion: catalog.rulesVersion,
+      terminalStatus: 'succeeded',
+      manualConfirmedStepIds: [],
+      stepCapabilities: [
+        { stepId: 's1', capabilityId: 'file.parse-table', capabilityVersion: 1, mode: 'pure-local', status: 'succeeded' },
+      ],
+    })
+    const hostHandle = bindHostTrialEvidenceHandle(runnerTok!, {
+      scope,
+      sessionEpoch: 1,
+      planDigest: noEv.ok ? noEv.data.plan?.planDigest ?? '' : '',
+    })
+
+    const review = await service.reviewDesignForRelease({
+      scope,
+      sessionEpoch: 1,
+      routeGeneration: 1,
+      gateGeneration: 1,
+      designId: 'kd_toctou_01',
+      graphContentId: 'graph-v1',
+      evidenceHandle: hostHandle,
+    })
+    expect(review.ok && review.data.ticketId).toBeTruthy()
+    if (!review.ok) return
+
+    const commitRes = await service.commitReleaseCandidate({
+      scope,
+      sessionEpoch: 1,
+      routeGeneration: 1,
+      gateGeneration: 1,
+      ticketId: review.data.ticketId,
+      releaseId: review.data.releaseId,
+      operationId: review.data.operationId,
+      nonce: review.data.nonce,
+      designId: 'kd_toctou_01',
+      graphContentId: 'graph-v1',
+      evidenceHandle: hostHandle,
+    })
+    expect(commitRes.ok).toBe(true)
+    if (commitRes.ok) {
+      expect(commitRes.data.effectiveState).toBe('stale')
+      expect(commitRes.data.staleReasons).toContain('design_revision_changed')
+    }
+
+    // Disabling gate rejects review immediately (A24)
+    setKnowledgeOceanReleasesEnabled(false)
+    const blockedAfterDisable = await service.reviewDesignForRelease({
+      scope,
+      sessionEpoch: 1,
+      routeGeneration: 1,
+      gateGeneration: 1,
+      designId: 'kd_toctou_01',
+      graphContentId: 'graph-v1',
+      evidenceHandle: hostHandle,
+    })
+    expect(blockedAfterDisable.ok).toBe(false)
+    if (!blockedAfterDisable.ok) expect(blockedAfterDisable.code).toBe('RELEASE_GATE_DISABLED')
 
     designRepo.close()
     releaseRepo.close()

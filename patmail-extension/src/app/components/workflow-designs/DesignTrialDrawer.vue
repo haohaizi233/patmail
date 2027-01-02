@@ -29,6 +29,7 @@ const props = defineProps<{
   isRunning: boolean
   snapshot: TrialRunSnapshot | null
   manualPrompt: TrialManualPrompt | null
+  releasesEnabled?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -42,6 +43,7 @@ const emit = defineEmits<{
   (e: 'manual-decision', payload: { approved: boolean; note?: string }): void
   (e: 'locate-graph'): void
   (e: 'locate-step', stepId: string): void
+  (e: 'open-release-review'): void
 }>()
 
 const selectedStepId = ref('')
@@ -423,6 +425,15 @@ onBeforeUnmount(() => {
             @click="emit('locate-graph')"
           >
             在知识海洋定位
+          </button>
+          <button
+            v-if="releasesEnabled && snapshot.status === 'succeeded'"
+            type="button"
+            class="workflow-button workflow-button-primary"
+            data-testid="trial-open-release-review-btn"
+            @click="emit('open-release-review')"
+          >
+            基于本次试运行进入发布审核
           </button>
           <button type="button" class="workflow-button" data-testid="trial-retry-btn" @click="emit('retry')">
             重新试运行

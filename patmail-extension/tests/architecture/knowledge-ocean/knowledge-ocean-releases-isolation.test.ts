@@ -40,6 +40,12 @@ function extractImports(source: string): string[] {
   return specs
 }
 
+function stripComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1')
+}
+
 function findTransitiveViolation(
   startFiles: string[],
   readFile: (p: string) => string | null,
@@ -51,8 +57,9 @@ function findTransitiveViolation(
     const file = queue.shift()!
     if (visited.has(file)) continue
     visited.add(file)
-    const text = readFile(file)
-    if (text === null) continue
+    const raw = readFile(file)
+    if (raw === null) continue
+    const text = stripComments(raw)
     for (const pat of FORBIDDEN_PATTERNS) {
       if (pat.test(text)) {
         return `${file} matched forbidden pattern ${pat}`
@@ -110,6 +117,28 @@ describe('Phase 14.9 releases domain isolation', () => {
       },
     )
     expect(violation).toBeNull()
+  })
+
+  it('keeps repository modules free of UI, trial transport, runtime, compiler, catalog-store, recovery & telemetry', () => {
+    const repoFiles = ['repository.ts', 'indexed-db.ts', 'sync-channel.ts'].map(f => join(RELEASES_PURE_DIR, f))
+    const repoForbidden = [
+      /from\s+['"]vue['"]/,
+      /app\/pages\//,
+      /app\/components\//,
+      /workflow-trials\//,
+      /capabilities\/runtime/,
+      /capabilities\/compiler/,
+      /catalog-store/,
+      /src\/recovery|\.\.\/\.\.\/recovery/,
+      /src\/telemetry|\.\.\/\.\.\/telemetry/,
+    ]
+    for (const file of repoFiles) {
+      expect(existsSync(file)).toBe(true)
+      const text = readFileSync(file, 'utf8')
+      for (const pat of repoForbidden) {
+        expect(pat.test(text), `${file} must not match ${pat}`).toBe(false)
+      }
+    }
   })
 
   it('does not expand manifest permissions or host_permissions', () => {

@@ -278,3 +278,46 @@ export function setKnowledgeOceanRuntimeReplayEnabled(enabled: boolean): void {
   }
   notifyKnowledgeOceanGateChange()
 }
+
+// Phase 14.9 independent Release Candidate (RC) gate — strictly OFF by default.
+export const KNOWLEDGE_OCEAN_RELEASES_ENABLED = false
+export const KNOWLEDGE_OCEAN_RELEASES_ENABLE_STORAGE_KEY = 'patmail.knowledgeOcean.releases.enabled'
+export const KNOWLEDGE_OCEAN_RELEASES_DISABLE_STORAGE_KEY = 'patmail.knowledgeOcean.releases.disabled'
+
+export function isKnowledgeOceanReleasesEnabled(): boolean {
+  if (
+    !isKnowledgeOceanExplorerEnabled() ||
+    !isKnowledgeOceanDesignsEnabled() ||
+    !isKnowledgeOceanTrialsEnabled()
+  ) {
+    return false
+  }
+  try {
+    if (typeof globalThis.localStorage !== 'undefined') {
+      if (globalThis.localStorage.getItem(KNOWLEDGE_OCEAN_RELEASES_DISABLE_STORAGE_KEY) === '1') {
+        return false
+      }
+      if (globalThis.localStorage.getItem(KNOWLEDGE_OCEAN_RELEASES_ENABLE_STORAGE_KEY) === '1') {
+        return true
+      }
+    }
+  } catch {
+    return false
+  }
+  return KNOWLEDGE_OCEAN_RELEASES_ENABLED
+}
+
+export function setKnowledgeOceanReleasesEnabled(enabled: boolean): void {
+  try {
+    if (typeof globalThis.localStorage === 'undefined') return
+    if (enabled) {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_RELEASES_DISABLE_STORAGE_KEY)
+      globalThis.localStorage.setItem(KNOWLEDGE_OCEAN_RELEASES_ENABLE_STORAGE_KEY, '1')
+    } else {
+      globalThis.localStorage.removeItem(KNOWLEDGE_OCEAN_RELEASES_ENABLE_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+  notifyKnowledgeOceanGateChange()
+}

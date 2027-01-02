@@ -19,12 +19,29 @@ import {
 } from '../../knowledge-ocean/explorer-gate'
 import { usePersonalDesigns } from '../composables/usePersonalDesigns'
 import { useDesignTrials } from '../composables/useDesignTrials'
+import { useDesignReleases } from '../composables/useDesignReleases'
 import DesignSaveReviewModal from '../components/workflow-designs/DesignSaveReviewModal.vue'
 import PersonalDesignsPanel from '../components/workflow-designs/PersonalDesignsPanel.vue'
 import DesignVersionHistoryDrawer from '../components/workflow-designs/DesignVersionHistoryDrawer.vue'
 import DesignConflictBanner from '../components/workflow-designs/DesignConflictBanner.vue'
 import DesignTrialDrawer from '../components/workflow-designs/DesignTrialDrawer.vue'
+import DesignReleaseReview from '../components/workflow-designs/DesignReleaseReview.vue'
+import DesignReleaseHistory from '../components/workflow-designs/DesignReleaseHistory.vue'
 import type { TrialGraphLocateTarget } from '../../workflow/trials/contracts'
+import type { ReleaseGraphLocateTarget } from '../../workflow/releases/contracts'
+import { subscribeReleaseInvalidation } from '../../workflow/releases/sync-channel'
+import { getReleaseEligibilityPolicy } from '../../workflow/releases/policy'
+import { createDenyingProductionExecutionAdapter } from '../../workflow/releases/execution-boundary'
+import { compileWorkflowDefinition } from '../../workflow/capabilities/compiler'
+import { runCompiledWorkflowPlan } from '../../workflow/capabilities/runtime'
+import { normalizeWorkflowCatalog } from '../../workflow/catalog'
+import { parseTemplateImportJson } from '../../workflow/templates/import-export'
+
+declare const __PATMAIL_ENABLE_E2E_TEST_HOOKS__: boolean | undefined
+const RELEASE_E2E_HOOKS_ENABLED =
+  typeof __PATMAIL_ENABLE_E2E_TEST_HOOKS__ !== 'undefined'
+    ? __PATMAIL_ENABLE_E2E_TEST_HOOKS__ === true
+    : Boolean(import.meta.env?.DEV || import.meta.env?.MODE === 'test')
 import { isSessionScopeValid, type TrustedDesignScope } from '../../workflow/designs/scope'
 import { subscribeDesignInvalidation } from '../../workflow/designs/sync-channel'
 import { getAuthoritativeDesignCatalog } from '../../workflow/designs/validation'
@@ -679,6 +696,202 @@ const designTrials = useDesignTrials({
   activeRoute,
   repo: personalDesigns.repository,
 })
+let e2ePolicyVersionOverride: string | null = null
+const designReleases = useDesignReleases({
+  trustedScope: personalDesigns.trustedScope,
+  scopeEpoch: personalDesigns.scopeEpoch,
+  telemetryEpoch: personalDesigns.telemetryEpoch,
+  activeRoute,
+  designRepo: personalDesigns.repository,
+  getPolicy: () =>
+    e2ePolicyVersionOverride
+      ? getReleaseEligibilityPolicy({ policyVersion: e2ePolicyVersionOverride })
+      : getReleaseEligibilityPolicy(),
+})
+if (RELEASE_E2E_HOOKS_ENABLED && typeof window !== 'undefined') {
+  ;(window as unknown as Record<string, unknown>).__patmailReleaseBoundaryProbe = {
+    setPolicyVersionOverride(version: string | null) {
+      e2ePolicyVersionOverride = version
+      const ids = personalDesigns.listItems.value.map(i => i.designId)
+      if (ids.length > 0) void designReleases.refreshSummaries(ids)
+    },
+    async testBoundaryDefenses() {
+      const rcLike = {
+        id: 'kr_e2e_attack_01',
+        releaseId: 'kr_e2e_attack_01',
+        kind: 'ocean-release-candidate',
+        label: '伪装候选',
+        executionAllowed: false,
+        steps: [],
+      }
+      const planLike = {
+        id: 'kr_e2e_plan_01',
+        kind: 'ocean-release-qualification-plan',
+        executionAllowed: false,
+        steps: [],
+      }
+      const kdLike = {
+        id: 'kd_e2e_attack_01',
+        kind: 'ocean-design',
+        label: '伪装设计',
+        steps: [],
+      }
+      const tempLike = {
+        id: 'ko-temp-e2e-01',
+        label: '临时交接',
+        steps: [],
+      }
+      const trialLike = {
+        id: 'kt_e2e_01',
+        kind: 'ocean-trial-plan',
+        trialOnly: true,
+        executionAllowed: false,
+        steps: [],
+      }
+      let executorCalls = 0
+      const fakeExecutors = {
+        'file.parse-table': () => {
+          executorCalls += 1
+          return { records: [] }
+        },
+      }
+      const compiledRc = compileWorkflowDefinition(rcLike as never)
+      const compiledPlan = compileWorkflowDefinition(planLike as never)
+      const runRc = await runCompiledWorkflowPlan(planLike as never, { executors: fakeExecutors as never })
+      const runTrial = await runCompiledWorkflowPlan(trialLike as never, { executors: fakeExecutors as never })
+      const norm = normalizeWorkflowCatalog({ workflows: [rcLike, planLike, kdLike, tempLike, trialLike] })
+      const tpl = parseTemplateImportJson(JSON.stringify(rcLike), registry.value)
+      const adapter = createDenyingProductionExecutionAdapter()
+      const adapterRes = await adapter.execute(rcLike)
+      const positiveCompiled = compileWorkflowDefinition({
+        id: 'flow-e2e-positive-control',
+        label: 'E2E正对照工作流',
+        summary: '纯本地正对照',
+        system: false,
+        inputs: [{ name: 'csv', label: 'CSV', type: 'string', required: true }],
+        steps: [
+          {
+            id: 'extra-step-1',
+            title: '解析',
+            detail: '解析',
+            capabilityId: 'file.parse-table',
+            capabilityVersion: 1,
+            bindings: { rawText: { source: 'input', name: 'csv' } },
+            params: [],
+          },
+        ],
+      } as never)
+      const positiveRun = positiveCompiled.runnable
+        ? await runCompiledWorkflowPlan(positiveCompiled, { runtimeInputs: { csv: 'a,b\n1,2' } })
+        : null
+      return {
+        compiledRcBlocked: !compiledRc.runnable,
+        compiledPlanBlocked: !compiledPlan.runnable,
+        runRcBlocked: !runRc.ok,
+        runTrialBlocked: !runTrial.ok,
+        catalogClean: !norm.workflows.some(w => w.id.startsWith('kr_') || w.id.startsWith('kd_') || w.id.startsWith('ko-temp-') || w.id.startsWith('migrated-')),
+        templateRejected: !tpl.ok,
+        adapterDenied: !adapterRes.ok && adapterRes.code === 'RELEASE_EXECUTION_NOT_AUTHORIZED' && adapterRes.executorInvocations === 0,
+        executorCalls,
+        positiveControlSucceeded: positiveRun?.ok === true,
+      }
+    },
+  }
+}
+interface ReleaseLocateOwnerContext {
+  readonly target: ReleaseGraphLocateTarget
+  readonly scope: TrustedDesignScope
+  readonly scopeEpoch: number
+  readonly telemetryEpoch: string
+}
+const releaseLocateContext = ref<ReleaseLocateOwnerContext | null>(null)
+const releaseLocateTarget = computed<ReleaseGraphLocateTarget | null>(() => releaseLocateContext.value?.target ?? null)
+
+function clearReleaseLocateTarget(): void {
+  releaseLocateContext.value = null
+}
+
+function onLocateReleaseStepInGraph(stepId?: string): void {
+  const scope = personalDesigns.trustedScope.value
+  const target = designReleases.buildReleaseGraphLocateTarget(stepId)
+  if (!scope || !target) return
+  designReleases.closeReview()
+  screen.value = 'explore'
+  releaseLocateContext.value = {
+    target,
+    scope: { ...scope },
+    scopeEpoch: personalDesigns.scopeEpoch.value,
+    telemetryEpoch: personalDesigns.telemetryEpoch.value,
+  }
+}
+
+function onOpenReleaseReviewFromTrial(): void {
+  const transferred = designTrials.transferEvidenceToReleaseReview()
+  designTrials.closeDrawer()
+  if (!transferred) return
+  void designReleases.openReviewForDesign(transferred.head, {
+    evidenceHandle: transferred.evidenceHandle,
+  })
+}
+
+function onGoTrialFromRelease(): void {
+  const head = designReleases.activeHead.value
+  designReleases.closeReview()
+  if (head) {
+    void designTrials.openTrialForDesign(head.designId)
+  }
+}
+
+const unsubscribeReleaseInvalidationForLocate = subscribeReleaseInvalidation(() => {
+  clearReleaseLocateTarget()
+})
+
+watch(
+  () => personalDesigns.listItems.value.map(i => i.designId).join(','),
+  () => {
+    if (!designReleases.releasesEnabled.value) return
+    const ids = personalDesigns.listItems.value.map(i => i.designId)
+    if (ids.length > 0) void designReleases.refreshSummaries(ids)
+  },
+)
+
+watch(
+  () => designReleases.releasesEnabled.value,
+  enabled => {
+    if (enabled) {
+      const ids = personalDesigns.listItems.value.map(i => i.designId)
+      if (ids.length > 0) void designReleases.refreshSummaries(ids)
+    } else {
+      clearReleaseLocateTarget()
+    }
+  },
+)
+
+watch(
+  () => [
+    personalDesigns.trustedScope.value?.scopeKey ?? '',
+    personalDesigns.trustedScope.value?.connectionVersion ?? 0,
+    personalDesigns.scopeEpoch.value,
+    personalDesigns.telemetryEpoch.value,
+    designReleases.releasesEnabled.value,
+    activeRoute.value,
+    screen.value,
+  ] as const,
+  () => {
+    const ctx = releaseLocateContext.value
+    if (!ctx) return
+    const valid =
+      designReleases.releasesEnabled.value &&
+      activeRoute.value === '/workflow' &&
+      screen.value === 'explore' &&
+      isSessionScopeValid(ctx.scope, personalDesigns.trustedScope.value) &&
+      personalDesigns.scopeEpoch.value === ctx.scopeEpoch &&
+      personalDesigns.telemetryEpoch.value === ctx.telemetryEpoch
+    if (!valid) {
+      clearReleaseLocateTarget()
+    }
+  },
+)
 interface TrialLocateOwnerContext {
   readonly target: TrialGraphLocateTarget
   readonly scope: TrustedDesignScope
@@ -1508,6 +1721,11 @@ watch(activeRoute, route => {
 })
 onBeforeUnmount(() => {
   unsubscribeDesignInvalidationForLocate()
+  unsubscribeReleaseInvalidationForLocate()
+  clearReleaseLocateTarget()
+  if (RELEASE_E2E_HOOKS_ENABLED && typeof window !== 'undefined') {
+    delete (window as unknown as Record<string, unknown>).__patmailReleaseBoundaryProbe
+  }
   cancelPendingSeaScrollRestore()
   if (screen.value === 'sea') saveCatalogScroll()
   if (catalogScrollerEl) {
@@ -2053,12 +2271,16 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
           :loading="personalDesigns.listLoading.value"
           :error="personalDesigns.listError.value"
           :trials-enabled="designTrials.trialsEnabled.value"
+          :releases-enabled="designReleases.releasesEnabled.value"
+          :release-summary-by-design-id="designReleases.summaryByDesignId.value"
           @update:lifecycle="val => { personalDesigns.listLifecycle.value = val; void personalDesigns.refreshList(true) }"
           @update:search="val => { personalDesigns.listSearch.value = val; void personalDesigns.refreshList(true) }"
           @change-page="p => { personalDesigns.listPage.value = p; void personalDesigns.refreshList() }"
           @refresh="personalDesigns.refreshList()"
           @edit="head => onOpenSavedDesign(head.designId)"
           @trial="head => designTrials.openTrialForDesign(head.designId)"
+          @release-review="head => designReleases.openReviewForDesign(head)"
+          @release-history="head => designReleases.openHistory(head.designId)"
           @history="head => personalDesigns.openVersionHistory(head.designId)"
           @locate="head => onLocateDesignInGraph(head)"
           @archive="head => personalDesigns.toggleArchive(head, true)"
@@ -2583,18 +2805,20 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
   </div>
   <div
     v-if="screen === 'explore'"
-    v-show="!handoffSession && (!personalDesigns.designSession.value || designInspectingGraphWithDirtyDraft || Boolean(trialLocateTarget))"
+    v-show="!handoffSession && (!personalDesigns.designSession.value || designInspectingGraphWithDirtyDraft || Boolean(trialLocateTarget) || Boolean(releaseLocateTarget))"
     class="workflow-knowledge-ocean-explorer"
   >
     <KnowledgeOceanExplorer
-      :active="screen === 'explore' && !handoffSession && (!personalDesigns.designSession.value || designInspectingGraphWithDirtyDraft || Boolean(trialLocateTarget))"
+      :active="screen === 'explore' && !handoffSession && (!personalDesigns.designSession.value || designInspectingGraphWithDirtyDraft || Boolean(trialLocateTarget) || Boolean(releaseLocateTarget))"
       :handoff-busy="handoffBusy"
       :handoff-submit-error="handoffSubmitError"
       :design-locate-target="personalDesigns.locateTarget.value"
       :trial-locate-target="trialLocateTarget"
+      :release-locate-target="releaseLocateTarget"
       @back="onExplorerBack"
       @clear-design-locate="onExplorerClearDesignLocate"
       @clear-trial-locate="clearTrialLocateTarget"
+      @clear-release-locate="clearReleaseLocateTarget"
       @request-handoff="handleHandoffRequest"
       @review-context-change="onHandoffReviewContextChange"
       @clear-handoff-error="handoffSubmitError = ''"
@@ -3015,6 +3239,7 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
     :is-running="designTrials.isRunning.value"
     :snapshot="designTrials.snapshot.value"
     :manual-prompt="designTrials.manualPrompt.value"
+    :releases-enabled="designReleases.releasesEnabled.value"
     @close="designTrials.closeDrawer()"
     @cancel="designTrials.cancelTrial()"
     @start="designTrials.startTrial()"
@@ -3025,6 +3250,40 @@ function handleWorkflowOpen(record: WorkflowRecord, intent: 'open' | 'use' | 'gu
     @manual-decision="d => designTrials.resolveManualConfirm(d.approved, d.note)"
     @locate-graph="onLocateTrialInGraph"
     @locate-step="onLocateTrialStepInEditor"
+    @open-release-review="onOpenReleaseReviewFromTrial"
+  />
+
+  <DesignReleaseReview
+    :open="designReleases.reviewOpen.value"
+    :loading="designReleases.loading.value"
+    :submitting="designReleases.submitting.value"
+    :head="designReleases.activeHead.value"
+    :plan="designReleases.activePlan.value"
+    :assessment="designReleases.assessment.value"
+    :human-confirmed="designReleases.humanConfirmed.value"
+    :can-freeze="designReleases.canFreeze.value"
+    :result-banner="designReleases.lastResultBanner.value"
+    :error-message="designReleases.errorMessage.value"
+    @close="designReleases.closeReview()"
+    @update:human-confirmed="v => { designReleases.humanConfirmed.value = v }"
+    @freeze="designReleases.freezeAndRegisterCandidate()"
+    @go-trial="onGoTrialFromRelease"
+    @locate-step="onLocateReleaseStepInGraph"
+    @open-history="designReleases.openHistory(designReleases.activeHead.value?.designId)"
+  />
+
+  <DesignReleaseHistory
+    :open="designReleases.historyOpen.value"
+    :loading="designReleases.loading.value"
+    :submitting="designReleases.submitting.value"
+    :rows="designReleases.historyRows.value"
+    :total="designReleases.historyTotal.value"
+    :page="designReleases.historyPage.value"
+    :has-more="designReleases.historyHasMore.value"
+    :error-message="designReleases.errorMessage.value"
+    @close="designReleases.closeHistory()"
+    @change-page="p => designReleases.openHistory(designReleases.activeHead.value?.designId, p)"
+    @revoke="payload => designReleases.revokeCandidate(payload.head, payload.reason, payload.note)"
   />
 
   <DesignVersionHistoryDrawer

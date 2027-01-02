@@ -2,12 +2,16 @@
 import { computed } from 'vue'
 import type { DesignHead, DesignLifecycle } from '../../../workflow/designs/contracts'
 import type { DesignHeadListItem } from '../../../workflow/designs/repository'
+import type { DesignReleaseCardSummary } from '../../workflow-releases/release-service'
+import DesignReleaseStatus from './DesignReleaseStatus.vue'
 
 const props = defineProps<{
   authenticated: boolean
   items: readonly DesignHeadListItem[]
   total: number
   trialsEnabled?: boolean
+  releasesEnabled?: boolean
+  releaseSummaryByDesignId?: Readonly<Record<string, DesignReleaseCardSummary>>
   page: number
   hasMore: boolean
   lifecycle: DesignLifecycle
@@ -21,6 +25,8 @@ const emit = defineEmits<{
   'update:search': [value: string]
   'change-page': [page: number]
   trial: [head: DesignHead]
+  'release-review': [head: DesignHead]
+  'release-history': [head: DesignHead]
   refresh: []
   edit: [head: DesignHead]
   history: [head: DesignHead]
@@ -126,6 +132,12 @@ const emptyText = computed(() => {
                 {{ compatLabelMap[item.head.compatibilityStatus] }}
               </span>
               <span>{{ formatTime(item.head.updatedAt) }}</span>
+              <DesignReleaseStatus
+                v-if="props.releasesEnabled"
+                :effective-state="props.releaseSummaryByDesignId?.[item.designId]?.effectiveState ?? 'none'"
+                :label="props.releaseSummaryByDesignId?.[item.designId]?.displayLabel"
+                :candidate-version="props.releaseSummaryByDesignId?.[item.designId]?.candidateVersion"
+              />
             </div>
             <div class="wfd-card-actions">
               <button
@@ -143,6 +155,21 @@ const emptyText = computed(() => {
                 :title="!props.authenticated ? '请先登录知易通账号' : props.loading ? '正在刷新设计列表' : !item.head ? '当前设计记录异常' : item.head.lifecycle === 'archived' ? '已归档设计不可试运行' : item.head.compatibilityStatus !== 'compatible' ? '当前版本与能力目录不兼容' : '在本地隔离沙箱中使用合成数据试运行'"
                 @click="item.head && emit('trial', item.head)"
               >试运行</button>
+              <button
+                v-if="props.releasesEnabled"
+                type="button"
+                class="workflow-button"
+                data-testid="design-card-release-btn"
+                :disabled="!props.authenticated || props.loading || !item.head || item.head.lifecycle === 'archived' || item.head.compatibilityStatus !== 'compatible'"
+                @click="item.head && emit('release-review', item.head)"
+              >发布审核</button>
+              <button
+                v-if="props.releasesEnabled"
+                type="button"
+                class="workflow-button"
+                data-testid="design-card-release-history-btn"
+                @click="item.head && emit('release-history', item.head)"
+              >候选历史</button>
               <button
                 type="button"
                 class="workflow-button"

@@ -4,7 +4,7 @@
 
 import type { CapabilityDefinition } from '../capabilities/types'
 import { CAPABILITY_DEFINITIONS } from '../capabilities/registry'
-import type { DesignContentV1 } from '../designs/contracts'
+import type { DesignBindingV1, DesignContentV1 } from '../designs/contracts'
 import {
   canonicalizeReleaseJson,
   computeQualificationPlanDigest,
@@ -148,25 +148,25 @@ export function buildQualificationPlan(
   const stepIndexById = new Map<string, number>()
   for (let i = 0; i < content.steps.length; i += 1) {
     const s = content.steps[i]
-    if (!s.stableStepId || FORBIDDEN_KEYS.has(s.stableStepId)) {
+    if (!s.stepId || FORBIDDEN_KEYS.has(s.stepId)) {
       diagnostics.push({
         code: 'RELEASE_INVALID_STEP_ID',
         severity: 'error',
         category: 'structure',
-        message: `第 ${i + 1} 步缺少合法 stableStepId。`,
+        message: `第 ${i + 1} 步缺少合法 stepId。`,
       })
       continue
     }
-    if (stepIndexById.has(s.stableStepId)) {
+    if (stepIndexById.has(s.stepId)) {
       diagnostics.push({
         code: 'RELEASE_DUPLICATE_STEP_ID',
         severity: 'error',
         category: 'structure',
-        stepId: s.stableStepId,
-        message: `存在重复步骤 ID：${s.stableStepId}。`,
+        stepId: s.stepId,
+        message: `存在重复步骤 ID：${s.stepId}。`,
       })
     }
-    stepIndexById.set(s.stableStepId, i)
+    stepIndexById.set(s.stepId, i)
   }
 
   let totalBindings = 0
@@ -182,7 +182,7 @@ export function buildQualificationPlan(
     )
     const allowedParams = new Map(cap ? cap.parameterSchema.map(p => [p.key, p]) : [])
     const deps = new Set<string>()
-    const bindings = s.bindings ?? {}
+    const bindings = (s.bindings ?? {}) as Readonly<Record<string, DesignBindingV1>>
 
     for (const [paramKey, binding] of Object.entries(bindings)) {
       totalBindings += 1
@@ -191,8 +191,8 @@ export function buildQualificationPlan(
           code: 'RELEASE_FORBIDDEN_PARAM_KEY',
           severity: 'error',
           category: 'structure',
-          stepId: s.stableStepId,
-          path: `${s.stableStepId}.${paramKey}`,
+          stepId: s.stepId,
+          path: `${s.stepId}.${paramKey}`,
           message: `禁止危险参数键：${paramKey}。`,
         })
         continue
@@ -202,8 +202,8 @@ export function buildQualificationPlan(
           code: 'RELEASE_UNKNOWN_PARAMETER',
           severity: 'error',
           category: 'structure',
-          stepId: s.stableStepId,
-          path: `${s.stableStepId}.${paramKey}`,
+          stepId: s.stepId,
+          path: `${s.stepId}.${paramKey}`,
           message: `步骤「${s.title}」包含能力 ${s.capabilityId}@v${s.capabilityVersion} 未声明的参数：${paramKey}。`,
         })
       }
@@ -213,8 +213,8 @@ export function buildQualificationPlan(
             code: 'RELEASE_DANGLING_INPUT_REF',
             severity: 'error',
             category: 'structure',
-            stepId: s.stableStepId,
-            path: `${s.stableStepId}.${paramKey}`,
+            stepId: s.stepId,
+            path: `${s.stepId}.${paramKey}`,
             message: `参数 ${paramKey} 引用了不存在的输入：${binding.name}。`,
           })
         }
@@ -225,8 +225,8 @@ export function buildQualificationPlan(
             code: 'RELEASE_DANGLING_STEP_REF',
             severity: 'error',
             category: 'structure',
-            stepId: s.stableStepId,
-            path: `${s.stableStepId}.${paramKey}`,
+            stepId: s.stepId,
+            path: `${s.stepId}.${paramKey}`,
             message: `参数 ${paramKey} 引用了不存在的步骤：${binding.stepId}。`,
           })
         } else if (refIdx >= i) {
@@ -234,8 +234,8 @@ export function buildQualificationPlan(
             code: 'RELEASE_FORWARD_OR_CYCLE_REF',
             severity: 'error',
             category: 'structure',
-            stepId: s.stableStepId,
-            path: `${s.stableStepId}.${paramKey}`,
+            stepId: s.stepId,
+            path: `${s.stepId}.${paramKey}`,
             message: `参数 ${paramKey} 存在前向或循环依赖（引用步骤 ${binding.stepId}）。`,
           })
         } else {
@@ -261,7 +261,7 @@ export function buildQualificationPlan(
     for (const perm of requiredPermissionCategories) allPermissions.add(perm)
 
     planSteps.push({
-      stepId: s.stableStepId,
+      stepId: s.stepId,
       title: s.title,
       capabilityId: s.capabilityId,
       capabilityVersion: s.capabilityVersion,

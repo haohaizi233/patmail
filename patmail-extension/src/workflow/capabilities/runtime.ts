@@ -2,6 +2,7 @@ import type { PatentFile } from '../../api/file-search-types'
 import { xlsxBookBytes, type XlsxSheetSpec } from '../../customer/xlsx-table'
 import { isRecord } from '../../shared/guards'
 import { isDesignOnlyWorkflowRef } from '../designs/contracts'
+import { isReleaseCandidateRef } from '../releases/contracts'
 import { evaluateMismatchRow, summarizeMismatchRows } from '../mismatch-check'
 import { parseGeelyMailBatch } from '../geely-proposal'
 import { resolveStepParameters } from './resolver'
@@ -158,6 +159,8 @@ export async function runCompiledWorkflowPlan(
 ): Promise<WorkflowRunResult> {
   const planMeta = plan as unknown as { kind?: unknown; trialOnly?: unknown; executionAllowed?: unknown }
   if (
+    isDesignOnlyWorkflowRef(plan) ||
+    isReleaseCandidateRef(plan) ||
     isDesignOnlyWorkflowRef({ id: plan.workflowId }) ||
     planMeta.executionAllowed === false ||
     planMeta.kind === 'ocean-trial-plan' ||

@@ -1,8 +1,7 @@
 // Pure Phase 14.9 Release Candidate (RC) contracts & non-executable state machine.
 // Zero Vue, Three.js, DOM, IDB, chrome, network, runtime, telemetry, or recovery imports.
 
-import type { DesignCompatibilityStatus, DesignLifecycle, DesignRecordHealth } from '../designs/contracts'
-import type { ParameterBinding } from '../capabilities/types'
+import type { DesignBindingV1, DesignCompatibilityStatus, DesignLifecycle, DesignRecordHealth } from '../designs/contracts'
 
 export const RELEASE_SCHEMA_VERSION = 1 as const
 export const RELEASE_ID_PREFIX = 'kr_' as const
@@ -153,7 +152,7 @@ export interface QualificationPlanStep {
   readonly capabilityVersion: number
   readonly mode: ReleaseSandboxMode
   readonly dependsOn: readonly string[]
-  readonly bindings: Readonly<Record<string, ParameterBinding>>
+  readonly bindings: Readonly<Record<string, DesignBindingV1>>
   readonly resolvedDefaults: Readonly<Record<string, unknown>>
   readonly effectSet: readonly ReleaseEffectKind[]
   readonly verificationLevel: EffectVerificationLevel
@@ -387,7 +386,7 @@ export interface ReleaseLiveContext {
     readonly designId: string
     readonly headVersion: number
     readonly revision: number
-    readonly latestContentDigest: string
+    readonly contentDigest: string
     readonly lifecycle: DesignLifecycle
     readonly compatibilityStatus: DesignCompatibilityStatus
   } | null
